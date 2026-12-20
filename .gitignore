@@ -1,0 +1,9 @@
+# Build outputs at the checkout root, not live packages named build/.
+/build*/
+results/
+__pycache__/
+*.pyc
+*.gguf
+/.venv/
+/.pytest_cache/
+/.ruff_cache/

@@ -1,0 +1,306 @@
+#include "m4_quant.hpp"
+#include "m4_union_kernel.hpp"
+
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <limits>
+#include <stdexcept>
+
+namespace gungnir::m4 {
+namespace {
+#include "m4_wmma.hpp"
+
+void check(hipError_t e = hipGetLastError()) {
+    if (e != hipSuccess) {
+        throw std::runtime_error(hipGetErrorString(e));
+    }
+}
+
+size_t multiply(size_t a, size_t b) {
+    if (b && a > std::numeric_limits<size_t>::max() / b) {
+        throw std::invalid_argument("M4 size overflow");
+    }
+    return a * b;
+}
+
+int projection_blocks(int, bool, int, int) {
+    return 320;
+}
+
+bool wmma_shape(int type, bool expert, int cols, int rows) {
+    if (type != 8 || expert) {
+        return false;
+    }
+    if (cols == 2048 && rows >= 4096) {
+        return true;
+    }
+    return cols == 4096 && rows == 2048;
+}
+
+using union_detail::compact_kernel;
+
+__global__ __launch_bounds__(128) void
+quantize_kernel(const float * x, int8_t * q, float * d, float * s, int cols, bool separate, const Control * c) {
+    const size_t groups = size_t(device::ready(c)) * (separate ? 8 : 1) * (cols / 32);
+    for (size_t group = size_t(blockIdx.x) * 4 + threadIdx.x / 32; group < groups; group += size_t(gridDim.x) * 4) {
+        device::quantize_group(x, q, d, s, group);
+    }
+}
+
+template <int Type, bool Count, bool Expert, int Cols = 0, int Rows = 0>
+__global__ __launch_bounds__(128) void project_kernel(Matrix               w,
+                                                      const int8_t *       q,
+                                                      const float *        scale,
+                                                      float *              y,
+                                                      const Control *      c,
+                                                      const ExpertUnion *  u,
+                                                      bool                 separate,
+                                                      unsigned long long * counter) {
+    if constexpr (Cols) {
+        w.cols = Cols;
+    }
+    if constexpr (Rows) {
+        w.rows = Rows;
+    }
+    const int tokens = device::ready(c);
+    if (!tokens || (Expert && u->error)) {
+        return;
+    }
+    const size_t tasks = size_t(Expert ? u->count : 1) * w.rows;
+    for (size_t task = size_t(blockIdx.x) * 4 + threadIdx.x / 32; task < tasks; task += size_t(gridDim.x) * 4) {
+        device::union_row_task<Type, Count>(w, q, scale, y, tokens, Expert ? &u->entries[task / w.rows] : nullptr,
+                                            separate, Expert ? int(task % w.rows) : int(task), counter);
+    }
+}
+
+__global__ __launch_bounds__(256) void f32_kernel(Matrix               w,
+                                                  const float *        x,
+                                                  float *              y,
+                                                  const Control *      c,
+                                                  int                  threads,
+                                                  unsigned long long * counter) {
+    __shared__ float scratch[32];
+    const int        tokens = device::ready(c);
+    if (!tokens) {
+        return;
+    }
+    for (size_t row = blockIdx.x; row < size_t(w.rows); row += gridDim.x) {
+        device::f32_row_task(w, x, y, tokens, int(row), threads, scratch);
+        if (counter && !threadIdx.x) {
+            atomicAdd(counter, static_cast<unsigned long long>(w.cols) * 4);
+        }
+    }
+}
+
+template <int Type, bool Expert, int Cols = 0, int Rows = 0>
+void launch_shape(Matrix               w,
+                  const int8_t *       q,
+                  const float *        scale,
+                  float *              out,
+                  const Control *      c,
+                  const ExpertUnion *  u,
+                  bool                 separate,
+                  unsigned long long * counter,
+                  hipStream_t          stream) {
+    // Only public matrix geometry selects the opt-in grid. T/union stay on device.
+    const int blocks = projection_blocks(Type, Expert, Cols ? Cols : w.cols, Rows ? Rows : w.rows);
+    if (counter) {
+        project_kernel<Type, true, Expert, Cols, Rows>
+            <<<blocks, 128, 0, stream>>>(w, q, scale, out, c, u, separate, counter);
+    } else {
+        project_kernel<Type, false, Expert, Cols, Rows>
+            <<<blocks, 128, 0, stream>>>(w, q, scale, out, c, u, separate, nullptr);
+    }
+}
+
+template <int Type>
+void launch(Matrix               w,
+            const int8_t *       q,
+            const float *        scale,
+            float *              out,
+            const Control *      c,
+            const ExpertUnion *  u,
+            bool                 separate,
+            unsigned long long * counter,
+            hipStream_t          stream) {
+    if (u) {
+        if (w.cols == 2048 && w.rows == 512) {
+            launch_shape<Type, true, 2048, 512>(w, q, scale, out, c, u, separate, counter, stream);
+            return;
+        }
+        if (w.cols == 512 && w.rows == 2048) {
+            launch_shape<Type, true, 512, 2048>(w, q, scale, out, c, u, separate, counter, stream);
+            return;
+        }
+        launch_shape<Type, true>(w, q, scale, out, c, u, separate, counter, stream);
+    } else {
+        if constexpr (Type == 8) {
+            if (w.cols == 2048) {
+                launch_shape<Type, false, 2048>(w, q, scale, out, c, u, separate, counter, stream);
+                return;
+            }
+            if (w.cols == 4096) {
+                launch_shape<Type, false, 4096>(w, q, scale, out, c, u, separate, counter, stream);
+                return;
+            }
+            if (w.cols == 512) {
+                launch_shape<Type, false, 512>(w, q, scale, out, c, u, separate, counter, stream);
+                return;
+            }
+        }
+        launch_shape<Type, false>(w, q, scale, out, c, u, separate, counter, stream);
+    }
+}
+
+template <class F> void resource(const char * name, F f, int threads) {
+    hipFuncAttributes a{};
+    int               blocks = 0;
+    check(hipFuncGetAttributes(&a, reinterpret_cast<const void *>(f)));
+    check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, f, threads, 0));
+    std::printf("resource,%s,threads=%d,regs=%d,static_shared=%zu,local=%zu,blocks_per_CU=%d\n", name, threads,
+                a.numRegs, a.sharedSizeBytes, a.localSizeBytes, blocks);
+}
+}  // namespace
+
+void compact(const int * ids, const Control * c, int experts, ExpertUnion * u, hipStream_t stream) {
+    if (!ids || !c || !u || experts < 8) {
+        throw std::invalid_argument("invalid M4 union arguments");
+    }
+    compact_kernel<<<1, 32, 0, stream>>>(ids, c, experts, u);
+    check();
+}
+
+void quantize(const float *   x,
+              int8_t *        q,
+              float *         d,
+              float *         s,
+              int             cols,
+              bool            separate,
+              const Control * c,
+              hipStream_t     stream) {
+    if (!x || !q || !d || !s || !c || cols <= 0 || cols % 32) {
+        throw std::invalid_argument("invalid M4 quantize arguments");
+    }
+    multiply(size_t(cols), 32 * sizeof(float));
+    quantize_kernel<<<160, 128, 0, stream>>>(x, q, d, s, cols, separate, c);
+    check();
+}
+
+Matrix detail::validate_project(Matrix              w,
+                                const int8_t *      q,
+                                const float *       scale,
+                                float *             out,
+                                const Control *     c,
+                                const ExpertUnion * u,
+                                bool                separate) {
+    if (!w.data || !q || !scale || !out || !c || w.cols <= 0 || w.rows <= 0 || w.experts <= 0 ||
+        (w.type != 8 && w.type != 12 && w.type != 13 && w.type != 14) || w.cols % (w.type == 8 ? 32 : 256) ||
+        (!u && (w.experts != 1 || separate)) ||
+        reinterpret_cast<uintptr_t>(w.data) % ((w.type == 12 || w.type == 13) ? 4 : 2) ||
+        reinterpret_cast<uintptr_t>(q) % 4) {
+        throw std::invalid_argument("invalid M4 projection arguments");
+    }
+    const size_t bytes = multiply(multiply(size_t(w.cols / (w.type == 8 ? 32 : 256)), w.type == 8  ? 34 :
+                                                                                      w.type == 12 ? 144 :
+                                                                                      w.type == 13 ? 176 :
+                                                                                                     210),
+                                  w.rows);
+    if (!w.expert_stride && w.experts == 1) {
+        w.expert_stride = bytes;
+    }
+    if (w.expert_stride < bytes || w.expert_stride % ((w.type == 12 || w.type == 13) ? 4 : 2)) {
+        throw std::invalid_argument("invalid M4 expert stride");
+    }
+    multiply(w.expert_stride, w.experts);
+    multiply(size_t(w.rows), 32 * sizeof(float));
+    return w;
+}
+
+void project(Matrix               w,
+             const int8_t *       q,
+             const float *        scale,
+             float *              out,
+             const Control *      c,
+             const ExpertUnion *  u,
+             bool                 separate,
+             unsigned long long * counter,
+             hipStream_t          stream) {
+    w = detail::validate_project(w, q, scale, out, c, u, separate);
+    if (wmma_shape(w.type, u || separate, w.cols, w.rows)) {
+        const unsigned tiles = unsigned((size_t(w.rows) + 15) / 16);
+        if (counter) {
+            wmma_q8_kernel<true><<<tiles, 256, 0, stream>>>(w, q, scale, out, c, counter);
+        } else {
+            wmma_q8_kernel<false><<<tiles, 256, 0, stream>>>(w, q, scale, out, c, nullptr);
+        }
+        check();
+        return;
+    }
+    switch (w.type) {
+        case 8:
+            launch<8>(w, q, scale, out, c, u, separate, counter, stream);
+            break;
+        case 12:
+            launch<12>(w, q, scale, out, c, u, separate, counter, stream);
+            break;
+        case 13:
+            launch<13>(w, q, scale, out, c, u, separate, counter, stream);
+            break;
+        case 14:
+            launch<14>(w, q, scale, out, c, u, separate, counter, stream);
+            break;
+    }
+    check();
+}
+
+void project_f32(Matrix               w,
+                 const float *        x,
+                 float *              out,
+                 const Control *      c,
+                 unsigned long long * counter,
+                 hipStream_t          stream) {
+    if (!w.data || !x || !out || !c || w.type != 0 || w.experts != 1 || w.cols <= 0 || w.cols % 2 || w.rows <= 0) {
+        throw std::invalid_argument("invalid M4 F32 arguments");
+    }
+    multiply(multiply(size_t(w.cols), w.rows), sizeof(float));
+    int     threads    = 32;
+    int64_t iterations = (int64_t(w.cols) + 63) / 64;
+    for (int candidate = 64; candidate <= 256; candidate += 32) {
+        const int64_t count = (int64_t(w.cols) + 2 * candidate - 1) / (2 * candidate);
+        if (count < iterations) {
+            threads    = candidate;
+            iterations = count;
+        }
+    }
+    f32_kernel<<<std::min(w.rows, 160), 256, 0, stream>>>(w, x, out, c, threads, counter);
+    check();
+}
+
+void report_resources() {
+    resource("q8-wmma", wmma_q8_kernel<false>, 256);
+    resource("q8-wmma-count", wmma_q8_kernel<true>, 256);
+    resource("q8", project_kernel<8, false, true>, 128);
+    resource("q4", project_kernel<12, false, true>, 128);
+    resource("q5", project_kernel<13, false, true>, 128);
+    resource("q6", project_kernel<14, false, true>, 128);
+    resource("dense-8", project_kernel<8, false, false>, 128);
+    resource("expert-8-2048-512", project_kernel<8, false, true, 2048, 512>, 128);
+    resource("expert-8-512-2048", project_kernel<8, false, true, 512, 2048>, 128);
+    resource("dense-12", project_kernel<12, false, false>, 128);
+    resource("expert-12-2048-512", project_kernel<12, false, true, 2048, 512>, 128);
+    resource("expert-12-512-2048", project_kernel<12, false, true, 512, 2048>, 128);
+    resource("dense-13", project_kernel<13, false, false>, 128);
+    resource("expert-13-2048-512", project_kernel<13, false, true, 2048, 512>, 128);
+    resource("expert-13-512-2048", project_kernel<13, false, true, 512, 2048>, 128);
+    resource("dense-14", project_kernel<14, false, false>, 128);
+    resource("expert-14-2048-512", project_kernel<14, false, true, 2048, 512>, 128);
+    resource("expert-14-512-2048", project_kernel<14, false, true, 512, 2048>, 128);
+    resource("dense-8-2048", project_kernel<8, false, false, 2048>, 128);
+    resource("dense-8-4096", project_kernel<8, false, false, 4096>, 128);
+    resource("dense-8-512", project_kernel<8, false, false, 512>, 128);
+    resource("f32", f32_kernel, 256);
+    resource("compact", compact_kernel, 32);
+    resource("quantize", quantize_kernel, 128);
+}
+}  // namespace gungnir::m4

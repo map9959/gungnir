@@ -1,0 +1,74 @@
+#pragma once
+#include "megakernel.hpp"
+
+namespace gungnir {
+class PrefillHandle;
+// Borrows every weight and state pointer. Default stream; caller serializes use.
+// Finalized state represents ALL consumed rows, unlike M4's lazy replay anchor.
+PrefillHandle * prefill_create(int capacity, int block_rows);
+// Configure before finalize only: 0 = retained exact (default), 1 = flash.
+void            prefill_set_attention_mode(PrefillHandle *, int mode);
+// Configure before finalize only: 0 = retained step (default), 1 = ordered batch.
+void            prefill_set_gdn_mode(PrefillHandle *, int mode);
+void            prefill_layer(PrefillHandle *, int layer, bool attention);
+void            prefill_matrix(PrefillHandle *, int layer, int role, Matrix);
+void            prefill_vector(PrefillHandle *, int layer, int role, void *);
+void            prefill_finalize(PrefillHandle *, Matrix embedding, Matrix head, const float * norm);
+// Metadata only: caller must clear/restore borrowed Model state before resetting.
+void            prefill_reset(PrefillHandle *, int next_position);
+// Host token IDs are validated before any mutation. hidden is device [rows,2048]
+// output-normalized, logits is device [248320] for the LAST row only (optional).
+// trace is optional device [40,rows,2048] post-FFN residual for differential tests.
+// Synchronous completion; after a GPU failure reset Model and handle before reuse.
+void            prefill_run(PrefillHandle *,
+                            const int * host_tokens,
+                            int         rows,
+                            int         base,
+                            float *     hidden,
+                            float *     logits,
+                            float *     trace = nullptr);
+void            prefill_destroy(PrefillHandle *);
+
+namespace prefill {
+// Testable native-compressed multirow projection. ids device [rows,8] for
+// routed experts; null for dense. Workspace owned internally by the handle.
+struct Routing {
+    int count[256];
+    int consumer[256][64];  // original row*8+slot, no reordering of summation
+};
+
+void compact(const int * ids, int rows, Routing *);
+// Diagnostics for valid project() inputs; the production branch uses this rule.
+bool dense_q8_uses_wmma(Matrix, int rows, const Routing * = nullptr);
+
+struct DenseQ8Resources {
+    int    threads, registers, blocks_per_hip_unit;
+    size_t shared_bytes, local_bytes;
+};
+
+DenseQ8Resources dense_q8_resources();
+void             project(Matrix,
+                         const int8_t *,
+                         const float *,
+                         float *,
+                         int rows,
+                         const Routing * = nullptr,
+                         bool separate   = false);
+void             project_f32(Matrix, const float *, float *, int rows);
+void             norm_rows(const float *, const float *, float *, int rows);
+}  // namespace prefill
+}  // namespace gungnir
+
+extern "C" {
+const char * g_prefill_last_error();
+int          g_prefill_create(int, int, gungnir::PrefillHandle **);
+int          g_prefill_set_attention_mode(gungnir::PrefillHandle *, int);
+int          g_prefill_set_gdn_mode(gungnir::PrefillHandle *, int);
+int          g_prefill_layer(gungnir::PrefillHandle *, int, bool);
+int          g_prefill_matrix(gungnir::PrefillHandle *, int, int, gungnir::Matrix);
+int          g_prefill_vector(gungnir::PrefillHandle *, int, int, void *);
+int          g_prefill_finalize(gungnir::PrefillHandle *, gungnir::Matrix, gungnir::Matrix, const float *);
+int          g_prefill_reset(gungnir::PrefillHandle *, int);
+int          g_prefill_run(gungnir::PrefillHandle *, const int *, int, int, float *, float *, float *);
+int          g_prefill_destroy(gungnir::PrefillHandle *);
+}

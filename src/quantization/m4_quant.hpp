@@ -1,0 +1,473 @@
+#pragma once
+
+#include "backend.hpp"
+
+#include <hip/hip_fp16.h>
+
+namespace gungnir::m4 {
+// All control and map pointers are DEVICE pointers. Producers must publish them
+// before consumers (same stream, or a cooperative-grid barrier). No host readback.
+// tokens is the ready prefix [1,4]; inactive tokens/slots are never accessed.
+struct Control {
+    int tokens;
+};
+
+struct UnionEntry {
+    int      id;
+    unsigned token_mask;
+    int      slot[4];
+};
+
+struct ExpertUnion {
+    int        count, error;
+    UnionEntry entries[32];
+};
+
+// error: 0=success, 1=invalid ID, 2=duplicate within token, 3=invalid T.
+// Compact writes a deterministic ascending-ID union and preserves original slots.
+void compact(const int * ids, const Control * control, int experts, ExpertUnion * map, hipStream_t stream = nullptr);
+
+// Fixed native operator-query ABI; no matrix descriptor or Python ABI copy.
+struct CompactResources {
+    int registers, shared_bytes, local_bytes, max_threads;
+};
+
+static_assert(sizeof(CompactResources) == 16, "stable compact resource query ABI");
+// x/q: [T,K] or [T,8,K]; scale/sum: same leading dims, last dim K/32.
+void quantize(const float *   x,
+              int8_t *        q,
+              float *         scale,
+              float *         sum,
+              int             cols,
+              bool            separate,
+              const Control * control,
+              hipStream_t     stream = nullptr);
+// Dense: map=null, separate=false, output [T,N]. Expert: output [T,8,N],
+// GU input [T,K], down input [T,8,K]. Native GGUF weights; no FP16 expansion.
+// A map must be produced by compact with this matrix's expert count and the
+// current control value. Control/map stay immutable until consumers finish.
+// Optional counter is an additive logical unique-weight-byte count, NOT DRAM
+// traffic. Initialize it to zero before a measured pass. No T multiplier.
+void project(Matrix               w,
+             const int8_t *       q,
+             const float *        scale,
+             float *              out,
+             const Control *      control,
+             const ExpertUnion *  map           = nullptr,
+             bool                 separate      = false,
+             unsigned long long * logical_bytes = nullptr,
+             hipStream_t          stream        = nullptr);
+// Private host-ready-row caller. Only explicit N512 builds specialize the
+// public K2048/N512/T4 case; all other shapes retain project(). No device readback.
+void project_n512_known_rows(Matrix               w,
+                             const int8_t *       q,
+                             const float *        scale,
+                             float *              out,
+                             const Control *      control,
+                             unsigned long long * logical_bytes,
+                             int                  known_rows,
+                             hipStream_t          stream = nullptr);
+// F32 [N,K] x [T,K] -> [T,N], same pair/FMA/reduction tree as hip_f32.
+void project_f32(Matrix               w,
+                 const float *        x,
+                 float *              out,
+                 const Control *      control,
+                 unsigned long long * logical_bytes = nullptr,
+                 hipStream_t          stream        = nullptr);
+// Prints HIP function attributes and occupancy for standalone launch geometry.
+void report_resources();
+
+namespace detail {
+// Shared host admission for the ordinary projection and inline opt-in callers.
+// Returns the normalized matrix descriptor; does not launch or read device data.
+Matrix validate_project(Matrix              w,
+                        const int8_t *      q,
+                        const float *       scale,
+                        float *             out,
+                        const Control *     control,
+                        const ExpertUnion * map,
+                        bool                separate);
+}  // namespace detail
+
+namespace device {
+// Helpers target wave32 gfx1151 and require converged subgroup participation.
+__device__ __forceinline__ int ready(const Control * c) {
+    return c->tokens >= 1 && c->tokens <= 4 ? c->tokens : 0;
+}
+
+// One converged wave32 quantizes one 32-value group. Caller owns scheduling.
+__device__ inline void quantize_group(const float * x, int8_t * q, float * d, float * s, size_t group) {
+    const int   lane    = int(threadIdx.x % 32);
+    const float value   = x[group * 32 + lane];
+    float       maximum = fabsf(value), total = value;
+    for (int delta = 16; delta; delta /= 2) {
+        maximum = fmaxf(maximum, __shfl_xor(maximum, delta, 32));
+        total += __shfl_xor(total, delta, 32);
+    }
+    const float scale    = maximum / 127.f;
+    q[group * 32 + lane] = maximum == 0.f ? 0 : int8_t(roundf(value / scale));
+    if (!lane) {
+        d[group] = __half2float(__float2half_rn(scale));
+        s[group] = __half2float(__float2half_rn(total));
+    }
+}
+
+// Single-thread helper; caller supplies phase synchronization/publication.
+__device__ inline void compact(const int * ids, int tokens, int experts, ExpertUnion * u) {
+    u->count = 0;
+    u->error = tokens < 1 || tokens > 4 ? 3 : 0;
+    if (u->error) {
+        return;
+    }
+    for (int t = 0; t < tokens; ++t) {
+        for (int s = 0; s < 8; ++s) {
+            const int id = ids[t * 8 + s];
+            if (id < 0 || id >= experts) {
+                u->error = 1;
+                u->count = 0;
+                return;
+            }
+            for (int p = 0; p < s; ++p) {
+                if (ids[t * 8 + p] == id) {
+                    u->error = 2;
+                    u->count = 0;
+                    return;
+                }
+            }
+            int i = 0;
+            while (i < u->count && u->entries[i].id < id) {
+                ++i;
+            }
+            if (i == u->count || u->entries[i].id != id) {
+                for (int j = u->count; j > i; --j) {
+                    u->entries[j] = u->entries[j - 1];
+                }
+                ++u->count;
+                u->entries[i].id         = id;
+                u->entries[i].token_mask = 0;
+                for (int k = 0; k < 4; ++k) {
+                    u->entries[i].slot[k] = -1;
+                }
+            }
+            u->entries[i].token_mask |= 1u << t;
+            u->entries[i].slot[t] = s;
+        }
+    }
+}
+
+template <int Type> struct Format {
+    static_assert(Type == 8 || Type == 12 || Type == 13 || Type == 14, "unsupported native quantization");
+    static constexpr int bytes = Type == 8 ? 34 : Type == 12 ? 144 : Type == 13 ? 176 : 210;
+    static constexpr int block = Type == 8 ? 32 : 256;
+    static constexpr int lanes = Type == 8 ? 4 : Type == 14 ? 32 : 16;
+};
+
+// A subgroup owns one compressed block. Each native word has exactly one
+// owner. Register shuffles broadcast metadata/payload across that subgroup.
+template <int Type> struct Fragment;
+
+template <> struct Fragment<8> {
+    unsigned q[2], dh;
+
+    __device__ static unsigned loaded_bytes(int sub) { return 8 + (!sub ? 2 : 0); }
+
+    __device__ Fragment(const unsigned char * bytes, int sub) {
+        const auto *   p = reinterpret_cast<const uint16_t *>(bytes);
+        const unsigned d = !sub ? p[0] : 0;
+        dh               = __shfl(d, 0, 4);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int index = 1 + 4 * sub + 2 * j;
+            q[j]            = unsigned(p[index]) | (unsigned(p[index + 1]) << 16);
+        }
+    }
+
+    __device__ float scale(int) const { return __half2float(__ushort_as_half(dh)); }
+
+    __device__ unsigned packed(int j) const { return q[j]; }
+};
+
+// Native-word Q4/Q5 schedule from the isolated exact union proof. Each of
+// the 36/44 words has one owner; both nibble planes reuse these registers.
+template <int Type> struct KFragment {
+    __device__ static unsigned loaded_bytes(int sub) { return 4 * (2 + (sub < 4) + (Type == 13 && sub < 8)); }
+
+    unsigned dh, a, b, c, q[2], h[2];
+
+    __device__ KFragment(const unsigned char * bytes, int sub) {
+        const auto *   p    = reinterpret_cast<const unsigned *>(bytes);
+        const unsigned meta = sub < 4 ? p[sub] : 0;
+        dh                  = __shfl(meta, 0, 16);
+        a                   = __shfl(meta, 1, 16);
+        b                   = __shfl(meta, 2, 16);
+        c                   = __shfl(meta, 3, 16);
+        unsigned high       = 0;
+        if constexpr (Type == 13) {
+            high = sub < 8 ? p[4 + sub] : 0;
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            q[j] = p[(Type == 12 ? 4 : 12) + (sub / 4) * 8 + sub % 4 + j * 4];
+            if constexpr (Type == 13) {
+                h[j] = __shfl(high, sub % 4 + j * 4, 16);
+            }
+        }
+    }
+
+    __device__ float scale(int offset) const { return __half2float(__ushort_as_half(dh >> (offset * 8))); }
+
+    __device__ int sc(int g) const {
+        const int shift = (g % 4) * 8;
+        return g < 4 ? (a >> shift) & 63 : ((c >> shift) & 15) | (((a >> shift) >> 6) & 3) * 16;
+    }
+
+    __device__ int mn(int g) const {
+        const int shift = (g % 4) * 8;
+        return g < 4 ? (b >> shift) & 63 : (((c >> shift) >> 4) & 15) | (((b >> shift) >> 6) & 3) * 16;
+    }
+
+    __device__ unsigned packed(int g, int j) const {
+        unsigned v = (q[j] >> (4 * (g % 2))) & 0x0f0f0f0f;
+        if constexpr (Type == 13) {
+            v |= ((h[j] >> g) & 0x01010101) << 4;
+        }
+        return v;
+    }
+};
+
+template <> struct Fragment<12> : KFragment<12> {
+    using KFragment<12>::KFragment;
+};
+
+template <> struct Fragment<13> : KFragment<13> {
+    using KFragment<13>::KFragment;
+};
+
+template <> struct Fragment<14> {
+    __device__ static unsigned loaded_bytes(int sub) {
+        return 4 + (sub < 16 ? 4 : 0) + (sub < 4 ? 4 : 0) + (sub == 0 ? 2 : 0);
+    }
+
+    unsigned ql, qh, scales, dh;
+
+    __device__ Fragment(const unsigned char * bytes, int sub) {
+        // 210-byte blocks may only be 2-byte aligned. Halfword pairs assign
+        // every byte one owner without an unaligned 32-bit cast.
+        const auto * p   = reinterpret_cast<const uint16_t *>(bytes);
+        ql               = unsigned(p[2 * sub]) | (unsigned(p[2 * sub + 1]) << 16);
+        qh               = sub < 16 ? unsigned(p[64 + 2 * sub]) | (unsigned(p[65 + 2 * sub]) << 16) : 0;
+        scales           = sub < 4 ? unsigned(p[96 + 2 * sub]) | (unsigned(p[97 + 2 * sub]) << 16) : 0;
+        const unsigned d = sub == 0 ? p[104] : 0;
+        dh               = __shfl(d, 0, 32);
+    }
+
+    __device__ float scale(int) const { return __half2float(__ushort_as_half(dh)); }
+
+    __device__ int sc(int g, int sub) const {
+        const int index = 2 * g + (sub % 8) / 4;
+        return int(int8_t(__shfl(scales, index / 4, 32) >> ((index % 4) * 8)));
+    }
+
+    __device__ unsigned packed(int g, int sub) const {
+        const int      plane = g % 4;
+        const unsigned lo    = __shfl(ql, (g / 4) * 16 + (plane % 2) * 8 + sub % 8, 32);
+        const unsigned hi    = __shfl(qh, (g / 4) * 8 + sub % 8, 32);
+        const unsigned v     = ((lo >> (4 * (plane / 2))) & 0x0f0f0f0f) | (((hi >> (2 * plane)) & 0x03030303) << 4);
+        return ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    }
+};
+
+// One wave32 owns one (dense row or union-entry,row) task. All 32 lanes
+// participate. Grid-stride scheduling and phase barriers belong to the caller.
+// Weight load/decode is outside every token loop. Per-token arithmetic retains
+// hip_quant's integer partition, plane/block order and FP32 reduction tree.
+template <int Type, bool Count = false, int Consumers = 4>
+__device__ __forceinline__ void row_task(Matrix               w,
+                                         const int8_t *       x,
+                                         const float *        scale,
+                                         float *              y,
+                                         int                  tokens,
+                                         const UnionEntry *   entry,
+                                         bool                 separate,
+                                         int                  row,
+                                         unsigned long long * counter = nullptr) {
+    static_assert(Consumers >= 1 && Consumers <= 4, "invalid accumulator count");
+    using F           = Format<Type>;
+    const int    lane = threadIdx.x % 32, sub = lane % F::lanes;
+    const size_t pitch   = size_t(w.cols / F::block) * F::bytes;
+    const auto * weights = static_cast<const unsigned char *>(w.data) +
+                           (entry ? size_t(entry->id) * w.expert_stride : 0) + size_t(row) * pitch;
+    const unsigned mask           = entry ? entry->token_mask : (1u << tokens) - 1;
+    float          acc[Consumers] = {};
+    unsigned       loaded         = 0;
+    for (int block = lane / F::lanes; block < w.cols / F::block; block += 32 / F::lanes) {
+        const Fragment<Type> f(weights + size_t(block) * F::bytes, sub);
+        if constexpr (Count) {
+            loaded += Fragment<Type>::loaded_bytes(sub);
+        }
+        const float d             = f.scale(Type == 14 ? 208 : 0);
+        const float dm            = (Type == 12 || Type == 13) ? f.scale(2) : 0;
+        float       sd[Consumers] = {}, sm[Consumers] = {};
+#pragma unroll
+        for (int plane = 0; plane < (Type == 8 ? 1 : 2); ++plane) {
+            const int g         = Type == 8  ? 0 :
+                                  Type == 14 ? 4 * (sub / 16) + (sub % 16) / 8 + 2 * plane :
+                                               2 * (sub / 4) + plane;
+            unsigned  packed[2] = {};
+            int       sc = 0, mn = 0;
+            if constexpr (Type == 14) {
+                sc = f.sc(g, sub);
+            }
+            if constexpr (Type == 12 || Type == 13) {
+                sc = f.sc(g);
+                mn = f.mn(g);
+            }
+#pragma unroll
+            for (int j = 0; j < (Type == 14 ? 1 : 2); ++j) {
+                if constexpr (Type == 12 || Type == 13) {
+                    packed[j] = f.packed(g, j);
+                } else if constexpr (Type == 14) {
+                    packed[j] = f.packed(g, sub);
+                } else {
+                    packed[j] = f.packed(j);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < Consumers; ++t) {
+                if (t < tokens && (mask & (1u << t))) {
+                    const size_t base  = size_t(separate ? t * 8 + entry->slot[t] : t) * (w.cols / 32);
+                    const size_t group = base + block * (F::block / 32) + g;
+                    int          dot = 0, sum = 0;
+#pragma unroll
+                    for (int j = 0; j < (Type == 14 ? 1 : 2); ++j) {
+                        const int      start = Type == 8  ? 8 * sub + 4 * j :
+                                               Type == 14 ? 4 * (sub % 8) :
+                                                            4 * (sub % 4) + 16 * j;
+                        const unsigned xv    = *reinterpret_cast<const unsigned *>(x + group * 32 + start);
+                        dot = __builtin_amdgcn_sudot4(Type == 8 || Type == 14, packed[j], true, xv, dot, false);
+                        if constexpr (Type == 12 || Type == 13) {
+                            sum = __builtin_amdgcn_sudot4(false, 0x01010101, true, xv, sum, false);
+                        }
+                    }
+                    const float dx = scale[group];
+                    if constexpr (Type == 8) {
+                        acc[t] += (d * dx) * float(dot);
+                    } else {
+                        sd[t] += dx * float(dot * sc);
+                        if constexpr (Type != 14) {
+                            sm[t] += dx * float(sum * mn);
+                        }
+                    }
+                }
+            }
+        }
+        if constexpr (Type != 8) {
+#pragma unroll
+            for (int t = 0; t < Consumers; ++t) {
+                if (t < tokens && (mask & (1u << t))) {
+                    if constexpr (Type == 14) {
+                        acc[t] += d * sd[t];
+                    } else {
+                        acc[t] += d * sd[t] - dm * sm[t];
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Consumers; ++t) {
+        if (t < tokens && (mask & (1u << t))) {
+            for (int delta = 16; delta; delta /= 2) {
+                acc[t] += __shfl_xor(acc[t], delta, 32);
+            }
+            if (!lane) {
+                y[size_t(entry ? t * 8 + entry->slot[t] : t) * w.rows + row] = acc[t];
+            }
+        }
+    }
+    if constexpr (Count) {
+        for (int delta = 16; delta; delta /= 2) {
+            loaded += __shfl_xor(loaded, delta, 32);
+        }
+        if (!lane) {
+            atomicAdd(counter, static_cast<unsigned long long>(loaded));
+        }
+    }
+}
+
+// Dispatch a singleton UNION entry naturally, never an independent per-token
+// projection for a multi-consumer entry. This keeps sparse overlap inexpensive.
+template <int Type, bool Count = false>
+__device__ __forceinline__ void union_row_task(Matrix               w,
+                                               const int8_t *       x,
+                                               const float *        scale,
+                                               float *              y,
+                                               int                  tokens,
+                                               const UnionEntry *   entry,
+                                               bool                 separate,
+                                               int                  row,
+                                               unsigned long long * counter = nullptr) {
+    if (entry && entry->token_mask && !(entry->token_mask & (entry->token_mask - 1))) {
+        const int  token = __ffs(entry->token_mask) - 1;
+        UnionEntry one;
+        one.id            = entry->id;
+        one.token_mask    = 1;
+        one.slot[0]       = entry->slot[token];
+        const size_t base = size_t(separate ? token * 8 : token) * w.cols;
+        row_task<Type, Count, 1>(w, x + base, scale + base / 32, y + size_t(token) * 8 * w.rows, 1, &one, separate, row,
+                                 counter);
+    } else if (!entry && tokens == 1) {
+        row_task<Type, Count, 1>(w, x, scale, y, 1, nullptr, false, row, counter);
+    } else {
+        row_task<Type, Count>(w, x, scale, y, tokens, entry, separate, row, counter);
+    }
+}
+
+// Full CTA helper; logical_threads must equal hip_f32's selected geometry
+// (256 for K=2048). scratch has 4*8 floats. Physical CTA can be larger.
+__device__ inline void
+f32_row_task(Matrix w, const float * x, float * y, int tokens, int row, int logical_threads, float * scratch) {
+    const int tid = threadIdx.x, lane = tid % 32;
+    float     acc[4] = {};
+    if (tid < logical_threads) {
+        for (int64_t pair = tid; pair < w.cols / 2; pair += logical_threads) {
+            const size_t col = size_t(pair) * 2;
+            const float  a   = static_cast<const float *>(w.data)[size_t(row) * w.cols + col];
+            const float  b   = static_cast<const float *>(w.data)[size_t(row) * w.cols + col + 1];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < tokens) {
+                    acc[t] = fmaf(a, x[size_t(t) * w.cols + col], acc[t]);
+                    acc[t] = fmaf(b, x[size_t(t) * w.cols + col + 1], acc[t]);
+                }
+            }
+        }
+        for (int t = 0; t < tokens; ++t) {
+            for (int delta = 16; delta; delta /= 2) {
+                acc[t] += __shfl_xor(acc[t], delta, 32);
+            }
+            if (!lane) {
+                scratch[t * 8 + tid / 32] = acc[t];
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        for (int t = 0; t < tokens; ++t) {
+            float v = lane < logical_threads / 32 ? scratch[t * 8 + lane] : 0.f;
+            if (logical_threads > 32) {
+                for (int delta = 16; delta; delta /= 2) {
+                    v += __shfl_xor(v, delta, 32);
+                }
+            }
+            if (!lane) {
+                y[size_t(t) * w.rows + row] = v;
+            }
+        }
+    }
+    __syncthreads();
+}
+}  // namespace device
+}  // namespace gungnir::m4
+
+#include "m4_staged_down.hpp"

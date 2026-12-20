@@ -1,0 +1,160 @@
+cmake_minimum_required(VERSION 3.24)
+project(gungnir LANGUAGES CXX HIP)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_HIP_STANDARD 17)
+set(CMAKE_HIP_ARCHITECTURES gfx1151)
+
+set(GUNGNIR_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/decode
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mtp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/quantization)
+
+set(GUNGNIR_FLAGS -O3 -Wall -Wextra)
+
+# Microbenchmark binary
+add_executable(gungnir-m1 bench/m1.hip)
+set_source_files_properties(bench/m1.hip PROPERTIES LANGUAGE HIP)
+target_compile_options(gungnir-m1 PRIVATE ${GUNGNIR_FLAGS})
+
+# Core M2/M3 single-token decode library & cooperative megakernel
+add_library(gungnir_m2 SHARED
+    src/decode/ops.hip
+    src/decode/mixers.hip
+    src/decode/hip_mixers.hip
+    src/decode/hip_attention.hip
+    src/decode/hip_f32.hip
+    src/quantization/expert_q8.hip
+    src/quantization/hip_quant.hip
+    src/decode/megakernel.hip
+    src/runtime/capi.hip)
+target_include_directories(gungnir_m2 PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_compile_options(gungnir_m2 PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_m2 PRIVATE "LINKER:-Bsymbolic")
+
+# Multi-row verification, replay, and quantized projection core
+add_library(gungnir_m4 SHARED
+    src/mtp/m4_verify.hip
+    src/mtp/m4_replay.hip
+    src/quantization/m4_quant.hip
+    src/quantization/m4_union.hip)
+target_include_directories(gungnir_m4 PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_compile_options(gungnir_m4 PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_m4 PRIVATE "LINKER:-Bsymbolic")
+
+# Speculative predictor (MTP)
+add_library(gungnir_mtp SHARED src/mtp/mtp.hip)
+target_include_directories(gungnir_mtp PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_link_libraries(gungnir_mtp PRIVATE gungnir_m2 gungnir_m4)
+target_compile_options(gungnir_mtp PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_mtp PRIVATE "LINKER:-Bsymbolic")
+
+# Multi-row target trunk
+add_library(gungnir_m4_trunk SHARED
+    src/decode/m4_trunk.hip
+    src/decode/m4_attention.hip)
+target_include_directories(gungnir_m4_trunk PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_link_libraries(gungnir_m4_trunk PRIVATE gungnir_m4 gungnir_m2)
+target_compile_options(gungnir_m4_trunk PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_m4_trunk PRIVATE "LINKER:-Bsymbolic")
+
+# Standalone prefill stack
+add_library(gungnir_flash_attention SHARED src/prefill/flash_attention.hip)
+target_include_directories(gungnir_flash_attention PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_compile_options(gungnir_flash_attention PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_flash_attention PRIVATE "LINKER:-Bsymbolic")
+
+add_library(gungnir_prefill_gdn SHARED src/prefill/prefill_gdn.hip)
+target_include_directories(gungnir_prefill_gdn PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_compile_options(gungnir_prefill_gdn PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_prefill_gdn PRIVATE "LINKER:-Bsymbolic")
+
+add_library(gungnir_prefill SHARED src/prefill/prefill.hip)
+target_include_directories(gungnir_prefill PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_link_libraries(gungnir_prefill PRIVATE gungnir_flash_attention gungnir_prefill_gdn gungnir_m4_trunk gungnir_m4 gungnir_m2)
+target_compile_options(gungnir_prefill PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_prefill PRIVATE "LINKER:-Bsymbolic")
+
+# Standalone GPU unit/operator test suite
+enable_testing()
+
+function(gungnir_add_gpu_test name target source)
+    add_executable(${target} ${source} ${ARGN})
+    target_include_directories(${target} PRIVATE ${GUNGNIR_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu/common)
+    target_compile_options(${target} PRIVATE ${GUNGNIR_FLAGS})
+    add_test(NAME ${name} COMMAND ${target})
+endfunction()
+
+gungnir_add_gpu_test(ops gungnir-ops-test tests/gpu/operators/ops_test.hip)
+target_link_libraries(gungnir-ops-test PRIVATE gungnir_m2)
+
+gungnir_add_gpu_test(mixers gungnir-mixers-test tests/gpu/operators/mixers_test.hip)
+target_link_libraries(gungnir-mixers-test PRIVATE gungnir_m2)
+
+gungnir_add_gpu_test(expert-q8 gungnir-expert-q8-test tests/gpu/quantization/expert_q8_test.hip)
+target_link_libraries(gungnir-expert-q8-test PRIVATE gungnir_m2)
+
+gungnir_add_gpu_test(hip-quant gungnir-hip-quant-test tests/gpu/quantization/hip_quant_test.hip)
+target_link_libraries(gungnir-hip-quant-test PRIVATE gungnir_m2)
+
+gungnir_add_gpu_test(hip-mixers gungnir-hip-mixers-test tests/gpu/operators/hip_mixers_test.hip)
+target_link_libraries(gungnir-hip-mixers-test PRIVATE gungnir_m2)
+
+gungnir_add_gpu_test(hip-f32 gungnir-hip-f32-test tests/gpu/operators/hip_f32_test.hip)
+target_link_libraries(gungnir-hip-f32-test PRIVATE gungnir_m2)
+
+gungnir_add_gpu_test(hip-attention gungnir-hip-attention-test tests/gpu/operators/hip_attention_test.hip)
+target_link_libraries(gungnir-hip-attention-test PRIVATE gungnir_m2)
+
+gungnir_add_gpu_test(megakernel gungnir-megakernel-test tests/gpu/decode/megakernel_test.hip
+    src/decode/ops.hip src/decode/mixers.hip src/decode/hip_mixers.hip src/decode/hip_attention.hip
+    src/decode/hip_f32.hip src/quantization/expert_q8.hip src/quantization/hip_quant.hip)
+
+gungnir_add_gpu_test(cooperative-stream gungnir-cooperative-stream-test tests/gpu/runtime/cooperative_stream_test.hip)
+
+gungnir_add_gpu_test(m4-verify gungnir-m4-verify-test tests/gpu/mtp/m4_verify_test.hip)
+target_link_libraries(gungnir-m4-verify-test PRIVATE gungnir_m4)
+
+gungnir_add_gpu_test(m4-replay gungnir-m4-replay-test tests/gpu/mtp/m4_replay_test.hip)
+target_link_libraries(gungnir-m4-replay-test PRIVATE gungnir_m4 gungnir_m2)
+
+gungnir_add_gpu_test(m4-quant gungnir-m4-quant-test tests/gpu/quantization/m4_quant_test.hip)
+target_link_libraries(gungnir-m4-quant-test PRIVATE gungnir_m4 gungnir_m2)
+
+gungnir_add_gpu_test(mtp gungnir-mtp-test tests/gpu/mtp/mtp_test.hip)
+target_link_libraries(gungnir-mtp-test PRIVATE gungnir_m2 gungnir_m4)
+
+gungnir_add_gpu_test(mtp-compiled gungnir-mtp-compiled-test tests/gpu/mtp/mtp_test.hip)
+target_compile_definitions(gungnir-mtp-compiled-test PRIVATE
+    GUNGNIR_COMPILED_MTP GUNGNIR_TEST_LIBRARY="$<TARGET_FILE:gungnir_mtp>")
+target_link_libraries(gungnir-mtp-compiled-test PRIVATE gungnir_mtp gungnir_m4 gungnir_m2 ${CMAKE_DL_LIBS})
+
+gungnir_add_gpu_test(mtp-head gungnir-mtp-head-test tests/gpu/mtp/mtp_head_test.hip)
+target_link_libraries(gungnir-mtp-head-test PRIVATE gungnir_m4 gungnir_m2)
+
+gungnir_add_gpu_test(m4-trunk gungnir-m4-trunk-test tests/gpu/decode/m4_trunk_test.hip)
+target_link_libraries(gungnir-m4-trunk-test PRIVATE gungnir_m4_trunk gungnir_m4 gungnir_m2)
+
+gungnir_add_gpu_test(m4-trunk-compiled gungnir-m4-trunk-compiled-test tests/gpu/decode/m4_trunk_test.hip)
+target_compile_definitions(gungnir-m4-trunk-compiled-test PRIVATE
+    GUNGNIR_COMPILED_TRUNK GUNGNIR_TEST_LIBRARY="$<TARGET_FILE:gungnir_m4_trunk>")
+target_link_libraries(gungnir-m4-trunk-compiled-test PRIVATE gungnir_m4_trunk gungnir_m4 gungnir_m2 ${CMAKE_DL_LIBS})
+
+foreach(component IN ITEMS attention norm dispatch)
+    gungnir_add_gpu_test(m4-${component} gungnir-m4-${component}-test tests/gpu/decode/m4_${component}_test.hip)
+    target_link_libraries(gungnir-m4-${component}-test PRIVATE gungnir_m4_trunk gungnir_m4 gungnir_m2)
+endforeach()
+
+gungnir_add_gpu_test(m4-attention-compiled gungnir-m4-attention-compiled-test tests/gpu/decode/m4_attention_test.hip)
+target_compile_definitions(gungnir-m4-attention-compiled-test PRIVATE
+    GUNGNIR_COMPILED_ATTENTION GUNGNIR_TEST_LIBRARY="$<TARGET_FILE:gungnir_m4_trunk>")
+target_link_libraries(gungnir-m4-attention-compiled-test PRIVATE gungnir_m4_trunk gungnir_m4 gungnir_m2 ${CMAKE_DL_LIBS})
+
+gungnir_add_gpu_test(prefill gungnir-prefill-test tests/gpu/prefill/prefill_test.hip)
+target_compile_definitions(gungnir-prefill-test PRIVATE
+    GUNGNIR_TEST_PREFILL_LIBRARY="$<TARGET_FILE:gungnir_prefill>")
+target_link_libraries(gungnir-prefill-test PRIVATE gungnir_prefill gungnir_m4_trunk gungnir_m4 gungnir_m2 ${CMAKE_DL_LIBS})
+set_target_properties(gungnir-prefill-test PROPERTIES BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}")

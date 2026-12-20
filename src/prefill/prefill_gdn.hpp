@@ -1,0 +1,31 @@
+#pragma once
+#include "backend.hpp"
+
+namespace gungnir {
+// Bounded ordered D128 path. All row-major inputs use the retained projection
+// layout: Q[key_heads,128], K[key_heads,128], V[value_heads,128].
+// State [value_head,value_dim,key_dim]; history [channel,conv_width-1].
+// Workspace needs rows * (2*key_heads + 2*value_heads)*128 floats.
+// Buffers must be disjoint; history/state describe exactly the prefix at base.
+// base/capacity validate bounds only: caller owns prefix/reset bookkeeping.
+size_t prefill_gdn_workspace_floats(GDNConfig c, int rows);
+void   prefill_gdn_ordered(GDNConfig     c,
+                           const float * qkv,
+                           const float * z,
+                           const float * alpha,
+                           const float * beta,
+                           const float * conv_weight,
+                           const float * dt,
+                           const float * decay,
+                           const float * norm_weight,
+                           float *       history,
+                           float *       state,
+                           float *       out,
+                           float *       workspace,
+                           size_t        workspace_floats,
+                           int           rows,
+                           int           base,
+                           int           capacity,
+                           float         epsilon = 1.e-6f,
+                           hipStream_t   stream  = nullptr);
+}  // namespace gungnir
