@@ -13,14 +13,14 @@ namespace gungnir {
 
 struct EngineConfig {
     std::string model_path;
-    std::string tokenizer_path; // Optional explicit tokenizer.json; empty = load from GGUF metadata via toks
-    int         capacity           = 8448;
-    int         prefill_block_rows = 2048;
-    int         prefill_attn_mode  = 1;     // 0 = exact, 1 = flash
-    int         prefill_gdn_mode   = 1;     // 0 = step, 1 = ordered batch
-    bool        enable_mtp         = false; // Load blk.40 + M4 trunk/predictor if present
-    int         draft_vocab_limit  = 0;     // 0 = full 248K head, >0 = lossless shortlist (e.g. 16384 or 32768)
-    size_t      memory_cap_bytes   = size_t(32) << 30;
+    std::string tokenizer_path;  // Optional explicit tokenizer.json; empty = load from GGUF metadata via toks
+    int         capacity             = 8448;
+    int         prefill_block_rows   = 4096;
+    int         prefill_attn_mode    = 1;      // 0 = exact, 1 = flash
+    int         prefill_gdn_mode     = 1;      // 0 = step, 1 = ordered batch
+    bool        enable_mtp           = false;  // Load blk.40 + M4 trunk/predictor if present
+    int         draft_vocab_limit    = 0;      // 0 = full 248K head, >0 = lossless shortlist (e.g. 16384 or 32768)
+    size_t      memory_cap_bytes     = size_t(32) << 30;
     size_t      memory_reserve_bytes = size_t(2) << 30;
 };
 
@@ -29,7 +29,7 @@ struct GenerationResult {
     int                  prompt_tokens = 0;
     double               prefill_ms    = 0.0;
     double               ttft_ms       = 0.0;
-    double               decode_ms     = 0.0; // First-to-last publication window
+    double               decode_ms     = 0.0;  // First-to-last publication window
     double               total_ms      = 0.0;
     double               prefill_tps   = 0.0;
     double               decode_tps    = 0.0;
@@ -39,14 +39,14 @@ struct GenerationResult {
     bool                 stopped_eog   = false;
 };
 
-using TokenCallback = std::function<bool(int32_t token_id)>; // Return false to cancel
+using TokenCallback = std::function<bool(int32_t token_id)>;  // Return false to cancel
 
 class Engine {
   public:
     explicit Engine(const EngineConfig & cfg);
     ~Engine();
 
-    Engine(const Engine &) = delete;
+    Engine(const Engine &)             = delete;
     Engine & operator=(const Engine &) = delete;
 
     const Tokenizer &    tokenizer() const;

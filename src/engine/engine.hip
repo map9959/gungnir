@@ -1,6 +1,5 @@
-#include "engine.hpp"
-
 #include "backend.hpp"
+#include "engine.hpp"
 #include "m4_trunk.hpp"
 #include "m4_verify.hpp"
 #include "megakernel.hpp"
@@ -67,48 +66,48 @@ struct DeviceBuf {
 }  // namespace
 
 struct Engine::Impl {
-    EngineConfig           cfg;
-    GGUFFile               gguf;
-    Tokenizer              tok;
-    int                    dim        = 2048;
-    int                    vocab      = 248320;
-    int                    experts    = 256;
-    int                    topk       = 8;
-    int                    ff         = 512;
-    int                    shared_ff  = 512;
-    int                    qkv_width  = 8192;
-    int                    val_width  = 4096;
-    int                    attn_width = 4096;
-    int                    kv_width   = 512;
-    GDNConfig              gdn_cfg{};
-    AttentionConfig        attn_cfg{};
+    EngineConfig    cfg;
+    GGUFFile        gguf;
+    Tokenizer       tok;
+    int             dim        = 2048;
+    int             vocab      = 248320;
+    int             experts    = 256;
+    int             topk       = 8;
+    int             ff         = 512;
+    int             shared_ff  = 512;
+    int             qkv_width  = 8192;
+    int             val_width  = 4096;
+    int             attn_width = 4096;
+    int             kv_width   = 512;
+    GDNConfig       gdn_cfg{};
+    AttentionConfig attn_cfg{};
 
-    uint8_t *              device_weights = nullptr;
+    uint8_t *              device_weights  = nullptr;
     size_t                 allocated_bytes = 0;
     std::vector<DeviceBuf> owned;
     std::vector<DeviceBuf> state_buffers;
 
-    Matrix                 embedding{};
-    Matrix                 head{};
-    const float *          output_norm = nullptr;
+    Matrix        embedding{};
+    Matrix        head{};
+    const float * output_norm = nullptr;
 
-    MKHandle *             mk          = nullptr;
-    PrefillHandle *        prefiller   = nullptr;
-    MK4Handle *            trunk       = nullptr;
-    MTPHandle *            predictor   = nullptr;
-    bool                   mtp_ready   = false;
+    MKHandle *      mk        = nullptr;
+    PrefillHandle * prefiller = nullptr;
+    MK4Handle *     trunk     = nullptr;
+    MTPHandle *     predictor = nullptr;
+    bool            mtp_ready = false;
 
-    float *                d_logits         = nullptr;
-    int *                  d_argmax         = nullptr;
-    float *                d_hidden_history = nullptr; // [capacity, 2048]
-    int *                  d_prompt_tokens  = nullptr; // [capacity]
-    int *                  d_catchup_tokens = nullptr; // [4]
-    float *                d_mtp_hidden     = nullptr; // [4, 2048]
-    float *                d_mtp_logits     = nullptr; // [4, vocab]
-    int *                  d_mtp_argmax     = nullptr; // [4]
-    float *                d_trunk_hidden   = nullptr; // [4, 2048]
-    int *                  d_trunk_argmax   = nullptr; // [4]
-    M4Verification *       d_verify         = nullptr;
+    float *          d_logits         = nullptr;
+    int *            d_argmax         = nullptr;
+    float *          d_hidden_history = nullptr;  // [capacity, 2048]
+    int *            d_prompt_tokens  = nullptr;  // [capacity]
+    int *            d_catchup_tokens = nullptr;  // [4]
+    float *          d_mtp_hidden     = nullptr;  // [4, 2048]
+    float *          d_mtp_logits     = nullptr;  // [4, vocab]
+    int *            d_mtp_argmax     = nullptr;  // [4]
+    float *          d_trunk_hidden   = nullptr;  // [4, 2048]
+    int *            d_trunk_argmax   = nullptr;  // [4]
+    M4Verification * d_verify         = nullptr;
 
     void * alloc_bytes(size_t bytes, bool zero = false) {
         if (cfg.memory_cap_bytes > 0 && allocated_bytes + bytes > cfg.memory_cap_bytes) {
@@ -146,10 +145,14 @@ struct Engine::Impl {
         if (t.dims != expected) {
             throw std::runtime_error("GGUF matrix shape mismatch: " + name);
         }
-        const int cols    = static_cast<int>(expected[0]);
-        const int rows    = expected.size() > 1 ? static_cast<int>(expected[1]) : 1;
-        const int nexp    = expected.size() > 2 ? static_cast<int>(expected[2]) : 1;
-        return Matrix{ device_weights + t.offset, static_cast<int>(t.type), cols, rows, nexp,
+        const int cols = static_cast<int>(expected[0]);
+        const int rows = expected.size() > 1 ? static_cast<int>(expected[1]) : 1;
+        const int nexp = expected.size() > 2 ? static_cast<int>(expected[2]) : 1;
+        return Matrix{ device_weights + t.offset,
+                       static_cast<int>(t.type),
+                       cols,
+                       rows,
+                       nexp,
                        static_cast<size_t>(t.nbytes / static_cast<uint64_t>(nexp)) };
     }
 
@@ -176,7 +179,7 @@ struct Engine::Impl {
         if (cfg.capacity < 256 || cfg.capacity % 256 != 0 || cfg.capacity > 262144) {
             throw std::invalid_argument("capacity must be a multiple of 256 in [256, 262144]");
         }
-        gguf = GGUFFile(cfg.model_path);
+        gguf                   = GGUFFile(cfg.model_path);
         const std::string arch = gguf.kv_string("general.architecture");
         if (arch != "qwen35moe") {
             throw std::runtime_error("unsupported GGUF architecture: " + arch + " (expected qwen35moe)");
@@ -188,34 +191,34 @@ struct Engine::Impl {
             tok = Tokenizer::from_gguf(gguf);
         }
 
-        dim          = static_cast<int>(gguf.kv("qwen35moe.embedding_length").as_int());
-        experts      = static_cast<int>(gguf.kv("qwen35moe.expert_count").as_int());
-        topk         = static_cast<int>(gguf.kv("qwen35moe.expert_used_count").as_int());
-        ff           = static_cast<int>(gguf.kv("qwen35moe.expert_feed_forward_length").as_int());
-        shared_ff    = static_cast<int>(gguf.kv("qwen35moe.expert_shared_feed_forward_length").as_int());
-        gdn_cfg      = { static_cast<int>(gguf.kv("qwen35moe.ssm.group_count").as_int()),
-                         static_cast<int>(gguf.kv("qwen35moe.ssm.time_step_rank").as_int()),
-                         static_cast<int>(gguf.kv("qwen35moe.ssm.state_size").as_int()),
-                         static_cast<int>(gguf.kv("qwen35moe.ssm.conv_kernel").as_int()) };
-        attn_cfg     = { static_cast<int>(gguf.kv("qwen35moe.attention.head_count").as_int()),
-                         static_cast<int>(gguf.kv("qwen35moe.attention.head_count_kv").as_int()),
-                         static_cast<int>(gguf.kv("qwen35moe.attention.key_length").as_int()),
-                         static_cast<int>(gguf.kv("qwen35moe.rope.dimension_count").as_int()),
-                         static_cast<float>(gguf.kv("qwen35moe.rope.freq_base").as_double()) };
-        vocab        = static_cast<int>(gguf.tensor("token_embd.weight").dims[1]);
-        qkv_width    = (2 * gdn_cfg.key_heads + gdn_cfg.value_heads) * gdn_cfg.head_dim;
-        val_width    = gdn_cfg.value_heads * gdn_cfg.head_dim;
-        attn_width   = attn_cfg.query_heads * attn_cfg.head_dim;
-        kv_width     = attn_cfg.kv_heads * attn_cfg.head_dim;
+        dim        = static_cast<int>(gguf.kv("qwen35moe.embedding_length").as_int());
+        experts    = static_cast<int>(gguf.kv("qwen35moe.expert_count").as_int());
+        topk       = static_cast<int>(gguf.kv("qwen35moe.expert_used_count").as_int());
+        ff         = static_cast<int>(gguf.kv("qwen35moe.expert_feed_forward_length").as_int());
+        shared_ff  = static_cast<int>(gguf.kv("qwen35moe.expert_shared_feed_forward_length").as_int());
+        gdn_cfg    = { static_cast<int>(gguf.kv("qwen35moe.ssm.group_count").as_int()),
+                       static_cast<int>(gguf.kv("qwen35moe.ssm.time_step_rank").as_int()),
+                       static_cast<int>(gguf.kv("qwen35moe.ssm.state_size").as_int()),
+                       static_cast<int>(gguf.kv("qwen35moe.ssm.conv_kernel").as_int()) };
+        attn_cfg   = { static_cast<int>(gguf.kv("qwen35moe.attention.head_count").as_int()),
+                       static_cast<int>(gguf.kv("qwen35moe.attention.head_count_kv").as_int()),
+                       static_cast<int>(gguf.kv("qwen35moe.attention.key_length").as_int()),
+                       static_cast<int>(gguf.kv("qwen35moe.rope.dimension_count").as_int()),
+                       static_cast<float>(gguf.kv("qwen35moe.rope.freq_base").as_double()) };
+        vocab      = static_cast<int>(gguf.tensor("token_embd.weight").dims[1]);
+        qkv_width  = (2 * gdn_cfg.key_heads + gdn_cfg.value_heads) * gdn_cfg.head_dim;
+        val_width  = gdn_cfg.value_heads * gdn_cfg.head_dim;
+        attn_width = attn_cfg.query_heads * attn_cfg.head_dim;
+        kv_width   = attn_cfg.kv_heads * attn_cfg.head_dim;
 
         if (dim != 2048 || experts != 256 || topk != 8 || ff != 512 || shared_ff != 512 || vocab != 248320) {
             throw std::runtime_error("unexpected qwen35moe model dimensions");
         }
 
         // Single canonical GPU weight bank: upload full GGUF tensor payload once in 256 MiB chunks.
-        const uint64_t span = gguf.payload_span_bytes();
-        device_weights      = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
-        const uint8_t * src = gguf.mapped_data() + gguf.tensor_data_offset();
+        const uint64_t span      = gguf.payload_span_bytes();
+        device_weights           = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
+        const uint8_t *    src   = gguf.mapped_data() + gguf.tensor_data_offset();
         constexpr uint64_t chunk = uint64_t(256) << 20;
         for (uint64_t off = 0; off < span; off += chunk) {
             const uint64_t n = std::min(chunk, span - off);
@@ -229,20 +232,22 @@ struct Engine::Impl {
 
         // Allocate shared per-layer state buffers (30 GDN + 10 attention).
         struct LayerState {
-            bool   attention   = false;
-            void * conv_state  = nullptr;
-            void * recurrent   = nullptr;
-            void * kc          = nullptr;
-            void * vc          = nullptr;
+            bool   attention  = false;
+            void * conv_state = nullptr;
+            void * recurrent  = nullptr;
+            void * kc         = nullptr;
+            void * vc         = nullptr;
         };
+
         std::vector<LayerState> states(40);
         for (int i = 0; i < 40; ++i) {
             states[i].attention = ((i + 1) % 4 == 0);
             if (!states[i].attention) {
                 const size_t conv_bytes = size_t(qkv_width) * (gdn_cfg.conv_width - 1) * sizeof(float);
-                const size_t rec_bytes  = size_t(gdn_cfg.value_heads) * gdn_cfg.head_dim * gdn_cfg.head_dim * sizeof(float);
-                states[i].conv_state    = alloc_bytes(conv_bytes, true);
-                states[i].recurrent     = alloc_bytes(rec_bytes, true);
+                const size_t rec_bytes =
+                    size_t(gdn_cfg.value_heads) * gdn_cfg.head_dim * gdn_cfg.head_dim * sizeof(float);
+                states[i].conv_state = alloc_bytes(conv_bytes, true);
+                states[i].recurrent  = alloc_bytes(rec_bytes, true);
                 state_buffers.push_back({ states[i].conv_state, conv_bytes });
                 state_buffers.push_back({ states[i].recurrent, rec_bytes });
             } else {
@@ -255,8 +260,12 @@ struct Engine::Impl {
         }
 
         // Initialize M3 megakernel + standalone prefiller.
-        mk        = mk_create(cfg.capacity);
-        prefiller = prefill_create(cfg.capacity, cfg.prefill_block_rows);
+        mk     = mk_create(cfg.capacity);
+        int pb = cfg.prefill_block_rows;
+        while (pb > cfg.capacity && pb > 64) {
+            pb >>= 1;
+        }
+        prefiller = prefill_create(cfg.capacity, pb);
         prefill_set_attention_mode(prefiller, cfg.prefill_attn_mode);
         prefill_set_gdn_mode(prefiller, cfg.prefill_gdn_mode);
 
@@ -327,8 +336,7 @@ struct Engine::Impl {
             set_mat_all(i, SharedRouter, mat(p + "ffn_gate_inp_shexp.weight", { uint64_t(dim) }));
             set_mat_all(i, ExpertGate,
                         mat(p + "ffn_gate_exps.weight", { uint64_t(dim), uint64_t(ff), uint64_t(experts) }));
-            set_mat_all(i, ExpertUp,
-                        mat(p + "ffn_up_exps.weight", { uint64_t(dim), uint64_t(ff), uint64_t(experts) }));
+            set_mat_all(i, ExpertUp, mat(p + "ffn_up_exps.weight", { uint64_t(dim), uint64_t(ff), uint64_t(experts) }));
             set_mat_all(i, ExpertDown,
                         mat(p + "ffn_down_exps.weight", { uint64_t(ff), uint64_t(dim), uint64_t(experts) }));
             set_mat_all(i, SharedGate, mat(p + "ffn_gate_shexp.weight", { uint64_t(dim), uint64_t(shared_ff) }));
@@ -351,7 +359,7 @@ struct Engine::Impl {
     }
 
     void init_mtp() {
-        predictor = mtp_create(cfg.capacity);
+        predictor           = mtp_create(cfg.capacity);
         const std::string p = "blk.40.";
         mtp_set_matrix(predictor, MTPEH, mat(p + "nextn.eh_proj.weight", { 4096, 2048 }));
         mtp_set_matrix(predictor, MTPQ, mat(p + "attn_q.weight", { 2048, 8192 }));
@@ -373,9 +381,9 @@ struct Engine::Impl {
         mtp_set_vector(predictor, MTPPostNorm, raw_f32(p + "post_attention_norm.weight", { 2048 }));
         mtp_set_vector(predictor, MTPQueryNorm, raw_f32(p + "attn_q_norm.weight", { 256 }));
         mtp_set_vector(predictor, MTPKeyNorm, raw_f32(p + "attn_k_norm.weight", { 256 }));
-        const float * head_norm = gguf.has_tensor(p + "nextn.shared_head_norm.weight")
-                                      ? raw_f32(p + "nextn.shared_head_norm.weight", { 2048 })
-                                      : nullptr;
+        const float * head_norm = gguf.has_tensor(p + "nextn.shared_head_norm.weight") ?
+                                      raw_f32(p + "nextn.shared_head_norm.weight", { 2048 }) :
+                                      nullptr;
         mtp_set_vector(predictor, MTPHeadNorm, head_norm);
         mtp_finalize(predictor, embedding, head, output_norm);
 
@@ -384,8 +392,7 @@ struct Engine::Impl {
             for (int32_t id : tok.eog_ids()) {
                 controls.push_back(static_cast<int>(id));
             }
-            mtp_configure_draft_vocab(predictor, cfg.draft_vocab_limit,
-                                      controls.empty() ? nullptr : controls.data(),
+            mtp_configure_draft_vocab(predictor, cfg.draft_vocab_limit, controls.empty() ? nullptr : controls.data(),
                                       static_cast<int>(controls.size()));
         }
 
@@ -457,14 +464,33 @@ Engine::Engine(const EngineConfig & cfg) : impl_(std::make_unique<Impl>()) {
 
 Engine::~Engine() = default;
 
-const Tokenizer & Engine::tokenizer() const { return impl_->tok; }
-const EngineConfig & Engine::config() const { return impl_->cfg; }
-int Engine::vocab_size() const { return impl_->vocab; }
-int Engine::capacity() const { return impl_->cfg.capacity; }
-bool Engine::has_mtp() const { return impl_->mtp_ready; }
-size_t Engine::gpu_allocated_bytes() const { return impl_->allocated_bytes; }
+const Tokenizer & Engine::tokenizer() const {
+    return impl_->tok;
+}
 
-void Engine::reset() { impl_->reset_state(); }
+const EngineConfig & Engine::config() const {
+    return impl_->cfg;
+}
+
+int Engine::vocab_size() const {
+    return impl_->vocab;
+}
+
+int Engine::capacity() const {
+    return impl_->cfg.capacity;
+}
+
+bool Engine::has_mtp() const {
+    return impl_->mtp_ready;
+}
+
+size_t Engine::gpu_allocated_bytes() const {
+    return impl_->allocated_bytes;
+}
+
+void Engine::reset() {
+    impl_->reset_state();
+}
 
 std::vector<float> Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {
     impl_->reset_state();
@@ -496,7 +522,7 @@ GenerationResult Engine::generate_m3(const std::vector<int32_t> & prompt_tokens,
     const auto t_start = Clock::now();
     impl_->reset_state();
 
-    int32_t token      = impl_->run_prefill_with_seed(prompt_tokens, nullptr);
+    int32_t    token   = impl_->run_prefill_with_seed(prompt_tokens, nullptr);
     const auto t_first = Clock::now();
     res.prefill_ms     = elapsed_ms(t_start, t_first);
     res.ttft_ms        = res.prefill_ms;
@@ -560,7 +586,7 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
     }
 
     GenerationResult res;
-    res.prompt_tokens = n_prompt;
+    res.prompt_tokens  = n_prompt;
     const auto t_start = Clock::now();
     impl_->reset_state();
 
@@ -591,13 +617,13 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
     hip_check(hipMemcpyAsync(d_inputs, impl_->d_prompt_tokens + prefix_len, sizeof(int32_t), hipMemcpyDeviceToDevice),
               "seed anchor");
 
-    int            position        = prefix_len;
-    bool           has_prev        = false;
+    int            position = prefix_len;
+    bool           has_prev = false;
     M4Verification prev{};
-    bool           got_first       = false;
-    auto           t_first         = t_prefill_end;
-    auto           t_last          = t_prefill_end;
-    const int      eos_id          = ignore_eos ? -1 : impl_->tok.eos_id();
+    bool           got_first = false;
+    auto           t_first   = t_prefill_end;
+    auto           t_last    = t_prefill_end;
+    const int      eos_id    = ignore_eos ? -1 : impl_->tok.eos_id();
 
     res.tokens.reserve(static_cast<size_t>(max_tokens));
 
@@ -635,9 +661,9 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
                 mtp_step_device(impl_->predictor, d_inputs + (rank - 1), position + rank - 1, hidden_ptr,
                                 impl_->d_mtp_hidden, impl_->d_mtp_logits, impl_->d_mtp_argmax);
                 hidden_ptr = impl_->d_mtp_hidden;
-                hip_check(hipMemcpyAsync(d_inputs + rank, impl_->d_mtp_argmax, sizeof(int32_t),
-                                         hipMemcpyDeviceToDevice),
-                          "draft rank");
+                hip_check(
+                    hipMemcpyAsync(d_inputs + rank, impl_->d_mtp_argmax, sizeof(int32_t), hipMemcpyDeviceToDevice),
+                    "draft rank");
             }
         }
         if (has_prev) {

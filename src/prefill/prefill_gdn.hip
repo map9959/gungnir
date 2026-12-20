@@ -1,5 +1,7 @@
 #include "prefill_gdn.hpp"
 
+#include <hip/hip_fp16.h>
+
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -41,44 +43,61 @@ __device__ __forceinline__ float silu(float x) {
     return x / (1.f + expf(-x));
 }
 
-__device__ __forceinline__ H16 load_h16_lds(const _Float16 * ptr) {
-    H16           v;
-    const uint2 * p = reinterpret_cast<const uint2 *>(ptr);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint2 u  = p[i];
-        uint16_t    h0 = uint16_t(u.x & 0xFFFFu), h1 = uint16_t(u.x >> 16);
-        uint16_t    h2 = uint16_t(u.y & 0xFFFFu), h3 = uint16_t(u.y >> 16);
-        v[4 * i + 0]   = __builtin_bit_cast(_Float16, h0);
-        v[4 * i + 1]   = __builtin_bit_cast(_Float16, h1);
-        v[4 * i + 2]   = __builtin_bit_cast(_Float16, h2);
-        v[4 * i + 3]   = __builtin_bit_cast(_Float16, h3);
-    }
-    return v;
+__device__ __forceinline__ uint32_t pack_bf16x2_rne(float a, float b) {
+    uint32_t ua = __float_as_uint(a), ub = __float_as_uint(b);
+    ua += 0x7FFFu + ((ua >> 16) & 1u);
+    ub += 0x7FFFu + ((ub >> 16) & 1u);
+    return (ua >> 16) | (ub & 0xFFFF0000u);
 }
 
-// Parallel causal conv1d over both channels and 64-token time chunks (width=4 fast path).
-__global__ void conv_parallel(int n, int rows, const float * x, const float * w, const float * history, float * out) {
-    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t0 = blockIdx.y * 64;
+__device__ __forceinline__ uint16_t f32_to_bf16_rne(float x) {
+    uint32_t u = __float_as_uint(x);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// Fused causal conv1d (width=4) + SiLU + Q/K per-head L2/RMS normalization.
+// Each 128-thread block owns one 128-channel head across 64 time steps (zero extra DRAM pass for normalize!).
+__global__ __launch_bounds__(128) void conv_norm_parallel(int n,
+                                                          int qk_chs,
+                                                          int rows,
+                                                          const float * __restrict__ x,
+                                                          const float * __restrict__ w,
+                                                          const float * __restrict__ history,
+                                                          float * __restrict__ out,
+                                                          float eps_div_128,
+                                                          float scale) {
+    __shared__ float wsum[4];
+    const int        blk = blockIdx.x;
+    const int        ch  = blk * 128 + threadIdx.x;
+    const int        t0  = blockIdx.y * 64;
     if (ch >= n || t0 >= rows) {
         return;
     }
-    const int   t1 = min(rows, t0 + 64);
-    const float w0 = w[ch * 4 + 0];
-    const float w1 = w[ch * 4 + 1];
-    const float w2 = w[ch * 4 + 2];
-    const float w3 = w[ch * 4 + 3];
-    float       h0 = (t0 >= 3) ? x[size_t(t0 - 3) * n + ch] : history[ch * 3 + t0];
-    float       h1 = (t0 >= 2) ? x[size_t(t0 - 2) * n + ch] : history[ch * 3 + t0 + 1];
-    float       h2 = (t0 >= 1) ? x[size_t(t0 - 1) * n + ch] : history[ch * 3 + t0 + 2];
+    const int    t1    = min(rows, t0 + 64);
+    const bool   is_qk = (blk * 128 < qk_chs);
+    const int    lane  = threadIdx.x & 31;
+    const int    wave  = threadIdx.x >> 5;
+    const float4 cw    = *reinterpret_cast<const float4 *>(w + ch * 4);
+    float        h0    = (t0 >= 3) ? x[size_t(t0 - 3) * n + ch] : history[ch * 3 + t0];
+    float        h1    = (t0 >= 2) ? x[size_t(t0 - 2) * n + ch] : history[ch * 3 + t0 + 1];
+    float        h2    = (t0 >= 1) ? x[size_t(t0 - 1) * n + ch] : history[ch * 3 + t0 + 2];
+
     for (int t = t0; t < t1; ++t) {
-        const float cur         = x[size_t(t) * n + ch];
-        float       s           = h0 * w0;
-        s                       = fmaf(h1, w1, s);
-        s                       = fmaf(h2, w2, s);
-        s                       = fmaf(cur, w3, s);
-        out[size_t(t) * n + ch] = silu(s);
+        const float cur = x[size_t(t) * n + ch];
+        float       s   = fmaf(cur, cw.w, fmaf(h2, cw.z, fmaf(h1, cw.y, h0 * cw.x)));
+        s               = silu(s);
+        if (is_qk) {
+            const float sq = sum32(s * s);
+            if (!lane) {
+                wsum[wave] = sq;
+            }
+            __syncthreads();
+            const float tot = (wsum[0] + wsum[1]) + (wsum[2] + wsum[3]);
+            s               = scale * (rsqrtf(tot / 128.f + eps_div_128) * s);
+            __syncthreads();
+        }
+        out[size_t(t) * n + ch] = s;
         h0                      = h1;
         h1                      = h2;
         h2                      = cur;
@@ -94,8 +113,8 @@ __global__ void conv_update_history(int n, int rows, const float * x, float * hi
     float h1 = history[ch * 3 + 1];
     float h2 = history[ch * 3 + 2];
     for (int j = 0; j < 3; ++j) {
-        const int r           = rows - 3 + j;
-        history[ch * 3 + j]   = r < 0 ? (r == -3 ? h0 : r == -2 ? h1 : h2) : x[size_t(r) * n + ch];
+        const int r         = rows - 3 + j;
+        history[ch * 3 + j] = r < 0 ? (r == -3 ? h0 : r == -2 ? h1 : h2) : x[size_t(r) * n + ch];
     }
 }
 
@@ -200,9 +219,9 @@ __global__ __launch_bounds__(256) void scan_head_tiled(GDNConfig     c,
     for (int t0 = 0; t0 < rows; t0 += TChunk) {
         const int cnt = (rows - t0 < TChunk) ? (rows - t0) : TChunk;
         for (int idx = tid; idx < cnt * 32; idx += 256) {
-            const int    lt   = idx >> 5;
-            const int    d4   = (idx & 31) << 2;
-            const size_t base = size_t(t0 + lt) * n;
+            const int    lt                           = idx >> 5;
+            const int    d4                           = (idx & 31) << 2;
+            const size_t base                         = size_t(t0 + lt) * n;
             *reinterpret_cast<float4 *>(&q_s[lt][d4]) = *reinterpret_cast<const float4 *>(qkv + base + q_off + d4);
             *reinterpret_cast<float4 *>(&k_s[lt][d4]) = *reinterpret_cast<const float4 *>(qkv + base + k_off + d4);
         }
@@ -262,61 +281,65 @@ __global__ __launch_bounds__(256) void scan_head_tiled(GDNConfig     c,
 }
 
 // ============================================================================
-// Persistent-State WY-Chunked (C=16) RDNA 3.5 FP16 WMMA GDN Prefill Scan
-// 64 CTAs (2 halves of 64 V-cols per head), 256 threads (8 waves: 4 V-waves x 2 K-waves).
-// State S[64][128] stays 100% resident in FP32 registers (32 VGPRs/lane) across all chunks!
-// LDS = ~30 KiB (< 32 KiB -> 2 CTAs/CU under 64 KiB cap).
+// Persistent-State WY-Chunked (C=16) Fused Scan + RMSNorm + SiLU(z) Gate
+// 1 CTA per head (32 CTAs <= 40 CUs -> single wave, zero tail!), 512 threads (16 waves: 8 V x 2 K).
+// State S[128][128] stays 100% resident in FP32 registers (32 VGPRs/lane).
+// Fuses 128-dim RMSNorm + nw * SiLU(z) + direct BF16/FP32 output -> zero raw buffer & zero gate launch!
 // ============================================================================
-__global__ __launch_bounds__(256) void scan_chunked_wmma_c16(GDNConfig     c,
-                                                             int           rows,
-                                                             const float * qkv,
-                                                             const float * alpha,
-                                                             const float * beta,
-                                                             const float * dt,
-                                                             const float * decay,
-                                                             float *       state,
-                                                             float *       raw,
-                                                             float         scale) {
-    constexpr int C = 16;
+__global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
+                                                                 int       rows,
+                                                                 const float * __restrict__ qkv,
+                                                                 const float * __restrict__ z,
+                                                                 const float * __restrict__ alpha,
+                                                                 const float * __restrict__ beta,
+                                                                 const float * __restrict__ dt,
+                                                                 const float * __restrict__ decay,
+                                                                 const float * __restrict__ nw,
+                                                                 float * __restrict__ state,
+                                                                 float * __restrict__ out_f32,
+                                                                 uint16_t * __restrict__ out_bf16,
+                                                                 float scale,
+                                                                 float eps) {
+    constexpr int       C = 16;
+    __shared__ _Float16 k_s[C][136];   // 4352 B
+    __shared__ _Float16 q_s[C][136];   // 4352 B
+    __shared__ float    sk_f[C][132];  // 8448 B (coalesced [t][lv])
+    __shared__ float    sq_f[C][132];  // 8448 B
 
-    // Padded 132-stride LDS layout (conflict-free ds_read_b64 + parallel SK/SQ).
-    __shared__ _Float16 k_s[C][132];
-    __shared__ _Float16 q_s[C][132];
-    __shared__ float    sk_f[64][C];
-    __shared__ float    sq_f[64][C];
     __shared__ union {
-        _Float16 s_h[64][132];
+        _Float16 s_h[128][136];  // 34816 B
+
         struct {
-            float    inv[C][C];
-            float    pmat[C][C];
-            _Float16 delta_h[64][20];
-            _Float16 k_t[128][20];
+            float    inv[C][20];        // 1280 B
+            float    pmat[C][20];       // 1280 B
+            _Float16 delta_h[128][24];  // 6144 B
+            _Float16 k_t[128][24];      // 6144 B
         } solve;
     } u;
+
     __shared__ float g_s[C], b_s[C], pref_s[C], carry_s[C];
 
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
-    const int wave = tid >> 5;  // 0..7
-    const int wv   = wave >> 1; // 0..3 -> 16 V-rows each
-    const int wk   = wave & 1;  // 0..1 -> 64 K-cols each (4 tiles of 16)
-    const int h    = blockIdx.x >> 1;
-    const int half = blockIdx.x & 1;
+    const int wave = tid >> 5;   // 0..15
+    const int wv   = wave >> 1;  // 0..7 -> 16 V-rows each
+    const int wk   = wave & 1;   // 0..1 -> 64 K-cols each
+    const int h    = int(blockIdx.x);
     if (h >= c.value_heads) {
         return;
     }
 
-    const int   kh    = h % c.key_heads;
-    const int   nv    = c.value_heads * 128;
-    const int   n     = 2 * c.key_heads * 128 + nv;
-    const int   v0    = h * 128 + half * 64;
-    const int   q_off = kh * 128;
-    const int   k_off = (c.key_heads + kh) * 128;
-    const int   v_off = 2 * c.key_heads * 128 + v0;
-    const float dth   = dt[h];
-    const float dech  = decay[h];
+    const int    kh    = h % c.key_heads;
+    const int    nv    = c.value_heads * 128;
+    const int    n     = 2 * c.key_heads * 128 + nv;
+    const int    v0    = h * 128;
+    const int    q_off = kh * 128;
+    const int    k_off = (c.key_heads + kh) * 128;
+    const int    v_off = 2 * c.key_heads * 128 + v0;
+    const float  dth   = dt[h];
+    const float  dech  = decay[h];
+    const float4 nw4   = *reinterpret_cast<const float4 *>(nw + lane * 4);
 
-    // Load persistent state S[v0..v0+63][0..127] into WMMA accumulator registers s_reg[4] (32 VGPRs/lane).
     F8        s_reg[4];
     const int k_lane = lane & 15;
     const int v_half = lane >> 4;
@@ -325,33 +348,29 @@ __global__ __launch_bounds__(256) void scan_chunked_wmma_c16(GDNConfig     c,
         const int k_idx = wk * 64 + kt * 16 + k_lane;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int v_idx = v0 + wv * 16 + 2 * e + v_half;
-            s_reg[kt][e]    = state[size_t(v_idx) * 128 + k_idx];
+            s_reg[kt][e] = state[size_t(v0 + wv * 16 + 2 * e + v_half) * 128 + k_idx];
         }
     }
 
     for (int t0 = 0; t0 < rows; t0 += C) {
         const int cnt = (rows - t0 < C) ? (rows - t0) : C;
-
-        // 1. Load Q_s[16][128] and K_s[16][128] in FP16 + stage FP16 copy of S_h from s_reg.
-        for (int idx = tid; idx < C * 32; idx += 256) {
-            const int lt = idx >> 5;
-            const int d4 = (idx & 31) << 2;
+        {
+            const int lt = tid >> 5, d4 = (tid & 31) << 2;
+            __half2 * qd = reinterpret_cast<__half2 *>(&q_s[lt][d4]);
+            __half2 * kd = reinterpret_cast<__half2 *>(&k_s[lt][d4]);
             if (lt < cnt) {
                 const size_t base = size_t(t0 + lt) * n;
                 const float4 qv   = *reinterpret_cast<const float4 *>(qkv + base + q_off + d4);
                 const float4 kv   = *reinterpret_cast<const float4 *>(qkv + base + k_off + d4);
-                q_s[lt][d4 + 0]   = static_cast<_Float16>(qv.x);
-                q_s[lt][d4 + 1]   = static_cast<_Float16>(qv.y);
-                q_s[lt][d4 + 2]   = static_cast<_Float16>(qv.z);
-                q_s[lt][d4 + 3]   = static_cast<_Float16>(qv.w);
-                k_s[lt][d4 + 0]   = static_cast<_Float16>(kv.x);
-                k_s[lt][d4 + 1]   = static_cast<_Float16>(kv.y);
-                k_s[lt][d4 + 2]   = static_cast<_Float16>(kv.z);
-                k_s[lt][d4 + 3]   = static_cast<_Float16>(kv.w);
+                qd[0]             = __floats2half2_rn(qv.x, qv.y);
+                qd[1]             = __floats2half2_rn(qv.z, qv.w);
+                kd[0]             = __floats2half2_rn(kv.x, kv.y);
+                kd[1]             = __floats2half2_rn(kv.z, kv.w);
             } else {
-                q_s[lt][d4 + 0] = 0; q_s[lt][d4 + 1] = 0; q_s[lt][d4 + 2] = 0; q_s[lt][d4 + 3] = 0;
-                k_s[lt][d4 + 0] = 0; k_s[lt][d4 + 1] = 0; k_s[lt][d4 + 2] = 0; k_s[lt][d4 + 3] = 0;
+                qd[0] = __floats2half2_rn(0.f, 0.f);
+                qd[1] = __floats2half2_rn(0.f, 0.f);
+                kd[0] = __floats2half2_rn(0.f, 0.f);
+                kd[1] = __floats2half2_rn(0.f, 0.f);
             }
         }
         if (tid < C) {
@@ -371,13 +390,11 @@ __global__ __launch_bounds__(256) void scan_chunked_wmma_c16(GDNConfig     c,
             const int lk = wk * 64 + kt * 16 + k_lane;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int lv    = wv * 16 + 2 * e + v_half;
-                u.s_h[lv][lk]   = static_cast<_Float16>(s_reg[kt][e]);
+                u.s_h[wv * 16 + 2 * e + v_half][lk] = static_cast<_Float16>(s_reg[kt][e]);
             }
         }
         __syncthreads();
 
-        // Prefix & carry decay products (16 threads).
         if (tid < C) {
             float pref = 1.f, car = 1.f;
             for (int j = 0; j <= tid; ++j) {
@@ -390,191 +407,219 @@ __global__ __launch_bounds__(256) void scan_chunked_wmma_c16(GDNConfig     c,
             carry_s[tid] = tid < cnt ? car : 0.f;
         }
 
-        // 2. WMMA: SK = S_h * K^T and SQ = S_h * Q^T (split across wk=0,1),
-        //    plus KK^T (wave 0) and QK^T (wave 1) in parallel!
-        F8 sk_acc = {}, sq_acc = {};
+        {
+            F8 sk_acc = {};
 #pragma unroll
-        for (int ks = 0; ks < 64; ks += 16) {
-            H16 a  = load_h16_lds(&u.s_h[wv * 16 + k_lane][wk * 64 + ks]);
-            H16 bk = load_h16_lds(&k_s[k_lane][wk * 64 + ks]);
-            H16 bq = load_h16_lds(&q_s[k_lane][wk * 64 + ks]);
-            sk_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bk, sk_acc);
-            sq_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bq, sq_acc);
+            for (int ks = 0; ks < 64; ks += 16) {
+                const H16 a  = *reinterpret_cast<const H16 *>(&u.s_h[wv * 16 + k_lane][wk * 64 + ks]);
+                const H16 bk = *reinterpret_cast<const H16 *>(&k_s[k_lane][wk * 64 + ks]);
+                sk_acc       = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bk, sk_acc);
+            }
+            if (wk == 0) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    sk_f[k_lane][wv * 16 + 2 * e + v_half] = sk_acc[e];
+                }
+            }
+            __syncthreads();
+            if (wk == 1) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    sk_f[k_lane][wv * 16 + 2 * e + v_half] += sk_acc[e];
+                }
+            }
         }
-
-        F8 kk_acc = {}, qk_acc = {};
+        {
+            F8 sq_acc = {};
+#pragma unroll
+            for (int ks = 0; ks < 64; ks += 16) {
+                const H16 a  = *reinterpret_cast<const H16 *>(&u.s_h[wv * 16 + k_lane][wk * 64 + ks]);
+                const H16 bq = *reinterpret_cast<const H16 *>(&q_s[k_lane][wk * 64 + ks]);
+                sq_acc       = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bq, sq_acc);
+            }
+            if (wk == 0) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    sq_f[k_lane][wv * 16 + 2 * e + v_half] = sq_acc[e];
+                }
+            }
+            __syncthreads();
+            if (wk == 1) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    sq_f[k_lane][wv * 16 + 2 * e + v_half] += sq_acc[e];
+                }
+            }
+        }
+        F8 aux_acc = {};
         if (wave == 0) {
 #pragma unroll
             for (int ks = 0; ks < 128; ks += 16) {
-                H16 ka = load_h16_lds(&k_s[k_lane][ks]);
-                kk_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka, ka, kk_acc);
+                const H16 ka = *reinterpret_cast<const H16 *>(&k_s[k_lane][ks]);
+                aux_acc      = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka, ka, aux_acc);
             }
         } else if (wave == 1) {
 #pragma unroll
             for (int ks = 0; ks < 128; ks += 16) {
-                H16 qa = load_h16_lds(&q_s[k_lane][ks]);
-                H16 kb = load_h16_lds(&k_s[k_lane][ks]);
-                qk_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, qk_acc);
-            }
-        }
-
-        // Reduce wk=0 then wk=1 into sk_f[64][16] and sq_f[64][16] simultaneously!
-        if (wk == 0) {
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int lv     = wv * 16 + 2 * e + v_half;
-                sk_f[lv][k_lane] = sk_acc[e];
-                sq_f[lv][k_lane] = sq_acc[e];
-            }
-        }
-        __syncthreads();
-        if (wk == 1) {
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int lv     = wv * 16 + 2 * e + v_half;
-                sk_f[lv][k_lane] += sk_acc[e];
-                sq_f[lv][k_lane] += sq_acc[e];
+                const H16 qa = *reinterpret_cast<const H16 *>(&q_s[k_lane][ks]);
+                const H16 kb = *reinterpret_cast<const H16 *>(&k_s[k_lane][ks]);
+                aux_acc      = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, aux_acc);
             }
         }
         __syncthreads();
 
-        // Now u.s_h is DEAD! Switch union u to u.solve!
         if (wave == 0) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int t = 2 * e + v_half;
-                const int j = k_lane;
+                const int t = 2 * e + v_half, j = k_lane;
                 float     l = 0.f;
                 if (t < cnt && j < t) {
                     float rel = 1.f;
-                    for (int r = j + 1; r <= t; ++r) rel *= g_s[r];
-                    l = b_s[t] * rel * kk_acc[e];
+                    for (int r = j + 1; r <= t; ++r) {
+                        rel *= g_s[r];
+                    }
+                    l = b_s[t] * rel * aux_acc[e];
                 }
                 u.solve.inv[t][j] = (t == j) ? 1.f : -l;
             }
         } else if (wave == 1) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int t = 2 * e + v_half;
-                const int j = k_lane;
+                const int t = 2 * e + v_half, j = k_lane;
                 float     p = 0.f;
                 if (t < cnt && j <= t) {
                     float rel = 1.f;
-                    for (int r = j + 1; r <= t; ++r) rel *= g_s[r];
-                    p = rel * qk_acc[e] * scale;
+                    for (int r = j + 1; r <= t; ++r) {
+                        rel *= g_s[r];
+                    }
+                    p = rel * aux_acc[e] * scale;
                 }
                 u.solve.pmat[t][j] = p;
             }
         }
-        // Transpose k_s -> u.solve.k_t AND form Y in-place in sk_f concurrently!
-        for (int idx = tid; idx < 128 * C; idx += 256) {
-            const int d       = idx >> 4;
-            const int t       = idx & 15;
-            u.solve.k_t[d][t] = k_s[t][d];
+        for (int idx = tid; idx < 128 * C; idx += 512) {
+            u.solve.k_t[idx >> 4][idx & 15] = k_s[idx & 15][idx >> 4];
         }
-        float raw_init[4];
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int idx = tid + it * 256;
-            const int lv  = idx >> 4;
-            const int t   = idx & 15;
+
+        float4 raw_init = make_float4(0.f, 0.f, 0.f, 0.f);
+        {
+            const int t = wave, lv4 = lane * 4;
             if (t < cnt) {
-                const float v_in = qkv[size_t(t0 + t) * n + v_off + lv];
-                sk_f[lv][t]      = b_s[t] * (v_in - pref_s[t] * sk_f[lv][t]);
-                raw_init[it]     = pref_s[t] * sq_f[lv][t] * scale;
+                const float4 vv = *reinterpret_cast<const float4 *>(qkv + size_t(t0 + t) * n + v_off + lv4);
+                const float4 sk = *reinterpret_cast<const float4 *>(&sk_f[t][lv4]);
+                const float4 sq = *reinterpret_cast<const float4 *>(&sq_f[t][lv4]);
+                const float  bt = b_s[t], pt = pref_s[t], ps = pt * scale;
+                *reinterpret_cast<float4 *>(&sk_f[t][lv4]) = make_float4(
+                    bt * (vv.x - pt * sk.x), bt * (vv.y - pt * sk.y), bt * (vv.z - pt * sk.z), bt * (vv.w - pt * sk.w));
+                raw_init = make_float4(ps * sq.x, ps * sq.y, ps * sq.z, ps * sq.w);
             } else {
-                sk_f[lv][t]  = 0.f;
-                raw_init[it] = 0.f;
+                *reinterpret_cast<float4 *>(&sk_f[t][lv4]) = make_float4(0.f, 0.f, 0.f, 0.f);
             }
         }
         __syncthreads();
 
-        // 3. Invert 16x16 lower-triangular I + L inside wave 0 with ZERO __syncthreads()!
         if (wave == 0 && lane < C) {
-            float row_v[C];
-#pragma unroll
-            for (int t = 0; t < C; ++t) {
-                row_v[t] = u.solve.inv[t][lane];
-            }
+#pragma nounroll
             for (int piv = 1; piv < C - 1; ++piv) {
-                const float rpiv = row_v[piv];
+                const float rpiv = u.solve.inv[piv][lane];
                 if (lane < piv) {
+#pragma nounroll
                     for (int t = piv + 1; t < C; ++t) {
-                        row_v[t] = fmaf(u.solve.inv[t][piv], rpiv, row_v[t]);
+                        u.solve.inv[t][lane] = fmaf(u.solve.inv[t][piv], rpiv, u.solve.inv[t][lane]);
                     }
                 }
             }
-#pragma unroll
-            for (int t = 0; t < C; ++t) {
-                u.solve.inv[t][lane] = row_v[t];
-            }
         }
         __syncthreads();
 
-        // 4. Solve Delta[lv][t] -> sq_f (in-place) & u.solve.delta_h.
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int idx = tid + it * 256;
-            const int lv  = idx >> 4;
-            const int t   = idx & 15;
-            float     d   = 0.f;
+        {
+            const int t = wave, lv4 = lane * 4;
+            float     d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
             if (t < cnt) {
                 for (int j = 0; j <= t; ++j) {
-                    d = fmaf(u.solve.inv[t][j], sk_f[lv][j], d);
+                    const float  a  = u.solve.inv[t][j];
+                    const float4 yv = *reinterpret_cast<const float4 *>(&sk_f[j][lv4]);
+                    d0              = fmaf(a, yv.x, d0);
+                    d1              = fmaf(a, yv.y, d1);
+                    d2              = fmaf(a, yv.z, d2);
+                    d3              = fmaf(a, yv.w, d3);
                 }
             }
-            sq_f[lv][t]            = d;
-            u.solve.delta_h[lv][t] = static_cast<_Float16>(carry_s[t] * d);
+            *reinterpret_cast<float4 *>(&sq_f[t][lv4]) = make_float4(d0, d1, d2, d3);
+            const float ct                             = carry_s[t];
+            u.solve.delta_h[lv4 + 0][t]                = static_cast<_Float16>(ct * d0);
+            u.solve.delta_h[lv4 + 1][t]                = static_cast<_Float16>(ct * d1);
+            u.solve.delta_h[lv4 + 2][t]                = static_cast<_Float16>(ct * d2);
+            u.solve.delta_h[lv4 + 3][t]                = static_cast<_Float16>(ct * d3);
         }
         __syncthreads();
 
-        // 5. Write Raw output to global memory!
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int idx = tid + it * 256;
-            const int lv  = idx >> 4;
-            const int t   = idx & 15;
+        {
+            const int t = wave, lv4 = lane * 4;
             if (t < cnt) {
-                float r = raw_init[it];
+                float r0 = raw_init.x, r1 = raw_init.y, r2 = raw_init.z, r3 = raw_init.w;
                 for (int j = 0; j <= t; ++j) {
-                    r = fmaf(u.solve.pmat[t][j], sq_f[lv][j], r);
+                    const float  p  = u.solve.pmat[t][j];
+                    const float4 dv = *reinterpret_cast<const float4 *>(&sq_f[j][lv4]);
+                    r0              = fmaf(p, dv.x, r0);
+                    r1              = fmaf(p, dv.y, r1);
+                    r2              = fmaf(p, dv.z, r2);
+                    r3              = fmaf(p, dv.w, r3);
                 }
-                raw[size_t(t0 + t) * nv + v0 + lv] = r;
+                const float  ss  = sum32(r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3);
+                const float  inv = rsqrtf(ss / 128.f + eps);
+                const size_t pos = size_t(t0 + t) * nv + v0 + lv4;
+                const float4 zv  = *reinterpret_cast<const float4 *>(z + pos);
+                const float  o0  = ((inv * r0) * nw4.x) * silu(zv.x);
+                const float  o1  = ((inv * r1) * nw4.y) * silu(zv.y);
+                const float  o2  = ((inv * r2) * nw4.z) * silu(zv.z);
+                const float  o3  = ((inv * r3) * nw4.w) * silu(zv.w);
+                if (out_f32) {
+                    *reinterpret_cast<float4 *>(out_f32 + pos) = make_float4(o0, o1, o2, o3);
+                }
+                if (out_bf16) {
+                    uint32_t * dp = reinterpret_cast<uint32_t *>(out_bf16 + pos);
+                    dp[0]         = pack_bf16x2_rne(o0, o1);
+                    dp[1]         = pack_bf16x2_rne(o2, o3);
+                }
             }
         }
 
-        // 6. State update: S = g_end * S + Delta_carry * K (4 WMMA ops per wave!).
         const float g_end = pref_s[cnt - 1];
-        H16         da    = load_h16_lds(&u.solve.delta_h[wv * 16 + k_lane][0]);
+        const H16   da    = *reinterpret_cast<const H16 *>(&u.solve.delta_h[wv * 16 + k_lane][0]);
 #pragma unroll
         for (int kt = 0; kt < 4; ++kt) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 s_reg[kt][e] *= g_end;
             }
-            H16 kb    = load_h16_lds(&u.solve.k_t[wk * 64 + kt * 16 + k_lane][0]);
-            s_reg[kt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(da, kb, s_reg[kt]);
+            const H16 kb = *reinterpret_cast<const H16 *>(&u.solve.k_t[wk * 64 + kt * 16 + k_lane][0]);
+            s_reg[kt]    = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(da, kb, s_reg[kt]);
         }
         __syncthreads();
     }
 
-    // Write back final persistent state ONCE!
 #pragma unroll
     for (int kt = 0; kt < 4; ++kt) {
         const int k_idx = wk * 64 + kt * 16 + k_lane;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int v_idx                      = v0 + wv * 16 + 2 * e + v_half;
-            state[size_t(v_idx) * 128 + k_idx]   = s_reg[kt][e];
+            state[size_t(v0 + wv * 16 + 2 * e + v_half) * 128 + k_idx] = s_reg[kt][e];
         }
     }
 }
 
-__global__ void gate(const float * raw, const float * w, const float * z, float * out, float eps) {
-    size_t base   = size_t(blockIdx.x) * 128;
-    float  r      = scale_rms(raw + base, eps);
-    int    i      = threadIdx.x;
-    out[base + i] = ((r * raw[base + i]) * w[i]) * silu(z[base + i]);
+__global__ void gate(const float * raw, const float * w, const float * z, float * out, uint16_t * out_bf16, float eps) {
+    size_t base = size_t(blockIdx.x) * 128;
+    float  r    = scale_rms(raw + base, eps);
+    int    i    = threadIdx.x;
+    float  val  = ((r * raw[base + i]) * w[i]) * silu(z[base + i]);
+    if (out) {
+        out[base + i] = val;
+    }
+    if (out_bf16) {
+        out_bf16[base + i] = f32_to_bf16_rne(val);
+    }
 }
 
 void check() {
@@ -587,7 +632,7 @@ void check() {
 
 size_t prefill_gdn_workspace_floats(GDNConfig c, int rows) {
     if (c.head_dim != 128 || c.key_heads < 1 || c.key_heads > 32 || c.value_heads < 1 || c.value_heads > 64 ||
-        c.value_heads % c.key_heads || c.conv_width < 1 || c.conv_width > 16 || rows < 1 || rows > 2048) {
+        c.value_heads % c.key_heads || c.conv_width < 1 || c.conv_width > 16 || rows < 1 || rows > 4096) {
         throw std::invalid_argument("unsupported bounded prefill GDN shape");
     }
     return size_t(rows) * (2 * c.key_heads + 2 * c.value_heads) * 128;
@@ -611,10 +656,11 @@ void prefill_gdn_ordered(GDNConfig     c,
                          int           base,
                          int           capacity,
                          float         eps,
-                         hipStream_t   stream) {
+                         hipStream_t   stream,
+                         uint16_t *    out_bf16) {
     auto need = prefill_gdn_workspace_floats(c, rows);
     if (!qkv || !z || !alpha || !beta || !cw || !dt || !decay || !nw || (!history && c.conv_width > 1) || !state ||
-        !out || !work || work_floats < need || base < 0 || capacity < base || rows > capacity - base ||
+        (!out && !out_bf16) || !work || work_floats < need || base < 0 || capacity < base || rows > capacity - base ||
         !std::isfinite(eps) || eps <= 0) {
         throw std::invalid_argument("invalid prefill GDN buffers/bounds");
     }
@@ -622,25 +668,29 @@ void prefill_gdn_ordered(GDNConfig     c,
     float   scale = 1.f / sqrtf(128.f);
     float * raw   = work + size_t(rows) * n;
     if (c.conv_width == 4 && rows > 64) {
-        conv_parallel<<<dim3((n + 127) / 128, (rows + 63) / 64), 128, 0, stream>>>(n, rows, qkv, cw, history, work);
+        conv_norm_parallel<<<dim3((n + 127) / 128, (rows + 63) / 64), 128, 0, stream>>>(
+            n, 2 * c.key_heads * 128, rows, qkv, cw, history, work, eps / 128.f, scale);
         check();
         conv_update_history<<<(n + 127) / 128, 128, 0, stream>>>(n, rows, qkv, history);
         check();
-    } else {
-        conv<<<(n + 127) / 128, 128, 0, stream>>>(n, c.conv_width, rows, qkv, cw, history, work);
+        scan_and_gate_v128_c16<<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay, nw, state,
+                                                                  out, out_bf16, scale, eps);
         check();
+        return;
     }
+    conv<<<(n + 127) / 128, 128, 0, stream>>>(n, c.conv_width, rows, qkv, cw, history, work);
+    check();
     normalize<<<dim3(2 * c.key_heads, rows), 256, 0, stream>>>(work, n, eps, scale);
     check();
     if (rows > 64) {
-        scan_chunked_wmma_c16<<<c.value_heads * 2, 256, 0, stream>>>(c, rows, work, alpha, beta, dt, decay, state, raw,
-                                                                     scale);
+        scan_and_gate_v128_c16<<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay, nw, state,
+                                                                  out, out_bf16, scale, eps);
     } else {
         scan_head_tiled<<<c.value_heads * 2, 256, 0, stream>>>(c, rows, work, alpha, beta, dt, decay, state, raw,
                                                                scale);
+        check();
+        gate<<<rows * c.value_heads, 128, 0, stream>>>(raw, nw, z, out, out_bf16, eps);
     }
-    check();
-    gate<<<rows * c.value_heads, 128, 0, stream>>>(raw, nw, z, out, eps);
     check();
 }
 }  // namespace gungnir

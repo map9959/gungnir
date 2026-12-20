@@ -389,35 +389,31 @@ struct Buffers {
 };
 
 struct FastBuffers {
-    int                      max_rows = 0;
-    float *                  x = nullptr, *norm = nullptr, *update = nullptr;
-    float *                  qkv = nullptr, *z = nullptr, *alpha = nullptr, *beta = nullptr;
-    float *                  key = nullptr, *value = nullptr, *mixed = nullptr;
-    float *                  router = nullptr, *weights = nullptr, *gate = nullptr;
-    float *                  eg = nullptr, *eu = nullptr, *eo = nullptr;
-    float *                  sg = nullptr, *su = nullptr, *so = nullptr;
-    float *                  attention_normalized = nullptr;
-    uint16_t *               x_bf16 = nullptr, *ea_bf16 = nullptr, *sa_bf16 = nullptr;
-    int8_t *                 x_q8 = nullptr;
-    float *                  x_q8_scale = nullptr;
-    int *                    ids = nullptr, *tokens = nullptr;
-    int8_t *                 quant = nullptr;
-    float *                  scale = nullptr, *sum = nullptr;
+    int                        max_rows = 0;
+    float *                    x = nullptr, *norm = nullptr;
+    float *                    qkv = nullptr, *z = nullptr, *alpha = nullptr, *beta = nullptr;
+    float *                    key = nullptr, *value = nullptr, *mixed = nullptr;
+    float *                    router = nullptr, *weights = nullptr, *gate = nullptr;
+    float *                    sg = nullptr, *su = nullptr;
+    float *                    attention_normalized = nullptr;
+    uint16_t *                 x_bf16 = nullptr, *ea_bf16 = nullptr, *sa_bf16 = nullptr, *eo_bf16 = nullptr;
+    int *                      ids = nullptr, *tokens = nullptr;
+    int8_t *                   quant = nullptr;
+    float *                    scale = nullptr, *sum = nullptr;
     prefill_fast::MoERouting * routing = nullptr;
-    void *                   slab = nullptr;
+    void *                     slab    = nullptr;
 
     explicit FastBuffers(int rows) : max_rows(rows) {
         size_t total = 0;
         auto   plan  = [&](size_t bytes) -> size_t {
-            total        = (total + 255) & ~size_t(255);
-            size_t off   = total;
-            total       += bytes;
+            total      = (total + 255) & ~size_t(255);
+            size_t off = total;
+            total += bytes;
             return off;
         };
         const size_t R    = size_t(rows);
         const size_t o_x  = plan(R * 2048 * 4);
         const size_t o_n  = plan(R * 2048 * 4);
-        const size_t o_u  = plan(R * 2048 * 4);
         const size_t o_qk = plan(R * 8192 * 4);
         const size_t o_z  = plan(R * 4096 * 4);
         const size_t o_al = plan(R * 32 * 4);
@@ -428,18 +424,13 @@ struct FastBuffers {
         const size_t o_rt = plan(R * 256 * 4);
         const size_t o_wt = plan(R * 8 * 4);
         const size_t o_gt = plan(R * 4);
-        const size_t o_eg = plan(R * 4096 * 4);
-        const size_t o_eu = plan(R * 4096 * 4);
-        const size_t o_eo = plan(R * 16384 * 4);
         const size_t o_sg = plan(R * 512 * 4);
         const size_t o_su = plan(R * 512 * 4);
-        const size_t o_so = plan(R * 2048 * 4);
         const size_t o_an = plan(R * 4608 * 4);
         const size_t o_xb = plan(R * 4096 * 2);
         const size_t o_ea = plan(R * 4096 * 2);
         const size_t o_sa = plan(R * 512 * 2);
-        const size_t o_xq = plan(R * 4096);
-        const size_t o_xs = plan(R * 128 * 4);
+        const size_t o_eo = plan(R * 16384 * 2);
         const size_t o_id = plan(R * 8 * 4);
         const size_t o_tk = plan(R * 4);
         const size_t o_q  = plan(2048);
@@ -448,11 +439,12 @@ struct FastBuffers {
         const size_t o_mr = plan(sizeof(prefill_fast::MoERouting));
 
         check(hipMalloc(&slab, total));
-        auto * base          = static_cast<uint8_t *>(slab);
-        auto   at            = [&](size_t off) -> void * { return base + off; };
+        auto * base = static_cast<uint8_t *>(slab);
+        auto   at   = [&](size_t off) -> void * {
+            return base + off;
+        };
         x                    = static_cast<float *>(at(o_x));
         norm                 = static_cast<float *>(at(o_n));
-        update               = static_cast<float *>(at(o_u));
         qkv                  = static_cast<float *>(at(o_qk));
         z                    = static_cast<float *>(at(o_z));
         alpha                = static_cast<float *>(at(o_al));
@@ -463,18 +455,13 @@ struct FastBuffers {
         router               = static_cast<float *>(at(o_rt));
         weights              = static_cast<float *>(at(o_wt));
         gate                 = static_cast<float *>(at(o_gt));
-        eg                   = static_cast<float *>(at(o_eg));
-        eu                   = static_cast<float *>(at(o_eu));
-        eo                   = static_cast<float *>(at(o_eo));
         sg                   = static_cast<float *>(at(o_sg));
         su                   = static_cast<float *>(at(o_su));
-        so                   = static_cast<float *>(at(o_so));
         attention_normalized = static_cast<float *>(at(o_an));
         x_bf16               = static_cast<uint16_t *>(at(o_xb));
         ea_bf16              = static_cast<uint16_t *>(at(o_ea));
         sa_bf16              = static_cast<uint16_t *>(at(o_sa));
-        x_q8                 = static_cast<int8_t *>(at(o_xq));
-        x_q8_scale           = static_cast<float *>(at(o_xs));
+        eo_bf16              = static_cast<uint16_t *>(at(o_eo));
         ids                  = static_cast<int *>(at(o_id));
         tokens               = static_cast<int *>(at(o_tk));
         quant                = static_cast<int8_t *>(at(o_q));
@@ -512,17 +499,17 @@ void shape(Matrix & m, int cols, int rows, int experts, int type) {
 
 class PrefillHandle {
   public:
-    int                capacity, block_rows, position = 0, gpu = 0;
-    bool               ready = false, poisoned = false;
-    int                attention_mode = 0;
-    int                gdn_mode       = 0;
-    prefill::Layer     layers[40];
-    Matrix             embedding, head;
-    const float *      norm             = nullptr;
-    prefill::Buffers *                  b                = nullptr;
+    int                                   capacity, block_rows, position = 0, gpu = 0;
+    bool                                  ready = false, poisoned = false;
+    int                                   attention_mode = 0;
+    int                                   gdn_mode       = 0;
+    prefill::Layer                        layers[40];
+    Matrix                                embedding, head;
+    const float *                         norm = nullptr;
+    prefill::Buffers *                    b    = nullptr;
     std::unique_ptr<prefill::FastBuffers> fb;
-    float *                             workspace        = nullptr;
-    size_t                              workspace_floats = 0;
+    float *                               workspace        = nullptr;
+    size_t                                workspace_floats = 0;
 
     ~PrefillHandle() {
         if (b) {
@@ -553,8 +540,8 @@ PrefillHandle * prefill_create(int capacity, int rows) {
     using namespace prefill;
     require(capacity >= 256 && capacity % 256 == 0 && capacity <= 262144, "invalid prefill capacity");
     require(rows == 16 || rows == 32 || rows == 64 || rows == 128 || rows == 256 || rows == 512 || rows == 1024 ||
-                rows == 2048,
-            "prefill block must be 16..2048 power of two");
+                rows == 2048 || rows == 4096,
+            "prefill block must be 16..4096 power of two");
     auto h        = std::make_unique<PrefillHandle>();
     h->capacity   = capacity;
     h->block_rows = rows;
@@ -667,8 +654,8 @@ void prefill_run(PrefillHandle * h,
     }
     h->poisoned = true;
     if (h->fb) {
-        auto *     fb      = h->fb.get();
-        const bool profile = std::getenv("GUNGNIR_PREFILL_PROFILE") != nullptr;
+        auto *     fb         = h->fb.get();
+        const bool profile    = std::getenv("GUNGNIR_PREFILL_PROFILE") != nullptr;
         double     t_dense_in = 0, t_attn = 0, t_gdn = 0, t_dense_out = 0, t_route = 0, t_moe_gu = 0, t_moe_down = 0,
                t_shared = 0, t_combine = 0, t_head = 0;
         hipEvent_t ev0 = nullptr, ev1 = nullptr;
@@ -694,9 +681,9 @@ void prefill_run(PrefillHandle * h,
             const int n = std::min(h->block_rows, rows - first);
             check(hipMemcpy(fb->tokens, tokens + first, n * sizeof(int), hipMemcpyHostToDevice));
             embed<<<dim3(8, n), 256>>>(h->embedding, fb->tokens, fb->x);
-            const int tile_m    = (n <= 512) ? 32 : 64;
-            const int max_tiles = std::min(prefill_fast::MaxMoETiles,
-                                           prefill_fast::MaxExperts + (n * prefill_fast::TopK) / tile_m);
+            const int tile_m = (n <= 512) ? 32 : 64;
+            const int max_tiles =
+                std::min(prefill_fast::MaxMoETiles, prefill_fast::MaxExperts + (n * prefill_fast::TopK) / tile_m);
 
             for (int index = 0; index < 40; ++index) {
                 auto & l = h->layers[index];
@@ -704,15 +691,14 @@ void prefill_run(PrefillHandle * h,
                     return static_cast<float *>(l.v[r]);
                 };
                 mark(t_dense_in, [&] {
-                    prefill_fast::norm_to_all(fb->x, v(AttnNorm), nullptr, l.attention ? nullptr : fb->x_bf16,
-                                              fb->x_q8, fb->x_q8_scale, n);
+                    prefill_fast::norm_to_bf16(fb->x, v(AttnNorm), nullptr, fb->x_bf16, n);
                     if (l.attention) {
-                        prefill_fast::dense_q8_int8_gemm(l.m[Q], fb->x_q8, fb->x_q8_scale, fb->qkv, n);
-                        prefill_fast::dense_q8_int8_gemm(l.m[K], fb->x_q8, fb->x_q8_scale, fb->key, n);
-                        prefill_fast::dense_q8_int8_gemm(l.m[V], fb->x_q8, fb->x_q8_scale, fb->value, n);
+                        prefill_fast::dense_gemm_bf16(l.m[Q], fb->x_bf16, fb->qkv, n);
+                        prefill_fast::dense_gemm_bf16(l.m[K], fb->x_bf16, fb->key, n);
+                        prefill_fast::dense_gemm_bf16(l.m[V], fb->x_bf16, fb->value, n);
                     } else {
-                        prefill_fast::dense_q8_int8_gemm(l.m[Qkv], fb->x_q8, fb->x_q8_scale, fb->qkv, n);
-                        prefill_fast::dense_q8_int8_gemm(l.m[GateZ], fb->x_q8, fb->x_q8_scale, fb->z, n);
+                        prefill_fast::dense_gemm_bf16(l.m[Qkv], fb->x_bf16, fb->qkv, n);
+                        prefill_fast::dense_gemm_bf16(l.m[GateZ], fb->x_bf16, fb->z, n);
                         prefill_fast::dense_gemm_bf16(l.m[Alpha], fb->x_bf16, fb->alpha, n);
                         prefill_fast::dense_gemm_bf16(l.m[Beta], fb->x_bf16, fb->beta, n);
                     }
@@ -720,11 +706,10 @@ void prefill_run(PrefillHandle * h,
                 if (l.attention) {
                     mark(t_attn, [&] {
                         if (h->attention_mode == 1) {
-                            check(gungnir_flash_attention(fb->qkv, fb->key, fb->value, v(QueryNorm), v(KeyNorm), n,
-                                                          base + first, h->capacity, 16, 2, 256, 64, 10000000.f,
-                                                          l.v[KeyCache], l.v[ValueCache], fb->mixed,
-                                                          fb->attention_normalized, size_t(fb->max_rows) * 4608, 1.e-6f,
-                                                          nullptr));
+                            check(gungnir_flash_attention_bf16(
+                                fb->qkv, fb->key, fb->value, v(QueryNorm), v(KeyNorm), n, base + first, h->capacity, 16,
+                                2, 256, 64, 10000000.f, l.v[KeyCache], l.v[ValueCache], fb->x_bf16,
+                                fb->attention_normalized, size_t(fb->max_rows) * 4608, 1.e-6f, nullptr));
                         } else {
                             for (int t = 0; t < n; t += 4) {
                                 m4::attention_batch(fb->qkv + size_t(t) * 8192, fb->key + size_t(t) * 512,
@@ -738,10 +723,10 @@ void prefill_run(PrefillHandle * h,
                 } else {
                     mark(t_gdn, [&] {
                         if (h->gdn_mode == 1) {
-                            prefill_gdn_ordered({}, fb->qkv, fb->z, fb->alpha, fb->beta, v(ConvWeight), v(Dt),
-                                                v(Decay), v(SsmNorm), v(ConvHistory), v(Recurrent), fb->mixed,
-                                                h->workspace, h->workspace_floats, n, base + first, h->capacity,
-                                                1.e-6f, nullptr);
+                            prefill_gdn_ordered({}, fb->qkv, fb->z, fb->alpha, fb->beta, v(ConvWeight), v(Dt), v(Decay),
+                                                v(SsmNorm), v(ConvHistory), v(Recurrent), nullptr, h->workspace,
+                                                h->workspace_floats, n, base + first, h->capacity, 1.e-6f, nullptr,
+                                                fb->x_bf16);
                         } else {
                             for (int t = 0; t < n; ++t) {
                                 gdn_step_hip({}, fb->qkv + size_t(t) * 8192, fb->z + size_t(t) * 4096,
@@ -753,39 +738,34 @@ void prefill_run(PrefillHandle * h,
                     });
                 }
                 mark(t_dense_out, [&] {
-                    prefill_fast::quantize_f32_to_q8(fb->mixed, fb->x_q8, fb->x_q8_scale, n * 4096);
-                    prefill_fast::dense_q8_int8_gemm(l.m[l.attention ? O : SOut], fb->x_q8, fb->x_q8_scale, fb->update,
-                                                     n);
-                    residual_add(fb->x, fb->update, n * 2048);
+                    if ((l.attention && h->attention_mode != 1) || (!l.attention && h->gdn_mode != 1)) {
+                        prefill_fast::cast_f32_to_bf16(fb->mixed, fb->x_bf16, n * 4096);
+                    }
+                    prefill_fast::dense_gemm_bf16<1>(l.m[l.attention ? O : SOut], fb->x_bf16, fb->x, n);
                 });
                 mark(t_route, [&] {
-                    prefill_fast::norm_to_all(fb->x, v(PostNorm), nullptr, fb->x_bf16, fb->x_q8, fb->x_q8_scale, n);
+                    prefill_fast::norm_to_bf16(fb->x, v(PostNorm), nullptr, fb->x_bf16, n);
                     prefill_fast::dense_gemm_bf16(l.m[Router], fb->x_bf16, fb->router, n);
                     prefill_fast::dense_gemm_bf16(l.m[SharedRouter], fb->x_bf16, fb->gate, n);
                     prefill_fast::route_topk_batch_kernel<<<n, 32>>>(fb->router, fb->ids, fb->weights);
                     prefill_fast::moe_build_routing_kernel<<<1, 256>>>(fb->ids, n, fb->routing, tile_m);
                 });
                 mark(t_moe_gu, [&] {
-                    prefill_fast::moe_gemm_bf16(l.m[ExpertGate], fb->x_bf16, fb->eg, fb->routing, max_tiles, false,
-                                                tile_m);
-                    prefill_fast::moe_gemm_bf16(l.m[ExpertUp], fb->x_bf16, fb->eu, fb->routing, max_tiles, false,
-                                                tile_m);
-                    prefill_fast::silu_mul_to_bf16(fb->eg, fb->eu, fb->ea_bf16, n * 4096);
+                    prefill_fast::moe_gate_up_silu_bf16(l.m[ExpertGate], l.m[ExpertUp], fb->x_bf16, fb->ea_bf16,
+                                                        fb->routing, max_tiles, tile_m);
                 });
                 mark(t_moe_down, [&] {
-                    prefill_fast::moe_gemm_bf16(l.m[ExpertDown], fb->ea_bf16, fb->eo, fb->routing, max_tiles, true,
-                                                tile_m);
+                    prefill_fast::moe_down_to_bf16(l.m[ExpertDown], fb->ea_bf16, fb->eo_bf16, fb->routing, max_tiles,
+                                                   tile_m);
                 });
                 mark(t_shared, [&] {
-                    prefill_fast::dense_q8_int8_gemm(l.m[SharedGate], fb->x_q8, fb->x_q8_scale, fb->sg, n);
-                    prefill_fast::dense_q8_int8_gemm(l.m[SharedUp], fb->x_q8, fb->x_q8_scale, fb->su, n);
-                    silu_product(fb->sg, fb->su, fb->so, n * 512); // reuse fb->so temporarily as F32 sa
-                    prefill_fast::quantize_f32_to_q8(fb->so, fb->x_q8, fb->x_q8_scale, n * 512);
-                    prefill_fast::dense_q8_int8_gemm(l.m[SharedDown], fb->x_q8, fb->x_q8_scale, fb->so, n);
+                    prefill_fast::dense_gemm_bf16(l.m[SharedGate], fb->x_bf16, fb->sg, n);
+                    prefill_fast::dense_gemm_bf16(l.m[SharedUp], fb->x_bf16, fb->su, n);
+                    prefill_fast::silu_mul_to_bf16(fb->sg, fb->su, fb->sa_bf16, n * 512);
+                    prefill_fast::dense_gemm_bf16<2>(l.m[SharedDown], fb->sa_bf16, fb->x, n, fb->gate);
                 });
                 mark(t_combine, [&] {
-                    prefill_fast::combine_experts_batch_kernel<<<dim3(8, n), 256>>>(fb->x, fb->eo, fb->weights, fb->so,
-                                                                                    fb->gate);
+                    prefill_fast::combine_bf16_vec_kernel<<<dim3(1, n), 256>>>(fb->x, fb->eo_bf16, fb->weights, n);
                 });
                 if (trace) {
                     check(hipMemcpyAsync(trace + (size_t(index) * rows + first) * 2048, fb->x,

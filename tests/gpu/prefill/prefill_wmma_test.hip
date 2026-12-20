@@ -26,6 +26,7 @@ void need(bool ok, const char * msg) {
 }
 
 uint32_t rng = 0x12345678u;
+
 uint32_t next_u32() {
     rng ^= rng << 13;
     rng ^= rng >> 17;
@@ -44,8 +45,7 @@ void fill_quant_bytes(std::vector<unsigned char> & buf, int type, int cols, int 
     for (size_t i = 0; i < buf.size(); ++i) {
         buf[i] = static_cast<unsigned char>(next_u32() & 0xFFu);
     }
-    // Keep fp16 scales small and finite so products stay well-scaled in BF16.
-    const uint16_t small_fp16 = 0x2800; // 0.03125
+    const uint16_t small_fp16 = 0x2800;  // 0.03125
     const size_t   nblocks    = size_t(experts) * rows * (cols / blk);
     for (size_t b = 0; b < nblocks; ++b) {
         unsigned char * p = buf.data() + b * bytes;
@@ -73,8 +73,8 @@ double check_snr(const std::vector<float> & ref, const std::vector<float> & got,
         }
     }
     const double snr = err > 0.0 ? 10.0 * std::log10(sig / err) : 999.0;
-    std::printf("  %-26s SNR=%.1f dB  max_err=%.5f\n", label, snr, max_e);
-    need(snr > 38.0, "SNR below BF16 WMMA threshold");
+    std::printf("  %-28s SNR=%.1f dB  max_err=%.5f\n", label, snr, max_e);
+    need(snr > 48.0, "SNR below BF16 WMMA threshold");
     return snr;
 }
 
@@ -83,26 +83,31 @@ void test_dense(int type, int cols, int rows, int tokens) {
     if (type == 0) {
         h_w.resize(size_t(rows) * cols * 4);
         float * fp = reinterpret_cast<float *>(h_w.data());
-        for (size_t i = 0; i < size_t(rows) * cols; ++i) fp[i] = rand_f32() * 0.25f;
+        for (size_t i = 0; i < size_t(rows) * cols; ++i) {
+            fp[i] = rand_f32() * 0.25f;
+        }
     } else {
         fill_quant_bytes(h_w, type, cols, rows, 1);
     }
     std::vector<float> h_x(size_t(tokens) * cols);
-    for (float & v : h_x) v = rand_f32();
+    for (float & v : h_x) {
+        v = rand_f32();
+    }
 
-    void * d_w = nullptr; float * d_x = nullptr, * d_y = nullptr, * d_ref = nullptr;
-    uint16_t * d_xbf = nullptr;
+    void *     d_w = nullptr;
+    float *    d_x = nullptr, *d_y = nullptr, *d_ref = nullptr;
+    uint16_t * d_xb = nullptr;
     ck(hipMalloc(&d_w, h_w.size()));
     ck(hipMalloc(&d_x, h_x.size() * 4));
-    ck(hipMalloc(&d_xbf, h_x.size() * 2));
+    ck(hipMalloc(&d_xb, h_x.size() * 2));
     ck(hipMalloc(&d_y, size_t(tokens) * rows * 4));
     ck(hipMalloc(&d_ref, size_t(tokens) * rows * 4));
     ck(hipMemcpy(d_w, h_w.data(), h_w.size(), hipMemcpyHostToDevice));
     ck(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice));
 
     Matrix m{ d_w, type, cols, rows, 1, h_w.size() };
-    prefill_fast::cast_f32_to_bf16(d_x, d_xbf, tokens * cols);
-    prefill_fast::dense_gemm_bf16(m, d_xbf, d_y, tokens);
+    prefill_fast::cast_f32_to_bf16(d_x, d_xb, tokens * cols);
+    prefill_fast::dense_gemm_bf16(m, d_xb, d_y, tokens);
     ck(hipGetLastError());
 
     for (int t = 0; t < tokens; ++t) {
@@ -119,20 +124,26 @@ void test_dense(int type, int cols, int rows, int tokens) {
     ck(hipMemcpy(ref.data(), d_ref, ref.size() * 4, hipMemcpyDeviceToHost));
 
     char label[64];
-    std::snprintf(label, sizeof(label), "dense t=%d K=%d N=%d M=%d", type, cols, rows, tokens);
+    std::snprintf(label, sizeof(label), "dense-bf16 t=%d K=%d N=%d", type, cols, rows);
     check_snr(ref, got, label);
 
-    ck(hipFree(d_w)); ck(hipFree(d_x)); ck(hipFree(d_xbf)); ck(hipFree(d_y)); ck(hipFree(d_ref));
+    ck(hipFree(d_w));
+    ck(hipFree(d_x));
+    ck(hipFree(d_xb));
+    ck(hipFree(d_y));
+    ck(hipFree(d_ref));
 }
 
-void test_moe(int type, int cols, int rows, int tokens, bool separate) {
-    const int experts = 256;
-    std::vector<unsigned char> h_w;
-    fill_quant_bytes(h_w, type, cols, rows, experts);
+void test_moe_fused_gu(int type, int cols, int rows, int tokens, int tile_m) {
+    const int                  experts = 256;
+    std::vector<unsigned char> h_wg, h_wu;
+    fill_quant_bytes(h_wg, type, cols, rows, experts);
+    fill_quant_bytes(h_wu, type, cols, rows, experts);
 
-    const int in_rows = separate ? tokens * 8 : tokens;
-    std::vector<float> h_x(size_t(in_rows) * cols);
-    for (float & v : h_x) v = rand_f32();
+    std::vector<float> h_x(size_t(tokens) * cols);
+    for (float & v : h_x) {
+        v = rand_f32();
+    }
     std::vector<int> h_ids(size_t(tokens) * 8);
     for (int t = 0; t < tokens; ++t) {
         for (int s = 0; s < 8; ++s) {
@@ -140,99 +151,157 @@ void test_moe(int type, int cols, int rows, int tokens, bool separate) {
         }
     }
 
-    void * d_w = nullptr; float * d_x = nullptr, * d_y = nullptr, * d_ref = nullptr;
-    uint16_t * d_xbf = nullptr;
-    int * d_ids = nullptr;
+    void *                     d_wg = nullptr, *d_wu = nullptr;
+    float *                    d_x = nullptr, *d_rg = nullptr, *d_ru = nullptr;
+    uint16_t *                 d_xb = nullptr, *d_ea = nullptr;
+    int *                      d_ids     = nullptr;
+    prefill_fast::MoERouting * d_routing = nullptr;
+    ck(hipMalloc(&d_wg, h_wg.size()));
+    ck(hipMalloc(&d_wu, h_wu.size()));
+    ck(hipMalloc(&d_x, h_x.size() * 4));
+    ck(hipMalloc(&d_xb, h_x.size() * 2));
+    ck(hipMalloc(&d_ids, h_ids.size() * 4));
+    ck(hipMalloc(&d_ea, size_t(tokens) * 8 * rows * 2));
+    ck(hipMalloc(&d_rg, size_t(tokens) * 8 * rows * 4));
+    ck(hipMalloc(&d_ru, size_t(tokens) * 8 * rows * 4));
+    ck(hipMalloc(&d_routing, sizeof(prefill_fast::MoERouting)));
+    ck(hipMemcpy(d_wg, h_wg.data(), h_wg.size(), hipMemcpyHostToDevice));
+    ck(hipMemcpy(d_wu, h_wu.data(), h_wu.size(), hipMemcpyHostToDevice));
+    ck(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice));
+    ck(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, hipMemcpyHostToDevice));
+
+    Matrix mg{ d_wg, type, cols, rows, experts, h_wg.size() / experts };
+    Matrix mu{ d_wu, type, cols, rows, experts, h_wu.size() / experts };
+    prefill_fast::moe_build_routing_kernel<<<1, 256>>>(d_ids, tokens, d_routing, tile_m);
+    prefill_fast::cast_f32_to_bf16(d_x, d_xb, tokens * cols);
+    const int max_tiles = std::min(prefill_fast::MaxMoETiles, 256 + (tokens * 8) / tile_m);
+    prefill_fast::moe_gate_up_silu_bf16(mg, mu, d_xb, d_ea, d_routing, max_tiles, tile_m);
+    ck(hipGetLastError());
+
+    for (int t = 0; t < tokens; ++t) {
+        expert_matvec(mg, d_x + size_t(t) * cols, d_rg + size_t(t) * 8 * rows, d_ids + t * 8, 8, false);
+        expert_matvec(mu, d_x + size_t(t) * cols, d_ru + size_t(t) * 8 * rows, d_ids + t * 8, 8, false);
+    }
+    ck(hipDeviceSynchronize());
+
+    std::vector<uint16_t> h_ea(size_t(tokens) * 8 * rows);
+    std::vector<float>    rg(h_ea.size()), ru(h_ea.size()), got(h_ea.size()), ref(h_ea.size());
+    ck(hipMemcpy(h_ea.data(), d_ea, h_ea.size() * 2, hipMemcpyDeviceToHost));
+    ck(hipMemcpy(rg.data(), d_rg, rg.size() * 4, hipMemcpyDeviceToHost));
+    ck(hipMemcpy(ru.data(), d_ru, ru.size() * 4, hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < h_ea.size(); ++i) {
+        uint32_t u = uint32_t(h_ea[i]) << 16;
+        std::memcpy(&got[i], &u, 4);
+        ref[i] = (rg[i] / (1.0f + std::exp(-rg[i]))) * ru[i];
+    }
+
+    char label[64];
+    std::snprintf(label, sizeof(label), "moe-gu-silu t=%d tm=%d", type, tile_m);
+    check_snr(ref, got, label);
+
+    ck(hipFree(d_wg));
+    ck(hipFree(d_wu));
+    ck(hipFree(d_x));
+    ck(hipFree(d_xb));
+    ck(hipFree(d_ids));
+    ck(hipFree(d_ea));
+    ck(hipFree(d_rg));
+    ck(hipFree(d_ru));
+    ck(hipFree(d_routing));
+}
+
+void test_moe_down_accum(int type, int cols, int rows, int tokens, int tile_m) {
+    const int                  experts = 256;
+    std::vector<unsigned char> h_w;
+    fill_quant_bytes(h_w, type, cols, rows, experts);
+
+    std::vector<float> h_x(size_t(tokens) * 8 * cols), h_wgt(size_t(tokens) * 8), h_res(size_t(tokens) * rows);
+    for (float & v : h_x) {
+        v = rand_f32();
+    }
+    for (float & v : h_wgt) {
+        v = 0.125f;
+    }
+    for (float & v : h_res) {
+        v = rand_f32() * 0.5f;
+    }
+    std::vector<int> h_ids(size_t(tokens) * 8);
+    for (int t = 0; t < tokens; ++t) {
+        for (int s = 0; s < 8; ++s) {
+            h_ids[t * 8 + s] = (t * 7 + s * 31) % experts;
+        }
+    }
+
+    void *                     d_w = nullptr;
+    float *                    d_x = nullptr, *d_wgt = nullptr, *d_y = nullptr, *d_ref = nullptr;
+    uint16_t *                 d_xb      = nullptr;
+    int *                      d_ids     = nullptr;
     prefill_fast::MoERouting * d_routing = nullptr;
     ck(hipMalloc(&d_w, h_w.size()));
     ck(hipMalloc(&d_x, h_x.size() * 4));
-    ck(hipMalloc(&d_xbf, h_x.size() * 2));
+    ck(hipMalloc(&d_xb, h_x.size() * 2));
+    ck(hipMalloc(&d_wgt, h_wgt.size() * 4));
     ck(hipMalloc(&d_ids, h_ids.size() * 4));
-    ck(hipMalloc(&d_y, size_t(tokens) * 8 * rows * 4));
+    ck(hipMalloc(&d_y, h_res.size() * 4));
     ck(hipMalloc(&d_ref, size_t(tokens) * 8 * rows * 4));
     ck(hipMalloc(&d_routing, sizeof(prefill_fast::MoERouting)));
     ck(hipMemcpy(d_w, h_w.data(), h_w.size(), hipMemcpyHostToDevice));
     ck(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice));
+    ck(hipMemcpy(d_wgt, h_wgt.data(), h_wgt.size() * 4, hipMemcpyHostToDevice));
     ck(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, hipMemcpyHostToDevice));
+    ck(hipMemcpy(d_y, h_res.data(), h_res.size() * 4, hipMemcpyHostToDevice));
 
     Matrix m{ d_w, type, cols, rows, experts, h_w.size() / experts };
-    prefill_fast::moe_build_routing_kernel<<<1, 256>>>(d_ids, tokens, d_routing);
-    prefill_fast::cast_f32_to_bf16(d_x, d_xbf, in_rows * cols);
-    const int max_tiles = std::min(prefill_fast::MaxMoETiles, tokens * 8);
-    prefill_fast::moe_gemm_bf16(m, d_xbf, d_y, d_routing, max_tiles, separate);
+    prefill_fast::moe_build_routing_kernel<<<1, 256>>>(d_ids, tokens, d_routing, tile_m);
+    prefill_fast::cast_f32_to_bf16(d_x, d_xb, tokens * 8 * cols);
+    const int max_tiles = std::min(prefill_fast::MaxMoETiles, 256 + (tokens * 8) / tile_m);
+    prefill_fast::moe_gemm_bf16<true>(m, d_xb, d_y, d_wgt, d_routing, max_tiles, true, tile_m);
     ck(hipGetLastError());
 
     for (int t = 0; t < tokens; ++t) {
-        expert_matvec(m, d_x + size_t(separate ? t * 8 : t) * cols, d_ref + size_t(t) * 8 * rows, d_ids + t * 8, 8,
-                      separate);
+        expert_matvec(m, d_x + size_t(t) * 8 * cols, d_ref + size_t(t) * 8 * rows, d_ids + t * 8, 8, true);
     }
     ck(hipDeviceSynchronize());
 
-    std::vector<float> got(size_t(tokens) * 8 * rows), ref(size_t(tokens) * 8 * rows);
+    std::vector<float> got(h_res.size()), raw(size_t(tokens) * 8 * rows), ref = h_res;
     ck(hipMemcpy(got.data(), d_y, got.size() * 4, hipMemcpyDeviceToHost));
-    ck(hipMemcpy(ref.data(), d_ref, ref.size() * 4, hipMemcpyDeviceToHost));
+    ck(hipMemcpy(raw.data(), d_ref, raw.size() * 4, hipMemcpyDeviceToHost));
+    for (int t = 0; t < tokens; ++t) {
+        for (int s = 0; s < 8; ++s) {
+            for (int r = 0; r < rows; ++r) {
+                ref[size_t(t) * rows + r] += raw[(size_t(t) * 8 + s) * rows + r] * h_wgt[t * 8 + s];
+            }
+        }
+    }
 
     char label[64];
-    std::snprintf(label, sizeof(label), "moe t=%d sep=%d M=%d", type, int(separate), tokens);
+    std::snprintf(label, sizeof(label), "moe-down-acc t=%d tm=%d", type, tile_m);
     check_snr(ref, got, label);
 
-    ck(hipFree(d_w)); ck(hipFree(d_x)); ck(hipFree(d_xbf)); ck(hipFree(d_ids));
-    ck(hipFree(d_y)); ck(hipFree(d_ref)); ck(hipFree(d_routing));
+    ck(hipFree(d_w));
+    ck(hipFree(d_x));
+    ck(hipFree(d_xb));
+    ck(hipFree(d_wgt));
+    ck(hipFree(d_ids));
+    ck(hipFree(d_y));
+    ck(hipFree(d_ref));
+    ck(hipFree(d_routing));
 }
 
 }  // namespace
 
-void test_dense_int8(int cols, int rows, int tokens) {
-    std::vector<unsigned char> h_w;
-    fill_quant_bytes(h_w, 8, cols, rows, 1);
-    std::vector<float> h_x(size_t(tokens) * cols);
-    for (float & v : h_x) v = rand_f32();
-
-    void * d_w = nullptr; float * d_x = nullptr, * d_y = nullptr, * d_ref = nullptr, * d_sc = nullptr;
-    int8_t * d_xq = nullptr;
-    ck(hipMalloc(&d_w, h_w.size()));
-    ck(hipMalloc(&d_x, h_x.size() * 4));
-    ck(hipMalloc(&d_xq, h_x.size()));
-    ck(hipMalloc(&d_sc, (h_x.size() / 32) * 4));
-    ck(hipMalloc(&d_y, size_t(tokens) * rows * 4));
-    ck(hipMalloc(&d_ref, size_t(tokens) * rows * 4));
-    ck(hipMemcpy(d_w, h_w.data(), h_w.size(), hipMemcpyHostToDevice));
-    ck(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice));
-
-    Matrix m{ d_w, 8, cols, rows, 1, h_w.size() };
-    prefill_fast::quantize_f32_to_q8(d_x, d_xq, d_sc, tokens * cols);
-    prefill_fast::dense_q8_int8_gemm(m, d_xq, d_sc, d_y, tokens);
-    ck(hipGetLastError());
-
-    for (int t = 0; t < tokens; ++t) {
-        matvec(m, d_x + size_t(t) * cols, d_ref + size_t(t) * rows);
-    }
-    ck(hipDeviceSynchronize());
-
-    std::vector<float> got(size_t(tokens) * rows), ref(size_t(tokens) * rows);
-    ck(hipMemcpy(got.data(), d_y, got.size() * 4, hipMemcpyDeviceToHost));
-    ck(hipMemcpy(ref.data(), d_ref, ref.size() * 4, hipMemcpyDeviceToHost));
-
-    char label[64];
-    std::snprintf(label, sizeof(label), "dense-i8 K=%d N=%d M=%d", cols, rows, tokens);
-    check_snr(ref, got, label);
-
-    ck(hipFree(d_w)); ck(hipFree(d_x)); ck(hipFree(d_xq)); ck(hipFree(d_sc)); ck(hipFree(d_y)); ck(hipFree(d_ref));
-}
-
 int main() {
     try {
-        test_dense_int8(2048, 512, 73);
-        test_dense_int8(4096, 2048, 129);
-        test_dense(0, 2048, 256, 73);
-        test_dense(8, 2048, 512, 73);
+        test_dense(0, 2048, 256, 137);
+        test_dense(8, 2048, 512, 137);
         test_dense(8, 4096, 2048, 129);
-        test_dense(12, 2048, 512, 65);
-        test_dense(13, 512, 2048, 65);
-        test_dense(14, 512, 2048, 65);
-        test_moe(12, 2048, 512, 128, false);
-        test_moe(13, 512, 2048, 128, true);
-        test_moe(14, 512, 2048, 97, true);
+        test_dense(12, 2048, 512, 131);
+        test_dense(13, 512, 2048, 131);
+        test_dense(14, 512, 2048, 131);
+        test_moe_fused_gu(12, 2048, 512, 128, 32);
+        test_moe_fused_gu(12, 2048, 512, 97, 64);
+        test_moe_down_accum(13, 512, 2048, 128, 32);
+        test_moe_down_accum(14, 512, 2048, 97, 64);
         std::printf("prefill_wmma_test: ALL PASSED\n");
         return 0;
     } catch (const std::exception & e) {

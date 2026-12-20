@@ -64,15 +64,16 @@ docs/
   - *Baseline measured on `gfx1151` (23-tok prompt, 128 out):* M3 **62.7 tok/s** decode / **158 tok/s** standalone prefill; M4 (`depth=3`) **78.0 tok/s** decode (65.1% accept). Note: naive `0..N` prefix shortlists hurt acceptance (46.5% at 32K) because common BPE IDs sit above 32K—Phase 5 will use frequency-ranked shortlists / DFlash instead.
 
 ### Phase 3 — Standalone `gfx1151` Prefill Stack & Split-KV Decode Attention (Complete)
-- [x] **RDNA 3.5 WMMA Flash Attention (`D=256`, `src/prefill/flash_attention.hip`):** Replaced scalar FA with FP16 WMMA `BQ=32, BKV=32` (`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32`, 28.5 KiB LDS < 32 KiB → 2 CTAs/CU under 64 KiB cap): `attn` dropped `18.1 ms → 5.6 ms` at `pp512` and `~200 ms → 50.8 ms` at `pp2048`.
-- [x] **Tiled Quantized Prefill GEMM & Routed MoE (`src/prefill/prefill_wmma.hpp`, `src/prefill/prefill.hip`):** Upgraded microbatching to `ub = 2048`, added native RDNA 3.5 **INT8 WMMA** (`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`, 5.6 KiB LDS) for `Q8_0` dense projections, adaptive `64×32` / `64×64` BF16 WMMA routed MoE with 1-pass GPU histogram/tile-list, and batched router/combine kernels.
-- [x] **Persistent-State WY-Chunked WMMA GDN Prefill (`src/prefill/prefill_gdn.hip`):** Added parallel 2D causal conv1d + persistent-state `C=16` FP16 WMMA WY-chunked scan with 0-barrier 1-wave 16×16 inversion (`gdn` dropped `68.4 ms → 28.6 ms` at `pp512`, `200.9 ms → 126.6 ms` at `pp2048`).
-- [x] **In-Megakernel Split-KV GQA Decode Attention (`src/decode/megakernel.hip`):** Added single-launch split-KV 8:1 GQA online-softmax attention for `pos >= 256` (`max_abs <= 4.7e-6`, `51.3 us` at `pos=2047`), lifting M3 decode from `54.1 → 60.7 tok/s` at 2K and `54.8 tok/s` at 8K.
-- *Measured on `gfx1151` (`Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`, F16 KV, 24/24 `ctest` pass, 64/64 exact greedy oracle pass at `KLD = 9.18e-5`):*
-  - **`pp512`:** `75.2 → 1,930 tok/s` (`265 ms`, **25.7×**)
-  - **`pp2048`:** `77.3 → 2,337 tok/s` (`877 ms`, **30.2×**)
-  - **`pp8192`:** **`2,024 tok/s`** (`4.05 s`, beating upstream `llama.cpp` ROCm `5.19 s` by +28%)
-  - **M3 decode:** `62.9` (short) / `62.4` (512) / `60.7` (2K) / `54.8 tok/s` (8K); **8K+128 total: `6.37 s` vs upstream ROCm `7.65 s`**.
+- [x] **RDNA 3.5 WMMA Flash Attention (`D=256`, `src/prefill/flash_attention.hip`):** Replaced scalar FA with fused `norm_rope_kv_fused` + GQA-grouped reverse-causal FP16 WMMA `BQ=32, BKV=32` (`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32`, 28.5 KiB LDS → 2 CTAs/CU) with direct BF16 output: `attn` dropped `18.1 ms → 4.2 ms` at `pp512` and `~200 ms → 46.2 ms` at `pp2048`.
+- [x] **Tiled Quantized Prefill GEMM & Routed MoE (`src/prefill/prefill_wmma.hpp`, `src/prefill/prefill.hip`):** Upgraded microbatching to `ub = 4096`; hardware probe confirmed `gfx1151` WMMA peaks at **57.3 TFLOPS** across BF16, FP16, and INT8 alike. Replaced per-K=32 INT8 rescaling with `128×128` 2D MALL/L2-swizzled BF16 WMMA (`35–38 TFLOPS` peak on `Q8_0`, fused residual & shared-gate epilogues), 256-elem superblock `uint4`-aligned split-wave fused `Gate+Up+SiLU` (`64×64, BK=64`), `128×64, BK=64` BF16 `ExpertDown` + vectorized `combine_bf16_vec_kernel`, dedicated `SharedRouter` dot kernel, and vectorized `float4` RMSNorm.
+- [x] **Single-Wave Fused WY-Chunked WMMA GDN Prefill (`src/prefill/prefill_gdn.hip`):** Fused `conv_norm_parallel` (eliminating the separate Q/K normalize pass) + 1-CTA-per-head `scan_and_gate_v128_c16` (`32 CTAs <= 40 CUs`, 512 threads, direct `H16` LDS loads, fused 128-dim RMSNorm + `nw * SiLU(z)` + direct BF16 output — zero intermediate `raw` buffer or `gate` launch): `gdn` dropped `68.4 ms → 17.5 ms` at `pp512` and `200.9 ms → 71.6 ms` at `pp2048`.
+- [x] **In-Megakernel Split-KV GQA Decode Attention (`src/decode/megakernel.hip`):** Added single-launch split-KV 8:1 GQA online-softmax attention for `pos >= 256` (`max_abs <= 4.7e-6`, `51.3 us` at `pos=2047`), lifting M3 decode from `54.1 → 61.0 tok/s` at 2K and `54.8 tok/s` at 8K.
+- *Measured on `gfx1151` (100W PPT, `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`, F16 KV, 24/24 `ctest` pass, `KLD = 1.19e-4` vs exact FP32/INT8 oracle; same-box `strix-llama.cpp` Vulkan reference: `pp512 = 1,731`, `pp2048 = 2,194`, `pp4096 = 2,121 tok/s`):*
+  - **`pp512`:** `75.2 → 2,248 tok/s` (`228 ms`, `2,334 tok/s` GPU — **+29.9% vs `strix-llama.cpp` Vulkan**)
+  - **`pp2048`:** `77.3 → 3,012 tok/s` (`680 ms`, `3,053 tok/s` GPU — **+37.3% vs `strix-llama.cpp` Vulkan**)
+  - **`pp4096`:** **`2,919 tok/s`** median (`2,987` peak / `3,005 tok/s` GPU, `1.36 s` — **+37.6% vs `strix-llama.cpp` Vulkan**)
+  - **`pp8192`:** **`2,571 tok/s`** (`3.19 s`, `2,694 tok/s` GPU — **+63% faster than upstream ROCm `5.19 s`**)
+  - **M3 decode:** `62.9` (short) / `62.6` (512) / `61.0` (2K) / `58.6` (4K) / `54.8 tok/s` (8K).
 
 ### Phase 4 — Unified Persistent Megakernel & Low-Overhead Dispatch
 Goal: eliminate M4's 1,407 per-step kernel launches and ~4.9 ms dispatch gap while preserving M3's cooperative decode advantage.
