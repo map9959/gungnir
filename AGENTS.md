@@ -6,8 +6,6 @@ cleaner HIP/C++ kernels and engine code—**not** building Python orchestration,
 custom job schedulers, or attestation harnesses.
 
 Read [`docs/PLAN.md`](docs/PLAN.md) for current architecture and active phases.
-The pre-rewrite codebase and reports are archived at git tag
-`archive/pre-standalone-rewrite`.
 
 ## Engineering Rules
 

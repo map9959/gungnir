@@ -1,8 +1,7 @@
 # Gungnir `gfx1151` Hardware & Operating Reference
 
 See [`docs/PLAN.md`](../../../docs/PLAN.md) for the active standalone C++/HIP
-architecture and phases. Pre-rewrite historical reports and harnesses live at git
-tag `archive/pre-standalone-rewrite`.
+architecture and phases.
 
 ## Hardware invariants (AMD Strix Halo / `gfx1151`)
 

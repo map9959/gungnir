@@ -1,7 +1,5 @@
 # Gungnir v2 Plan: Standalone C++/HIP Megakernel Engine for `gfx1151`
 
-> **Archival boundary:** The pre-rewrite repository (including the `tools/optimization/` harness, `src/experimental/` probes, `llama.cpp` `4e0d9177` bridges, unit-test suites, and historical reports) is preserved intact at git tag **`archive/pre-standalone-rewrite`** (`97a56e5`).
-
 ## 1. Mission & Guiding Principles
 
 Gungnir is a **standalone, from-scratch C++/HIP inference engine for AMD Strix Halo (`gfx1151`, RDNA 3.5)** built around persistent megakernels and hardware-native scheduling—**not** a `llama.cpp` fork, **not** a Python runtime, and **not** a custom job scheduler.
@@ -49,7 +47,7 @@ docs/
 ## 3. Execution Phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)
-- [x] Archive pre-rewrite state at git tag `archive/pre-standalone-rewrite` (`97a56e5`).
+- [x] Archive pre-rewrite state locally before resetting to the standalone C++/HIP v2 tree.
 - [x] Promote the 5 qualified headers out of `src/experimental/` into core `src/` (`m4_router.hpp`, `m4_paired_gu.hpp`, `m4_staged_down.hpp`, `mtp_selection.hpp`, `mtp_paired_pv.hpp`).
 - [x] Delete in place: `tools/` (including the 26.8k-LOC `tools/optimization/` Slurm/queue stack), `src/experimental/` (17.8k LOC), `tests/unit/` harness mocks (34.3k LOC), `cmake/` llama-bridge scripts, `stock_*` `llama.cpp` bridge files, and historical campaign reports.
 - [x] Simplify `CMakeLists.txt`: remove the 13+ experimental compile-flag matrix and `llama.cpp` dependencies; make proven wins (`q8_wmma_4096`, `parallel_union`, `staged_expert_down`, `grouped_generation_pv`, `head_blocked_gdn`, Q4_K shared metadata) clean defaults.

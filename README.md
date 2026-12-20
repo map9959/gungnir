@@ -8,11 +8,6 @@ See [`docs/PLAN.md`](docs/PLAN.md) for the standalone v2 architecture and
 execution milestones, and [`docs/architecture/inference-performance.md`](docs/architecture/inference-performance.md)
 for Strix Halo bandwidth math and empirical findings.
 
-> **Historical archive:** The pre-rewrite repository (custom Python optimization
-> harness, `llama.cpp` `4e0d9177` bridges, `src/experimental/` probes, and
-> historical benchmark reports) is preserved at git tag
-> **`archive/pre-standalone-rewrite`** (`97a56e5`).
-
 ## Benchmarks (`gfx1151`, Radeon 8060S, 100W PPT)
 
 All numbers below are 3-repetition medians measured on the same AMD Strix Halo
