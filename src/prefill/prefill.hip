@@ -503,6 +503,7 @@ class PrefillHandle {
     bool                                  ready = false, poisoned = false;
     int                                   attention_mode = 0;
     int                                   gdn_mode       = 0;
+    bool                                  kv_q8          = false;
     prefill::Layer                        layers[40];
     Matrix                                embedding, head;
     const float *                         norm = nullptr;
@@ -569,6 +570,11 @@ void prefill_set_gdn_mode(PrefillHandle * h, int mode) {
     prefill::valid(h);
     prefill::require(!h->ready && (mode == 0 || mode == 1), "invalid/finalized GDN mode");
     h->gdn_mode = mode;
+}
+
+void prefill_set_kv_q8(PrefillHandle * h, bool enabled) {
+    prefill::valid(h);
+    h->kv_q8 = enabled;
 }
 
 void prefill_layer(PrefillHandle * h, int l, bool a) {
@@ -706,10 +712,11 @@ void prefill_run(PrefillHandle * h,
                 if (l.attention) {
                     mark(t_attn, [&] {
                         if (h->attention_mode == 1) {
-                            check(gungnir_flash_attention_bf16(
-                                fb->qkv, fb->key, fb->value, v(QueryNorm), v(KeyNorm), n, base + first, h->capacity, 16,
-                                2, 256, 64, 10000000.f, l.v[KeyCache], l.v[ValueCache], fb->x_bf16,
-                                fb->attention_normalized, size_t(fb->max_rows) * 4608, 1.e-6f, nullptr));
+                            auto fn = h->kv_q8 ? gungnir_flash_attention_bf16_kvq8 : gungnir_flash_attention_bf16;
+                            check(fn(fb->qkv, fb->key, fb->value, v(QueryNorm), v(KeyNorm), n, base + first,
+                                     h->capacity, 16, 2, 256, 64, 10000000.f, l.v[KeyCache], l.v[ValueCache],
+                                     fb->x_bf16, fb->attention_normalized, size_t(fb->max_rows) * 4608, 1.e-6f,
+                                     nullptr));
                         } else {
                             for (int t = 0; t < n; t += 4) {
                                 m4::attention_batch(fb->qkv + size_t(t) * 8192, fb->key + size_t(t) * 512,

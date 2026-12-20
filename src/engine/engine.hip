@@ -251,7 +251,8 @@ struct Engine::Impl {
                 state_buffers.push_back({ states[i].conv_state, conv_bytes });
                 state_buffers.push_back({ states[i].recurrent, rec_bytes });
             } else {
-                const size_t kv_bytes = size_t(kv_width) * cfg.capacity * sizeof(uint16_t);
+                const size_t kv_bytes = cfg.kv_q8 ? (size_t(kv_width / 256) * cfg.capacity * 272) :
+                                                    (size_t(kv_width) * cfg.capacity * sizeof(uint16_t));
                 states[i].kc          = alloc_bytes(kv_bytes, true);
                 states[i].vc          = alloc_bytes(kv_bytes, true);
                 state_buffers.push_back({ states[i].kc, kv_bytes });
@@ -268,6 +269,7 @@ struct Engine::Impl {
         prefiller = prefill_create(cfg.capacity, pb);
         prefill_set_attention_mode(prefiller, cfg.prefill_attn_mode);
         prefill_set_gdn_mode(prefiller, cfg.prefill_gdn_mode);
+        prefill_set_kv_q8(prefiller, cfg.kv_q8);
 
         const bool want_mtp = cfg.enable_mtp && gguf.has_tensor("blk.40.nextn.eh_proj.weight");
         if (want_mtp) {
@@ -345,9 +347,12 @@ struct Engine::Impl {
         }
 
         mk_finalize(mk, embedding, head, output_norm);
+        mk_set_kv_q8(mk, cfg.kv_q8);
         prefill_finalize(prefiller, embedding, head, output_norm);
         if (trunk) {
             mk4_finalize(trunk, embedding, head, output_norm);
+            mk4_set_graph_mode(trunk, true);
+            mk4_set_kv_q8(trunk, cfg.kv_q8);
         }
 
         d_logits = alloc<float>(vocab);
@@ -386,6 +391,7 @@ struct Engine::Impl {
                                       nullptr;
         mtp_set_vector(predictor, MTPHeadNorm, head_norm);
         mtp_finalize(predictor, embedding, head, output_norm);
+        mtp_set_fast_mode(predictor, true);
 
         if (cfg.draft_vocab_limit > 0) {
             std::vector<int> controls;
@@ -597,13 +603,10 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
                         hipMemcpyHostToDevice),
               "upload prompt tokens");
 
-    // Catch up MTP predictor over pairs (hidden[p-1], token[p]) for p = 1..prefix_len-1.
+    // Catch up MTP predictor KV cache over pairs (hidden[p-1], token[p]) for p = 1..prefix_len-1.
     mtp_reset(impl_->predictor, 1);
-    for (int p = 1; p < prefix_len; p += 4) {
-        const int rows = std::min(4, prefix_len - p);
-        mtp_batch_device(impl_->predictor, impl_->d_prompt_tokens + p, p,
-                         impl_->d_hidden_history + size_t(p - 1) * impl_->dim, rows, impl_->d_mtp_hidden, nullptr,
-                         nullptr, MTPHeadNone);
+    if (prefix_len > 1) {
+        mtp_prefill_kv_cache(impl_->predictor, impl_->d_prompt_tokens + 1, 1, impl_->d_hidden_history, prefix_len - 1);
     }
     mk4_reset(impl_->trunk, prefix_len);
     hip_check(hipDeviceSynchronize(), "m4 prefill sync");

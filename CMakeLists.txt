@@ -65,8 +65,10 @@ target_include_directories(gungnir_m4 PUBLIC ${GUNGNIR_INCLUDE_DIRS})
 target_compile_options(gungnir_m4 PRIVATE ${GUNGNIR_FLAGS})
 target_link_options(gungnir_m4 PRIVATE "LINKER:-Bsymbolic")
 
-# Speculative predictor (MTP)
-add_library(gungnir_mtp SHARED src/mtp/mtp.hip)
+# Speculative predictors (MTP + DFlash parallel block drafter)
+add_library(gungnir_mtp SHARED
+    src/mtp/mtp.hip
+    src/mtp/dflash.hip)
 target_include_directories(gungnir_mtp PUBLIC ${GUNGNIR_INCLUDE_DIRS})
 target_link_libraries(gungnir_mtp PRIVATE gungnir_m2 gungnir_m4)
 target_compile_options(gungnir_mtp PRIVATE ${GUNGNIR_FLAGS})
@@ -207,6 +209,9 @@ set_target_properties(gungnir-prefill-test PROPERTIES BUILD_RPATH "${CMAKE_CURRE
 
 gungnir_add_gpu_test(prefill-wmma gungnir-prefill-wmma-test tests/gpu/prefill/prefill_wmma_test.hip)
 target_link_libraries(gungnir-prefill-wmma-test PRIVATE gungnir_m2)
+
+gungnir_add_gpu_test(dflash gungnir-dflash-test tests/gpu/mtp/dflash_test.hip)
+target_link_libraries(gungnir-dflash-test PRIVATE gungnir_mtp gungnir_m2)
 
 add_executable(gungnir-gguf-toks-test tests/gpu/e2e/gguf_toks_test.cpp)
 target_link_libraries(gungnir-gguf-toks-test PRIVATE gungnir_gguf)

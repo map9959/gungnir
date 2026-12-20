@@ -49,31 +49,51 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rne(float x) {
     return static_cast<uint16_t>(u >> 16);
 }
 
-// Fused RMSNorm + RoPE + KV FP16 cache write + pre-scaled FP16 Q write (reuses `n` scratch buffer).
+__device__ __forceinline__ float half_bytes_at(const unsigned char * p) {
+    return __half2float(__ushort_as_half(unsigned(p[0]) | (unsigned(p[1]) << 8)));
+}
+
+__device__ __forceinline__ void store_kv_q8_32(unsigned char * dst34, float val, int lane) {
+    const float  mx = max_wave(fabsf(val));
+    const __half dh = __float2half_rn(mx / 127.0f);
+    const float  df = __half2float(dh);
+    const int8_t q  = (mx == 0.0f) ? 0 : int8_t(roundf(val / df));
+    if (lane == 0) {
+        const uint16_t bits = __half_as_ushort(dh);
+        dst34[0]            = static_cast<unsigned char>(bits & 0xFFu);
+        dst34[1]            = static_cast<unsigned char>(bits >> 8);
+    }
+    reinterpret_cast<int8_t *>(dst34 + 2)[lane] = q;
+}
+
+// Fused RMSNorm + RoPE + KV cache write (FP16 or Q8_0) + pre-scaled FP16 Q write (reuses `n` scratch buffer).
+template <bool KvQ8>
 __global__ __launch_bounds__(256) void norm_rope_kv_fused(const float * __restrict__ q,
                                                           const float * __restrict__ k,
                                                           const float * __restrict__ v,
                                                           const float * __restrict__ qw,
                                                           const float * __restrict__ kw,
                                                           _Float16 * __restrict__ q_out_h,
-                                                          __half * __restrict__ kc,
-                                                          __half * __restrict__ vc,
+                                                          void * __restrict__ kc,
+                                                          void * __restrict__ vc,
                                                           int   base,
                                                           int   cap,
                                                           float theta_scale,
                                                           float eps) {
     __shared__ float partial[8];
     __shared__ float x_s[256];
-    const int        h   = int(blockIdx.x);
-    const int        r   = int(blockIdx.y);
-    const int        i   = int(threadIdx.x);
-    const float      val = (h < 16) ? q[size_t(r) * 8192 + h * 512 + i] : k[size_t(r) * 512 + (h - 16) * 256 + i];
-    float            s   = sum_wave(fmaf(val, val, 0.0f));
-    if ((i & 31) == 0) {
-        partial[i >> 5] = s;
+    const int        h    = int(blockIdx.x);
+    const int        r    = int(blockIdx.y);
+    const int        i    = int(threadIdx.x);
+    const int        lane = i & 31;
+    const int        wid  = i >> 5;
+    const float      val  = (h < 16) ? q[size_t(r) * 8192 + h * 512 + i] : k[size_t(r) * 512 + (h - 16) * 256 + i];
+    float            s    = sum_wave(fmaf(val, val, 0.0f));
+    if (lane == 0) {
+        partial[wid] = s;
     }
     __syncthreads();
-    s                  = sum_wave((i & 31) < 8 ? partial[i & 31] : 0.0f);
+    s                  = sum_wave(lane < 8 ? partial[lane] : 0.0f);
     const float normed = (rsqrtf(s / 256.0f + eps) * val) * (h < 16 ? qw[i] : kw[i]);
     x_s[i]             = normed;
     __syncthreads();
@@ -91,19 +111,28 @@ __global__ __launch_bounds__(256) void norm_rope_kv_fused(const float * __restri
     if (h < 16) {
         q_out_h[size_t(r) * 4096 + h * 256 + i] = static_cast<_Float16>(out_v * 0.0625f);
     } else {
-        const size_t offset = (size_t(h - 16) * cap + base + r) * 256 + i;
-        kc[offset]          = __float2half(out_v);
-        vc[offset]          = __float2half(v[size_t(r) * 512 + (h - 16) * 256 + i]);
+        const int   kvh = h - 16;
+        const float vv  = v[size_t(r) * 512 + kvh * 256 + i];
+        if constexpr (KvQ8) {
+            const size_t blk_off = (size_t(kvh) * cap + base + r) * 272 + size_t(wid) * 34;
+            store_kv_q8_32(static_cast<unsigned char *>(kc) + blk_off, out_v, lane);
+            store_kv_q8_32(static_cast<unsigned char *>(vc) + blk_off, vv, lane);
+        } else {
+            const size_t offset               = (size_t(kvh) * cap + base + r) * 256 + i;
+            static_cast<__half *>(kc)[offset] = __float2half(out_v);
+            static_cast<__half *>(vc)[offset] = __float2half(vv);
+        }
     }
 }
 
 // RDNA 3.5 D=256 FP16 WMMA FlashAttention (BQ=32, BKV=32, 4 waves = 128 threads, 28.5 KiB LDS -> 2 CTAs/CU).
 // Grid: (16 heads, (rows+31)/32 Q-blocks) with reversed Q-block order ->
 //   8 Q-heads sharing kv_h run concurrently (L2 KV reuse!) and longest causal blocks launch FIRST!
+template <bool KvQ8>
 __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restrict__ q_h,
                                                        const float * __restrict__ g,
-                                                       const __half * __restrict__ kc,
-                                                       const __half * __restrict__ vc,
+                                                       const void * __restrict__ kc,
+                                                       const void * __restrict__ vc,
                                                        float * __restrict__ out_f32,
                                                        uint16_t * __restrict__ out_bf16,
                                                        int rows,
@@ -160,8 +189,10 @@ __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restri
     // o_acc[4..7] -> d = 128 + wh*64 + (0..3)*16 (pass 1, D=128..255)
     F8 o_acc[8] = {};
 
-    const __half * k_head = kc + size_t(kv_h) * cap * 256;
-    const __half * v_head = vc + size_t(kv_h) * cap * 256;
+    const __half *        k_head_h = static_cast<const __half *>(kc) + size_t(kv_h) * cap * 256;
+    const __half *        v_head_h = static_cast<const __half *>(vc) + size_t(kv_h) * cap * 256;
+    const unsigned char * k_head_q = static_cast<const unsigned char *>(kc) + size_t(kv_h) * cap * 272;
+    const unsigned char * v_head_q = static_cast<const unsigned char *>(vc) + size_t(kv_h) * cap * 272;
 
     for (int start = 0; start < last_kv; start += 32) {
         F8 s_acc = {};
@@ -170,16 +201,36 @@ __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restri
 #pragma unroll
         for (int dh = 0; dh < 2; ++dh) {
             const int d_off = dh * 128;
-            // Load K[start..start+31, d_off..d_off+127] via uint4 (8 halfs/load, 4 loads/thread).
+            // Load K[start..start+31, d_off..d_off+127].
             for (int idx = tid; idx < 32 * 16; idx += 128) {
                 const int lk = idx >> 4;
                 const int d8 = (idx & 15) << 3;
                 const int t  = start + lk;
-                uint4 *   kd = reinterpret_cast<uint4 *>(&scratch.k[lk][d8]);
-                if (t < last_kv) {
-                    *kd = *reinterpret_cast<const uint4 *>(k_head + size_t(t) * 256 + d_off + d8);
+                if constexpr (KvQ8) {
+                    __half2 * kd = reinterpret_cast<__half2 *>(&scratch.k[lk][d8]);
+                    if (t < last_kv) {
+                        const int             dc  = d_off + d8;
+                        const unsigned char * blk = k_head_q + size_t(t) * 272 + (dc >> 5) * 34;
+                        const float           sc  = half_bytes_at(blk);
+                        const int8_t *        qs  = reinterpret_cast<const int8_t *>(blk + 2) + (dc & 31);
+                        kd[0]                     = __floats2half2_rn(sc * float(qs[0]), sc * float(qs[1]));
+                        kd[1]                     = __floats2half2_rn(sc * float(qs[2]), sc * float(qs[3]));
+                        kd[2]                     = __floats2half2_rn(sc * float(qs[4]), sc * float(qs[5]));
+                        kd[3]                     = __floats2half2_rn(sc * float(qs[6]), sc * float(qs[7]));
+                    } else {
+                        const __half2 z = __floats2half2_rn(0.0f, 0.0f);
+                        kd[0]           = z;
+                        kd[1]           = z;
+                        kd[2]           = z;
+                        kd[3]           = z;
+                    }
                 } else {
-                    *kd = make_uint4(0, 0, 0, 0);
+                    uint4 * kd = reinterpret_cast<uint4 *>(&scratch.k[lk][d8]);
+                    if (t < last_kv) {
+                        *kd = *reinterpret_cast<const uint4 *>(k_head_h + size_t(t) * 256 + d_off + d8);
+                    } else {
+                        *kd = make_uint4(0, 0, 0, 0);
+                    }
                 }
             }
             __syncthreads();
@@ -243,12 +294,31 @@ __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restri
                 const int lk = idx >> 4;
                 const int d8 = (idx & 15) << 3;
                 const int t  = start + lk;
-                uint4     u  = (t < last_kv) ? *reinterpret_cast<const uint4 *>(v_head + size_t(t) * 256 + d_off + d8) :
-                                               make_uint4(0, 0, 0, 0);
-                const _Float16 * hv = reinterpret_cast<const _Float16 *>(&u);
+                if constexpr (KvQ8) {
+                    if (t < last_kv) {
+                        const int             dc  = d_off + d8;
+                        const unsigned char * blk = v_head_q + size_t(t) * 272 + (dc >> 5) * 34;
+                        const float           sc  = half_bytes_at(blk);
+                        const int8_t *        qs  = reinterpret_cast<const int8_t *>(blk + 2) + (dc & 31);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    scratch.vt[d8 + j][lk] = hv[j];
+                        for (int j = 0; j < 8; ++j) {
+                            scratch.vt[d8 + j][lk] = static_cast<_Float16>(sc * float(qs[j]));
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            scratch.vt[d8 + j][lk] = 0;
+                        }
+                    }
+                } else {
+                    uint4            u  = (t < last_kv) ?
+                                              *reinterpret_cast<const uint4 *>(v_head_h + size_t(t) * 256 + d_off + d8) :
+                                              make_uint4(0, 0, 0, 0);
+                    const _Float16 * hv = reinterpret_cast<const _Float16 *>(&u);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        scratch.vt[d8 + j][lk] = hv[j];
+                    }
                 }
             }
             __syncthreads();
@@ -296,6 +366,7 @@ __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restri
     }
 }
 
+template <bool KvQ8>
 hipError_t flash_attention_impl(const float * q,
                                 const float * k,
                                 const float * v,
@@ -323,15 +394,14 @@ hipError_t flash_attention_impl(const float * q,
         return hipErrorInvalidValue;
     }
     _Float16 * q_h = reinterpret_cast<_Float16 *>(n);
-    norm_rope_kv_fused<<<dim3(18, rows), 256, 0, stream>>>(q, k, v, qw, kw, q_h, static_cast<__half *>(kc),
-                                                           static_cast<__half *>(vc), base, cap, powf(rb, -2.f / rd),
-                                                           eps);
+    norm_rope_kv_fused<KvQ8>
+        <<<dim3(18, rows), 256, 0, stream>>>(q, k, v, qw, kw, q_h, kc, vc, base, cap, powf(rb, -2.f / rd), eps);
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) {
         return e;
     }
-    wmma_flash_d256<<<dim3(16, (rows + 31) / 32), 128, 0, stream>>>(
-        q_h, q, static_cast<const __half *>(kc), static_cast<const __half *>(vc), out_f32, out_bf16, rows, base, cap);
+    wmma_flash_d256<KvQ8>
+        <<<dim3(16, (rows + 31) / 32), 128, 0, stream>>>(q_h, q, kc, vc, out_f32, out_bf16, rows, base, cap);
     return hipGetLastError();
 }
 
@@ -357,8 +427,8 @@ extern "C" hipError_t gungnir_flash_attention(const float * q,
                                               size_t        nf,
                                               float         eps,
                                               hipStream_t   stream) {
-    return flash_attention_impl(q, k, v, qw, kw, rows, base, cap, qh, kh, dim, rd, rb, kc, vc, out, nullptr, n, nf, eps,
-                                stream);
+    return flash_attention_impl<false>(q, k, v, qw, kw, rows, base, cap, qh, kh, dim, rd, rb, kc, vc, out, nullptr, n,
+                                       nf, eps, stream);
 }
 
 extern "C" hipError_t gungnir_flash_attention_bf16(const float * q,
@@ -381,6 +451,30 @@ extern "C" hipError_t gungnir_flash_attention_bf16(const float * q,
                                                    size_t        nf,
                                                    float         eps,
                                                    hipStream_t   stream) {
-    return flash_attention_impl(q, k, v, qw, kw, rows, base, cap, qh, kh, dim, rd, rb, kc, vc, nullptr, out_bf16, n, nf,
-                                eps, stream);
+    return flash_attention_impl<false>(q, k, v, qw, kw, rows, base, cap, qh, kh, dim, rd, rb, kc, vc, nullptr, out_bf16,
+                                       n, nf, eps, stream);
+}
+
+extern "C" hipError_t gungnir_flash_attention_bf16_kvq8(const float * q,
+                                                        const float * k,
+                                                        const float * v,
+                                                        const float * qw,
+                                                        const float * kw,
+                                                        int           rows,
+                                                        int           base,
+                                                        int           cap,
+                                                        int           qh,
+                                                        int           kh,
+                                                        int           dim,
+                                                        int           rd,
+                                                        float         rb,
+                                                        void *        kc,
+                                                        void *        vc,
+                                                        uint16_t *    out_bf16,
+                                                        float *       n,
+                                                        size_t        nf,
+                                                        float         eps,
+                                                        hipStream_t   stream) {
+    return flash_attention_impl<true>(q, k, v, qw, kw, rows, base, cap, qh, kh, dim, rd, rb, kc, vc, nullptr, out_bf16,
+                                      n, nf, eps, stream);
 }

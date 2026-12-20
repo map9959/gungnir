@@ -20,24 +20,25 @@ using namespace gungnir;
 struct Options {
     std::string model;
     std::string tokenizer;
-    std::string mode         = "m3"; // m3 | m4
+    std::string mode         = "m3";  // m3 | m4
     std::string prompt       = "Explain GPU megakernels in two concise sentences.";
     bool        chat         = true;
     bool        thinking     = false;
-    int         prompt_toks  = 0; // If >0, synthesize deterministic token sequence of this exact length
+    int         prompt_toks  = 0;  // If >0, synthesize deterministic token sequence of this exact length
     int         max_tokens   = 128;
     int         depth        = 3;
     int         draft_vocab  = 0;
     int         capacity     = 8448;
     int         warmup       = 1;
     int         reps         = 3;
-    int         prefill_attn = 1; // 1=flash, 0=exact
-    int         prefill_gdn  = 1; // 1=ordered, 0=step
+    int         prefill_attn = 1;  // 1=flash, 0=exact
+    int         prefill_gdn  = 1;  // 1=ordered, 0=step
     bool        ignore_eos   = true;
     bool        print_text   = false;
+    bool        kv_q8        = false;
     std::string dump_oracle;
     std::string check_oracle;
-    double      max_kld      = 1e-3;
+    double      max_kld = 1e-3;
 };
 
 void usage() {
@@ -57,6 +58,7 @@ void usage() {
                  "  --reps N              Timed repetitions (default: 3)\n"
                  "  --prefill-attn 0|1    0=exact, 1=flash (default: 1)\n"
                  "  --prefill-gdn 0|1     0=step, 1=ordered (default: 1)\n"
+                 "  --kv-q8               Use opt-in Q8_0 KV cache (1.88x smaller KV, faster deep decode)\n"
                  "  --stop-eos            Stop on EOG token instead of fixed max-tokens\n"
                  "  --print-text          Print decoded output text to stderr\n"
                  "  --dump-oracle FILE    Save frozen reference oracle (prompt IDs, top-64 logits, greedy tokens)\n"
@@ -73,28 +75,54 @@ Options parse_args(int argc, char ** argv) {
     };
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--model")              o.model        = need(i, "--model");
-        else if (a == "--tokenizer")     o.tokenizer    = need(i, "--tokenizer");
-        else if (a == "--mode")          o.mode         = need(i, "--mode");
-        else if (a == "--prompt")        o.prompt       = need(i, "--prompt");
-        else if (a == "--raw")           o.chat         = false;
-        else if (a == "--thinking")      o.thinking     = true;
-        else if (a == "--prompt-tokens") o.prompt_toks  = std::stoi(need(i, "--prompt-tokens"));
-        else if (a == "--max-tokens")    o.max_tokens   = std::stoi(need(i, "--max-tokens"));
-        else if (a == "--depth")         o.depth        = std::stoi(need(i, "--depth"));
-        else if (a == "--draft-vocab")   o.draft_vocab  = std::stoi(need(i, "--draft-vocab"));
-        else if (a == "--ctx")           o.capacity     = std::stoi(need(i, "--ctx"));
-        else if (a == "--warmup")        o.warmup       = std::stoi(need(i, "--warmup"));
-        else if (a == "--reps")          o.reps         = std::stoi(need(i, "--reps"));
-        else if (a == "--prefill-attn")  o.prefill_attn = std::stoi(need(i, "--prefill-attn"));
-        else if (a == "--prefill-gdn")   o.prefill_gdn  = std::stoi(need(i, "--prefill-gdn"));
-        else if (a == "--stop-eos")      o.ignore_eos   = false;
-        else if (a == "--print-text")    o.print_text   = true;
-        else if (a == "--dump-oracle")   o.dump_oracle  = need(i, "--dump-oracle");
-        else if (a == "--check-oracle")  o.check_oracle = need(i, "--check-oracle");
-        else if (a == "--max-kld")       o.max_kld      = std::stod(need(i, "--max-kld"));
-        else if (a == "-h" || a == "--help") { usage(); std::exit(0); }
-        else throw std::invalid_argument("unknown argument: " + a);
+        if (a == "--model") {
+            o.model = need(i, "--model");
+        } else if (a == "--tokenizer") {
+            o.tokenizer = need(i, "--tokenizer");
+        } else if (a == "--mode") {
+            o.mode = need(i, "--mode");
+        } else if (a == "--prompt") {
+            o.prompt = need(i, "--prompt");
+        } else if (a == "--raw") {
+            o.chat = false;
+        } else if (a == "--thinking") {
+            o.thinking = true;
+        } else if (a == "--prompt-tokens") {
+            o.prompt_toks = std::stoi(need(i, "--prompt-tokens"));
+        } else if (a == "--max-tokens") {
+            o.max_tokens = std::stoi(need(i, "--max-tokens"));
+        } else if (a == "--depth") {
+            o.depth = std::stoi(need(i, "--depth"));
+        } else if (a == "--draft-vocab") {
+            o.draft_vocab = std::stoi(need(i, "--draft-vocab"));
+        } else if (a == "--ctx") {
+            o.capacity = std::stoi(need(i, "--ctx"));
+        } else if (a == "--warmup") {
+            o.warmup = std::stoi(need(i, "--warmup"));
+        } else if (a == "--reps") {
+            o.reps = std::stoi(need(i, "--reps"));
+        } else if (a == "--prefill-attn") {
+            o.prefill_attn = std::stoi(need(i, "--prefill-attn"));
+        } else if (a == "--prefill-gdn") {
+            o.prefill_gdn = std::stoi(need(i, "--prefill-gdn"));
+        } else if (a == "--kv-q8") {
+            o.kv_q8 = true;
+        } else if (a == "--stop-eos") {
+            o.ignore_eos = false;
+        } else if (a == "--print-text") {
+            o.print_text = true;
+        } else if (a == "--dump-oracle") {
+            o.dump_oracle = need(i, "--dump-oracle");
+        } else if (a == "--check-oracle") {
+            o.check_oracle = need(i, "--check-oracle");
+        } else if (a == "--max-kld") {
+            o.max_kld = std::stod(need(i, "--max-kld"));
+        } else if (a == "-h" || a == "--help") {
+            usage();
+            std::exit(0);
+        } else {
+            throw std::invalid_argument("unknown argument: " + a);
+        }
     }
     if (o.model.empty()) {
         throw std::invalid_argument("--model is required");
@@ -113,8 +141,8 @@ double median(std::vector<double> v) {
 
 // Compact binary oracle format: magic "GNOR" + version(1) + n_prompt + prompt_ids + n_gen + gen_ids + topk(64) (id, logit)
 struct Oracle {
-    std::vector<int32_t>                  prompt;
-    std::vector<int32_t>                  generated;
+    std::vector<int32_t>                   prompt;
+    std::vector<int32_t>                   generated;
     std::vector<std::pair<int32_t, float>> topk;
 };
 
@@ -186,8 +214,9 @@ std::vector<std::pair<int32_t, float>> topk_logits(const std::vector<float> & lo
     return out;
 }
 
-double topk_kl_divergence(const std::vector<std::pair<int32_t, float>> & ref, const std::vector<float> & cand,
-                          double & max_abs_diff) {
+double topk_kl_divergence(const std::vector<std::pair<int32_t, float>> & ref,
+                          const std::vector<float> &                     cand,
+                          double &                                       max_abs_diff) {
     double max_p = -1e300, max_q = -1e300;
     max_abs_diff = 0.0;
     for (const auto & kv : ref) {
@@ -213,9 +242,13 @@ double topk_kl_divergence(const std::vector<std::pair<int32_t, float>> & ref, co
 }
 
 std::vector<int32_t> build_prompt_tokens(const Engine & engine, const Options & o) {
-    const std::string text =
-        o.chat ? Tokenizer::format_chat({ { "user", o.prompt } }, o.thinking) : o.prompt;
-    std::vector<int32_t> ids = engine.tokenizer().encode(text, true);
+    const std::string    text = o.chat ? Tokenizer::format_chat(
+                                          {
+                                              { "user", o.prompt }
+    },
+                                          o.thinking) :
+                                         o.prompt;
+    std::vector<int32_t> ids  = engine.tokenizer().encode(text, true);
     if (o.prompt_toks > 0) {
         std::vector<int32_t> base = engine.tokenizer().encode(
             "The quick brown fox jumps over the lazy dog while computing matrix multiplications on RDNA3.5.\n", false);
@@ -250,28 +283,29 @@ int main(int argc, char ** argv) {
         cfg.prefill_gdn_mode  = o.prefill_gdn;
         cfg.enable_mtp        = (o.mode == "m4");
         cfg.draft_vocab_limit = o.draft_vocab;
+        cfg.kv_q8             = o.kv_q8;
 
-        Engine engine(cfg);
+        Engine               engine(cfg);
         std::vector<int32_t> prompt_ids;
 
         if (!o.check_oracle.empty()) {
-            const Oracle ref = load_oracle(o.check_oracle);
-            const auto   logits = engine.eval_last_logits(ref.prompt);
-            double       max_diff = 0.0;
-            const double kld      = topk_kl_divergence(ref.topk, logits, max_diff);
-            const auto   gen      = (o.mode == "m4")
-                                        ? engine.generate_m4(ref.prompt, static_cast<int>(ref.generated.size()),
-                                                             o.depth, true)
-                                        : engine.generate_m3(ref.prompt, static_cast<int>(ref.generated.size()), true);
-            size_t exact_prefix = 0;
+            const Oracle ref          = load_oracle(o.check_oracle);
+            const auto   logits       = engine.eval_last_logits(ref.prompt);
+            double       max_diff     = 0.0;
+            const double kld          = topk_kl_divergence(ref.topk, logits, max_diff);
+            const auto   gen          = (o.mode == "m4") ?
+                                            engine.generate_m4(ref.prompt, static_cast<int>(ref.generated.size()), o.depth, true) :
+                                            engine.generate_m3(ref.prompt, static_cast<int>(ref.generated.size()), true);
+            size_t       exact_prefix = 0;
             while (exact_prefix < ref.generated.size() && exact_prefix < gen.tokens.size() &&
                    ref.generated[exact_prefix] == gen.tokens[exact_prefix]) {
                 ++exact_prefix;
             }
             const bool ok = std::isfinite(kld) && kld <= o.max_kld && exact_prefix == ref.generated.size();
-            std::printf("{\"oracle_check\":%s,\"topk_kld\":%.9g,\"max_abs_diff\":%.9g,"
-                        "\"greedy_match\":%zu,\"greedy_total\":%zu}\n",
-                        ok ? "true" : "false", kld, max_diff, exact_prefix, ref.generated.size());
+            std::printf(
+                "{\"oracle_check\":%s,\"topk_kld\":%.9g,\"max_abs_diff\":%.9g,"
+                "\"greedy_match\":%zu,\"greedy_total\":%zu}\n",
+                ok ? "true" : "false", kld, max_diff, exact_prefix, ref.generated.size());
             return ok ? 0 : 1;
         }
 
@@ -282,8 +316,8 @@ int main(int argc, char ** argv) {
             ora.prompt      = prompt_ids;
             const auto logs = engine.eval_last_logits(prompt_ids);
             ora.topk        = topk_logits(logs, 64);
-            const auto gen  = (o.mode == "m4") ? engine.generate_m4(prompt_ids, o.max_tokens, o.depth, true)
-                                               : engine.generate_m3(prompt_ids, o.max_tokens, true);
+            const auto gen  = (o.mode == "m4") ? engine.generate_m4(prompt_ids, o.max_tokens, o.depth, true) :
+                                                 engine.generate_m3(prompt_ids, o.max_tokens, true);
             ora.generated   = gen.tokens;
             save_oracle(o.dump_oracle, ora);
             std::fprintf(stderr, "Saved oracle to %s (prompt=%zu, gen=%zu, top1=%d)\n", o.dump_oracle.c_str(),
@@ -292,8 +326,8 @@ int main(int argc, char ** argv) {
         }
 
         auto run_once = [&]() -> GenerationResult {
-            return (o.mode == "m4") ? engine.generate_m4(prompt_ids, o.max_tokens, o.depth, o.ignore_eos)
-                                    : engine.generate_m3(prompt_ids, o.max_tokens, o.ignore_eos);
+            return (o.mode == "m4") ? engine.generate_m4(prompt_ids, o.max_tokens, o.depth, o.ignore_eos) :
+                                      engine.generate_m3(prompt_ids, o.max_tokens, o.ignore_eos);
         };
 
         for (int w = 0; w < o.warmup; ++w) {
@@ -316,8 +350,8 @@ int main(int argc, char ** argv) {
         }
 
         const double accept_rate =
-            last.spec_drafted > 0 ? static_cast<double>(last.spec_accepted) / static_cast<double>(last.spec_drafted)
-                                  : 0.0;
+            last.spec_drafted > 0 ? static_cast<double>(last.spec_accepted) / static_cast<double>(last.spec_drafted) :
+                                    0.0;
         const auto mm = [](const std::vector<double> & v) {
             auto [mn, mx] = std::minmax_element(v.begin(), v.end());
             return std::pair<double, double>{ v.empty() ? 0.0 : *mn, v.empty() ? 0.0 : *mx };
@@ -325,26 +359,27 @@ int main(int argc, char ** argv) {
         const auto [d_min, d_max] = mm(decode_tps);
         const auto [p_min, p_max] = mm(prefill_tps);
 
-        std::printf("{"
-                    "\"mode\":\"%s\","
-                    "\"toks_tier\":%u,"
-                    "\"prompt_tokens\":%d,"
-                    "\"output_tokens\":%zu,"
-                    "\"depth\":%d,"
-                    "\"draft_vocab\":%d,"
-                    "\"reps\":%d,"
-                    "\"gpu_gib\":%.3f,"
-                    "\"prefill_tps_median\":%.3f,\"prefill_tps_range\":[%.3f,%.3f],"
-                    "\"ttft_ms_median\":%.3f,"
-                    "\"decode_tps_median\":%.3f,\"decode_tps_range\":[%.3f,%.3f],"
-                    "\"total_ms_median\":%.3f,"
-                    "\"spec_cycles\":%d,\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.4f"
-                    "}\n",
-                    o.mode.c_str(), engine.tokenizer().info().tier, last.prompt_tokens, last.tokens.size(),
-                    o.mode == "m4" ? o.depth : 0, o.draft_vocab, o.reps,
-                    static_cast<double>(engine.gpu_allocated_bytes()) / double(1ull << 30), median(prefill_tps), p_min,
-                    p_max, median(ttft_ms), median(decode_tps), d_min, d_max, median(total_ms), last.spec_cycles,
-                    last.spec_drafted, last.spec_accepted, accept_rate);
+        std::printf(
+            "{"
+            "\"mode\":\"%s\","
+            "\"toks_tier\":%u,"
+            "\"prompt_tokens\":%d,"
+            "\"output_tokens\":%zu,"
+            "\"depth\":%d,"
+            "\"draft_vocab\":%d,"
+            "\"reps\":%d,"
+            "\"gpu_gib\":%.3f,"
+            "\"prefill_tps_median\":%.3f,\"prefill_tps_range\":[%.3f,%.3f],"
+            "\"ttft_ms_median\":%.3f,"
+            "\"decode_tps_median\":%.3f,\"decode_tps_range\":[%.3f,%.3f],"
+            "\"total_ms_median\":%.3f,"
+            "\"spec_cycles\":%d,\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.4f"
+            "}\n",
+            o.mode.c_str(), engine.tokenizer().info().tier, last.prompt_tokens, last.tokens.size(),
+            o.mode == "m4" ? o.depth : 0, o.draft_vocab, o.reps,
+            static_cast<double>(engine.gpu_allocated_bytes()) / double(1ull << 30), median(prefill_tps), p_min, p_max,
+            median(ttft_ms), median(decode_tps), d_min, d_max, median(total_ms), last.spec_cycles, last.spec_drafted,
+            last.spec_accepted, accept_rate);
         return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "gungnir-bench error: %s\n", e.what());

@@ -932,10 +932,10 @@ __global__ __launch_bounds__(256, 2) void moe_down_bf16_128_bk64(Matrix w,
         }
 }
 
-__global__ void combine_bf16_vec_kernel(float * __restrict__ residual,
-                                        const uint16_t * __restrict__ eo_bf16,
-                                        const float * __restrict__ weights,
-                                        int rows) {
+[[maybe_unused]] static __global__ void combine_bf16_vec_kernel(float * __restrict__ residual,
+                                                                const uint16_t * __restrict__ eo_bf16,
+                                                                const float * __restrict__ weights,
+                                                                int rows) {
     const int i8  = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = blockIdx.y;
     if (i8 >= 256 || row >= rows) {
@@ -1079,7 +1079,7 @@ __global__ __launch_bounds__(128) void moe_bf16_wmma_64_bk64(Matrix w,
 // Batched Auxiliary Kernels (BF16 activation path)
 // ============================================================================
 
-__global__ void f32_to_bf16_vec_kernel(const float * src, uint16_t * dst, int count4) {
+static __global__ void f32_to_bf16_vec_kernel(const float * src, uint16_t * dst, int count4) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count4) {
         const float4 f  = reinterpret_cast<const float4 *>(src)[i];
@@ -1089,7 +1089,7 @@ __global__ void f32_to_bf16_vec_kernel(const float * src, uint16_t * dst, int co
     }
 }
 
-__global__ void silu_mul_to_bf16_kernel(const float * gate, const float * up, uint16_t * out_bf16, int count4) {
+static __global__ void silu_mul_to_bf16_kernel(const float * gate, const float * up, uint16_t * out_bf16, int count4) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count4) {
         const float4 g  = reinterpret_cast<const float4 *>(gate)[i];
@@ -1104,10 +1104,10 @@ __global__ void silu_mul_to_bf16_kernel(const float * gate, const float * up, ui
     }
 }
 
-__global__ __launch_bounds__(256) void norm_to_bf16_kernel(const float * __restrict__ x,
-                                                           const float * __restrict__ w,
-                                                           float * __restrict__ y_f32,
-                                                           uint16_t * __restrict__ y_bf16) {
+static __global__ __launch_bounds__(256) void norm_to_bf16_kernel(const float * __restrict__ x,
+                                                                  const float * __restrict__ w,
+                                                                  float * __restrict__ y_f32,
+                                                                  uint16_t * __restrict__ y_bf16) {
     __shared__ float scratch[8];
     const int        tid  = int(threadIdx.x);
     const int        lane = tid & 31;
@@ -1146,7 +1146,7 @@ __global__ __launch_bounds__(256) void norm_to_bf16_kernel(const float * __restr
     }
 }
 
-__global__ void route_topk_batch_kernel(const float * logits, int * ids, float * weights) {
+[[maybe_unused]] static __global__ void route_topk_batch_kernel(const float * logits, int * ids, float * weights) {
     const int row  = blockIdx.x;
     const int lane = threadIdx.x;
     logits += size_t(row) * 256;
@@ -1222,10 +1222,10 @@ __global__ void route_topk_batch_kernel(const float * logits, int * ids, float *
 
 // Fast 1-wave-per-token dot product for SharedRouter (N=1, K=2048, F32 weights x BF16 activations).
 // Eliminates launching 64x64 WMMA with 63 zero-padded rows!
-__global__ __launch_bounds__(256) void shared_router_dot_kernel(const float * __restrict__ w,
-                                                                const uint16_t * __restrict__ x_bf16,
-                                                                float * __restrict__ out,
-                                                                int tokens) {
+static __global__ __launch_bounds__(256) void shared_router_dot_kernel(const float * __restrict__ w,
+                                                                       const uint16_t * __restrict__ x_bf16,
+                                                                       float * __restrict__ out,
+                                                                       int tokens) {
     const int tok  = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
     const int lane = int(threadIdx.x) & 31;
     if (tok >= tokens) {
@@ -1258,7 +1258,10 @@ __global__ __launch_bounds__(256) void shared_router_dot_kernel(const float * __
     }
 }
 
-__global__ void moe_build_routing_kernel(const int * ids, int rows, MoERouting * r, int tile_m = 64) {
+[[maybe_unused]] static __global__ void moe_build_routing_kernel(const int *  ids,
+                                                                 int          rows,
+                                                                 MoERouting * r,
+                                                                 int          tile_m = 64) {
     const int tid   = threadIdx.x;
     const int pairs = rows * TopK;
 

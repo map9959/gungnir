@@ -13,8 +13,8 @@ __device__ __forceinline__ void row(Matrix                 gate,
                                     int                    tokens,
                                     const m4::UnionEntry & entry,
                                     int                    r) {
-    using F            = m4::device::Format<Type>;
-    const int    lane  = threadIdx.x % 32, sub = lane % 16;
+    using F           = m4::device::Format<Type>;
+    const int    lane = threadIdx.x % 32, sub = lane % 16;
     const size_t pitch = 8 * F::bytes;
     const auto * gw = static_cast<const unsigned char *>(gate.data) + size_t(entry.id) * gate.expert_stride + r * pitch;
     const auto * uw = static_cast<const unsigned char *>(up.data) + size_t(entry.id) * up.expert_stride + r * pitch;
@@ -108,11 +108,12 @@ inline void launch(Matrix                  gate,
                    const float *           scale,
                    float *                 out,
                    const m4::Control *     c,
-                   const m4::ExpertUnion * map) {
+                   const m4::ExpertUnion * map,
+                   hipStream_t             stream = nullptr) {
     if (gate.type == 12) {
-        paired<12><<<320, 128>>>(gate, up, x, scale, out, c, map);
+        paired<12><<<320, 128, 0, stream>>>(gate, up, x, scale, out, c, map);
     } else {
-        paired<13><<<320, 128>>>(gate, up, x, scale, out, c, map);
+        paired<13><<<320, 128, 0, stream>>>(gate, up, x, scale, out, c, map);
     }
 }
 }  // namespace gungnir::fusion

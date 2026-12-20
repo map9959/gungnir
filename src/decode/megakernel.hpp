@@ -50,6 +50,8 @@ void        mk_set_layer(MKHandle *, int layer, bool attention);
 void        mk_set_matrix(MKHandle *, int layer, int role, Matrix);
 void        mk_set_vector(MKHandle *, int layer, int role, void *);
 void        mk_finalize(MKHandle *, Matrix embedding, Matrix head, const float * outputnorm);
+// Opt-in Q8_0 KV cache (272 bytes/token/head vs 512 bytes FP16).
+void        mk_set_kv_q8(MKHandle *, bool enabled);
 // Asynchronous. One default-stream launch unless the opt-in stock segmented
 // route is configured, which uses its handle-owned stream. Serialize handle calls.
 void        mk_step(MKHandle *, int token, int position, float * device_logits, int * optional_device_argmax = nullptr);

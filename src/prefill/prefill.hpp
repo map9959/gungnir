@@ -10,6 +10,8 @@ PrefillHandle * prefill_create(int capacity, int block_rows);
 void            prefill_set_attention_mode(PrefillHandle *, int mode);
 // Configure before finalize only: 0 = retained step (default), 1 = ordered batch.
 void            prefill_set_gdn_mode(PrefillHandle *, int mode);
+// Opt-in Q8_0 KV cache (272 bytes/token/head vs 512 bytes FP16).
+void            prefill_set_kv_q8(PrefillHandle *, bool enabled);
 void            prefill_layer(PrefillHandle *, int layer, bool attention);
 void            prefill_matrix(PrefillHandle *, int layer, int role, Matrix);
 void            prefill_vector(PrefillHandle *, int layer, int role, void *);

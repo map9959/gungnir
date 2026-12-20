@@ -41,6 +41,7 @@ struct Device {
     int *                indices;
     int                  capacity;
     float                theta;
+    bool                 kv_q8 = false;
 #ifdef GUNGNIR_DECODE_DIAGNOSIS
     float * trace = nullptr;
 #endif
@@ -680,6 +681,9 @@ __device__ void attention(const Layer & l, Device * dev, int pos, Grid<Profile> 
             if (h < 16) {
                 x[a] = x0;
                 x[c] = x1;
+            } else if (dev->kv_q8) {
+                x[a] = x0;
+                x[c] = x1;
             } else {
                 size_t base  = (size_t(h - 16) * cap + pos) * 256;
                 kc[base + a] = __float2half(x0);
@@ -689,15 +693,42 @@ __device__ void attention(const Layer & l, Device * dev, int pos, Grid<Profile> 
             }
         }
         __syncthreads();
+        if (dev->kv_q8 && h >= 16 && threadIdx.x < 256) {
+            const int       kvh    = h - 16;
+            const int       lane   = threadIdx.x & 31;
+            const int       wid    = threadIdx.x >> 5;  // 0..7 (8 Q8_0 blocks of 32 dims)
+            const float     kv_val = b->nk[kvh * 256 + threadIdx.x];
+            const float     vv_val = b->value[kvh * 256 + threadIdx.x];
+            const size_t    off    = (size_t(kvh) * cap + pos) * 272 + size_t(wid) * 34;
+            unsigned char * kd     = static_cast<unsigned char *>(l.v[KeyCache]) + off;
+            unsigned char * vd     = static_cast<unsigned char *>(l.v[ValueCache]) + off;
+            const float     mk     = wave<true>(fabsf(kv_val));
+            const float     mv     = wave<true>(fabsf(vv_val));
+            const __half    dkh    = __float2half_rn(mk / 127.0f);
+            const __half    dvh    = __float2half_rn(mv / 127.0f);
+            const float     dk     = __half2float(dkh);
+            const float     dv     = __half2float(dvh);
+            if (lane == 0) {
+                const uint16_t kb = __half_as_ushort(dkh);
+                const uint16_t vb = __half_as_ushort(dvh);
+                kd[0]             = static_cast<unsigned char>(kb & 0xFFu);
+                kd[1]             = static_cast<unsigned char>(kb >> 8);
+                vd[0]             = static_cast<unsigned char>(vb & 0xFFu);
+                vd[1]             = static_cast<unsigned char>(vb >> 8);
+            }
+            reinterpret_cast<int8_t *>(kd + 2)[lane] = (mk == 0.0f) ? 0 : int8_t(roundf(kv_val / dk));
+            reinterpret_cast<int8_t *>(vd + 2)[lane] = (mv == 0.0f) ? 0 : int8_t(roundf(vv_val / dv));
+        }
+        __syncthreads();
     }
     grid.sync();
     if constexpr (PrepareOnly) {
         return;
     }
-    // Split-KV GQA Online-Softmax Attention for pos >= 256 (stays inside the single cooperative launch!).
+    // Split-KV GQA Online-Softmax Attention for pos >= 256 (or always when Q8_0 KV is enabled).
     // Splits the 40 resident CTAs across 2 KV heads (20 splits/KV head). Each CTA cooperatively loads
-    // 4 KV tokens at a time with 100% coalesced half2 reads and reuses each K/V token across all 8 Q heads!
-    if (pos >= 256 && gridDim.x >= 2) {
+    // 4 KV tokens at a time with 100% coalesced reads and reuses each K/V token across all 8 Q heads!
+    if ((dev->kv_q8 || pos >= 256) && gridDim.x >= 2) {
         grid.mark(MKAttentionQK);
         __shared__ __half kv_k[4][256];
         __shared__ __half kv_v[4][256];
@@ -713,10 +744,10 @@ __device__ void attention(const Layer & l, Device * dev, int pos, Grid<Profile> 
         const int t_begin    = split * chunk;
         const int t_end      = min(total_kv, t_begin + chunk);
 
-        const int wid     = threadIdx.x >> 5; // 0..31
-        const int lane    = threadIdx.x & 31; // 0..31
-        const int h_local = wid >> 2;         // 0..7 (query head within this KV group)
-        const int sub_t   = wid & 3;          // 0..3 (which of the 4 staged tokens this wave processes)
+        const int wid     = threadIdx.x >> 5;  // 0..31
+        const int lane    = threadIdx.x & 31;  // 0..31
+        const int h_local = wid >> 2;          // 0..7 (query head within this KV group)
+        const int sub_t   = wid & 3;           // 0..3 (which of the 4 staged tokens this wave processes)
         const int h_abs   = kv_h * 8 + h_local;
 
         // Keep this wave's 8 query dims and 8 output accumulators in registers (18 VGPRs total!).
@@ -729,18 +760,27 @@ __device__ void attention(const Layer & l, Device * dev, int pos, Grid<Profile> 
         float m_reg = -INFINITY;
         float l_reg = 0.0f;
 
-        const __half * k_head = kc + size_t(kv_h) * cap * 256;
-        const __half * v_head = vc + size_t(kv_h) * cap * 256;
+        const __half *        k_head   = kc + size_t(kv_h) * cap * 256;
+        const __half *        v_head   = vc + size_t(kv_h) * cap * 256;
+        const unsigned char * k_head_q = static_cast<const unsigned char *>(l.v[KeyCache]) + size_t(kv_h) * cap * 272;
+        const unsigned char * v_head_q = static_cast<const unsigned char *>(l.v[ValueCache]) + size_t(kv_h) * cap * 272;
 
         for (int tb = t_begin; tb < t_end; tb += 4) {
-            // All 1024 threads load 4 tokens x 256 halfs of K and V (coalesced: 1 half/thread per array!).
-            const int lt = threadIdx.x >> 8;  // 0..3
-            const int d  = threadIdx.x & 255; // 0..255
+            // All 1024 threads load 4 tokens x 256 halfs of K and V (coalesced: 1 elem/thread per array!).
+            const int lt = threadIdx.x >> 8;   // 0..3
+            const int d  = threadIdx.x & 255;  // 0..255
             const int t  = tb + lt;
             if (t < t_end) {
-                const size_t off = size_t(t) * 256 + d;
-                kv_k[lt][d]      = k_head[off];
-                kv_v[lt][d]      = v_head[off];
+                if (dev->kv_q8) {
+                    const unsigned char * kb = k_head_q + size_t(t) * 272 + (d >> 5) * 34;
+                    const unsigned char * vb = v_head_q + size_t(t) * 272 + (d >> 5) * 34;
+                    kv_k[lt][d]              = __float2half(half_at(kb) * float(int8_t(kb[2 + (d & 31)])));
+                    kv_v[lt][d]              = __float2half(half_at(vb) * float(int8_t(vb[2 + (d & 31)])));
+                } else {
+                    const size_t off = size_t(t) * 256 + d;
+                    kv_k[lt][d]      = k_head[off];
+                    kv_v[lt][d]      = v_head[off];
+                }
             }
             __syncthreads();
 
@@ -835,8 +875,8 @@ __device__ void attention(const Layer & l, Device * dev, int pos, Grid<Profile> 
                         go += base_p[size_t(sp) * 258 + 2 + d] * sc;
                     }
                 }
-                const float val        = (gl > 0.0f) ? (go / gl) : 0.0f;
-                b->mixed[h * 256 + d]  = val * (1.0f / (1.0f + expf(-b->qkv[(2 * h + 1) * 256 + d])));
+                const float val       = (gl > 0.0f) ? (go / gl) : 0.0f;
+                b->mixed[h * 256 + d] = val * (1.0f / (1.0f + expf(-b->qkv[(2 * h + 1) * 256 + d])));
             }
         }
         grid.sync();
@@ -1315,13 +1355,21 @@ void mk_finalize(MKHandle * h, Matrix embedding, Matrix head, const float * outp
     h->ready = true;
 }
 
+void mk_set_kv_q8(MKHandle * h, bool enabled) {
+    require(h != nullptr, "null M3 handle");
+    h->host.kv_q8 = enabled;
+    if (h->ready && h->device) {
+        check(hipMemcpy(&h->device->kv_q8, &h->host.kv_q8, sizeof(h->host.kv_q8), hipMemcpyHostToDevice));
+    }
+}
+
 void mk_step(MKHandle * h, int token, int position, float * logits, int * argmax) {
     require(h && h->ready && logits && token >= 0 && token < 248320 && position >= 0 && position < h->host.capacity,
             "invalid M3 step");
     int gpu;
     check(hipGetDevice(&gpu));
     require(gpu == h->gpu, "M3 handle belongs to another device");
-    h->profile_valid = false;
+    h->profile_valid     = false;
     int          segment = 0;
     void *       args[]  = { &h->device, &token, &position, &logits, &argmax, &h->ticks, &segment };
     const void * kernel =

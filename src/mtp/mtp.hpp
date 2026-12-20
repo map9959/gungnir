@@ -83,6 +83,14 @@ void mtp_batch_device(MTPHandle *,
                       float *       logits,
                       int *         argmax,
                       MTPHeadMode);
+// Opt-in fast decode path for Engine: fuses Q/K norm+RoPE+KV into 1 kernel at all positions,
+// skips 248K logit expansion when using a draft vocab shortlist, and captures mtp_step_device in a HIP Graph.
+void mtp_set_fast_mode(MTPHandle *, bool enabled);
+
+// Cache-only batched startup prefill for MTP: computes only eh_proj -> K, V -> KeyNorm + RoPE -> KV cache,
+// skipping Q, attention, O, router, MoE, and head. Advances MTP position by `rows` (1..capacity).
+void mtp_prefill_kv_cache(MTPHandle *, const int * tokens, int base_position, const float * hidden, int rows);
+
 void mtp_matvec_bf16_batch(Matrix, const float *, float *, int rows, hipStream_t = nullptr);
 
 struct MTPBatchResources {

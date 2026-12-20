@@ -40,6 +40,11 @@ void        mk4_set_layer(MK4Handle *, int layer, bool attention);
 void        mk4_set_matrix(MK4Handle *, int layer, int role, Matrix);
 void        mk4_set_vector(MK4Handle *, int layer, int role, void *);
 void        mk4_finalize(MK4Handle *, Matrix embedding, Matrix head, const float * outputnorm);
+// Enable single-launch Phase 4 persistent multi-row cooperative megakernel, Retained-PM4 HIP Graph mode,
+// and optional Q8_0 KV cache.
+void        mk4_set_persistent(MK4Handle *, bool enabled);
+void        mk4_set_graph_mode(MK4Handle *, bool enabled);
+void        mk4_set_kv_q8(MK4Handle *, bool enabled);
 // Invalidates journals/metadata only. Borrowed recurrent/history/KV state is NOT
 // cleared: Model.reset() must precede reset(0); valid prefill state may be borrowed.
 void        mk4_reset(MK4Handle *, int first_position = 0);
@@ -64,10 +69,10 @@ void        mk4_destroy(MK4Handle *);
 
 // out is a HOST pointer; zeroed on error. Returns 0 on success, -1 on error
 // (g_m4_trunk_last_error). Layout is fixed-width and shared with Python Stats.
-extern "C" int          g_m4_trunk_stats(gungnir::MK4Handle *, gungnir::MK4Stats * out);
+extern "C" int g_m4_trunk_stats(gungnir::MK4Handle *, gungnir::MK4Stats * out);
 // ABI1: synchronizes the owning trunk before returning pointer metadata for one
 // physical GDN layer (0..39, excluding attention layers). HOST out is cleared on
 // error (base_position remains -1). Serialize with verify/reset/destruction;
 // complete readbacks before the next traversal. No state/journal mutation.
-extern "C" int          g_m4_trunk_replay_view_abi();
-extern "C" int          g_m4_trunk_replay_view(gungnir::MK4Handle *, int layer, gungnir::MK4ReplayView * out);
+extern "C" int g_m4_trunk_replay_view_abi();
+extern "C" int g_m4_trunk_replay_view(gungnir::MK4Handle *, int layer, gungnir::MK4ReplayView * out);

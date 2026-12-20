@@ -34,13 +34,27 @@ std::string json_escape(const std::string & s) {
     out.reserve(s.size() + 8);
     for (unsigned char ch : s) {
         switch (ch) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
             default:
                 if (ch < 0x20) {
                     static const char hex[] = "0123456789abcdef";
@@ -105,33 +119,51 @@ struct JsonCursor {
                     throw std::runtime_error("unterminated escape");
                 }
                 switch (s[p++]) {
-                    case '"':  out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/':  out.push_back('/'); break;
-                    case 'b':  out.push_back('\b'); break;
-                    case 'f':  out.push_back('\f'); break;
-                    case 'n':  out.push_back('\n'); break;
-                    case 'r':  out.push_back('\r'); break;
-                    case 't':  out.push_back('\t'); break;
-                    case 'u': {
-                        if (p + 4 > s.size()) {
-                            throw std::runtime_error("short \\u escape");
-                        }
-                        unsigned cp = static_cast<unsigned>(std::stoul(s.substr(p, 4), nullptr, 16));
-                        p += 4;
-                        if (cp < 0x80) {
-                            out.push_back(static_cast<char>(cp));
-                        } else if (cp < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        }
+                    case '"':
+                        out.push_back('"');
                         break;
-                    }
-                    default: throw std::runtime_error("bad JSON escape");
+                    case '\\':
+                        out.push_back('\\');
+                        break;
+                    case '/':
+                        out.push_back('/');
+                        break;
+                    case 'b':
+                        out.push_back('\b');
+                        break;
+                    case 'f':
+                        out.push_back('\f');
+                        break;
+                    case 'n':
+                        out.push_back('\n');
+                        break;
+                    case 'r':
+                        out.push_back('\r');
+                        break;
+                    case 't':
+                        out.push_back('\t');
+                        break;
+                    case 'u':
+                        {
+                            if (p + 4 > s.size()) {
+                                throw std::runtime_error("short \\u escape");
+                            }
+                            unsigned cp = static_cast<unsigned>(std::stoul(s.substr(p, 4), nullptr, 16));
+                            p += 4;
+                            if (cp < 0x80) {
+                                out.push_back(static_cast<char>(cp));
+                            } else if (cp < 0x800) {
+                                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            } else {
+                                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                            break;
+                        }
+                    default:
+                        throw std::runtime_error("bad JSON escape");
                 }
             } else {
                 out.push_back(s[p++]);
@@ -274,18 +306,26 @@ ChatRequest parse_chat_request(const std::string & body) {
                     if (body[c.p++] != ':') {
                         throw std::runtime_error("expected ':'");
                     }
-                    if (mk == "role")         msg.role    = c.parse_string();
-                    else if (mk == "content") msg.content = c.parse_string();
-                    else                      c.skip_value();
+                    if (mk == "role") {
+                        msg.role = c.parse_string();
+                    } else if (mk == "content") {
+                        msg.content = c.parse_string();
+                    } else {
+                        c.skip_value();
+                    }
                     c.skip_ws();
-                    if (c.p < body.size() && body[c.p] == ',') ++c.p;
+                    if (c.p < body.size() && body[c.p] == ',') {
+                        ++c.p;
+                    }
                 }
                 if (c.p >= body.size() || body[c.p++] != '}') {
                     throw std::runtime_error("unterminated message object");
                 }
                 req.messages.push_back(std::move(msg));
                 c.skip_ws();
-                if (c.p < body.size() && body[c.p] == ',') ++c.p;
+                if (c.p < body.size() && body[c.p] == ',') {
+                    ++c.p;
+                }
             }
             if (c.p >= body.size() || body[c.p++] != ']') {
                 throw std::runtime_error("unterminated messages array");
@@ -351,9 +391,9 @@ bool read_http_request(int fd, std::string & method, std::string & path, std::st
 int main(int argc, char ** argv) {
     try {
         EngineConfig cfg;
-        std::string  host = "127.0.0.1";
-        int          port = 8005;
-        std::string  mode = "m3";
+        std::string  host  = "127.0.0.1";
+        int          port  = 8005;
+        std::string  mode  = "m3";
         int          depth = 3;
 
         auto need = [&](int & i, const char * flag) -> std::string {
@@ -364,20 +404,32 @@ int main(int argc, char ** argv) {
         };
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
-            if (a == "--model")            cfg.model_path        = need(i, "--model");
-            else if (a == "--tokenizer")   cfg.tokenizer_path    = need(i, "--tokenizer");
-            else if (a == "--host")        host                  = need(i, "--host");
-            else if (a == "--port")        port                  = std::stoi(need(i, "--port"));
-            else if (a == "--ctx")         cfg.capacity          = std::stoi(need(i, "--ctx"));
-            else if (a == "--mode")        mode                  = need(i, "--mode");
-            else if (a == "--depth")       depth                 = std::stoi(need(i, "--depth"));
-            else if (a == "--draft-vocab") cfg.draft_vocab_limit = std::stoi(need(i, "--draft-vocab"));
-            else throw std::invalid_argument("unknown argument: " + a);
+            if (a == "--model") {
+                cfg.model_path = need(i, "--model");
+            } else if (a == "--tokenizer") {
+                cfg.tokenizer_path = need(i, "--tokenizer");
+            } else if (a == "--host") {
+                host = need(i, "--host");
+            } else if (a == "--port") {
+                port = std::stoi(need(i, "--port"));
+            } else if (a == "--ctx") {
+                cfg.capacity = std::stoi(need(i, "--ctx"));
+            } else if (a == "--mode") {
+                mode = need(i, "--mode");
+            } else if (a == "--depth") {
+                depth = std::stoi(need(i, "--depth"));
+            } else if (a == "--draft-vocab") {
+                cfg.draft_vocab_limit = std::stoi(need(i, "--draft-vocab"));
+            } else if (a == "--kv-q8") {
+                cfg.kv_q8 = true;
+            } else {
+                throw std::invalid_argument("unknown argument: " + a);
+            }
         }
         if (cfg.model_path.empty()) {
             std::fprintf(stderr,
                          "Usage: gungnir-serve --model MODEL.gguf [--host 127.0.0.1] [--port 8005] "
-                         "[--ctx 8448] [--mode m3|m4] [--depth 3] [--draft-vocab 0]\n");
+                         "[--ctx 8448] [--mode m3|m4] [--depth 3] [--draft-vocab 0] [--kv-q8]\n");
             return 2;
         }
         cfg.enable_mtp = (mode == "m4");
@@ -401,7 +453,8 @@ int main(int argc, char ** argv) {
         if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
             throw std::runtime_error("invalid bind host: " + host);
         }
-        if (::bind(g_listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(g_listen_fd, 16) != 0) {
+        if (::bind(g_listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+            ::listen(g_listen_fd, 16) != 0) {
             throw std::runtime_error("failed to bind/listen on " + host + ":" + std::to_string(port));
         }
 
@@ -419,13 +472,13 @@ int main(int argc, char ** argv) {
                 }
                 if (method == "GET" && path == "/health") {
                     send_json(client, 200, "OK",
-                              "{\"status\":\"ok\",\"mode\":\"" + mode + "\",\"capacity\":" +
-                                  std::to_string(engine.capacity()) + "}");
+                              "{\"status\":\"ok\",\"mode\":\"" + mode +
+                                  "\",\"capacity\":" + std::to_string(engine.capacity()) + "}");
                 } else if (method == "GET" && path == "/v1/models") {
                     send_json(client, 200, "OK",
                               "{\"object\":\"list\",\"data\":[{\"id\":\"gungnir-qwen3.6\",\"object\":\"model\"}]}");
                 } else if (method == "POST" && path == "/v1/chat/completions") {
-                    const ChatRequest req = parse_chat_request(body);
+                    const ChatRequest req      = parse_chat_request(body);
                     const std::string rendered = Tokenizer::format_chat(req.messages, req.thinking);
                     const auto        prompt   = engine.tokenizer().encode(rendered, true);
                     if (static_cast<int>(prompt.size()) + req.max_tokens > engine.capacity()) {
@@ -444,44 +497,44 @@ int main(int argc, char ** argv) {
                             continue;
                         }
                         Tokenizer::StreamDecoder decoder(engine.tokenizer(), true);
-                        auto on_tok = [&](int32_t tok_id) -> bool {
+                        auto                     on_tok = [&](int32_t tok_id) -> bool {
                             const std::string delta = decoder.push(tok_id);
                             if (delta.empty()) {
                                 return true;
                             }
                             const std::string chunk =
                                 "data: {\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion.chunk\","
-                                "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                                                    "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
                                 json_escape(delta) + "\"},\"finish_reason\":null}]}\n\n";
                             return send_all(client, chunk);
                         };
                         const GenerationResult res =
-                            (mode == "m4") ? engine.generate_m4(prompt, req.max_tokens, depth, false, on_tok)
-                                           : engine.generate_m3(prompt, req.max_tokens, false, on_tok);
+                            (mode == "m4") ? engine.generate_m4(prompt, req.max_tokens, depth, false, on_tok) :
+                                             engine.generate_m3(prompt, req.max_tokens, false, on_tok);
                         const std::string tail = decoder.flush();
                         if (!tail.empty()) {
-                            (void) send_all(client,
-                                            "data: {\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion.chunk\","
-                                            "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
-                                                json_escape(tail) + "\"},\"finish_reason\":null}]}\n\n");
+                            (void) send_all(
+                                client,
+                                "data: {\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion.chunk\","
+                                "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                                    json_escape(tail) + "\"},\"finish_reason\":null}]}\n\n");
                         }
                         const char * reason = res.stopped_eog ? "stop" : "length";
-                        (void) send_all(client,
-                                        std::string("data: {\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion.chunk\","
-                                                    "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{},"
-                                                    "\"finish_reason\":\"") +
-                                            reason +
-                                            "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(res.prompt_tokens) +
-                                            ",\"completion_tokens\":" + std::to_string(res.tokens.size()) +
-                                            ",\"total_tokens\":" + std::to_string(res.prompt_tokens + res.tokens.size()) +
-                                            "}}\n\ndata: [DONE]\n\n");
+                        (void) send_all(
+                            client,
+                            std::string("data: {\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion.chunk\","
+                                        "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{},"
+                                        "\"finish_reason\":\"") +
+                                reason + "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(res.prompt_tokens) +
+                                ",\"completion_tokens\":" + std::to_string(res.tokens.size()) + ",\"total_tokens\":" +
+                                std::to_string(res.prompt_tokens + res.tokens.size()) + "}}\n\ndata: [DONE]\n\n");
                     } else {
-                        const GenerationResult res =
-                            (mode == "m4") ? engine.generate_m4(prompt, req.max_tokens, depth, false)
-                                           : engine.generate_m3(prompt, req.max_tokens, false);
-                        const std::string text   = engine.tokenizer().decode(res.tokens, true);
-                        const char *      reason = res.stopped_eog ? "stop" : "length";
-                        const std::string resp =
+                        const GenerationResult res    = (mode == "m4") ?
+                                                            engine.generate_m4(prompt, req.max_tokens, depth, false) :
+                                                            engine.generate_m3(prompt, req.max_tokens, false);
+                        const std::string      text   = engine.tokenizer().decode(res.tokens, true);
+                        const char *           reason = res.stopped_eog ? "stop" : "length";
+                        const std::string      resp =
                             "{\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion\","
                             "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,"
                             "\"message\":{\"role\":\"assistant\",\"content\":\"" +

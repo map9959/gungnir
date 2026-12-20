@@ -312,7 +312,9 @@ void gdn_step(GDNConfig     c,
 
 size_t attention_workspace_floats(AttentionConfig c, int capacity) {
     validate_attention(c, capacity);
-    return size_t(c.query_heads) * (size_t(c.head_dim) + capacity);
+    const size_t legacy   = size_t(c.query_heads) * (size_t(c.head_dim) + capacity);
+    const size_t split_kv = size_t(32) * 4 * size_t(c.query_heads) * (size_t(c.head_dim) + 2);
+    return legacy > split_kv ? legacy : split_kv;
 }
 
 void attention_step(AttentionConfig c,
