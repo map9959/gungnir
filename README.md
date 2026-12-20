@@ -13,6 +13,40 @@ for Strix Halo bandwidth math and empirical findings.
 > historical benchmark reports) is preserved at git tag
 > **`archive/pre-standalone-rewrite`** (`97a56e5`).
 
+## Benchmarks (`gfx1151`, Radeon 8060S, 100W PPT)
+
+All numbers below are 3-repetition medians measured on the same AMD Strix Halo
+(`gfx1151`, 40 CUs, LPDDR5X-8000, 100W PPT) system.
+
+### `Qwen3.6-35B-A3B-UD-Q4_K_XL` — Engine Comparison
+
+| Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan (`4e0d91775`) | Gungnir (`--repack none`, lossless) | Gungnir (`--repack mq4`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`pp512` prefill** | ~1,380 tok/s | 1,731 tok/s | **2,286 tok/s** | **2,317 tok/s** |
+| **`pp2048` prefill** | ~1,650 tok/s | 2,194 tok/s | **3,012 tok/s** | **3,020 tok/s** (peak) |
+| **`pp4096` prefill** | ~1,600 tok/s | 2,121 tok/s | **2,987 tok/s** (peak) | **2,892 tok/s** |
+| **`pp8192` prefill** | ~1,580 tok/s | 1,943 tok/s | **2,694 tok/s** | **2,625 tok/s** |
+| **Short AR decode (`m3`)** | ~55 tok/s | 64.2 tok/s | 63.4 tok/s | **80.5 tok/s** (+25% vs Vulkan) |
+| **M4 speculative (`depth=3`, `dv=65536`, prose/code)** | — | — | **87.5–105.2 tok/s** | **94.9–125.1 tok/s** |
+| **M4 speculative (`pp512` / `pp2048` / `pp8192`)** | — | 62.3 / 59.6 tok/s (AR) | **127.2 / 123.9 / 113.5 tok/s** | **145.1 / 142.0 / 130.2 tok/s** (`--kv-q8`) |
+| **8K prompt + 64 output wall time** | — | 5.29 s | 3.68 s | **3.65 s** |
+
+- `--repack rq8` provides 100% lossless (`0.00e+00` max error vs `Q8_0`) repacked dense weights (`105.2 tok/s` on 1,024-token Python coding tasks vs `103.5 tok/s` un-repacked).
+- `--repack mq4` shrinks active dense+head decode bandwidth from `2.75 → 1.79 GB/tok` (`KLD = 5.20e-3` vs exact FP32 oracle), sustaining **`115.7 tok/s`** across a 14,806-token uncapped coding run (`86.1%` MTP acceptance).
+- `--kv-q8` cuts attention KV cache VRAM by 47% (`KLD = 1.25e-4`).
+
+### `Qwen4-35B-A3B-UD-Q4_K_XL` (`qwen4exp`)
+
+Native 2-shard GGUF support (keeps shard 1's 11.5 GiB `IQ4_NL` PLE n-gram table lazily `mmap`'d in host RAM with 0 GPU VRAM), fused Hyper-Connections (`hc=4`), PLE/Engram (`blk.1`), sigmoid-gated GDN, QSA sparse attention (`top_k=2048`), and in-file `blk.40` MTP speculation:
+
+| Metric (`Qwen4-35B-A3B-UD-Q4_K_XL`) | Gungnir (`--repack none`, lossless) | Gungnir (`--repack mq4`) |
+| :--- | ---: | ---: |
+| **`pp512` / `pp2048` / `pp4096` prefill** | — | **1,732 / 1,862 / 1,509 tok/s** (QSA active >2K) |
+| **AR decode (`m3`)** | 39.3 tok/s | **53.6 tok/s** (peak `54.1`, +36.3%) |
+| **M4 speculative (`blk.40`, `depth=3`, `dv=65536`)** | **78.9 tok/s** (`81.1%` accept) | **92.6 tok/s** (`36.5 ms/cyc`, `79.3%` accept; 1K PDE: **78.5 tok/s**) |
+
+*(Upstream ROCm `llama.cpp` and `strix-llama.cpp` `4e0d91775` on the same machine could not load the released `Qwen4-35B-A3B` GGUF due to `unknown model architecture: 'qwen4exp'` / `unknown pre-tokenizer type: 'qwen4'`.)*
+
 ## Build, Test & Run (`gfx1151`)
 
 Requires CMake 3.24+, Ninja, and ROCm / Clang with `gfx1151` support.
@@ -28,30 +62,32 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j
 ```
 
-Run all 23 GPU & tokenizer tests under exclusive GPU lock + cgroup teardown:
+Run all 28 GPU, NPU, and tokenizer tests under exclusive GPU lock + cgroup teardown:
 
 ```sh
 scripts/run_gpu.sh -- ctest --test-dir build --output-on-failure
 ```
 
-Benchmark M3 or speculative M4 directly from a GGUF:
+Benchmark M3 or speculative M4 directly from a Qwen 3.6 or Qwen 4 GGUF:
 
 ```sh
 scripts/run_gpu.sh -- ./build/gungnir-bench \
   --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
-  --mode m4 --depth 3 --max-tokens 128 --warmup 1 --reps 3 --print-text
+  --mode m4 --depth 3 --draft-vocab 65536 --repack mq4 --kv-q8 \
+  --max-tokens 128 --warmup 1 --reps 3 --stop-eos --print-text
 ```
 
 Serve OpenAI-compatible `/v1/chat/completions` (streaming & non-streaming):
 
 ```sh
-./build/gungnir-serve --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf --mode m4 --port 8005
+./build/gungnir-serve --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
+  --mode m4 --draft-vocab 65536 --repack mq4 --port 8005
 ```
 
 ## Layout
 
-- `src/` — Standalone HIP/C++ kernels (`common/`, `runtime/`, `decode/`, `prefill/`, `mtp/`, `quantization/`, and upcoming `gguf/` + `engine/`).
-- `tests/gpu/` — Standalone C++/HIP operator and pipeline tests (`ctest`).
-- `bench/` — Microbenchmarks, ISA probes, and upcoming `gungnir-bench` ABBA driver.
+- `src/` — Standalone HIP/C++ kernels and runtime (`common/`, `runtime/`, `gguf/`, `engine/`, `decode/`, `prefill/`, `mtp/`, `quantization/`, `qwen4/`, `npu/`).
+- `tests/` — Standalone C++/HIP operator, kernel, repack, XDNA2 NPU, and tokenizer tests (`ctest`, 28 targets).
+- `bench/` — Microbenchmarks (`gungnir-m1`) and `gungnir-bench` CLI benchmark / oracle verifier.
 - `scripts/run_gpu.sh` — `flock` + `systemd-run --user --scope` GPU wrapper.
-- `docs/PLAN.md` — Standalone v2 roadmap and hardware invariants.
+- `docs/PLAN.md` — Standalone v2 roadmap, benchmarks, and hardware invariants.
