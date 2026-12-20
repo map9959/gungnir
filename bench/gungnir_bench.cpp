@@ -36,6 +36,7 @@ struct Options {
     bool        ignore_eos   = true;
     bool        print_text   = false;
     bool        kv_q8        = false;
+    std::string repack_mode  = "none";
     std::string dump_oracle;
     std::string check_oracle;
     double      max_kld = 1e-3;
@@ -59,6 +60,7 @@ void usage() {
                  "  --prefill-attn 0|1    0=exact, 1=flash (default: 1)\n"
                  "  --prefill-gdn 0|1     0=step, 1=ordered (default: 1)\n"
                  "  --kv-q8               Use opt-in Q8_0 KV cache (1.88x smaller KV, faster deep decode)\n"
+                 "  --repack MODE         Load-time weight repacking: none|rq8|mq4-dense|mq4 (default: none)\n"
                  "  --stop-eos            Stop on EOG token instead of fixed max-tokens\n"
                  "  --print-text          Print decoded output text to stderr\n"
                  "  --dump-oracle FILE    Save frozen reference oracle (prompt IDs, top-64 logits, greedy tokens)\n"
@@ -107,6 +109,8 @@ Options parse_args(int argc, char ** argv) {
             o.prefill_gdn = std::stoi(need(i, "--prefill-gdn"));
         } else if (a == "--kv-q8") {
             o.kv_q8 = true;
+        } else if (a == "--repack") {
+            o.repack_mode = need(i, "--repack");
         } else if (a == "--stop-eos") {
             o.ignore_eos = false;
         } else if (a == "--print-text") {
@@ -284,6 +288,7 @@ int main(int argc, char ** argv) {
         cfg.enable_mtp        = (o.mode == "m4");
         cfg.draft_vocab_limit = o.draft_vocab;
         cfg.kv_q8             = o.kv_q8;
+        cfg.repack_mode       = o.repack_mode;
 
         Engine               engine(cfg);
         std::vector<int32_t> prompt_ids;

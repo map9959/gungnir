@@ -464,19 +464,22 @@ __global__ void argmax_rows(const float * x, int n, int * out) {
 uint64_t matrix_bytes(Matrix m) {
     const int type = m.type;
     return uint64_t(m.cols) /
-           (type == 0 ? 1 :
-            type == 8 ? 32 :
-                        256) *
-           (type == 0  ? 4 :
-            type == 8  ? 34 :
-            type == 12 ? 144 :
-            type == 13 ? 176 :
-                         210) *
+           (type == 0                                 ? 1 :
+            (type == 8 || type == 100 || type == 101) ? 32 :
+                                                        256) *
+           (type == 0   ? 4 :
+            type == 8   ? 34 :
+            type == 100 ? 18 :
+            type == 101 ? 34 :
+            type == 12  ? 144 :
+            type == 13  ? 176 :
+                          210) *
            m.rows;
 }
 
 void shape(Matrix & m, int cols, int rows, int experts, int type) {
-    require(m.data && m.cols == cols && m.rows == rows && m.experts == experts && m.type == type,
+    const bool ok_type = (m.type == type) || (type == 8 && experts == 1 && (m.type == 100 || m.type == 101));
+    require(m.data && m.cols == cols && m.rows == rows && m.experts == experts && ok_type,
             "M4 matrix shape/type mismatch");
     const uint64_t bytes = matrix_bytes(m);
     if (!m.expert_stride && experts == 1) {

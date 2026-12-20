@@ -29,10 +29,13 @@ int projection_blocks(int, bool, int, int) {
 }
 
 bool wmma_shape(int type, bool expert, int cols, int rows) {
-    if (type != 8 || expert) {
+    if ((type != 8 && type != 100 && type != 101) || expert) {
         return false;
     }
-    if (cols == 2048 && rows >= 4096) {
+    if (cols == 2048 && rows >= 512) {
+        return true;
+    }
+    if (cols == 512 && rows == 2048) {
         return true;
     }
     return cols == 4096 && rows == 2048;
@@ -45,6 +48,22 @@ quantize_kernel(const float * x, int8_t * q, float * d, float * s, int cols, boo
     const size_t groups = size_t(device::ready(c)) * (separate ? 8 : 1) * (cols / 32);
     for (size_t group = size_t(blockIdx.x) * 4 + threadIdx.x / 32; group < groups; group += size_t(gridDim.x) * 4) {
         device::quantize_group(x, q, d, s, group);
+    }
+}
+
+template <int Type, bool Count>
+__global__ __launch_bounds__(128) void project_repacked_kernel(Matrix               w,
+                                                               const int8_t *       q,
+                                                               const float *        scale,
+                                                               float *              y,
+                                                               const Control *      c,
+                                                               unsigned long long * counter) {
+    const int tokens = device::ready(c);
+    if (!tokens) {
+        return;
+    }
+    for (int row = int(blockIdx.x) * 4 + int(threadIdx.x) / 32; row < w.rows; row += int(gridDim.x) * 4) {
+        device::repacked_row_task<Type, Count>(w, q, scale, y, tokens, row, counter);
     }
 }
 
@@ -194,22 +213,26 @@ Matrix detail::validate_project(Matrix              w,
                                 const Control *     c,
                                 const ExpertUnion * u,
                                 bool                separate) {
+    const bool is_rep = (w.type == 100 || w.type == 101);
     if (!w.data || !q || !scale || !out || !c || w.cols <= 0 || w.rows <= 0 || w.experts <= 0 ||
-        (w.type != 8 && w.type != 12 && w.type != 13 && w.type != 14) || w.cols % (w.type == 8 ? 32 : 256) ||
-        (!u && (w.experts != 1 || separate)) ||
-        reinterpret_cast<uintptr_t>(w.data) % ((w.type == 12 || w.type == 13) ? 4 : 2) ||
+        (w.type != 8 && w.type != 12 && w.type != 13 && w.type != 14 && !is_rep) ||
+        w.cols % ((w.type == 8 || is_rep) ? 32 : 256) || (!u && (w.experts != 1 || separate)) ||
+        (is_rep && (u || w.experts != 1 || separate)) ||
+        reinterpret_cast<uintptr_t>(w.data) % ((w.type == 12 || w.type == 13 || is_rep) ? 4 : 2) ||
         reinterpret_cast<uintptr_t>(q) % 4) {
         throw std::invalid_argument("invalid M4 projection arguments");
     }
-    const size_t bytes = multiply(multiply(size_t(w.cols / (w.type == 8 ? 32 : 256)), w.type == 8  ? 34 :
-                                                                                      w.type == 12 ? 144 :
-                                                                                      w.type == 13 ? 176 :
-                                                                                                     210),
+    const size_t bytes = multiply(multiply(size_t(w.cols / ((w.type == 8 || is_rep) ? 32 : 256)), w.type == 8   ? 34 :
+                                                                                                  w.type == 100 ? 18 :
+                                                                                                  w.type == 101 ? 34 :
+                                                                                                  w.type == 12  ? 144 :
+                                                                                                  w.type == 13  ? 176 :
+                                                                                                                  210),
                                   w.rows);
     if (!w.expert_stride && w.experts == 1) {
         w.expert_stride = bytes;
     }
-    if (w.expert_stride < bytes || w.expert_stride % ((w.type == 12 || w.type == 13) ? 4 : 2)) {
+    if (w.expert_stride < bytes || w.expert_stride % ((w.type == 12 || w.type == 13 || is_rep) ? 4 : 2)) {
         throw std::invalid_argument("invalid M4 expert stride");
     }
     multiply(w.expert_stride, w.experts);
@@ -229,10 +252,42 @@ void project(Matrix               w,
     w = detail::validate_project(w, q, scale, out, c, u, separate);
     if (wmma_shape(w.type, u || separate, w.cols, w.rows)) {
         const unsigned tiles = unsigned((size_t(w.rows) + 15) / 16);
-        if (counter) {
+        if (w.type == 100) {
+            if (counter) {
+                wmma_repacked_kernel<100, true><<<tiles, 256, 0, stream>>>(w, q, scale, out, c, counter);
+            } else {
+                wmma_repacked_kernel<100, false><<<tiles, 256, 0, stream>>>(w, q, scale, out, c, nullptr);
+            }
+        } else if (w.type == 101) {
+            if (counter) {
+                wmma_repacked_kernel<101, true><<<tiles, 256, 0, stream>>>(w, q, scale, out, c, counter);
+            } else {
+                wmma_repacked_kernel<101, false><<<tiles, 256, 0, stream>>>(w, q, scale, out, c, nullptr);
+            }
+        } else if (counter) {
             wmma_q8_kernel<true><<<tiles, 256, 0, stream>>>(w, q, scale, out, c, counter);
         } else {
             wmma_q8_kernel<false><<<tiles, 256, 0, stream>>>(w, q, scale, out, c, nullptr);
+        }
+        check();
+        return;
+    }
+    if (w.type == 100) {
+        const int blocks = std::min(1024, (w.rows + 3) / 4);
+        if (counter) {
+            project_repacked_kernel<100, true><<<blocks, 128, 0, stream>>>(w, q, scale, out, c, counter);
+        } else {
+            project_repacked_kernel<100, false><<<blocks, 128, 0, stream>>>(w, q, scale, out, c, nullptr);
+        }
+        check();
+        return;
+    }
+    if (w.type == 101) {
+        const int blocks = std::min(1024, (w.rows + 3) / 4);
+        if (counter) {
+            project_repacked_kernel<101, true><<<blocks, 128, 0, stream>>>(w, q, scale, out, c, counter);
+        } else {
+            project_repacked_kernel<101, false><<<blocks, 128, 0, stream>>>(w, q, scale, out, c, nullptr);
         }
         check();
         return;

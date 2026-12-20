@@ -85,7 +85,37 @@ __device__ __forceinline__ void load_w_tile_rx32_bf16(const unsigned char * __re
         return;
     }
 
-    if constexpr (Type == 8) {
+    if constexpr (Type == 100) {
+        // MQ4: contiguous 144-byte 256-elem superblock ([16B: 8 x fp16 scales] + [128B: 8 x 16B packed 4-bit blocks])!
+        const int             sb = k0 >> 8, g = (k0 & 255) >> 5;
+        const unsigned char * p    = base_ptr + (size_t(row) * (cols >> 8) + sb) * 144;
+        const float           d    = fp16_at(p + g * 2);
+        const uint4           q4   = *reinterpret_cast<const uint4 *>(p + 16 + g * 16);
+        const uint32_t        u[4] = { q4.x, q4.y, q4.z, q4.w };
+        const int             sh   = half * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v = u[i];
+            dst[2 * i + 0] =
+                pack_bf16x2_rne(d * float(int((v >> sh) & 15u) - 8), d * float(int((v >> (8 + sh)) & 15u) - 8));
+            dst[2 * i + 1] =
+                pack_bf16x2_rne(d * float(int((v >> (16 + sh)) & 15u) - 8), d * float(int((v >> (24 + sh)) & 15u) - 8));
+        }
+    } else if constexpr (Type == 101) {
+        // RQ8: contiguous 272-byte 256-elem superblock ([16B: 8 x fp16 scales] + [256B: 8 x 32B int8 blocks])!
+        const int             sb = k0 >> 8, g = (k0 & 255) >> 5;
+        const unsigned char * p    = base_ptr + (size_t(row) * (cols >> 8) + sb) * 272;
+        const float           d    = fp16_at(p + g * 2);
+        const uint4           q4   = *reinterpret_cast<const uint4 *>(p + 16 + g * 32 + half * 16);
+        const uint32_t        u[4] = { q4.x, q4.y, q4.z, q4.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v = u[i];
+            dst[2 * i + 0]   = pack_bf16x2_rne(d * float(int8_t(v & 0xFFu)), d * float(int8_t((v >> 8) & 0xFFu)));
+            dst[2 * i + 1] =
+                pack_bf16x2_rne(d * float(int8_t((v >> 16) & 0xFFu)), d * float(int8_t((v >> 24) & 0xFFu)));
+        }
+    } else if constexpr (Type == 8) {
         const size_t          blk = size_t(row) * (cols >> 5) + (k0 >> 5);
         const unsigned char * p   = base_ptr + blk * 34;
         const float           d   = fp16_at(p);
@@ -302,8 +332,9 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                                                                float * __restrict__ y,
                                                                const float * __restrict__ gate,
                                                                int tokens) {
-    __shared__ uint16_t w_s[128][40];
-    __shared__ uint16_t x_s[128][40];
+    // Double-buffered LDS (40 KiB total < 64 KiB/CU): 1 barrier per K=32 step and full VMEM+dequant / WMMA overlap!
+    __shared__ uint16_t w_s[2][128][40];
+    __shared__ uint16_t x_s[2][128][40];
 
     // 2D MALL/L2-aware block swizzle:
     //   - For K>=4096 (X=32MB at M=4096), tile M in chunks of MH=16 (<=16MB X fits in 32MiB MALL) and W=4 (~2.2MB W in L2).
@@ -338,10 +369,9 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
     const int             tok    = m0 + r128;
     const int             l16    = lane & 15;
 
-    for (int k0 = 0; k0 < w.cols; k0 += 32) {
-        load_w_tile_rx32_bf16<Type, 128>(w_base, w.cols, w.rows, n0, k0, w_s);
-
-        uint4 * xd = reinterpret_cast<uint4 *>(&x_s[r128][half * 16]);
+    auto load_stage = [&](int k0, int buf) __attribute__((always_inline)) {
+        load_w_tile_rx32_bf16<Type, 128>(w_base, w.cols, w.rows, n0, k0, w_s[buf]);
+        uint4 * xd = reinterpret_cast<uint4 *>(&x_s[buf][r128][half * 16]);
         if (tok < tokens) {
             const uint4 * xs = reinterpret_cast<const uint4 *>(x_bf16 + size_t(tok) * w.cols + k0 + half * 16);
             xd[0]            = xs[0];
@@ -350,17 +380,18 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
             xd[0] = make_uint4(0, 0, 0, 0);
             xd[1] = make_uint4(0, 0, 0, 0);
         }
-        __syncthreads();
+    };
 
+    auto compute_stage = [&](int buf) __attribute__((always_inline)) {
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
-            const B16 a0 = *reinterpret_cast<const B16 *>(&w_s[wn * 32 + 0 + l16][ks]);
-            const B16 a1 = *reinterpret_cast<const B16 *>(&w_s[wn * 32 + 16 + l16][ks]);
-            const B16 b0 = *reinterpret_cast<const B16 *>(&x_s[wm * 64 + 0 + l16][ks]);
-            const B16 b1 = *reinterpret_cast<const B16 *>(&x_s[wm * 64 + 16 + l16][ks]);
-            const B16 b2 = *reinterpret_cast<const B16 *>(&x_s[wm * 64 + 32 + l16][ks]);
-            const B16 b3 = *reinterpret_cast<const B16 *>(&x_s[wm * 64 + 48 + l16][ks]);
-
+            const B16 a0 = *reinterpret_cast<const B16 *>(&w_s[buf][wn * 32 + 0 + l16][ks]);
+            const B16 a1 = *reinterpret_cast<const B16 *>(&w_s[buf][wn * 32 + 16 + l16][ks]);
+            const B16 b0 = *reinterpret_cast<const B16 *>(&x_s[buf][wm * 64 + 0 + l16][ks]);
+            const B16 b1 = *reinterpret_cast<const B16 *>(&x_s[buf][wm * 64 + 16 + l16][ks]);
+            const B16 b2 = *reinterpret_cast<const B16 *>(&x_s[buf][wm * 64 + 32 + l16][ks]);
+            const B16 b3 = *reinterpret_cast<const B16 *>(&x_s[buf][wm * 64 + 48 + l16][ks]);
+            __builtin_amdgcn_sched_barrier(0);
             acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc[0][0]);
             acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a1, acc[0][1]);
             acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a0, acc[1][0]);
@@ -370,8 +401,21 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
             acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, a0, acc[3][0]);
             acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, a1, acc[3][1]);
         }
+    };
+
+    int buf = 0;
+    load_stage(0, 0);
+    __syncthreads();
+
+    for (int k0 = 32; k0 < w.cols; k0 += 32) {
+        const int next = buf ^ 1;
+        load_stage(k0, next);
+        __builtin_amdgcn_sched_barrier(0);
+        compute_stage(buf);
         __syncthreads();
+        buf = next;
     }
+    compute_stage(buf);
 
     const int n_lane = lane & 15;
     const int m_half = lane >> 4;
@@ -554,6 +598,7 @@ __global__ __launch_bounds__(256, 2) void moe_gate_up_silu_bf16_64(Matrix w_gate
         for (int ks = 0; ks < 64; ks += 16) {
             const B16 a0 = *reinterpret_cast<const B16 *>(&my_w[wn * 32 + 0 + l16][ks]);
             const B16 a1 = *reinterpret_cast<const B16 *>(&my_w[wn * 32 + 16 + l16][ks]);
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
             for (int tm = 0; tm < MTiles; ++tm) {
                 const B16 b = *reinterpret_cast<const B16 *>(&x_s[wm * (BM / 2) + tm * 16 + l16][ks]);
@@ -782,6 +827,7 @@ __global__ __launch_bounds__(256, 2) void moe_down_bf16_128_bk64(Matrix w,
         for (int ks = 0; ks < 64; ks += 16) {
             const B16 a0 = *reinterpret_cast<const B16 *>(&w_s[wn * 32 + 0 + l16][ks]);
             const B16 a1 = *reinterpret_cast<const B16 *>(&w_s[wn * 32 + 16 + l16][ks]);
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
             for (int tm = 0; tm < MTiles; ++tm) {
                 const B16 b = *reinterpret_cast<const B16 *>(&x_s[wm * (BM / 2) + tm * 16 + l16][ks]);
@@ -1044,6 +1090,7 @@ __global__ __launch_bounds__(128) void moe_bf16_wmma_64_bk64(Matrix w,
         for (int ks = 0; ks < 64; ks += 16) {
             const B16 a0 = *reinterpret_cast<const B16 *>(&w_s[wn * 32 + 0 + l16][ks]);
             const B16 a1 = *reinterpret_cast<const B16 *>(&w_s[wn * 32 + 16 + l16][ks]);
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
             for (int tm = 0; tm < MTiles; ++tm) {
                 const B16 b = *reinterpret_cast<const B16 *>(&x_s[wm * (BM / 2) + tm * 16 + l16][ks]);
@@ -1357,6 +1404,12 @@ inline void dense_gemm_bf16(Matrix           w,
             case 8:
                 dense_bf16_wmma_64x64<8, Epilogue><<<grid, 128, 0, stream>>>(w, x_bf16, y, gate, tokens);
                 break;
+            case 100:
+                dense_bf16_wmma_64x64<100, Epilogue><<<grid, 128, 0, stream>>>(w, x_bf16, y, gate, tokens);
+                break;
+            case 101:
+                dense_bf16_wmma_64x64<101, Epilogue><<<grid, 128, 0, stream>>>(w, x_bf16, y, gate, tokens);
+                break;
             case 12:
                 dense_bf16_wmma_64x64<12, Epilogue><<<grid, 128, 0, stream>>>(w, x_bf16, y, gate, tokens);
                 break;
@@ -1378,6 +1431,12 @@ inline void dense_gemm_bf16(Matrix           w,
             break;
         case 8:
             dense_bf16_wmma_128x128<8, Epilogue><<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
+            break;
+        case 100:
+            dense_bf16_wmma_128x128<100, Epilogue><<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
+            break;
+        case 101:
+            dense_bf16_wmma_128x128<101, Epilogue><<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
             break;
         case 12:
             dense_bf16_wmma_128x128<12, Epilogue><<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);

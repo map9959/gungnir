@@ -5,6 +5,7 @@
 #include "megakernel.hpp"
 #include "mtp.hpp"
 #include "prefill.hpp"
+#include "repack.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -283,11 +284,34 @@ struct Engine::Impl {
                 mk4_set_layer(trunk, idx, is_attn);
             }
         };
+        const int repack_dense_type = (cfg.repack_mode == "rq8")                                   ? repack::TypeRQ8 :
+                                      (cfg.repack_mode == "mq4-dense" || cfg.repack_mode == "mq4") ? repack::TypeMQ4 :
+                                                                                                     0;
+        const int repack_head_type  = (cfg.repack_mode == "rq8") ? repack::TypeRQ8 :
+                                      (cfg.repack_mode == "mq4") ? repack::TypeMQ4 :
+                                                                   0;
+        if (cfg.repack_mode != "none" && cfg.repack_mode != "rq8" && cfg.repack_mode != "mq4-dense" &&
+            cfg.repack_mode != "mq4") {
+            throw std::invalid_argument("invalid repack_mode (expected none|rq8|mq4-dense|mq4): " + cfg.repack_mode);
+        }
+        auto maybe_repack = [&](Matrix m, int target_type) -> Matrix {
+            if (!target_type || m.type != 8 || m.experts != 1) {
+                return m;
+            }
+            void * dst       = nullptr;
+            size_t out_bytes = 0;
+            Matrix rm        = repack::repack_q8_matrix(m, target_type, dst, out_bytes);
+            owned.push_back({ dst, out_bytes });
+            allocated_bytes += out_bytes;
+            return rm;
+        };
+
         auto set_mat_all = [&](int idx, int role, Matrix m) {
-            mk_set_matrix(mk, idx, role, m);
-            prefill_matrix(prefiller, idx, role, m);
+            Matrix mr = maybe_repack(m, repack_dense_type);
+            mk_set_matrix(mk, idx, role, mr);
+            prefill_matrix(prefiller, idx, role, mr);
             if (trunk) {
-                mk4_set_matrix(trunk, idx, role, m);
+                mk4_set_matrix(trunk, idx, role, mr);
             }
         };
         auto set_vec_all = [&](int idx, int role, void * p) {
@@ -346,11 +370,15 @@ struct Engine::Impl {
             set_mat_all(i, SharedDown, mat(p + "ffn_down_shexp.weight", { uint64_t(shared_ff), uint64_t(dim) }));
         }
 
-        mk_finalize(mk, embedding, head, output_norm);
+        Matrix target_head = maybe_repack(head, repack_head_type);
+        if (repack_dense_type || repack_head_type) {
+            hip_check(hipDeviceSynchronize(), "load-time weight repack sync");
+        }
+        mk_finalize(mk, embedding, target_head, output_norm);
         mk_set_kv_q8(mk, cfg.kv_q8);
-        prefill_finalize(prefiller, embedding, head, output_norm);
+        prefill_finalize(prefiller, embedding, target_head, output_norm);
         if (trunk) {
-            mk4_finalize(trunk, embedding, head, output_norm);
+            mk4_finalize(trunk, embedding, target_head, output_norm);
             mk4_set_graph_mode(trunk, true);
             mk4_set_kv_q8(trunk, cfg.kv_q8);
         }

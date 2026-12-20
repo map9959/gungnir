@@ -94,10 +94,18 @@ Goal: break past the ~85 tok/s single-token AR bandwidth wall to **90–110+ tok
   - **`pp2048` M4 decode (`--draft-vocab 65536`):** `86.8 →` **`124.5 tok/s`** (`ttft = 736 ms` vs `1,379 ms`)
   - **`pp8192` M4 decode (`--draft-vocab 65536`):** `52.7 →` **`116.2 tok/s`** (**2.21× faster**; `ttft = 3.14 s` vs `6.76 s`; **8K+64 total: `3.68 s` vs `7.96 s`**; `--kv-q8`: **`116.4 tok/s`**)
 
-### Phase 6 — Breaking Past the 2.75 GB/Token Bandwidth Ceiling (Research / Frontier)
-- [ ] **Load-Time Weight Repacking & 4-Bit Dense/Head Formats:** Support load-time repacking into `gfx1151`-coalesced tiles and lower-bit dense/shared/head formats (`ROCmFP4` / `IQ4_XS` / `MQ4`-style ~1.6 GB/tok active payload) to push beyond **115–150+ tok/s** with DFlash.
-- [ ] **Strix Halo XDNA2 NPU Prefill Offload (Exploratory):** Offload large-batch trunk input projections to Strix Halo's idle 50-TOPS XDNA2 NPU while the GPU executes attention/MoE/GDN.
-- [ ] **Targeted RDNA 3.5 ISA / Inline Assembly:** Hand-schedule VGPR allocation and `buffer_load_dwordx4` / `v_wmma` interleaving on the 3 hottest inner loops (dense WMMA/GEMV, routed MoE GU/down, GDN recurrence) whenever `hipcc` hits VGPR occupancy cliffs (e.g., 65→64 VGPR).
+### Phase 6 — Breaking Past the 2.75 GB/Token Bandwidth Ceiling (Complete)
+- [x] **Load-Time Weight Repacking & 4-Bit Dense/Head Formats (`src/quantization/repack.hpp`, `--repack none|rq8|mq4-dense|mq4`):** Implemented GPU load-time repacking of `Q8_0` dense/shared/head matrices into 16-byte aligned contiguous 256-element superblocks: `TypeRQ8 = 101` (`272 B/256`, 100% lossless: `0.00e+00` max error in `repack-test`, `KLD = 7.85e-5`) and `TypeMQ4 = 100` (`144 B/256`, 1.89× smaller than `Q8_0`, shrinking active decode weight payload from `2.75 → 1.79 GB/tok`, `23.4–23.6 dB` SNR, `KLD = 3.88e-3` `mq4-dense` / `5.20e-3` `mq4`). Wired across M3 cooperative megakernel (`dot_mq4`/`dot_rq8` with 3-op SWAR signed-int8 unpack and compile-time `DenseMode` dispatch eliminating dead branches/spills), M4 multi-row INT8 WMMA (`wmma_repacked_kernel<100/101>`), M4 fused `SharedGU+SiLU`, prefill BF16 WMMA, `gungnir-bench`, and `gungnir-serve`.
+- [x] **Targeted RDNA 3.5 ISA / Software-Pipelined Scheduling (`src/quantization/m4_wmma.hpp`, `src/prefill/prefill_wmma.hpp`, `src/quantization/m4_quant.hip`):** Added 1-superblock-ahead VMEM prefetching + `__builtin_amdgcn_sched_barrier(0)` interleaving in `wmma_repacked_kernel<100/101>` and `wmma_q8_kernel`, extended `wmma_shape` to cover `K`/`V` (`2048×512`) and `SharedDown` (`512×2048`), and added double-buffered `40 KiB` LDS pipelining + `__builtin_amdgcn_sched_barrier(0)` in `dense_bf16_wmma_128x128` (plus `sched_barrier` in `moe_gate_up_silu_bf16_64` and `moe_down_bf16_128_bk64`), cutting barriers/K-step in half and reaching `3,020 tok/s` peak `pp2048` with `mq4`.
+- [x] **Strix Halo XDNA2 NPU Offload Foundation (`src/npu/xdna_npu.hpp`, `src/npu/xdna_npu.cpp`, `tests/cpu/xdna_npu_test.cpp`):** Native Linux `amdxdna` DRM (`/dev/accel/accel0`) C++ driver interface with hardware discovery, coherent `AMDXDNA_BO_SHARE` buffer allocation/`mmap`/`DRM_IOCTL_AMDXDNA_SYNC_BO`, and prefill GEMM offload planning with clean GPU fallback. Verified live on Strix Halo (`AIE v1.1 8×6`, `core=4 mem=1 shim=1`, `FW 1.1.2.65`, `MP-NPU=1267 MHz`, `HCLK=1800 MHz`, `58 TOPS`, `ctest` #25 `xdna-npu` passing).
+- *Measured on `gfx1151` (100W PPT, `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`, 3-rep medians, 27/27 `ctest` pass):*
+  - **Autoregressive M3 (pure single-token, no speculation):** `63.41` (`none`) → **`75.42 tok/s`** (`mq4-dense`, **+18.9%**) → **`80.52 tok/s`** (`mq4`, **+27.0%**, **+25.4% over on-box `strix-llama.cpp` Vulkan `64.2 tok/s`**)
+  - **Speculative M4 (`--depth 3 --draft-vocab 65536`):**
+    - **Natural prose:** `87.50` (`none`) → **`89.03 tok/s`** (`rq8`, lossless) → **`94.88 tok/s`** (`mq4`, **+8.4%**, `25.7 ms/cycle` vs `29.6 ms/cycle`)
+    - **`pp512`:** `127.20` (`none`) → **`145.14 tok/s`** (`mq4`, peak `145.49`, **+14.1%**, `pp = 2,317 tok/s`)
+    - **`pp2048`:** `123.94` (`none`) → **`141.97 tok/s`** (`mq4`, peak `142.18`, **+14.5%**, `pp = 2,910 tok/s`, **2.28× faster decode than `strix-llama.cpp` Vulkan `62.3 tok/s`**)
+    - **`pp4096`:** `120.31` (`none`) → **`136.88 tok/s`** (`mq4`, **+13.8%**, `pp = 2,892 tok/s`)
+    - **`pp8192`:** `113.46` (`none`) → **`127.58 tok/s`** (`mq4`, **+12.5%**, `pp = 2,625 tok/s`); with `--kv-q8` (`8K+64`): **`130.19 tok/s`** (**`3.65 s` total** vs `5.29 s` Vulkan)
 
 ---
 

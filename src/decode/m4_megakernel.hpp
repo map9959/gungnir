@@ -137,35 +137,108 @@ __device__ __forceinline__ void norm_quant_row_2048(float *       x_row,
     }
 }
 
-// Fused SharedGate + SharedUp + SiLU*Mul (Q8_0 weights, K=2048, N=512 -> 1 wave per output row!).
+// Fused SharedGate + SharedUp + SiLU*Mul (Q8_0, MQ4=100, or RQ8=101 weights, K=2048, N=512 -> 1 wave per row!).
 __device__ __forceinline__ void
 shared_gu_silu_row(Matrix wg, Matrix wu, const int8_t * x, const float * scale, float * sa, int tokens, int row) {
-    const int             lane  = int(threadIdx.x) & 31;
-    const int             sub   = lane & 3;  // Q8_0: 4 lanes/block -> 8 blocks/wave
-    const size_t          pitch = size_t(wg.cols / 32) * 34;
-    const unsigned char * gwp   = static_cast<const unsigned char *>(wg.data) + size_t(row) * pitch;
-    const unsigned char * uwp   = static_cast<const unsigned char *>(wu.data) + size_t(row) * pitch;
-    float                 ga[4] = {}, ua[4] = {};
-    const int             groups = wg.cols / 32;
-    for (int blk = lane >> 2; blk < groups; blk += 8) {
-        const m4::device::Fragment<8> fg(gwp + size_t(blk) * 34, sub);
-        const m4::device::Fragment<8> fu(uwp + size_t(blk) * 34, sub);
-        const float                   dg = fg.scale(0), du = fu.scale(0);
-        const unsigned                gp0 = fg.packed(0), gp1 = fg.packed(1);
-        const unsigned                up0 = fu.packed(0), up1 = fu.packed(1);
+    const int lane   = int(threadIdx.x) & 31;
+    const int sub    = lane & 3;
+    const int groups = wg.cols >> 5;
+    float     ga[4] = {}, ua[4] = {};
+
+    if (wg.type == 100) {
+        const int             g    = lane >> 2;
+        const int             nsbs = wg.cols >> 8;
+        const unsigned char * gr   = static_cast<const unsigned char *>(wg.data) + size_t(row) * nsbs * 144;
+        const unsigned char * ur   = static_cast<const unsigned char *>(wu.data) + size_t(row) * nsbs * 144;
+        for (int sb = 0; sb < nsbs; ++sb) {
+            const unsigned char * gp  = gr + size_t(sb) * 144;
+            const unsigned char * up  = ur + size_t(sb) * 144;
+            const unsigned        ghd = (lane < 4) ? reinterpret_cast<const unsigned *>(gp)[lane] : 0u;
+            const unsigned        uhd = (lane < 4) ? reinterpret_cast<const unsigned *>(up)[lane] : 0u;
+            const unsigned        gs2 = __shfl(ghd, g >> 1, 32);
+            const unsigned        us2 = __shfl(uhd, g >> 1, 32);
+            const float    dg  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (gs2 >> 16) : (gs2 & 0xFFFFu))));
+            const float    du  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (us2 >> 16) : (us2 & 0xFFFFu))));
+            const unsigned gw  = reinterpret_cast<const unsigned *>(gp + 16)[lane];
+            const unsigned uw  = reinterpret_cast<const unsigned *>(up + 16)[lane];
+            const unsigned glo = (((gw & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned ghi = ((((gw >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned ulo = (((uw & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned uhi = ((((uw >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const int      blk = sb * 8 + g;
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            if (t < tokens) {
-                const size_t   grp  = size_t(t) * groups + blk;
-                const unsigned xv0  = *reinterpret_cast<const unsigned *>(x + grp * 32 + 8 * sub);
-                const unsigned xv1  = *reinterpret_cast<const unsigned *>(x + grp * 32 + 8 * sub + 4);
-                int            dotg = __builtin_amdgcn_sudot4(true, gp0, true, xv0, 0, false);
-                dotg                = __builtin_amdgcn_sudot4(true, gp1, true, xv1, dotg, false);
-                int dotu            = __builtin_amdgcn_sudot4(true, up0, true, xv0, 0, false);
-                dotu                = __builtin_amdgcn_sudot4(true, up1, true, xv1, dotu, false);
-                const float dx      = scale[grp];
-                ga[t] += (dg * dx) * float(dotg);
-                ua[t] += (du * dx) * float(dotu);
+            for (int t = 0; t < 4; ++t) {
+                if (t < tokens) {
+                    const size_t   grp   = size_t(t) * groups + blk;
+                    const unsigned xv_lo = *reinterpret_cast<const unsigned *>(x + grp * 32 + 4 * sub);
+                    const unsigned xv_hi = *reinterpret_cast<const unsigned *>(x + grp * 32 + 16 + 4 * sub);
+                    int            dotg  = __builtin_amdgcn_sudot4(true, glo, true, xv_lo, 0, false);
+                    dotg                 = __builtin_amdgcn_sudot4(true, ghi, true, xv_hi, dotg, false);
+                    int dotu             = __builtin_amdgcn_sudot4(true, ulo, true, xv_lo, 0, false);
+                    dotu                 = __builtin_amdgcn_sudot4(true, uhi, true, xv_hi, dotu, false);
+                    const float dx       = scale[grp];
+                    ga[t] += (dg * dx) * float(dotg);
+                    ua[t] += (du * dx) * float(dotu);
+                }
+            }
+        }
+    } else if (wg.type == 101) {
+        const int             g    = lane >> 2;
+        const int             nsbs = wg.cols >> 8;
+        const unsigned char * gr   = static_cast<const unsigned char *>(wg.data) + size_t(row) * nsbs * 272;
+        const unsigned char * ur   = static_cast<const unsigned char *>(wu.data) + size_t(row) * nsbs * 272;
+        for (int sb = 0; sb < nsbs; ++sb) {
+            const unsigned char * gp  = gr + size_t(sb) * 272;
+            const unsigned char * up  = ur + size_t(sb) * 272;
+            const unsigned        ghd = (lane < 4) ? reinterpret_cast<const unsigned *>(gp)[lane] : 0u;
+            const unsigned        uhd = (lane < 4) ? reinterpret_cast<const unsigned *>(up)[lane] : 0u;
+            const unsigned        gs2 = __shfl(ghd, g >> 1, 32);
+            const unsigned        us2 = __shfl(uhd, g >> 1, 32);
+            const float dg  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (gs2 >> 16) : (gs2 & 0xFFFFu))));
+            const float du  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (us2 >> 16) : (us2 & 0xFFFFu))));
+            const uint2 gq  = reinterpret_cast<const uint2 *>(gp + 16)[lane];
+            const uint2 uq  = reinterpret_cast<const uint2 *>(up + 16)[lane];
+            const int   blk = sb * 8 + g;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < tokens) {
+                    const size_t   grp  = size_t(t) * groups + blk;
+                    const unsigned xv0  = *reinterpret_cast<const unsigned *>(x + grp * 32 + 8 * sub);
+                    const unsigned xv1  = *reinterpret_cast<const unsigned *>(x + grp * 32 + 8 * sub + 4);
+                    int            dotg = __builtin_amdgcn_sudot4(true, gq.x, true, xv0, 0, false);
+                    dotg                = __builtin_amdgcn_sudot4(true, gq.y, true, xv1, dotg, false);
+                    int dotu            = __builtin_amdgcn_sudot4(true, uq.x, true, xv0, 0, false);
+                    dotu                = __builtin_amdgcn_sudot4(true, uq.y, true, xv1, dotu, false);
+                    const float dx      = scale[grp];
+                    ga[t] += (dg * dx) * float(dotg);
+                    ua[t] += (du * dx) * float(dotu);
+                }
+            }
+        }
+    } else {
+        const size_t          pitch = size_t(groups) * 34;
+        const unsigned char * gwp   = static_cast<const unsigned char *>(wg.data) + size_t(row) * pitch;
+        const unsigned char * uwp   = static_cast<const unsigned char *>(wu.data) + size_t(row) * pitch;
+        for (int blk = lane >> 2; blk < groups; blk += 8) {
+            const m4::device::Fragment<8> fg(gwp + size_t(blk) * 34, sub);
+            const m4::device::Fragment<8> fu(uwp + size_t(blk) * 34, sub);
+            const float                   dg = fg.scale(0), du = fu.scale(0);
+            const unsigned                gp0 = fg.packed(0), gp1 = fg.packed(1);
+            const unsigned                up0 = fu.packed(0), up1 = fu.packed(1);
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < tokens) {
+                    const size_t   grp  = size_t(t) * groups + blk;
+                    const unsigned xv0  = *reinterpret_cast<const unsigned *>(x + grp * 32 + 8 * sub);
+                    const unsigned xv1  = *reinterpret_cast<const unsigned *>(x + grp * 32 + 8 * sub + 4);
+                    int            dotg = __builtin_amdgcn_sudot4(true, gp0, true, xv0, 0, false);
+                    dotg                = __builtin_amdgcn_sudot4(true, gp1, true, xv1, dotg, false);
+                    int dotu            = __builtin_amdgcn_sudot4(true, up0, true, xv0, 0, false);
+                    dotu                = __builtin_amdgcn_sudot4(true, up1, true, xv1, dotu, false);
+                    const float dx      = scale[grp];
+                    ga[t] += (dg * dx) * float(dotg);
+                    ua[t] += (du * dx) * float(dotu);
+                }
             }
         }
     }

@@ -478,17 +478,21 @@ struct FastBuffers {
 };
 
 void shape(Matrix & m, int cols, int rows, int experts, int type) {
-    require(m.data && m.cols == cols && m.rows == rows && m.experts == experts && m.type == type,
+    const bool ok_type = (m.type == type) || (type == 8 && experts == 1 && (m.type == 100 || m.type == 101));
+    require(m.data && m.cols == cols && m.rows == rows && m.experts == experts && ok_type,
             "prefill matrix shape/type mismatch");
+    const int    mt    = m.type;
     const size_t bytes = size_t(cols) /
-                         (type == 0 ? 1 :
-                          type == 8 ? 32 :
-                                      256) *
-                         (type == 0  ? 4 :
-                          type == 8  ? 34 :
-                          type == 12 ? 144 :
-                          type == 13 ? 176 :
-                                       210) *
+                         (mt == 0                             ? 1 :
+                          (mt == 8 || mt == 100 || mt == 101) ? 32 :
+                                                                256) *
+                         (mt == 0   ? 4 :
+                          mt == 8   ? 34 :
+                          mt == 100 ? 18 :
+                          mt == 101 ? 34 :
+                          mt == 12  ? 144 :
+                          mt == 13  ? 176 :
+                                      210) *
                          rows;
     if (!m.expert_stride && experts == 1) {
         m.expert_stride = bytes;
@@ -784,8 +788,13 @@ void prefill_run(PrefillHandle * h,
                 check(hipMemcpyAsync(hidden + size_t(first) * 2048, fb->norm, size_t(n) * 2048 * sizeof(float),
                                      hipMemcpyDeviceToDevice));
                 if (logits && first + n == rows) {
-                    quantize_q8_1_hip(fb->norm + size_t(n - 1) * 2048, fb->quant, fb->scale, fb->sum, 2048, 1);
-                    prefill::project(h->head, fb->quant, fb->scale, logits, 1);
+                    if (h->head.type == 100 || h->head.type == 101) {
+                        prefill_fast::cast_f32_to_bf16(fb->norm + size_t(n - 1) * 2048, fb->x_bf16, 2048);
+                        prefill_fast::dense_gemm_bf16(h->head, fb->x_bf16, logits, 1);
+                    } else {
+                        quantize_q8_1_hip(fb->norm + size_t(n - 1) * 2048, fb->quant, fb->scale, fb->sum, 2048, 1);
+                        prefill::project(h->head, fb->quant, fb->scale, logits, 1);
+                    }
                 }
             });
         }

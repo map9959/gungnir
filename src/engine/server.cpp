@@ -422,6 +422,8 @@ int main(int argc, char ** argv) {
                 cfg.draft_vocab_limit = std::stoi(need(i, "--draft-vocab"));
             } else if (a == "--kv-q8") {
                 cfg.kv_q8 = true;
+            } else if (a == "--repack") {
+                cfg.repack_mode = need(i, "--repack");
             } else {
                 throw std::invalid_argument("unknown argument: " + a);
             }
@@ -429,7 +431,8 @@ int main(int argc, char ** argv) {
         if (cfg.model_path.empty()) {
             std::fprintf(stderr,
                          "Usage: gungnir-serve --model MODEL.gguf [--host 127.0.0.1] [--port 8005] "
-                         "[--ctx 8448] [--mode m3|m4] [--depth 3] [--draft-vocab 0] [--kv-q8]\n");
+                         "[--ctx 8448] [--mode m3|m4] [--depth 3] [--draft-vocab 0] [--kv-q8] "
+                         "[--repack none|rq8|mq4-dense|mq4]\n");
             return 2;
         }
         cfg.enable_mtp = (mode == "m4");

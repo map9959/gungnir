@@ -172,6 +172,9 @@ target_link_libraries(gungnir-m4-replay-test PRIVATE gungnir_m4 gungnir_m2)
 gungnir_add_gpu_test(m4-quant gungnir-m4-quant-test tests/gpu/quantization/m4_quant_test.hip)
 target_link_libraries(gungnir-m4-quant-test PRIVATE gungnir_m4 gungnir_m2)
 
+gungnir_add_gpu_test(repack gungnir-repack-test tests/gpu/quantization/repack_test.hip)
+target_link_libraries(gungnir-repack-test PRIVATE gungnir_m4 gungnir_m2)
+
 gungnir_add_gpu_test(mtp gungnir-mtp-test tests/gpu/mtp/mtp_test.hip)
 target_link_libraries(gungnir-mtp-test PRIVATE gungnir_m2 gungnir_m4)
 
@@ -209,6 +212,17 @@ set_target_properties(gungnir-prefill-test PROPERTIES BUILD_RPATH "${CMAKE_CURRE
 
 gungnir_add_gpu_test(prefill-wmma gungnir-prefill-wmma-test tests/gpu/prefill/prefill_wmma_test.hip)
 target_link_libraries(gungnir-prefill-wmma-test PRIVATE gungnir_m2)
+
+add_library(gungnir_npu STATIC
+    src/npu/xdna_npu.cpp
+)
+target_include_directories(gungnir_npu PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/npu
+)
+
+add_executable(gungnir-xdna-npu-test tests/cpu/xdna_npu_test.cpp)
+target_link_libraries(gungnir-xdna-npu-test PRIVATE gungnir_npu)
+add_test(NAME xdna-npu COMMAND gungnir-xdna-npu-test)
 
 gungnir_add_gpu_test(dflash gungnir-dflash-test tests/gpu/mtp/dflash_test.hip)
 target_link_libraries(gungnir-dflash-test PRIVATE gungnir_mtp gungnir_m2)

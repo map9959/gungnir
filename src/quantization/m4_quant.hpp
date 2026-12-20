@@ -423,6 +423,92 @@ __device__ __forceinline__ void union_row_task(Matrix               w,
     }
 }
 
+// Contiguous 256-elem superblock MQ4 (144B, Type=100) / RQ8 (272B, Type=101) multi-row dot (T=1..4).
+// All 32 lanes read 128 contiguous bytes (MQ4) or 256 contiguous bytes (RQ8) per superblock!
+template <int Type, bool Count = false>
+__device__ __forceinline__ void repacked_row_task(Matrix               w,
+                                                  const int8_t *       x,
+                                                  const float *        scale,
+                                                  float *              y,
+                                                  int                  tokens,
+                                                  int                  row,
+                                                  unsigned long long * counter = nullptr) {
+    static_assert(Type == 100 || Type == 101);
+    const int             lane   = int(threadIdx.x) & 31;
+    const int             g      = lane >> 2;  // 0..7
+    const int             sub    = lane & 3;   // 0..3
+    const int             nsbs   = w.cols >> 8;
+    const int             groups = w.cols >> 5;
+    constexpr size_t      sb_sz  = (Type == 100) ? 144 : 272;
+    const unsigned char * rptr   = static_cast<const unsigned char *>(w.data) + size_t(row) * nsbs * sb_sz;
+    float                 acc[4] = {};
+    unsigned              loaded = 0;
+
+    for (int sb = 0; sb < nsbs; ++sb) {
+        const unsigned char * p   = rptr + size_t(sb) * sb_sz;
+        const unsigned        hd  = (lane < 4) ? reinterpret_cast<const unsigned *>(p)[lane] : 0u;
+        const unsigned        sc2 = __shfl(hd, g >> 1, 32);
+        const float           dw  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (sc2 >> 16) : (sc2 & 0xFFFFu))));
+        const int             blk = sb * 8 + g;
+        if constexpr (Type == 100) {
+            const unsigned word = reinterpret_cast<const unsigned *>(p + 16)[lane];
+            const unsigned lo   = (((word & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned hi   = ((((word >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            if constexpr (Count) {
+                loaded += 4 + (lane < 4 ? 4 : 0);
+            }
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < tokens) {
+                    const size_t   grp   = size_t(t) * groups + blk;
+                    const unsigned xv_lo = *reinterpret_cast<const unsigned *>(x + grp * 32 + 4 * sub);
+                    const unsigned xv_hi = *reinterpret_cast<const unsigned *>(x + grp * 32 + 16 + 4 * sub);
+                    int            dot   = __builtin_amdgcn_sudot4(true, lo, true, xv_lo, 0, false);
+                    dot                  = __builtin_amdgcn_sudot4(true, hi, true, xv_hi, dot, false);
+                    acc[t] += (dw * scale[grp]) * float(dot);
+                }
+            }
+        } else {
+            const uint2 q2 = reinterpret_cast<const uint2 *>(p + 16)[lane];
+            if constexpr (Count) {
+                loaded += 8 + (lane < 4 ? 4 : 0);
+            }
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < tokens) {
+                    const size_t   grp = size_t(t) * groups + blk;
+                    const unsigned xv0 = *reinterpret_cast<const unsigned *>(x + grp * 32 + 8 * sub);
+                    const unsigned xv1 = *reinterpret_cast<const unsigned *>(x + grp * 32 + 8 * sub + 4);
+                    int            dot = __builtin_amdgcn_sudot4(true, q2.x, true, xv0, 0, false);
+                    dot                = __builtin_amdgcn_sudot4(true, q2.y, true, xv1, dot, false);
+                    acc[t] += (dw * scale[grp]) * float(dot);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t < tokens) {
+#pragma unroll
+            for (int delta = 16; delta; delta >>= 1) {
+                acc[t] += __shfl_xor(acc[t], delta, 32);
+            }
+            if (!lane) {
+                y[size_t(t) * w.rows + row] = acc[t];
+            }
+        }
+    }
+    if constexpr (Count) {
+#pragma unroll
+        for (int delta = 16; delta; delta >>= 1) {
+            loaded += __shfl_xor(loaded, delta, 32);
+        }
+        if (!lane) {
+            atomicAdd(counter, static_cast<unsigned long long>(loaded));
+        }
+    }
+}
+
 // Full CTA helper; logical_threads must equal hip_f32's selected geometry
 // (256 for K=2048). scratch has 4*8 floats. Physical CTA can be larger.
 __device__ inline void

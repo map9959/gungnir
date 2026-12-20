@@ -325,6 +325,63 @@ __device__ __forceinline__ unsigned packed_at(const void * p) {
     return value;
 }
 
+__device__ __forceinline__ unsigned mq4_unpack_signed(unsigned nibs) {
+    // nibs has 4 bytes each in 0..15; maps n -> int8(n - 8) in [-8..+7] with zero cross-byte borrow.
+    return ((nibs | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+}
+
+// Contiguous 144-byte 256-elem MQ4 superblock dot (Type 100):
+//   [16B: 8 x fp16 scales] + [128B: 8 x 16B packed 4-bit blocks] -> 1 single 128B coalesced read/wave!
+__device__ __forceinline__ float dot_mq4(Matrix w, int row, Buffers * b) {
+    const int             lane = int(threadIdx.x) & 31;
+    const int             g    = lane >> 2;  // 0..7 (group inside 256-elem superblock)
+    const int             sub  = lane & 3;   // 0..3 (4 bytes = 8 weights per lane -> 32 lanes = 128 bytes!)
+    const int             nsbs = w.cols >> 8;
+    const unsigned char * rptr = static_cast<const unsigned char *>(w.data) + size_t(row) * nsbs * 144;
+    float                 acc  = 0.0f;
+#pragma unroll 2
+    for (int sb = 0; sb < nsbs; ++sb) {
+        const unsigned char * p    = rptr + size_t(sb) * 144;
+        const unsigned        hd   = (lane < 4) ? reinterpret_cast<const unsigned *>(p)[lane] : 0u;
+        const unsigned        sc2  = __shfl(hd, g >> 1, 32);
+        const float           dw   = __half2float(__ushort_as_half(uint16_t((g & 1) ? (sc2 >> 16) : (sc2 & 0xFFFFu))));
+        const unsigned        word = reinterpret_cast<const unsigned *>(p + 16)[lane];
+        const unsigned        lo   = mq4_unpack_signed(word & 0x0F0F0F0Fu);
+        const unsigned        hi   = mq4_unpack_signed((word >> 4) & 0x0F0F0F0Fu);
+        const int             blk  = sb * 8 + g;
+        const int8_t *        xp   = b->quant + blk * 32;
+        int                   prod = __builtin_amdgcn_sudot4(true, lo, true, packed_at(xp + 4 * sub), 0, false);
+        prod                       = __builtin_amdgcn_sudot4(true, hi, true, packed_at(xp + 16 + 4 * sub), prod, false);
+        acc += (dw * b->scales[blk]) * float(prod);
+    }
+    return wave(acc);
+}
+
+// Contiguous 272-byte 256-elem lossless RQ8 superblock dot (Type 101):
+//   [16B: 8 x fp16 scales] + [256B: 8 x 32B int8 blocks] -> 2 contiguous 128B cache lines/wave!
+__device__ __forceinline__ float dot_rq8(Matrix w, int row, Buffers * b) {
+    const int             lane = int(threadIdx.x) & 31;
+    const int             g    = lane >> 2;
+    const int             sub  = lane & 3;
+    const int             nsbs = w.cols >> 8;
+    const unsigned char * rptr = static_cast<const unsigned char *>(w.data) + size_t(row) * nsbs * 272;
+    float                 acc  = 0.0f;
+#pragma unroll 2
+    for (int sb = 0; sb < nsbs; ++sb) {
+        const unsigned char * p    = rptr + size_t(sb) * 272;
+        const unsigned        hd   = (lane < 4) ? reinterpret_cast<const unsigned *>(p)[lane] : 0u;
+        const unsigned        sc2  = __shfl(hd, g >> 1, 32);
+        const float           dw   = __half2float(__ushort_as_half(uint16_t((g & 1) ? (sc2 >> 16) : (sc2 & 0xFFFFu))));
+        const uint2           q2   = reinterpret_cast<const uint2 *>(p + 16)[lane];
+        const int             blk  = sb * 8 + g;
+        const int8_t *        xp   = b->quant + blk * 32 + 8 * sub;
+        int                   prod = __builtin_amdgcn_sudot4(true, q2.x, true, packed_at(xp), 0, false);
+        prod                       = __builtin_amdgcn_sudot4(true, q2.y, true, packed_at(xp + 4), prod, false);
+        acc += (dw * b->scales[blk]) * float(prod);
+    }
+    return wave(acc);
+}
+
 template <int Type> __device__ float dot(Matrix w, int row, int expert, int slot, bool separate, Buffers * b) {
     constexpr int bytes = Type == 8 ? 34 : Type == 12 ? 144 : Type == 13 ? 176 : 210;
     constexpr int lanes = Type == 8 ? 4 : Type == 14 ? 32 : 16, bs = Type == 8 ? 32 : 256;
@@ -395,7 +452,7 @@ template <int Type> __device__ float dot(Matrix w, int row, int expert, int slot
 // Keep descriptor fields uniform at the call sites. Outlining this routine
 // creates a large device-call ABI frame and spills live decode state; query
 // resources on the separately compiled production TU, not only the test TU.
-template <int Epilogue = 0>
+template <int Epilogue = 0, int DenseMode = 0>
 __device__ __forceinline__ void mm(Matrix        w,
                                    const float * x,
                                    float *       y,
@@ -438,7 +495,25 @@ __device__ __forceinline__ void mm(Matrix        w,
             float a;
             switch (w.type) {
                 case 8:
-                    a = dot<8>(w, row, id, slot, separate, b);
+                    if constexpr (DenseMode == 0) {
+                        a = dot<8>(w, row, id, slot, separate, b);
+                    } else {
+                        a = 0.0f;
+                    }
+                    break;
+                case 100:
+                    if constexpr (DenseMode == 1) {
+                        a = dot_mq4(w, row, b);
+                    } else {
+                        a = 0.0f;
+                    }
+                    break;
+                case 101:
+                    if constexpr (DenseMode == 2) {
+                        a = dot_rq8(w, row, b);
+                    } else {
+                        a = 0.0f;
+                    }
                     break;
                 case 12:
                     a = dot<12>(w, row, id, slot, separate, b);
@@ -459,7 +534,7 @@ __device__ __forceinline__ void mm(Matrix        w,
 // Production descriptors are validated at finalize. Expose those constants at
 // the call site so scalar descriptor fields and dead format dispatch do not
 // remain live across each projection's loop.
-template <int Type, int Cols, int Rows, bool Expert = false, bool Separate = false, int Epilogue = 0>
+template <int Type, int Cols, int Rows, bool Expert = false, bool Separate = false, int Epilogue = 0, int DenseMode = 0>
 __device__ __forceinline__ void mm_fixed(const Matrix & descriptor,
                                          const float *  x,
                                          float *        y,
@@ -468,10 +543,14 @@ __device__ __forceinline__ void mm_fixed(const Matrix & descriptor,
                                          const float *  dt    = nullptr,
                                          const float *  decay = nullptr) {
     Matrix w = descriptor;
-    w.type   = Type;
-    w.cols   = Cols;
-    w.rows   = Rows;
-    mm<Epilogue>(w, x, y, b, s, Expert, Separate, dt, decay);
+    if constexpr (Type == 8) {
+        w.type = (DenseMode == 1) ? 100 : (DenseMode == 2) ? 101 : 8;
+    } else {
+        w.type = Type;
+    }
+    w.cols = Cols;
+    w.rows = Rows;
+    mm<Epilogue, DenseMode>(w, x, y, b, s, Expert, Separate, dt, decay);
 }
 
 // Interleave selected expert projections without changing row arithmetic.
@@ -491,7 +570,7 @@ template <int Tile = 512> __device__ __forceinline__ void grouped_gu(const Layer
     }
 }
 
-__device__ __forceinline__ void shared_gu(const Layer & l, Buffers * b, int worker) {
+template <int DenseMode = 0> __device__ __forceinline__ void shared_gu(const Layer & l, Buffers * b, int worker) {
     const int workers = max(1, int(gridDim.x) - 1);
     if (worker >= workers) {
         return;
@@ -500,7 +579,14 @@ __device__ __forceinline__ void shared_gu(const Layer & l, Buffers * b, int work
     for (int task = worker * 32 + threadIdx.x / 32; task < 1024; task += workers * 32) {
         const int    row = task % 512;
         const Matrix w   = l.m[task < 512 ? SharedGate : SharedUp];
-        const float  a   = dot<8>(w, row, 0, 0, false, b);
+        float        a;
+        if constexpr (DenseMode == 1) {
+            a = dot_mq4(w, row, b);
+        } else if constexpr (DenseMode == 2) {
+            a = dot_rq8(w, row, b);
+        } else {
+            a = dot<8>(w, row, 0, 0, false, b);
+        }
         if (threadIdx.x % 32 == 0) {
             (task < 512 ? b->sg : b->su)[row] = a;
         }
@@ -980,7 +1066,7 @@ __device__ void  combine(Buffers * b) {
     }
 }
 
-template <bool Profile = false, bool External = false>
+template <bool Profile = false, bool External = false, int DenseMode = 0>
 __global__ __launch_bounds__(NT) void decode(Device *             d,
                                              int                  token,
                                              int                  pos,
@@ -1034,11 +1120,14 @@ __global__ __launch_bounds__(NT) void decode(Device *             d,
 #endif
             if (l.attention) {
                 grid.mark(MKInputQ);
-                mm_fixed<8, 2048, 8192>(l.m[Q], b->norm, b->qkv, b, s);
+                mm_fixed<8, 2048, 8192, false, false, 0, (DenseMode == 3 ? 1 : DenseMode)>(l.m[Q], b->norm, b->qkv, b,
+                                                                                           s);
                 grid.mark(MKInputK);
-                mm_fixed<8, 2048, 512>(l.m[K], b->norm, b->key, b, s);
+                mm_fixed<8, 2048, 512, false, false, 0, (DenseMode == 3 ? 1 : DenseMode)>(l.m[K], b->norm, b->key, b,
+                                                                                          s);
                 grid.mark(MKInputV);
-                mm_fixed<8, 2048, 512>(l.m[V], b->norm, b->value, b, s);
+                mm_fixed<8, 2048, 512, false, false, 0, (DenseMode == 3 ? 1 : DenseMode)>(l.m[V], b->norm, b->value, b,
+                                                                                          s);
                 grid.sync();
 #ifdef GUNGNIR_DECODE_DIAGNOSIS
                 trace_stage(d, layer, 1, b->qkv, 8192);
@@ -1058,9 +1147,11 @@ __global__ __launch_bounds__(NT) void decode(Device *             d,
                 }
             } else {
                 grid.mark(MKInputQKV);
-                mm_fixed<8, 2048, 8192>(l.m[Qkv], b->norm, b->qkv, b, s);
+                mm_fixed<8, 2048, 8192, false, false, 0, (DenseMode == 3 ? 1 : DenseMode)>(l.m[Qkv], b->norm, b->qkv, b,
+                                                                                           s);
                 grid.mark(MKGateZ);
-                mm_fixed<8, 2048, 4096>(l.m[GateZ], b->norm, b->z, b, s);
+                mm_fixed<8, 2048, 4096, false, false, 0, (DenseMode == 3 ? 1 : DenseMode)>(l.m[GateZ], b->norm, b->z, b,
+                                                                                           s);
                 grid.mark(MKAlpha);
                 mm_fixed<0, 2048, 32, false, false, 1>(l.m[Alpha], b->norm, b->alpha, b, s,
                                                        static_cast<float *>(l.v[Dt]), static_cast<float *>(l.v[Decay]));
@@ -1087,7 +1178,8 @@ __global__ __launch_bounds__(NT) void decode(Device *             d,
         quantize(b->mixed, 4096, b);
         grid.sync();
         grid.mark(MKMixerOut);
-        mm_fixed<8, 4096, 2048>(l.m[l.attention ? O : SOut], b->mixed, b->update, b, s);
+        mm_fixed<8, 4096, 2048, false, false, 0, (DenseMode == 3 ? 1 : DenseMode)>(l.m[l.attention ? O : SOut],
+                                                                                   b->mixed, b->update, b, s);
         grid.sync();
         // MKNorm now includes the rounded mixer residual and Q8 preparation.
         grid.mark(MKNorm);
@@ -1106,7 +1198,7 @@ __global__ __launch_bounds__(NT) void decode(Device *             d,
         // input/output arrays.
         const int worker = router_handoff(l.m[Router], l.m[SharedRouter], b, s, d->arrivals, layer - begin);
         grid.mark(MKSharedGU);
-        shared_gu(l, b, worker);
+        shared_gu<(DenseMode == 3 ? 1 : DenseMode)>(l, b, worker);
         grid.mark(MKRouter);
         grid.sync();
         grid.mark(MKExpertGate);
@@ -1128,7 +1220,7 @@ __global__ __launch_bounds__(NT) void decode(Device *             d,
         activation_quant(b->sg, b->su, b->sa, 512, b);
         grid.sync();
         grid.mark(MKSharedDown);
-        mm_fixed<8, 512, 2048>(l.m[SharedDown], b->sa, b->so, b, s);
+        mm_fixed<8, 512, 2048, false, false, 0, (DenseMode == 3 ? 1 : DenseMode)>(l.m[SharedDown], b->sa, b->so, b, s);
         grid.sync();
         grid.mark(MKCombine);
         combine(b);
@@ -1143,7 +1235,7 @@ __global__ __launch_bounds__(NT) void decode(Device *             d,
     norm_quant<false>(b, d->outputnorm, s);
     grid.sync();
     grid.mark(MKHead);
-    mm_fixed<8, 2048, 248320>(d->head, b->norm, logits, b, s);
+    mm_fixed<8, 2048, 248320, false, false, 0, (DenseMode == 3 ? 0 : DenseMode)>(d->head, b->norm, logits, b, s);
     grid.sync();
     grid.mark(MKOther);
     if (argmax) {
@@ -1278,17 +1370,21 @@ void editable(MKHandle * h, int layer) {
 }
 
 void matrix_shape(Matrix & m, int cols, int rows, int experts, int type) {
-    require(m.data && m.cols == cols && m.rows == rows && m.experts == experts && m.type == type,
+    const bool ok_type = (m.type == type) || (type == 8 && experts == 1 && (m.type == 100 || m.type == 101));
+    require(m.data && m.cols == cols && m.rows == rows && m.experts == experts && ok_type,
             "unsupported M3 matrix shape/type");
-    size_t bytes = size_t(cols) /
-                   (type == 0 ? 1 :
-                    type == 8 ? 32 :
-                                256) *
-                   (type == 0  ? 4 :
-                    type == 8  ? 34 :
-                    type == 12 ? 144 :
-                    type == 13 ? 176 :
-                                 210) *
+    const int mt    = m.type;
+    size_t    bytes = size_t(cols) /
+                   (mt == 0                             ? 1 :
+                    (mt == 8 || mt == 100 || mt == 101) ? 32 :
+                                                          256) *
+                   (mt == 0   ? 4 :
+                    mt == 8   ? 34 :
+                    mt == 100 ? 18 :
+                    mt == 101 ? 34 :
+                    mt == 12  ? 144 :
+                    mt == 13  ? 176 :
+                                210) *
                    rows;
     if (!m.expert_stride && experts == 1) {
         m.expert_stride = bytes;
@@ -1372,9 +1468,28 @@ void mk_step(MKHandle * h, int token, int position, float * logits, int * argmax
     h->profile_valid     = false;
     int          segment = 0;
     void *       args[]  = { &h->device, &token, &position, &logits, &argmax, &h->ticks, &segment };
-    const void * kernel =
-        h->profiling ? reinterpret_cast<const void *>(decode<true>) : reinterpret_cast<const void *>(decode<false>);
+    const int    dm      = (h->host.layer[0].m[Qkv].type == 100 && h->host.head.type == 100) ? 1 :
+                           (h->host.layer[0].m[Qkv].type == 100 && h->host.head.type == 8)   ? 3 :
+                           (h->host.layer[0].m[Qkv].type == 101 && h->host.head.type == 101) ? 2 :
+                                                                                               0;
+    const void * kernel  = nullptr;
+    if (h->profiling) {
+        kernel = reinterpret_cast<const void *>(decode<true, false, 0>);
+    } else if (dm == 1) {
+        kernel = reinterpret_cast<const void *>(decode<false, false, 1>);
+    } else if (dm == 2) {
+        kernel = reinterpret_cast<const void *>(decode<false, false, 2>);
+    } else if (dm == 3) {
+        kernel = reinterpret_cast<const void *>(decode<false, false, 3>);
+    } else {
+        kernel = reinterpret_cast<const void *>(decode<false, false, 0>);
+    }
     int blocks = h->profiling ? h->profile_resources.blocks : h->resources.blocks;
+    if (!h->profiling && dm != 0) {
+        int occ = 0;
+        check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, NT, 0));
+        blocks = std::min(blocks, occ * h->resources.compute_units);
+    }
     check(hipLaunchCooperativeKernel(kernel, dim3(blocks), dim3(NT), args, 0, nullptr));
     h->profile_valid = h->profiling;
 }
