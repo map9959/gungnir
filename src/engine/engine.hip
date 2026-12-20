@@ -5,6 +5,7 @@
 #include "megakernel.hpp"
 #include "mtp.hpp"
 #include "prefill.hpp"
+#include "qwen4_engine.hpp"
 #include "repack.hpp"
 
 #include <hip/hip_runtime.h>
@@ -67,21 +68,22 @@ struct DeviceBuf {
 }  // namespace
 
 struct Engine::Impl {
-    EngineConfig    cfg;
-    GGUFFile        gguf;
-    Tokenizer       tok;
-    int             dim        = 2048;
-    int             vocab      = 248320;
-    int             experts    = 256;
-    int             topk       = 8;
-    int             ff         = 512;
-    int             shared_ff  = 512;
-    int             qkv_width  = 8192;
-    int             val_width  = 4096;
-    int             attn_width = 4096;
-    int             kv_width   = 512;
-    GDNConfig       gdn_cfg{};
-    AttentionConfig attn_cfg{};
+    EngineConfig                        cfg;
+    GGUFFile                            gguf;
+    Tokenizer                           tok;
+    std::unique_ptr<qwen4::Qwen4Engine> qwen4;
+    int                                 dim        = 2048;
+    int                                 vocab      = 248320;
+    int                                 experts    = 256;
+    int                                 topk       = 8;
+    int                                 ff         = 512;
+    int                                 shared_ff  = 512;
+    int                                 qkv_width  = 8192;
+    int                                 val_width  = 4096;
+    int                                 attn_width = 4096;
+    int                                 kv_width   = 512;
+    GDNConfig                           gdn_cfg{};
+    AttentionConfig                     attn_cfg{};
 
     uint8_t *              device_weights  = nullptr;
     size_t                 allocated_bytes = 0;
@@ -182,14 +184,19 @@ struct Engine::Impl {
         }
         gguf                   = GGUFFile(cfg.model_path);
         const std::string arch = gguf.kv_string("general.architecture");
-        if (arch != "qwen35moe") {
-            throw std::runtime_error("unsupported GGUF architecture: " + arch + " (expected qwen35moe)");
+        if (arch != "qwen35moe" && arch != "qwen4exp") {
+            throw std::runtime_error("unsupported GGUF architecture: " + arch + " (expected qwen35moe or qwen4exp)");
         }
 
         if (!cfg.tokenizer_path.empty()) {
             tok = Tokenizer::from_file(cfg.tokenizer_path, &gguf);
         } else {
             tok = Tokenizer::from_gguf(gguf);
+        }
+
+        if (arch == "qwen4exp") {
+            qwen4 = std::make_unique<qwen4::Qwen4Engine>(cfg, std::move(gguf), std::move(tok));
+            return;
         }
 
         dim        = static_cast<int>(gguf.kv("qwen35moe.embedding_length").as_int());
@@ -499,34 +506,41 @@ Engine::Engine(const EngineConfig & cfg) : impl_(std::make_unique<Impl>()) {
 Engine::~Engine() = default;
 
 const Tokenizer & Engine::tokenizer() const {
-    return impl_->tok;
+    return impl_->qwen4 ? impl_->qwen4->tokenizer() : impl_->tok;
 }
 
 const EngineConfig & Engine::config() const {
-    return impl_->cfg;
+    return impl_->qwen4 ? impl_->qwen4->config() : impl_->cfg;
 }
 
 int Engine::vocab_size() const {
-    return impl_->vocab;
+    return impl_->qwen4 ? impl_->qwen4->vocab_size() : impl_->vocab;
 }
 
 int Engine::capacity() const {
-    return impl_->cfg.capacity;
+    return impl_->qwen4 ? impl_->qwen4->capacity() : impl_->cfg.capacity;
 }
 
 bool Engine::has_mtp() const {
-    return impl_->mtp_ready;
+    return impl_->qwen4 ? impl_->qwen4->has_mtp() : impl_->mtp_ready;
 }
 
 size_t Engine::gpu_allocated_bytes() const {
-    return impl_->allocated_bytes;
+    return impl_->qwen4 ? impl_->qwen4->gpu_allocated_bytes() : impl_->allocated_bytes;
 }
 
 void Engine::reset() {
+    if (impl_->qwen4) {
+        impl_->qwen4->reset();
+        return;
+    }
     impl_->reset_state();
 }
 
 std::vector<float> Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {
+    if (impl_->qwen4) {
+        return impl_->qwen4->eval_last_logits(prompt_tokens);
+    }
     impl_->reset_state();
     (void) impl_->run_prefill_with_seed(prompt_tokens, nullptr);
     std::vector<float> out(static_cast<size_t>(impl_->vocab));
@@ -539,6 +553,9 @@ GenerationResult Engine::generate_m3(const std::vector<int32_t> & prompt_tokens,
                                      int                          max_tokens,
                                      bool                         ignore_eos,
                                      const TokenCallback &        on_token) {
+    if (impl_->qwen4) {
+        return impl_->qwen4->generate_ar(prompt_tokens, max_tokens, ignore_eos, on_token);
+    }
     if (prompt_tokens.empty()) {
         throw std::invalid_argument("prompt_tokens must be nonempty");
     }
@@ -605,6 +622,9 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
                                      int                          draft_depth,
                                      bool                         ignore_eos,
                                      const TokenCallback &        on_token) {
+    if (impl_->qwen4) {
+        return impl_->qwen4->generate_mtp(prompt_tokens, max_tokens, draft_depth, ignore_eos, on_token);
+    }
     if (!impl_->mtp_ready) {
         throw std::runtime_error("MTP is not enabled or blk.40 is absent from this GGUF");
     }

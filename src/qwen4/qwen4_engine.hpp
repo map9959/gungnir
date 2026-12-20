@@ -1,0 +1,52 @@
+#pragma once
+
+#include "engine.hpp"
+
+#include <memory>
+#include <vector>
+
+namespace gungnir::qwen4 {
+
+// Standalone C++/HIP inference engine for Qwen4-35B-A3B (`qwen4exp`):
+//   - Hyper-Connections (hc=4, low_rank=256) with fused zero-DRAM up+collapse & combine+norm
+//   - PLE / Engram n-gram hash embeddings on blk.1 (host-mmap IQ4_NL table + parallel madvise + GPU dilated conv)
+//   - 30 Gated DeltaNet layers (sigmoid output gate, merged qkv_gate & beta_alpha, chunked prefill + 2-kernel decode)
+//   - 10 Full GQA Attention layers + QSA Lightning Sparse Indexer (compress_ratio=4, top_k=2048)
+//   - 256-expert MoE (top-8 routed + 1 shared) + in-file blk.40 MTP speculative drafter
+//   - Load-time MQ4/RQ8 weight repacking, BF16/INT8 WMMA, and opt-in Q8_0 KV cache
+class Qwen4Engine {
+  public:
+    Qwen4Engine(const EngineConfig & cfg, GGUFFile && gguf, Tokenizer && tok);
+    ~Qwen4Engine();
+
+    Qwen4Engine(const Qwen4Engine &)             = delete;
+    Qwen4Engine & operator=(const Qwen4Engine &) = delete;
+
+    const Tokenizer &    tokenizer() const;
+    const EngineConfig & config() const;
+    int                  vocab_size() const;
+    int                  capacity() const;
+    bool                 has_mtp() const;
+    size_t               gpu_allocated_bytes() const;
+
+    void reset();
+
+    GenerationResult generate_ar(const std::vector<int32_t> & prompt_tokens,
+                                 int                          max_tokens,
+                                 bool                         ignore_eos = false,
+                                 const TokenCallback &        on_token   = {});
+
+    GenerationResult generate_mtp(const std::vector<int32_t> & prompt_tokens,
+                                  int                          max_tokens,
+                                  int                          draft_depth = 3,
+                                  bool                         ignore_eos  = false,
+                                  const TokenCallback &        on_token    = {});
+
+    std::vector<float> eval_last_logits(const std::vector<int32_t> & prompt_tokens);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace gungnir::qwen4

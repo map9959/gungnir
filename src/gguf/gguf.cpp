@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -58,19 +59,32 @@ struct Cursor {
 
 GGUFValue::Scalar read_scalar(Cursor & c, uint32_t type) {
     switch (type) {
-        case GGUF_UINT8:   return c.read<uint8_t>();
-        case GGUF_INT8:    return c.read<int8_t>();
-        case GGUF_UINT16:  return c.read<uint16_t>();
-        case GGUF_INT16:   return c.read<int16_t>();
-        case GGUF_UINT32:  return c.read<uint32_t>();
-        case GGUF_INT32:   return c.read<int32_t>();
-        case GGUF_FLOAT32: return c.read<float>();
-        case GGUF_BOOL:    return c.read<uint8_t>() != 0;
-        case GGUF_STRING:  return c.read_string();
-        case GGUF_UINT64:  return c.read<uint64_t>();
-        case GGUF_INT64:   return c.read<int64_t>();
-        case GGUF_FLOAT64: return c.read<double>();
-        default:           throw std::runtime_error("unsupported GGUF scalar type: " + std::to_string(type));
+        case GGUF_UINT8:
+            return c.read<uint8_t>();
+        case GGUF_INT8:
+            return c.read<int8_t>();
+        case GGUF_UINT16:
+            return c.read<uint16_t>();
+        case GGUF_INT16:
+            return c.read<int16_t>();
+        case GGUF_UINT32:
+            return c.read<uint32_t>();
+        case GGUF_INT32:
+            return c.read<int32_t>();
+        case GGUF_FLOAT32:
+            return c.read<float>();
+        case GGUF_BOOL:
+            return c.read<uint8_t>() != 0;
+        case GGUF_STRING:
+            return c.read_string();
+        case GGUF_UINT64:
+            return c.read<uint64_t>();
+        case GGUF_INT64:
+            return c.read<int64_t>();
+        case GGUF_FLOAT64:
+            return c.read<double>();
+        default:
+            throw std::runtime_error("unsupported GGUF scalar type: " + std::to_string(type));
     }
 }
 
@@ -95,34 +109,56 @@ GGUFValue read_value(Cursor & c, uint32_t type) {
     const uint64_t count     = c.read<uint64_t>();
     v.array_elem_type        = elem_type;
     switch (elem_type) {
-        case GGUF_UINT8:   v.data = read_pod_array<uint8_t>(c, count); break;
-        case GGUF_INT8:    v.data = read_pod_array<int8_t>(c, count); break;
-        case GGUF_UINT16:  v.data = read_pod_array<uint16_t>(c, count); break;
-        case GGUF_INT16:   v.data = read_pod_array<int16_t>(c, count); break;
-        case GGUF_UINT32:  v.data = read_pod_array<uint32_t>(c, count); break;
-        case GGUF_INT32:   v.data = read_pod_array<int32_t>(c, count); break;
-        case GGUF_FLOAT32: v.data = read_pod_array<float>(c, count); break;
-        case GGUF_UINT64:  v.data = read_pod_array<uint64_t>(c, count); break;
-        case GGUF_INT64:   v.data = read_pod_array<int64_t>(c, count); break;
-        case GGUF_FLOAT64: v.data = read_pod_array<double>(c, count); break;
-        case GGUF_BOOL: {
-            c.require_bytes(count);
-            std::vector<bool> out(static_cast<size_t>(count));
-            for (uint64_t i = 0; i < count; ++i) {
-                out[static_cast<size_t>(i)] = c.data[c.pos++] != 0;
-            }
-            v.data = std::move(out);
+        case GGUF_UINT8:
+            v.data = read_pod_array<uint8_t>(c, count);
             break;
-        }
-        case GGUF_STRING: {
-            std::vector<std::string> out;
-            out.reserve(static_cast<size_t>(count));
-            for (uint64_t i = 0; i < count; ++i) {
-                out.push_back(c.read_string());
-            }
-            v.data = std::move(out);
+        case GGUF_INT8:
+            v.data = read_pod_array<int8_t>(c, count);
             break;
-        }
+        case GGUF_UINT16:
+            v.data = read_pod_array<uint16_t>(c, count);
+            break;
+        case GGUF_INT16:
+            v.data = read_pod_array<int16_t>(c, count);
+            break;
+        case GGUF_UINT32:
+            v.data = read_pod_array<uint32_t>(c, count);
+            break;
+        case GGUF_INT32:
+            v.data = read_pod_array<int32_t>(c, count);
+            break;
+        case GGUF_FLOAT32:
+            v.data = read_pod_array<float>(c, count);
+            break;
+        case GGUF_UINT64:
+            v.data = read_pod_array<uint64_t>(c, count);
+            break;
+        case GGUF_INT64:
+            v.data = read_pod_array<int64_t>(c, count);
+            break;
+        case GGUF_FLOAT64:
+            v.data = read_pod_array<double>(c, count);
+            break;
+        case GGUF_BOOL:
+            {
+                c.require_bytes(count);
+                std::vector<bool> out(static_cast<size_t>(count));
+                for (uint64_t i = 0; i < count; ++i) {
+                    out[static_cast<size_t>(i)] = c.data[c.pos++] != 0;
+                }
+                v.data = std::move(out);
+                break;
+            }
+        case GGUF_STRING:
+            {
+                std::vector<std::string> out;
+                out.reserve(static_cast<size_t>(count));
+                for (uint64_t i = 0; i < count; ++i) {
+                    out.push_back(c.read_string());
+                }
+                v.data = std::move(out);
+                break;
+            }
         default:
             throw std::runtime_error("unsupported GGUF array element type: " + std::to_string(elem_type));
     }
@@ -133,13 +169,27 @@ void append_json_escaped(std::string & out, const std::string & s) {
     out.push_back('"');
     for (unsigned char ch : s) {
         switch (ch) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
             default:
                 if (ch < 0x20) {
                     static const char hex[] = "0123456789abcdef";
@@ -159,21 +209,70 @@ void append_json_escaped(std::string & out, const std::string & s) {
 
 void ggml_type_info(uint32_t type, uint64_t & block_elems, uint64_t & block_bytes) {
     switch (type) {
-        case GGML_TYPE_F32:  block_elems = 1;   block_bytes = 4;   return;
-        case GGML_TYPE_F16:  block_elems = 1;   block_bytes = 2;   return;
-        case GGML_TYPE_BF16: block_elems = 1;   block_bytes = 2;   return;
-        case GGML_TYPE_Q4_0: block_elems = 32;  block_bytes = 18;  return;
-        case GGML_TYPE_Q4_1: block_elems = 32;  block_bytes = 20;  return;
-        case GGML_TYPE_Q5_0: block_elems = 32;  block_bytes = 22;  return;
-        case GGML_TYPE_Q5_1: block_elems = 32;  block_bytes = 24;  return;
-        case GGML_TYPE_Q8_0: block_elems = 32;  block_bytes = 34;  return;
-        case GGML_TYPE_Q8_1: block_elems = 32;  block_bytes = 36;  return;
-        case GGML_TYPE_Q2_K: block_elems = 256; block_bytes = 84;  return;
-        case GGML_TYPE_Q3_K: block_elems = 256; block_bytes = 110; return;
-        case GGML_TYPE_Q4_K: block_elems = 256; block_bytes = 144; return;
-        case GGML_TYPE_Q5_K: block_elems = 256; block_bytes = 176; return;
-        case GGML_TYPE_Q6_K: block_elems = 256; block_bytes = 210; return;
-        case GGML_TYPE_Q8_K: block_elems = 256; block_bytes = 292; return;
+        case GGML_TYPE_F32:
+            block_elems = 1;
+            block_bytes = 4;
+            return;
+        case GGML_TYPE_F16:
+            block_elems = 1;
+            block_bytes = 2;
+            return;
+        case GGML_TYPE_BF16:
+            block_elems = 1;
+            block_bytes = 2;
+            return;
+        case GGML_TYPE_Q4_0:
+            block_elems = 32;
+            block_bytes = 18;
+            return;
+        case GGML_TYPE_Q4_1:
+            block_elems = 32;
+            block_bytes = 20;
+            return;
+        case GGML_TYPE_Q5_0:
+            block_elems = 32;
+            block_bytes = 22;
+            return;
+        case GGML_TYPE_Q5_1:
+            block_elems = 32;
+            block_bytes = 24;
+            return;
+        case GGML_TYPE_Q8_0:
+            block_elems = 32;
+            block_bytes = 34;
+            return;
+        case GGML_TYPE_Q8_1:
+            block_elems = 32;
+            block_bytes = 36;
+            return;
+        case GGML_TYPE_Q2_K:
+            block_elems = 256;
+            block_bytes = 84;
+            return;
+        case GGML_TYPE_Q3_K:
+            block_elems = 256;
+            block_bytes = 110;
+            return;
+        case GGML_TYPE_Q4_K:
+            block_elems = 256;
+            block_bytes = 144;
+            return;
+        case GGML_TYPE_Q5_K:
+            block_elems = 256;
+            block_bytes = 176;
+            return;
+        case GGML_TYPE_Q6_K:
+            block_elems = 256;
+            block_bytes = 210;
+            return;
+        case GGML_TYPE_Q8_K:
+            block_elems = 256;
+            block_bytes = 292;
+            return;
+        case GGML_TYPE_IQ4_NL:
+            block_elems = 32;
+            block_bytes = 18;
+            return;
         default:
             throw std::runtime_error("unsupported GGML tensor type: " + std::to_string(type));
     }
@@ -241,12 +340,26 @@ const std::vector<uint32_t> & GGUFValue::as_uint32_array() const {
     return std::get<std::vector<uint32_t>>(std::get<Array>(data));
 }
 
+const std::vector<uint64_t> & GGUFValue::as_uint64_array() const {
+    return std::get<std::vector<uint64_t>>(std::get<Array>(data));
+}
+
+const std::vector<int64_t> & GGUFValue::as_int64_array() const {
+    return std::get<std::vector<int64_t>>(std::get<Array>(data));
+}
+
+const std::vector<bool> & GGUFValue::as_bool_array() const {
+    return std::get<std::vector<bool>>(std::get<Array>(data));
+}
+
 GGUFFile::GGUFFile(const std::string & path) {
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) {
         throw std::runtime_error("failed to open GGUF: " + path);
     }
-    struct stat st{};
+
+    struct stat st {};
+
     if (::fstat(fd_, &st) != 0 || st.st_size < 24) {
         close();
         throw std::runtime_error("invalid GGUF file size: " + path);
@@ -265,7 +378,7 @@ GGUFFile::GGUFFile(const std::string & path) {
         if (std::memcmp(mapped_, "GGUF", 4) != 0) {
             throw std::runtime_error("bad GGUF magic in: " + path);
         }
-        c.pos = 4;
+        c.pos    = 4;
         version_ = c.read<uint32_t>();
         if (version_ != 2 && version_ != 3) {
             throw std::runtime_error("unsupported GGUF version: " + std::to_string(version_));
@@ -303,8 +416,8 @@ GGUFFile::GGUFFile(const std::string & path) {
                     rows *= t.dims[d];
                 }
             }
-            t.type   = c.read<uint32_t>();
-            t.offset = c.read<uint64_t>();
+            t.type               = c.read<uint32_t>();
+            t.offset             = c.read<uint64_t>();
             uint64_t block_elems = 0, block_bytes = 0;
             ggml_type_info(t.type, block_elems, block_bytes);
             if (t.dims[0] % block_elems != 0) {
@@ -325,10 +438,114 @@ GGUFFile::GGUFFile(const std::string & path) {
             }
             payload_span_ = std::max(payload_span_, end);
         }
+
+        // Auto-discover and mmap additional GGUF split shards (e.g., -00002-of-00002.gguf).
+        const int64_t split_count = kv_int("split.count", 1);
+        const int64_t split_no    = kv_int("split.no", 0);
+        if (split_count > 1 && split_no == 0) {
+            const std::string tag = "-00001-of-";
+            const size_t      pos = path.rfind(tag);
+            if (pos != std::string::npos) {
+                const std::string prefix = path.substr(0, pos);
+                const std::string suffix = path.substr(pos + tag.size());
+                for (int64_t s = 1; s < split_count; ++s) {
+                    char num[16];
+                    std::snprintf(num, sizeof(num), "-%05lld-of-", static_cast<long long>(s + 1));
+                    load_extra_shard(prefix + num + suffix, static_cast<uint32_t>(s));
+                }
+            }
+        }
     } catch (...) {
         close();
         throw;
     }
+}
+
+void GGUFFile::load_extra_shard(const std::string & path, uint32_t shard_idx) {
+    Shard sh{};
+    sh.fd = ::open(path.c_str(), O_RDONLY);
+    if (sh.fd < 0) {
+        throw std::runtime_error("failed to open GGUF split shard: " + path);
+    }
+
+    struct stat st {};
+
+    if (::fstat(sh.fd, &st) != 0 || st.st_size < 24) {
+        ::close(sh.fd);
+        throw std::runtime_error("invalid GGUF split shard size: " + path);
+    }
+    sh.file_size = static_cast<uint64_t>(st.st_size);
+    void * ptr   = ::mmap(nullptr, static_cast<size_t>(sh.file_size), PROT_READ, MAP_PRIVATE, sh.fd, 0);
+    if (ptr == MAP_FAILED) {
+        ::close(sh.fd);
+        throw std::runtime_error("mmap failed for GGUF split shard: " + path);
+    }
+    sh.mapped = static_cast<uint8_t *>(ptr);
+    extra_shards_.push_back(sh);
+
+    Cursor c{ sh.mapped, sh.file_size, 0 };
+    c.require_bytes(4);
+    if (std::memcmp(sh.mapped, "GGUF", 4) != 0) {
+        throw std::runtime_error("bad GGUF magic in split shard: " + path);
+    }
+    c.pos              = 4;
+    const uint32_t ver = c.read<uint32_t>();
+    if (ver != 2 && ver != 3) {
+        throw std::runtime_error("unsupported GGUF version in split shard: " + std::to_string(ver));
+    }
+    const uint64_t n_tensors = c.read<uint64_t>();
+    const uint64_t n_kv      = c.read<uint64_t>();
+    uint64_t       align     = alignment_;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key  = c.read_string();
+        uint32_t    type = c.read<uint32_t>();
+        GGUFValue   val  = read_value(c, type);
+        if (key == "general.alignment") {
+            const uint64_t a = val.as_uint();
+            if (a != 0) {
+                align = a;
+            }
+        }
+    }
+    const size_t first_idx = tensors_.size();
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        GGUFTensor t;
+        t.name               = c.read_string();
+        const uint32_t ndims = c.read<uint32_t>();
+        if (ndims == 0 || ndims > 4) {
+            throw std::runtime_error("invalid tensor rank in GGUF split shard: " + t.name);
+        }
+        t.dims.resize(ndims);
+        uint64_t rows = 1;
+        for (uint32_t d = 0; d < ndims; ++d) {
+            t.dims[d] = c.read<uint64_t>();
+            if (d > 0) {
+                rows *= t.dims[d];
+            }
+        }
+        t.type               = c.read<uint32_t>();
+        t.offset             = c.read<uint64_t>();
+        t.shard              = shard_idx;
+        uint64_t block_elems = 0, block_bytes = 0;
+        ggml_type_info(t.type, block_elems, block_bytes);
+        if (t.dims[0] % block_elems != 0) {
+            throw std::runtime_error("tensor row width not divisible by quant block size: " + t.name);
+        }
+        t.nbytes = (t.dims[0] / block_elems) * block_bytes * rows;
+        tensor_index_.emplace(t.name, tensors_.size());
+        tensors_.push_back(std::move(t));
+    }
+    const uint64_t rem               = c.pos % align;
+    extra_shards_.back().data_offset = rem ? (c.pos + (align - rem)) : c.pos;
+    uint64_t span                    = 0;
+    for (size_t i = first_idx; i < tensors_.size(); ++i) {
+        const uint64_t end = tensors_[i].offset + tensors_[i].nbytes;
+        if (extra_shards_.back().data_offset + end > sh.file_size) {
+            throw std::runtime_error("GGUF split tensor exceeds file size: " + tensors_[i].name);
+        }
+        span = std::max(span, end);
+    }
+    extra_shards_.back().payload_span = span;
 }
 
 GGUFFile::~GGUFFile() {
@@ -343,6 +560,7 @@ GGUFFile::GGUFFile(GGUFFile && other) noexcept :
     alignment_(other.alignment_),
     data_offset_(other.data_offset_),
     payload_span_(other.payload_span_),
+    extra_shards_(std::move(other.extra_shards_)),
     kv_(std::move(other.kv_)),
     tensors_(std::move(other.tensors_)),
     tensor_index_(std::move(other.tensor_index_)) {
@@ -360,6 +578,7 @@ GGUFFile & GGUFFile::operator=(GGUFFile && other) noexcept {
         alignment_    = other.alignment_;
         data_offset_  = other.data_offset_;
         payload_span_ = other.payload_span_;
+        extra_shards_ = std::move(other.extra_shards_);
         kv_           = std::move(other.kv_);
         tensors_      = std::move(other.tensors_);
         tensor_index_ = std::move(other.tensor_index_);
@@ -370,6 +589,17 @@ GGUFFile & GGUFFile::operator=(GGUFFile && other) noexcept {
 }
 
 void GGUFFile::close() {
+    for (auto & sh : extra_shards_) {
+        if (sh.mapped) {
+            ::munmap(sh.mapped, static_cast<size_t>(sh.file_size));
+            sh.mapped = nullptr;
+        }
+        if (sh.fd >= 0) {
+            ::close(sh.fd);
+            sh.fd = -1;
+        }
+    }
+    extra_shards_.clear();
     if (mapped_) {
         ::munmap(mapped_, static_cast<size_t>(file_size_));
         mapped_ = nullptr;
@@ -381,7 +611,11 @@ void GGUFFile::close() {
 }
 
 const uint8_t * GGUFFile::tensor_bytes(const GGUFTensor & t) const {
-    return mapped_ + data_offset_ + t.offset;
+    if (t.shard == 0) {
+        return mapped_ + data_offset_ + t.offset;
+    }
+    const Shard & sh = extra_shards_.at(t.shard - 1);
+    return sh.mapped + sh.data_offset + t.offset;
 }
 
 bool GGUFFile::has_kv(const std::string & key) const {
@@ -429,8 +663,8 @@ std::string GGUFFile::synthesize_tokenizer_json() const {
         throw std::runtime_error("GGUF tokenizer synthesis currently supports byte-level BPE (gpt2), found: " +
                                  model_type + "; pass --tokenizer /path/to/tokenizer.json instead");
     }
-    const auto & tokens = kv("tokenizer.ggml.tokens").as_string_array();
-    const auto & merges = kv("tokenizer.ggml.merges").as_string_array();
+    const auto &                 tokens = kv("tokenizer.ggml.tokens").as_string_array();
+    const auto &                 merges = kv("tokenizer.ggml.merges").as_string_array();
     const std::vector<int32_t> * types =
         has_kv("tokenizer.ggml.token_type") ? &kv("tokenizer.ggml.token_type").as_int32_array() : nullptr;
 

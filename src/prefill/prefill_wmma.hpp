@@ -197,6 +197,13 @@ __device__ __forceinline__ void load_w_tile_rx32_bf16(const unsigned char * __re
             dst[2 * i + 0]    = pack_bf16x2_rne(ds * float(q0), ds * float(q1));
             dst[2 * i + 1]    = pack_bf16x2_rne(ds * float(q2), ds * float(q3));
         }
+    } else if constexpr (Type == 30) {
+        // Native BF16 weight: direct 32-byte coalesced copy into LDS (0 dequant ALU!)
+        const uint4 * src = reinterpret_cast<const uint4 *>(reinterpret_cast<const uint16_t *>(base_ptr) +
+                                                            size_t(row) * cols + k0 + half * 16);
+        uint4 *       d4  = reinterpret_cast<uint4 *>(dst);
+        d4[0]             = src[0];
+        d4[1]             = src[1];
     } else {
         const float * p = reinterpret_cast<const float *>(base_ptr) + size_t(row) * cols + k0 + half * 16;
 #pragma unroll

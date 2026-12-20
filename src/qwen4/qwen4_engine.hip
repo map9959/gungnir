@@ -1,0 +1,1769 @@
+#include "flash_attention.hpp"
+#include "m4_attention.hpp"
+#include "m4_megakernel.hpp"
+#include "m4_quant.hpp"
+#include "m4_router.hpp"
+#include "prefill_gdn.hpp"
+#include "prefill_wmma.hpp"
+#include "qwen4_engine.hpp"
+#include "qwen4_kernels.hpp"
+#include "repack.hpp"
+
+#include <hip/hip_runtime.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+namespace gungnir::qwen4 {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double elapsed_ms(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+void hip_check(hipError_t e, const char * what) {
+    if (e != hipSuccess) {
+        throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+    }
+}
+
+template <int Type, int Ep>
+void launch_dense_bf16_impl(Matrix           w,
+                            const uint16_t * x_bf16,
+                            float *          y,
+                            const float *    gate,
+                            int              tokens,
+                            bool             use_128,
+                            hipStream_t      stream) {
+    if (use_128) {
+        const dim3 grid((w.rows + 127) / 128, (tokens + 127) / 128);
+        prefill_fast::dense_bf16_wmma_128x128<Type, Ep><<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
+    } else {
+        const dim3 grid((w.rows + 63) / 64, (tokens + 63) / 64);
+        prefill_fast::dense_bf16_wmma_64x64<Type, Ep><<<grid, 128, 0, stream>>>(w, x_bf16, y, gate, tokens);
+    }
+}
+
+template <int Type>
+void launch_dense_bf16_ep(Matrix           w,
+                          const uint16_t * x_bf16,
+                          float *          y,
+                          const float *    gate,
+                          int              tokens,
+                          int              epilogue,
+                          bool             use_128,
+                          hipStream_t      stream) {
+    if (epilogue == 0) {
+        launch_dense_bf16_impl<Type, 0>(w, x_bf16, y, gate, tokens, use_128, stream);
+    } else if (epilogue == 1) {
+        launch_dense_bf16_impl<Type, 1>(w, x_bf16, y, gate, tokens, use_128, stream);
+    } else {
+        launch_dense_bf16_impl<Type, 2>(w, x_bf16, y, gate, tokens, use_128, stream);
+    }
+}
+
+void dispatch_dense_bf16(Matrix           w,
+                         const uint16_t * x_bf16,
+                         float *          y,
+                         const float *    gate,
+                         int              tokens,
+                         int              epilogue,
+                         hipStream_t      stream) {
+    const bool use_128 = (tokens > 64 && w.rows >= 512 && w.cols >= 256);
+    switch (w.type) {
+        case 0:
+            launch_dense_bf16_ep<0>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
+            break;
+        case 8:
+            launch_dense_bf16_ep<8>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
+            break;
+        case 12:
+            launch_dense_bf16_ep<12>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
+            break;
+        case 13:
+            launch_dense_bf16_ep<13>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
+            break;
+        case 14:
+            launch_dense_bf16_ep<14>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
+            break;
+        case 30:
+            launch_dense_bf16_ep<30>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
+            break;
+        case 100:
+            launch_dense_bf16_ep<100>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
+            break;
+        case 101:
+            launch_dense_bf16_ep<101>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
+            break;
+        default:
+            throw std::runtime_error("unsupported Qwen4 prefill weight type: " + std::to_string(w.type));
+    }
+    hip_check(hipGetLastError(), "dispatch_dense_bf16");
+}
+
+template <int T, int BM>
+void launch_moe_gu_impl(Matrix                           eg,
+                        Matrix                           eu,
+                        const uint16_t *                 x_bf16,
+                        uint16_t *                       ea_bf16,
+                        const prefill_fast::MoERouting * route,
+                        hipStream_t                      stream) {
+    const dim3 grid(512 / 64, prefill_fast::MaxMoETiles);
+    prefill_fast::moe_gate_up_silu_bf16_64<T, BM><<<grid, 256, 0, stream>>>(eg, eu, x_bf16, ea_bf16, route);
+}
+
+template <int T, int BM>
+void launch_moe_down_impl(Matrix                           ed,
+                          const uint16_t *                 ea_bf16,
+                          uint16_t *                       eo_bf16,
+                          const prefill_fast::MoERouting * route,
+                          hipStream_t                      stream) {
+    const dim3 grid(kDim / 128, prefill_fast::MaxMoETiles);
+    prefill_fast::moe_down_bf16_128_bk64<T, BM><<<grid, 256, 0, stream>>>(ed, ea_bf16, eo_bf16, route);
+}
+
+void dispatch_hc_up_collapse_decode(Matrix         w_up,
+                                    const int8_t * lo_q8,
+                                    const float *  lo_d,
+                                    const float *  xn,
+                                    float *        mixed,
+                                    int            n_tokens,
+                                    hipStream_t    stream) {
+    const dim3 grid(kDim / 8);
+    switch (w_up.type) {
+        case 8:
+            hc_up_collapse_decode_kernel<8><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            break;
+        case 12:
+            hc_up_collapse_decode_kernel<12><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            break;
+        case 13:
+            hc_up_collapse_decode_kernel<13><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            break;
+        case 100:
+            hc_up_collapse_decode_kernel<100><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            break;
+        case 101:
+            hc_up_collapse_decode_kernel<101><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            break;
+        default:
+            throw std::runtime_error("unsupported Qwen4 hc_up weight type: " + std::to_string(w_up.type));
+    }
+    hip_check(hipGetLastError(), "hc_up_collapse_decode");
+}
+
+void dispatch_hc_down_splitk(Matrix              w_down,
+                             const int8_t *      x_q8,
+                             const float *       x_d,
+                             float *             out,
+                             const m4::Control * d_ctrl,
+                             int                 n_tokens,
+                             hipStream_t         stream) {
+    if (w_down.cols == kHCDim && (w_down.type == 8 || w_down.type == 100 || w_down.type == 101)) {
+        if (w_down.type == 100) {
+            hc_down_splitk_kernel<100><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+        } else if (w_down.type == 101) {
+            hc_down_splitk_kernel<101><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+        } else {
+            hc_down_splitk_kernel<8><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+        }
+        hip_check(hipGetLastError(), "hc_down_splitk");
+        return;
+    }
+    m4::project(w_down, x_q8, x_d, out, d_ctrl, nullptr, false, nullptr, stream);
+}
+
+// Slice an output row range [row_start, row_start + sub_rows) from a row-major quantized Matrix (zero copy!).
+Matrix slice_rows(Matrix m, int row_start, int sub_rows) {
+    uint64_t be = 0, bb = 0;
+    ggml_type_info(static_cast<uint32_t>(m.type), be, bb);
+    const size_t row_bytes = size_t(m.cols / be) * bb;
+    Matrix       out       = m;
+    out.data               = static_cast<const uint8_t *>(m.data) + size_t(row_start) * row_bytes;
+    out.rows               = sub_rows;
+    out.expert_stride      = size_t(sub_rows) * row_bytes;
+    return out;
+}
+
+// Split merged qkv_gate [T, 12288] -> qkv [T, 8192] and z [T, 4096], and beta_alpha [T, 64] -> beta [T, 32] & alpha [T, 32]
+// for prefill_gdn_ordered (which expects contiguous qkv, z, alpha, beta arrays).
+__global__ __launch_bounds__(256) void split_qkv_z_prefill_kernel(const float * __restrict__ qkv_gate,
+                                                                  float * __restrict__ qkv_out,
+                                                                  float * __restrict__ z_out,
+                                                                  int n_tokens) {
+    const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int t = int(blockIdx.y);
+    if (t >= n_tokens) {
+        return;
+    }
+    if (c < 8192) {
+        qkv_out[size_t(t) * 8192 + c] = qkv_gate[size_t(t) * 12288 + c];
+    } else if (c < 12288) {
+        z_out[size_t(t) * 4096 + (c - 8192)] = qkv_gate[size_t(t) * 12288 + c];
+    }
+}
+
+__global__ __launch_bounds__(64) void split_ba_prefill_kernel(const float * __restrict__ ba,
+                                                              float * __restrict__ beta_out,
+                                                              float * __restrict__ alpha_out,
+                                                              int n_tokens) {
+    const int c = int(threadIdx.x);
+    const int t = int(blockIdx.x);
+    if (t >= n_tokens) {
+        return;
+    }
+    if (c < 32) {
+        beta_out[size_t(t) * 32 + c] = ba[size_t(t) * 64 + c];
+    } else {
+        alpha_out[size_t(t) * 32 + (c - 32)] = ba[size_t(t) * 64 + c];
+    }
+}
+
+// Fused expert combine + shared expert gated add -> block_out [T, 2048] (decode T=1..4)
+__global__ __launch_bounds__(256) void qwen4_ffn_combine_decode_kernel(const float * __restrict__ eo,
+                                                                       const float * __restrict__ weights,
+                                                                       const float * __restrict__ so,
+                                                                       const float * __restrict__ sgate,
+                                                                       float * __restrict__ out,
+                                                                       int n_tokens) {
+    const int d = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int t = int(blockIdx.y);
+    if (d >= kDim || t >= n_tokens) {
+        return;
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sum = fmaf(eo[(size_t(t) * 8 + k) * kDim + d], weights[size_t(t) * 8 + k], sum);
+    }
+    const float g             = 1.0f / (1.0f + expf(-sgate[t]));
+    out[size_t(t) * kDim + d] = fmaf(so[size_t(t) * kDim + d], g, sum);
+}
+
+// Fused SiLU(gate)*up + Q8_1 quantize for routed experts [T, 8, 512] or shared expert [T, 512].
+__global__ __launch_bounds__(256) void qwen4_silu_mul_quant_kernel(const float * __restrict__ gate,
+                                                                   const float * __restrict__ up,
+                                                                   int8_t * __restrict__ out_q8,
+                                                                   float * __restrict__ out_d,
+                                                                   int total_groups) {
+    const int grp  = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int lane = int(threadIdx.x) & 31;
+    if (grp >= total_groups) {
+        return;
+    }
+    const size_t pos = size_t(grp) * 32 + lane;
+    const float  g   = gate[pos];
+    const float  v   = (g / (1.0f + expf(-g))) * up[pos];
+    const float  mx  = q4_wave_max(fabsf(v));
+    const float  d   = mx / 127.0f;
+    out_q8[pos]      = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / d));
+    if (lane == 0) {
+        out_d[grp] = __half2float(__float2half_rn(d));
+    }
+}
+
+// Quantize F32 [rows, cols] -> Q8_1 (q8, d) directly on GPU (cols % 32 == 0).
+__global__ __launch_bounds__(256) void qwen4_quant_f32_kernel(const float * __restrict__ x,
+                                                              int8_t * __restrict__ q8,
+                                                              float * __restrict__ d_out,
+                                                              int total_groups) {
+    const int grp  = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int lane = int(threadIdx.x) & 31;
+    if (grp >= total_groups) {
+        return;
+    }
+    const size_t pos = size_t(grp) * 32 + lane;
+    const float  v   = x[pos];
+    const float  mx  = q4_wave_max(fabsf(v));
+    const float  d   = mx / 127.0f;
+    q8[pos]          = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / d));
+    if (lane == 0) {
+        d_out[grp] = __half2float(__float2half_rn(d));
+    }
+}
+
+// Device router top-8 softmax + ExpertUnion compaction for T=1..4 tokens!
+__global__ __launch_bounds__(256) void qwen4_route_compact_kernel(const float * __restrict__ router_logits,
+                                                                  int * __restrict__ top_ids,
+                                                                  float * __restrict__ top_w,
+                                                                  m4::ExpertUnion * __restrict__ u,
+                                                                  int n_tokens) {
+    __shared__ float sm[256];
+    const int        t   = int(blockIdx.x);
+    const int        tid = int(threadIdx.x);
+    if (t < n_tokens) {
+        sm[tid] = router_logits[size_t(t) * 256 + tid];
+        __syncthreads();
+        if (tid == 0) {
+            float mx = -INFINITY;
+            for (int i = 0; i < 256; ++i) {
+                mx = fmaxf(mx, sm[i]);
+            }
+            float sum = 0.0f;
+            for (int i = 0; i < 256; ++i) {
+                sm[i] = expf(sm[i] - mx);
+                sum += sm[i];
+            }
+            const float inv = 1.0f / sum;
+            for (int i = 0; i < 256; ++i) {
+                sm[i] *= inv;
+            }
+            int   ids[8];
+            float ws[8];
+            float wsum = 0.0f;
+            for (int k = 0; k < 8; ++k) {
+                int   best_i = 0;
+                float best_v = -1.0f;
+                for (int i = 0; i < 256; ++i) {
+                    if (sm[i] > best_v) {
+                        best_v = sm[i];
+                        best_i = i;
+                    }
+                }
+                ids[k] = best_i;
+                ws[k]  = best_v;
+                wsum += best_v;
+                sm[best_i] = -1.0f;
+            }
+            const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+            for (int k = 0; k < 8; ++k) {
+                top_ids[t * 8 + k] = ids[k];
+                top_w[t * 8 + k]   = ws[k] * inv_w;
+            }
+        }
+    }
+    (void) u;
+}
+
+// Compute shared router dot [T] from F32 x [T, 2048] and F32 w [2048].
+__global__ __launch_bounds__(256) void qwen4_shared_router_kernel(const float * __restrict__ x,
+                                                                  const float * __restrict__ w,
+                                                                  float * __restrict__ out,
+                                                                  int n_tokens) {
+    __shared__ float sm[8];
+    const int        t = int(blockIdx.x);
+    if (t >= n_tokens) {
+        return;
+    }
+    const int     tid  = int(threadIdx.x);
+    const int     wave = tid >> 5;
+    const int     lane = tid & 31;
+    float         s    = 0.0f;
+    const float * xp   = x + size_t(t) * kDim;
+    for (int i = tid; i < kDim; i += 256) {
+        s = fmaf(xp[i], w[i], s);
+    }
+    s = q4_wave_sum(s);
+    if (lane == 0) {
+        sm[wave] = s;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        float tot = (lane < 8) ? sm[lane] : 0.0f;
+        tot       = q4_wave_sum(tot);
+        if (lane == 0) {
+            out[t] = tot;
+        }
+    }
+}
+
+}  // namespace
+
+struct Qwen4LayerWeights {
+    bool is_attn = false;
+    bool has_ple = false;
+
+    // Hyper-Connections
+    const float * hc_attn_norm = nullptr;  // [8192]
+    Matrix        hc_attn_down_inject{};   // [8192, 260] (repackable!)
+    Matrix        hc_attn_up{};            // [256, 8192] (repackable!)
+    const float * hc_ffn_norm = nullptr;   // [8192]
+    Matrix        hc_ffn_down_inject{};    // [8192, 260] (repackable!)
+    Matrix        hc_ffn_up{};             // [256, 8192] (repackable!)
+
+    // PLE (blk.1 only)
+    Matrix         ple_key{};
+    Matrix         ple_value{};
+    const float *  ple_norm_key   = nullptr;
+    const float *  ple_norm_query = nullptr;
+    const float *  ple_norm_conv  = nullptr;
+    const __half * ple_conv1d     = nullptr;
+
+    // GDN (30 layers)
+    Matrix        qkv_gate{};    // [2048, 12288] (repackable!)
+    Matrix        beta_alpha{};  // [2048, 64]    (repackable!)
+    Matrix        ssm_out{};     // [4096, 2048]  (repackable!)
+    const float * conv_w   = nullptr;
+    const float * dt_bias  = nullptr;
+    const float * decay_a  = nullptr;
+    const float * ssm_norm = nullptr;
+
+    // Full Attention + QSA Indexer (10 layers + blk.40)
+    Matrix        wq{};
+    Matrix        wk{};
+    Matrix        wv{};
+    Matrix        wo{};
+    const float * q_norm = nullptr;
+    const float * k_norm = nullptr;
+    Matrix        idx_q_proj{};
+    Matrix        idx_k_proj{};
+    const float * idx_q_norm = nullptr;
+    const float * idx_k_norm = nullptr;
+
+    // MoE + Shared Expert
+    Matrix        router{};
+    const float * shared_router = nullptr;
+    Matrix        exp_gate{};
+    Matrix        exp_up{};
+    Matrix        exp_down{};
+    Matrix        sh_gate{};
+    Matrix        sh_up{};
+    Matrix        sh_down{};
+};
+
+struct Qwen4LayerState {
+    bool     is_attn       = false;
+    float *  conv_hist     = nullptr;  // [8192, 3]
+    float *  gdn_state     = nullptr;  // [32, 128, 128]
+    float *  conv_hist_bak = nullptr;  // 3-slot [3, 8192, 3] zero-replay MTP rollback snapshots!
+    float *  gdn_state_bak = nullptr;  // 3-slot [3, 32, 128, 128] zero-replay MTP rollback snapshots!
+    void *   kc            = nullptr;
+    void *   vc            = nullptr;
+    __half * idx_k_cache   = nullptr;  // [capacity, 128]
+    __half * idx_k_blk     = nullptr;  // [capacity / 4, 128]
+    int      pooled_blks   = 0;
+};
+
+struct Qwen4Engine::Impl {
+    EngineConfig cfg;
+    GGUFFile     gguf;
+    Tokenizer    tok;
+
+    int   vocab      = 248320;
+    int   n_layers   = 40;
+    int   prefill_ub = 1024;
+    float rms_eps    = 1.0e-6f;
+    float freq_base  = 10000000.0f;
+
+    // PLE host metadata & mmap pointer (shard 1, zero GPU VRAM!)
+    bool                  has_ple        = false;
+    const uint8_t *       ple_table_host = nullptr;
+    uint32_t              ple_table_type = 20;
+    int                   ple_head_dim   = 128;
+    int                   ple_ngram_size = 3;
+    int                   ple_heads_per  = 8;
+    int                   ple_n_heads    = 16;
+    int64_t               ple_eos_id     = 248044;
+    std::vector<uint64_t> ple_multipliers;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<uint64_t> ple_head_vocabs;
+    std::vector<int32_t>  token_history;  // sequence token history for exact PLE n-gram hashing
+    std::vector<float>    ple_host_buf;
+
+    // GPU allocations
+    std::vector<std::pair<void *, size_t>> owned;
+    size_t                                 allocated_bytes = 0;
+    uint8_t *                              device_weights  = nullptr;
+
+    // Weights
+    Matrix            embedding{};
+    Matrix            head{};
+    const float *     output_hc_norm = nullptr;
+    Matrix            output_hc_down{};
+    Matrix            output_hc_up{};
+    Qwen4LayerWeights layers[40]{};
+    Qwen4LayerState   states[40]{};
+    float *           ple_conv_hist     = nullptr;  // [9, 8192]
+    float *           ple_conv_hist_bak = nullptr;
+
+    // Optional in-file blk.40 MTP drafter
+    bool              has_mtp_block = false;
+    Qwen4LayerWeights mtp_layer{};
+    Qwen4LayerState   mtp_state{};
+    Matrix            mtp_eh_proj{};
+    const float *     mtp_enorm        = nullptr;
+    const float *     mtp_hnorm        = nullptr;
+    const float *     mtp_hc_head_norm = nullptr;
+    Matrix            mtp_hc_head_down{};
+    Matrix            mtp_hc_head_up{};
+    int               mtp_pos = 0;
+
+    // Workspace buffers (sized for max(prefill_ub, 4))
+    int32_t *                  d_tokens     = nullptr;
+    float *                    d_res_hc     = nullptr;  // [ub, 8192]
+    float *                    d_xn         = nullptr;  // [ub, 8192]
+    int8_t *                   d_xn_q8      = nullptr;  // [ub, 8192]
+    float *                    d_xn_d       = nullptr;  // [ub, 256]
+    uint16_t *                 d_xn_bf16    = nullptr;  // [ub, 8192]
+    float *                    d_lo_inj     = nullptr;  // [ub, 260]
+    int8_t *                   d_lo_q8      = nullptr;  // [ub, 256]
+    float *                    d_lo_d       = nullptr;  // [ub, 8]
+    uint16_t *                 d_lo_bf16    = nullptr;  // [ub, 256]
+    float *                    d_inject     = nullptr;  // [ub, 4]
+    float *                    d_hc_gate    = nullptr;  // [ub, 8192] (prefill only)
+    float *                    d_mixed      = nullptr;  // [ub, 2048]
+    int8_t *                   d_mixed_q8   = nullptr;  // [4, 2048]
+    float *                    d_mixed_d    = nullptr;  // [4, 64]
+    uint16_t *                 d_mixed_bf16 = nullptr;  // [ub, 2048]
+    float *                    d_block_out  = nullptr;  // [ub, 2048]
+    // PLE scratch
+    float *                    d_ple_emb    = nullptr;  // [ub, 2048]
+    uint16_t *                 d_ple_emb16  = nullptr;  // [ub, 2048]
+    float *                    d_ple_key    = nullptr;  // [ub, 8192]
+    float *                    d_ple_val    = nullptr;  // [ub, 2048]
+    float *                    d_ple_gated  = nullptr;  // [ub, 8192]
+    float *                    d_ple_normed = nullptr;  // [ub, 8192]
+    // GDN / Attention / QSA scratch
+    float *                    d_qkv_gate   = nullptr;  // [ub, 12288]
+    float *                    d_qkv_split  = nullptr;  // [ub, 8192]
+    float *                    d_z_split    = nullptr;  // [ub, 4096]
+    float *                    d_ba         = nullptr;  // [ub, 64]
+    float *                    d_beta_s     = nullptr;  // [ub, 32]
+    float *                    d_alpha_s    = nullptr;  // [ub, 32]
+    float *                    d_gdn_work   = nullptr;
+    size_t                     gdn_work_fl  = 0;
+    float *                    d_attn_k     = nullptr;  // [ub, 512]
+    float *                    d_attn_v     = nullptr;  // [ub, 512]
+    float *                    d_attn_q     = nullptr;  // [ub, 4096]
+    float *                    d_attn_gate  = nullptr;  // [ub, 4096]
+    float *                    d_attn_out   = nullptr;  // [ub, 4096]
+    float *                    d_attn_work  = nullptr;  // flash_attention / splitkv workspace
+    float *                    d_attn_norm  = nullptr;  // [4, 4608] for m4::attention_batch_splitkv_dev
+    size_t                     attn_work_fl = 0;
+    int *                      d_attn_base  = nullptr;  // [1] device base pos for splitkv_dev
+    int8_t *                   d_out4k_q8   = nullptr;  // [4, 4096]
+    float *                    d_out4k_d    = nullptr;  // [4, 128]
+    float *                    d_out4k_sum  = nullptr;  // [4, 128]
+    uint16_t *                 d_out4k_bf16 = nullptr;  // [ub, 4096]
+    // QSA indexer scratch
+    float *                    d_idx_q      = nullptr;  // [ub, 512]
+    float *                    d_idx_k      = nullptr;  // [ub, 128]
+    float *                    d_qsa_scores = nullptr;  // [ub, cap/4]
+    int32_t *                  d_qsa_sel    = nullptr;  // [ub, 2052]
+    int32_t *                  d_qsa_cnt    = nullptr;  // [ub]
+    // MoE scratch
+    float *                    d_router     = nullptr;  // [ub, 256]
+    float *                    d_sh_router  = nullptr;  // [ub]
+    int32_t *                  d_top_ids    = nullptr;  // [ub, 8]
+    float *                    d_top_w      = nullptr;  // [ub, 8]
+    prefill_fast::MoERouting * d_pf_route   = nullptr;
+    uint16_t *                 d_ea_bf16    = nullptr;  // [ub * 8, 512]
+    uint16_t *                 d_eo_bf16    = nullptr;  // [ub * 8, 2048]
+    float *                    d_sg         = nullptr;  // [ub, 512]
+    float *                    d_su         = nullptr;  // [ub, 512]
+    uint16_t *                 d_sa_bf16    = nullptr;  // [ub, 512]
+    float *                    d_eg         = nullptr;  // [4, 8, 512]
+    float *                    d_eu         = nullptr;  // [4, 8, 512]
+    int8_t *                   d_ea_q8      = nullptr;  // [4, 8, 512]
+    float *                    d_ea_d       = nullptr;  // [4, 8, 16]
+    float *                    d_eo         = nullptr;  // [4, 8, 2048]
+    float *                    d_so         = nullptr;  // [4, 2048]
+    int8_t *                   d_sa_q8      = nullptr;  // [4, 512]
+    float *                    d_sa_d       = nullptr;  // [4, 16]
+    m4::Control *              d_ctrl       = nullptr;
+    m4::Control *              d_ctrl1      = nullptr;
+    m4::Control *              d_ctrl4      = nullptr;
+    m4::ExpertUnion *          d_union      = nullptr;
+    // MTP scratch
+    float *                    d_mtp_emb    = nullptr;  // [2048]
+    int8_t *                   d_mtp_eh_q8  = nullptr;  // [4, 4096]
+    float *                    d_mtp_eh_d   = nullptr;  // [4, 128]
+    float *                    d_mtp_h      = nullptr;  // [8192]
+    float *                    d_trunk_last = nullptr;  // [4, 8192] saved trunk res_hc for MTP
+    // Logits & argmax
+    float *                    d_logits     = nullptr;  // [4, vocab]
+    float *                    d_amx_val    = nullptr;  // [256]
+    int32_t *                  d_amx_idx    = nullptr;  // [256]
+    int32_t *                  d_argmax     = nullptr;  // [4]
+
+    hipStream_t    stream        = nullptr;
+    hipGraphExec_t graph_exec[4] = {};       // Retained-PM4 HIP graphs for decode n_tokens = 1..4 (n_kv <= 2051)!
+    hipGraphExec_t mtp_graph     = nullptr;  // Retained-PM4 HIP graph for blk.40 MTP draft step!
+    int            mtp_graph_lim = -1;
+
+    void * alloc_bytes(size_t bytes, bool zero = false) {
+        const size_t aligned = (bytes + 255u) & ~size_t(255u);
+        if (cfg.memory_cap_bytes > 0 && allocated_bytes + aligned > cfg.memory_cap_bytes) {
+            throw std::runtime_error("Qwen4 GPU memory cap exceeded (" + std::to_string(allocated_bytes + aligned) +
+                                     " > " + std::to_string(cfg.memory_cap_bytes) + ")");
+        }
+        void * p = nullptr;
+        hip_check(hipMalloc(&p, aligned), "hipMalloc");
+        if (zero) {
+            hip_check(hipMemset(p, 0, aligned), "hipMemset");
+        }
+        owned.push_back({ p, aligned });
+        allocated_bytes += aligned;
+        return p;
+    }
+
+    template <typename T> T * alloc(size_t count, bool zero = false) {
+        return static_cast<T *>(alloc_bytes(count * sizeof(T), zero));
+    }
+
+    Matrix mat_from_shard0(const std::string & name,
+                           int                 expected_cols = 0,
+                           int                 expected_rows = 0,
+                           int                 expected_exp  = 1) {
+        const auto & t = gguf.tensor(name);
+        if (t.shard != 0) {
+            throw std::runtime_error("unexpected non-shard-0 tensor on GPU: " + name);
+        }
+        const int cols = int(t.dims[0]);
+        const int rows = (t.dims.size() >= 2) ? int(t.dims[1]) : 1;
+        const int exps = (t.dims.size() >= 3) ? int(t.dims[2]) : 1;
+        if ((expected_cols && cols != expected_cols) || (expected_rows && rows != expected_rows) ||
+            (expected_exp && exps != expected_exp)) {
+            throw std::runtime_error("unexpected shape for " + name);
+        }
+        return Matrix{ device_weights + t.offset, int(t.type), cols, rows, exps, t.nbytes / size_t(exps) };
+    }
+
+    const float * f32_from_shard0(const std::string & name) {
+        const auto & t = gguf.tensor(name);
+        if (t.shard != 0 || t.type != GGML_TYPE_F32) {
+            throw std::runtime_error("expected F32 shard-0 tensor: " + name);
+        }
+        return reinterpret_cast<const float *>(device_weights + t.offset);
+    }
+
+    const __half * f16_from_shard0(const std::string & name) {
+        const auto & t = gguf.tensor(name);
+        if (t.shard != 0 || t.type != GGML_TYPE_F16) {
+            throw std::runtime_error("expected F16 shard-0 tensor: " + name);
+        }
+        return reinterpret_cast<const __half *>(device_weights + t.offset);
+    }
+
+    Impl(const EngineConfig & config, GGUFFile && g, Tokenizer && t) :
+        cfg(config),
+        gguf(std::move(g)),
+        tok(std::move(t)) {
+        if (cfg.capacity < 256 || cfg.capacity % 256 != 0) {
+            throw std::invalid_argument("capacity must be >= 256 and a multiple of 256");
+        }
+        hip_check(hipStreamCreate(&stream), "hipStreamCreate");
+
+        rms_eps    = static_cast<float>(gguf.kv_double("qwen4exp.attention.layer_norm_rms_epsilon", 1.0e-6));
+        freq_base  = static_cast<float>(gguf.kv_double("qwen4exp.rope.freq_base", 10000000.0));
+        vocab      = int(gguf.tensor("token_embd.weight").dims[1]);
+        prefill_ub = std::min(cfg.capacity, std::min(cfg.prefill_block_rows, 2048));
+        if (prefill_ub < 64) {
+            prefill_ub = 64;
+        }
+
+        // Upload shard 0 contiguous weight bank (~21.3 GiB) to GPU in 256 MiB chunks.
+        // Shard 1 (`per_layer_token_embd.weight`, ~11.5 GiB) stays mmap'd in host RAM!
+        const uint64_t span      = gguf.payload_span_bytes();
+        device_weights           = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
+        const uint8_t *    src   = gguf.mapped_data() + gguf.tensor_data_offset();
+        constexpr uint64_t chunk = uint64_t(256) << 20;
+        for (uint64_t off = 0; off < span; off += chunk) {
+            const uint64_t n = std::min(chunk, span - off);
+            hip_check(hipMemcpy(device_weights + off, src + off, static_cast<size_t>(n), hipMemcpyHostToDevice),
+                      "qwen4 weight upload");
+        }
+
+        // PLE host-mmap table metadata
+        if (gguf.has_tensor("per_layer_token_embd.weight") && gguf.has_kv("qwen4exp.ple.layer_multipliers")) {
+            const auto & pt  = gguf.tensor("per_layer_token_embd.weight");
+            has_ple          = true;
+            ple_table_host   = gguf.tensor_bytes(pt);
+            ple_table_type   = pt.type;
+            ple_head_dim     = int(pt.dims[0]);
+            ple_ngram_size   = int(gguf.kv_int("qwen4exp.ple.ngram_size", 3));
+            ple_heads_per    = int(gguf.kv_int("qwen4exp.ple.heads_per_ngram", 8));
+            ple_n_heads      = (ple_ngram_size - 1) * ple_heads_per;
+            ple_eos_id       = gguf.kv_int("qwen4exp.ple.eos_token_id", 248044);
+            ple_multipliers  = gguf.kv("qwen4exp.ple.layer_multipliers").as_uint64_array();
+            ple_head_offsets = gguf.kv("qwen4exp.ple.head_offsets").as_uint64_array();
+            ple_head_vocabs  = gguf.kv("qwen4exp.ple.head_vocab_sizes").as_uint64_array();
+        }
+
+        // Load-time weight repacking (Phase 6 MQ4 / RQ8) on all Q8_0 dense & HC matrices!
+        const int repack_dense_type = (cfg.repack_mode == "rq8")                                   ? repack::TypeRQ8 :
+                                      (cfg.repack_mode == "mq4-dense" || cfg.repack_mode == "mq4") ? repack::TypeMQ4 :
+                                                                                                     0;
+        auto      maybe_repack      = [&](Matrix m) -> Matrix {
+            if (!repack_dense_type || m.type != 8 || m.experts != 1 || (m.cols % 256) != 0) {
+                return m;
+            }
+            void * dst       = nullptr;
+            size_t out_bytes = 0;
+            Matrix rm        = repack::repack_q8_matrix(m, repack_dense_type, dst, out_bytes, stream);
+            owned.push_back({ dst, out_bytes });
+            allocated_bytes += out_bytes;
+            return rm;
+        };
+
+        embedding      = mat_from_shard0("token_embd.weight", kDim, vocab);
+        head           = mat_from_shard0("output.weight", kDim, vocab);
+        output_hc_norm = f32_from_shard0("output_hc_norm.weight");
+        output_hc_down = maybe_repack(mat_from_shard0("output_hc_down.weight", kHCDim, kHCLowRank));
+        output_hc_up   = maybe_repack(mat_from_shard0("output_hc_up.weight", kHCLowRank, kHCDim));
+
+        auto load_layer = [&](int i, Qwen4LayerWeights & lw, bool is_attn, bool is_ple) {
+            const std::string p = "blk." + std::to_string(i) + ".";
+            lw.is_attn          = is_attn;
+            lw.has_ple          = is_ple;
+            lw.hc_attn_norm     = f32_from_shard0(p + "hc_attn_norm.weight");
+            lw.hc_attn_down_inject =
+                maybe_repack(mat_from_shard0(p + "hc_attn_down_inject.weight", kHCDim, kHCDownRows));
+            lw.hc_attn_up         = maybe_repack(mat_from_shard0(p + "hc_attn_up.weight", kHCLowRank, kHCDim));
+            lw.hc_ffn_norm        = f32_from_shard0(p + "hc_ffn_norm.weight");
+            lw.hc_ffn_down_inject = maybe_repack(mat_from_shard0(p + "hc_ffn_down_inject.weight", kHCDim, kHCDownRows));
+            lw.hc_ffn_up          = maybe_repack(mat_from_shard0(p + "hc_ffn_up.weight", kHCLowRank, kHCDim));
+
+            if (is_ple) {
+                lw.ple_key        = mat_from_shard0(p + "ple_key.weight", kDim, kHCDim);
+                lw.ple_value      = mat_from_shard0(p + "ple_value.weight", kDim, kDim);
+                lw.ple_norm_key   = f32_from_shard0(p + "ple_norm_key.weight");
+                lw.ple_norm_query = f32_from_shard0(p + "ple_norm_query.weight");
+                lw.ple_norm_conv  = f32_from_shard0(p + "ple_norm_conv.weight");
+                lw.ple_conv1d     = f16_from_shard0(p + "ple_conv1d.weight");
+            }
+            if (!is_attn) {
+                lw.qkv_gate   = maybe_repack(mat_from_shard0(p + "attn_qkv_gate.weight", kDim, 12288));
+                lw.beta_alpha = maybe_repack(mat_from_shard0(p + "ssm_beta_alpha.weight", kDim, 64));
+                lw.ssm_out    = maybe_repack(mat_from_shard0(p + "ssm_out.weight", 4096, kDim));
+                lw.conv_w     = f32_from_shard0(p + "ssm_conv1d.weight");
+                lw.dt_bias    = f32_from_shard0(p + "ssm_dt.bias");
+                lw.decay_a    = f32_from_shard0(p + "ssm_a");
+                lw.ssm_norm   = f32_from_shard0(p + "ssm_norm.weight");
+            } else {
+                lw.wq         = maybe_repack(mat_from_shard0(p + "attn_q.weight", kDim, 8192));
+                lw.wk         = maybe_repack(mat_from_shard0(p + "attn_k.weight", kDim, 512));
+                lw.wv         = maybe_repack(mat_from_shard0(p + "attn_v.weight", kDim, 512));
+                lw.wo         = maybe_repack(mat_from_shard0(p + "attn_output.weight", 4096, kDim));
+                lw.q_norm     = f32_from_shard0(p + "attn_q_norm.weight");
+                lw.k_norm     = f32_from_shard0(p + "attn_k_norm.weight");
+                lw.idx_q_proj = mat_from_shard0(p + "indexer.q_proj.weight", kDim, kIdxHeads * kIdxDim);
+                lw.idx_k_proj = mat_from_shard0(p + "indexer.k_proj.weight", kDim, kIdxDim);
+                lw.idx_q_norm = f32_from_shard0(p + "indexer.q_norm.weight");
+                lw.idx_k_norm = f32_from_shard0(p + "indexer.k_norm.weight");
+            }
+
+            lw.router        = mat_from_shard0(p + "ffn_gate_inp.weight", kDim, 256);
+            lw.shared_router = f32_from_shard0(p + "ffn_gate_inp_shexp.weight");
+            lw.exp_gate      = mat_from_shard0(p + "ffn_gate_exps.weight", kDim, 512, 256);
+            lw.exp_up        = mat_from_shard0(p + "ffn_up_exps.weight", kDim, 512, 256);
+            lw.exp_down      = mat_from_shard0(p + "ffn_down_exps.weight", 512, kDim, 256);
+            lw.sh_gate       = maybe_repack(mat_from_shard0(p + "ffn_gate_shexp.weight", kDim, 512));
+            lw.sh_up         = maybe_repack(mat_from_shard0(p + "ffn_up_shexp.weight", kDim, 512));
+            lw.sh_down       = maybe_repack(mat_from_shard0(p + "ffn_down_shexp.weight", 512, kDim));
+        };
+
+        for (int i = 0; i < n_layers; ++i) {
+            const bool is_attn = ((i + 1) % 4 == 0);
+            const bool is_ple  = (has_ple && i == 1);
+            load_layer(i, layers[i], is_attn, is_ple);
+
+            states[i].is_attn = is_attn;
+            if (!is_attn) {
+                states[i].conv_hist = alloc<float>(size_t(8192) * 3, true);
+                states[i].gdn_state = alloc<float>(size_t(32) * 128 * 128, true);
+                if (cfg.enable_mtp) {
+                    states[i].conv_hist_bak = alloc<float>(size_t(3) * 8192 * 3, true);
+                    states[i].gdn_state_bak = alloc<float>(size_t(3) * 32 * 128 * 128, true);
+                }
+            } else {
+                const size_t kv_bytes =
+                    cfg.kv_q8 ? (size_t(2) * cfg.capacity * 272) : (size_t(2) * cfg.capacity * 256 * sizeof(__half));
+                states[i].kc          = alloc_bytes(kv_bytes, true);
+                states[i].vc          = alloc_bytes(kv_bytes, true);
+                states[i].idx_k_cache = alloc<__half>(size_t(cfg.capacity) * kIdxDim, true);
+                states[i].idx_k_blk   = alloc<__half>(size_t(cfg.capacity / kQSARatio) * kIdxDim, true);
+            }
+        }
+
+        if (has_ple) {
+            ple_conv_hist = alloc<float>(size_t(9) * kHCDim, true);
+            if (cfg.enable_mtp) {
+                ple_conv_hist_bak = alloc<float>(size_t(3) * 9 * kHCDim, true);
+            }
+        }
+
+        // Load in-file blk.40 MTP block if requested and present
+        if (cfg.enable_mtp && gguf.has_tensor("blk.40.nextn.eh_proj.weight")) {
+            has_mtp_block = true;
+            load_layer(40, mtp_layer, true, false);
+            mtp_eh_proj      = mat_from_shard0("blk.40.nextn.eh_proj.weight", 4096, kDim);
+            mtp_enorm        = f32_from_shard0("blk.40.nextn.enorm.weight");
+            mtp_hnorm        = f32_from_shard0("blk.40.nextn.hnorm.weight");
+            mtp_hc_head_norm = f32_from_shard0("blk.40.nextn.hc_head_norm.weight");
+            mtp_hc_head_down = mat_from_shard0("blk.40.nextn.hc_head_down.weight", kHCDim, kHCLowRank);
+            mtp_hc_head_up   = mat_from_shard0("blk.40.nextn.hc_head_up.weight", kHCLowRank, kHCDim);
+
+            mtp_state.is_attn = true;
+            const size_t kv_bytes =
+                cfg.kv_q8 ? (size_t(2) * cfg.capacity * 272) : (size_t(2) * cfg.capacity * 256 * sizeof(__half));
+            mtp_state.kc          = alloc_bytes(kv_bytes, true);
+            mtp_state.vc          = alloc_bytes(kv_bytes, true);
+            mtp_state.idx_k_cache = alloc<__half>(size_t(cfg.capacity) * kIdxDim, true);
+            mtp_state.idx_k_blk   = alloc<__half>(size_t(cfg.capacity / kQSARatio) * kIdxDim, true);
+        }
+
+        if (repack_dense_type) {
+            hip_check(hipStreamSynchronize(stream), "qwen4 repack sync");
+        }
+
+        // Allocate shared workspaces
+        const size_t ub = static_cast<size_t>(prefill_ub);
+        d_tokens        = alloc<int32_t>(ub);
+        d_res_hc        = alloc<float>(ub * kHCDim);
+        d_xn            = alloc<float>(ub * kHCDim);
+        d_xn_q8         = alloc<int8_t>(4 * kHCDim);
+        d_xn_d          = alloc<float>(4 * 256);
+        d_xn_bf16       = alloc<uint16_t>(ub * kHCDim);
+        d_lo_inj        = alloc<float>(ub * kHCDownRows);
+        d_lo_q8         = alloc<int8_t>(4 * kHCLowRank);
+        d_lo_d          = alloc<float>(4 * 8);
+        d_lo_bf16       = alloc<uint16_t>(ub * kHCLowRank);
+        d_inject        = alloc<float>(ub * kHC);
+        d_hc_gate       = alloc<float>(ub * kHCDim);
+        d_mixed         = alloc<float>(ub * kDim);
+        d_mixed_q8      = alloc<int8_t>(4 * kDim);
+        d_mixed_d       = alloc<float>(4 * 64);
+        d_mixed_bf16    = alloc<uint16_t>(ub * kDim);
+        d_block_out     = alloc<float>(ub * kDim);
+
+        if (has_ple) {
+            d_ple_emb    = alloc<float>(ub * kDim);
+            d_ple_emb16  = alloc<uint16_t>(ub * kDim);
+            d_ple_key    = alloc<float>(ub * kHCDim);
+            d_ple_val    = alloc<float>(ub * kDim);
+            d_ple_gated  = alloc<float>(ub * kHCDim);
+            d_ple_normed = alloc<float>(ub * kHCDim);
+        }
+
+        d_qkv_gate  = alloc<float>(ub * 12288);
+        d_qkv_split = alloc<float>(ub * 8192);
+        d_z_split   = alloc<float>(ub * 4096);
+        d_ba        = alloc<float>(ub * 64);
+        d_beta_s    = alloc<float>(ub * 32);
+        d_alpha_s   = alloc<float>(ub * 32);
+        GDNConfig gc{ 16, 32, 128, 4 };
+        gdn_work_fl  = prefill_gdn_workspace_floats(gc, prefill_ub);
+        d_gdn_work   = alloc<float>(gdn_work_fl);
+        d_attn_k     = alloc<float>(ub * 512);
+        d_attn_v     = alloc<float>(ub * 512);
+        d_attn_q     = alloc<float>(ub * 4096);
+        d_attn_gate  = alloc<float>(ub * 4096);
+        d_attn_out   = alloc<float>(ub * 4096);
+        attn_work_fl = std::max(ub * 4608, size_t(4) * 32 * 16 * 260);
+        d_attn_work  = alloc<float>(attn_work_fl);
+        d_attn_norm  = alloc<float>(size_t(4) * 4608);
+        d_attn_base  = alloc<int>(1);
+        d_out4k_q8   = alloc<int8_t>(4 * 4096);
+        d_out4k_d    = alloc<float>(4 * 128);
+        d_out4k_sum  = alloc<float>(4 * 128);
+        d_out4k_bf16 = alloc<uint16_t>(ub * 4096);
+
+        d_idx_q      = alloc<float>(ub * kIdxHeads * kIdxDim);
+        d_idx_k      = alloc<float>(ub * kIdxDim);
+        d_qsa_scores = alloc<float>(ub * size_t(cfg.capacity / kQSARatio));
+        d_qsa_sel    = alloc<int32_t>(ub * (kQSATopK + kQSARatio));
+        d_qsa_cnt    = alloc<int32_t>(ub);
+
+        d_router    = alloc<float>(ub * 256);
+        d_sh_router = alloc<float>(ub);
+        d_top_ids   = alloc<int32_t>(ub * 8);
+        d_top_w     = alloc<float>(ub * 8);
+        d_pf_route  = alloc<prefill_fast::MoERouting>(1);
+        d_ea_bf16   = alloc<uint16_t>(ub * 8 * 512);
+        d_eo_bf16   = alloc<uint16_t>(ub * 8 * kDim);
+        d_sg        = alloc<float>(ub * 512);
+        d_su        = alloc<float>(ub * 512);
+        d_sa_bf16   = alloc<uint16_t>(ub * 512);
+
+        d_eg    = alloc<float>(4 * 8 * 512);
+        d_eu    = alloc<float>(4 * 8 * 512);
+        d_ea_q8 = alloc<int8_t>(4 * 8 * 512);
+        d_ea_d  = alloc<float>(4 * 8 * 16);
+        d_eo    = alloc<float>(4 * 8 * kDim);
+        d_so    = alloc<float>(4 * kDim);
+        d_sa_q8 = alloc<int8_t>(4 * 512);
+        d_sa_d  = alloc<float>(4 * 16);
+        d_ctrl  = alloc<m4::Control>(1);
+        d_ctrl1 = alloc<m4::Control>(1);
+        d_ctrl4 = alloc<m4::Control>(1);
+        {
+            m4::Control c1{}, c4{};
+            c1.tokens = 1;
+            c4.tokens = 4;
+            hip_check(hipMemcpy(d_ctrl1, &c1, sizeof(c1), hipMemcpyHostToDevice), "init ctrl1");
+            hip_check(hipMemcpy(d_ctrl4, &c4, sizeof(c4), hipMemcpyHostToDevice), "init ctrl4");
+        }
+        d_union      = alloc<m4::ExpertUnion>(1);
+        d_mtp_emb    = alloc<float>(kDim);
+        d_mtp_eh_q8  = alloc<int8_t>(4 * 4096);
+        d_mtp_eh_d   = alloc<float>(4 * 128);
+        d_mtp_h      = alloc<float>(kHCDim);
+        d_trunk_last = alloc<float>(4 * kHCDim);
+        d_logits     = alloc<float>(size_t(4) * vocab);
+        d_amx_val    = alloc<float>(256);
+        d_amx_idx    = alloc<int32_t>(256);
+        d_argmax     = alloc<int32_t>(4);
+    }
+
+    ~Impl() {
+        for (int i = 0; i < 4; ++i) {
+            if (graph_exec[i]) {
+                (void) hipGraphExecDestroy(graph_exec[i]);
+                graph_exec[i] = nullptr;
+            }
+        }
+        if (mtp_graph) {
+            (void) hipGraphExecDestroy(mtp_graph);
+            mtp_graph = nullptr;
+        }
+        if (stream) {
+            (void) hipStreamSynchronize(stream);
+            (void) hipStreamDestroy(stream);
+        }
+        for (auto & [p, _] : owned) {
+            if (p) {
+                (void) hipFree(p);
+            }
+        }
+    }
+
+    void reset() {
+        token_history.clear();
+        mtp_pos = 0;
+        for (int i = 0; i < n_layers; ++i) {
+            if (!states[i].is_attn) {
+                hip_check(hipMemsetAsync(states[i].conv_hist, 0, size_t(8192) * 3 * sizeof(float), stream),
+                          "reset conv");
+                hip_check(hipMemsetAsync(states[i].gdn_state, 0, size_t(32) * 128 * 128 * sizeof(float), stream),
+                          "reset gdn");
+            } else {
+                states[i].pooled_blks = 0;
+            }
+        }
+        if (has_ple) {
+            hip_check(hipMemsetAsync(ple_conv_hist, 0, size_t(9) * kHCDim * sizeof(float), stream), "reset ple");
+        }
+        if (has_mtp_block) {
+            mtp_state.pooled_blks = 0;
+        }
+        hip_check(hipStreamSynchronize(stream), "reset sync");
+    }
+
+    // O(1) zero-replay rollback: restore exact post-token `slot` (0, 1, or 2) GDN/PLE state in ~0.3 ms!
+    void restore_snapshot_slot(int slot) {
+        for (int i = 0; i < n_layers; ++i) {
+            if (!states[i].is_attn) {
+                hip_check(hipMemcpyAsync(states[i].conv_hist, states[i].conv_hist_bak + size_t(slot) * 8192 * 3,
+                                         size_t(8192) * 3 * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                          "rest conv slot");
+                hip_check(hipMemcpyAsync(states[i].gdn_state, states[i].gdn_state_bak + size_t(slot) * 32 * 128 * 128,
+                                         size_t(32) * 128 * 128 * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                          "rest gdn slot");
+            }
+        }
+        if (has_ple && ple_conv_hist_bak) {
+            hip_check(hipMemcpyAsync(ple_conv_hist, ple_conv_hist_bak + size_t(slot) * 9 * kHCDim,
+                                     size_t(9) * kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                      "rest ple slot");
+        }
+    }
+
+    // Host-side PLE n-gram hash + madvise + IQ4_NL gather for `n_tokens` tokens starting at `base_pos`.
+    // Assumes `token_history` already holds tokens [0 .. base_pos + n_tokens - 1].
+    void gather_ple_upload(int base_pos, int n_tokens, bool also_bf16) {
+        if (!has_ple) {
+            return;
+        }
+        const int    n_heads = ple_n_heads;  // 16
+        const size_t n_rows  = size_t(n_tokens) * n_heads;
+        const size_t row_sz =
+            (ple_table_type == GGML_TYPE_IQ4_NL) ? size_t(ple_head_dim / 32) * 18 : size_t(ple_head_dim) * 4;
+        std::vector<int32_t> idxs(n_rows);
+        for (int i = 0; i < n_tokens; ++i) {
+            const int pos = base_pos + i;
+            int64_t   ctx[8];
+            ctx[0]   = token_history[pos];
+            bool cut = false;
+            for (int s = 1; s < ple_ngram_size; ++s) {
+                const int64_t prev = (pos - s >= 0) ? token_history[pos - s] : -1;
+                cut                = cut || prev < 0 || prev == ple_eos_id;
+                ctx[s]             = cut ? ple_eos_id : prev;
+            }
+            for (int n = 2; n <= ple_ngram_size; ++n) {
+                uint64_t mixed = uint64_t(ctx[0]) * ple_multipliers[0];
+                for (int j = 1; j < n; ++j) {
+                    mixed ^= uint64_t(ctx[j]) * ple_multipliers[j];
+                }
+                const int base_h = (n - 2) * ple_heads_per;
+                for (int g = 0; g < ple_heads_per; ++g) {
+                    const int h = base_h + g;
+                    idxs[size_t(i) * n_heads + h] =
+                        static_cast<int32_t>(mixed % ple_head_vocabs[h] + ple_head_offsets[h]);
+                }
+            }
+        }
+
+        // Queue parallel kernel page-cache prefetch for batches
+        if (n_rows >= 32) {
+            const long page = ::sysconf(_SC_PAGESIZE);
+            if (page > 0) {
+                const uintptr_t base_addr = reinterpret_cast<uintptr_t>(ple_table_host);
+                const uintptr_t mask      = ~(uintptr_t(page) - 1);
+                uintptr_t       prev_pg   = 0;
+                for (int32_t r : idxs) {
+                    const uintptr_t a0 = (base_addr + size_t(r) * row_sz) & mask;
+                    const uintptr_t a1 = base_addr + size_t(r) * row_sz + row_sz;
+                    if (a0 != prev_pg) {
+                        (void) ::madvise(reinterpret_cast<void *>(a0), a1 - a0, MADV_WILLNEED);
+                        prev_pg = a0;
+                    }
+                }
+            }
+        }
+
+        ple_host_buf.resize(n_rows * size_t(ple_head_dim));
+        auto dequant_range = [&](size_t k0, size_t k1) {
+            for (size_t k = k0; k < k1; ++k) {
+                const uint8_t * sp = ple_table_host + size_t(idxs[k]) * row_sz;
+                float *         dp = ple_host_buf.data() + k * size_t(ple_head_dim);
+                if (ple_table_type == GGML_TYPE_IQ4_NL) {
+                    dequant_iq4nl_row_host(sp, dp, ple_head_dim);
+                } else {
+                    std::memcpy(dp, sp, size_t(ple_head_dim) * sizeof(float));
+                }
+            }
+        };
+        if (n_rows >= 1024) {
+            const int                nt = std::min<int>(16, std::max<int>(1, int(std::thread::hardware_concurrency())));
+            const size_t             blk = (n_rows + nt - 1) / nt;
+            std::vector<std::thread> th;
+            th.reserve(nt - 1);
+            for (int w = 1; w < nt; ++w) {
+                const size_t a = std::min(n_rows, size_t(w) * blk), b = std::min(n_rows, a + blk);
+                th.emplace_back([&, a, b] { dequant_range(a, b); });
+            }
+            dequant_range(0, std::min(n_rows, blk));
+            for (auto & x : th) {
+                x.join();
+            }
+        } else {
+            dequant_range(0, n_rows);
+        }
+
+        hip_check(hipMemcpyAsync(d_ple_emb, ple_host_buf.data(), ple_host_buf.size() * sizeof(float),
+                                 hipMemcpyHostToDevice, stream),
+                  "ple emb h2d");
+        if (also_bf16) {
+            const int count4 = (n_tokens * kDim) / 4;
+            prefill_fast::f32_to_bf16_vec_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(d_ple_emb, d_ple_emb16,
+                                                                                           count4);
+        }
+    }
+
+    // Run PLE block on blk.1 (modifies d_res_hc [n_tokens, 8192] in place).
+    void run_ple(const Qwen4LayerWeights & lw, int n_tokens, bool is_prefill, bool update_hist) {
+        if (!lw.has_ple) {
+            return;
+        }
+        if (is_prefill) {
+            dispatch_dense_bf16(lw.ple_key, d_ple_emb16, d_ple_key, nullptr, n_tokens, 0, stream);
+            dispatch_dense_bf16(lw.ple_value, d_ple_emb16, d_ple_val, nullptr, n_tokens, 0, stream);
+        } else {
+            bf16_matvec_kernel<<<(kHCDim + 3) / 4, 128, 0, stream>>>(lw.ple_key, d_ple_emb, d_ple_key, n_tokens);
+            bf16_matvec_kernel<<<(kDim + 3) / 4, 128, 0, stream>>>(lw.ple_value, d_ple_emb, d_ple_val, n_tokens);
+        }
+        ple_gate_norm_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(d_ple_key, d_ple_val, d_res_hc, lw.ple_norm_key,
+                                                                      lw.ple_norm_query, lw.ple_norm_conv, d_ple_gated,
+                                                                      d_ple_normed, n_tokens, rms_eps);
+        ple_dilated_conv_add_kernel<<<kHCDim / 256, 256, 0, stream>>>(
+            d_ple_normed, d_ple_gated, lw.ple_conv1d, ple_conv_hist,
+            (!is_prefill && n_tokens > 1) ? ple_conv_hist_bak : nullptr, d_res_hc, n_tokens, update_hist);
+        hip_check(hipGetLastError(), "run_ple");
+    }
+
+    // Run Full Attention + QSA Sparse Indexer for a layer (shared between prefill and decode!).
+    void run_attention(const Qwen4LayerWeights & lw,
+                       Qwen4LayerState &         st,
+                       int                       base_pos,
+                       int                       n_tokens,
+                       bool                      is_prefill) {
+        const int n_kv = base_pos + n_tokens;
+        // 1. Always project and store raw indexer K into cache so sparse selection is ready past 2051 tokens.
+        if (is_prefill) {
+            dispatch_dense_bf16(lw.idx_k_proj, d_mixed_bf16, d_idx_k, nullptr, n_tokens, 0, stream);
+            qsa_store_k_kernel<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, st.idx_k_cache, base_pos, n_tokens);
+        } else {
+            bf16_matvec_kernel<<<(kIdxDim + 3) / 4, 128, 0, stream>>>(lw.idx_k_proj, d_mixed, d_idx_k, n_tokens);
+            qsa_store_k_dev_kernel<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, st.idx_k_cache, d_attn_base, n_tokens);
+        }
+
+        // 2. Project Q (+gate), K, V
+        if (is_prefill) {
+            dispatch_dense_bf16(lw.wq, d_mixed_bf16, d_qkv_split, nullptr, n_tokens, 0, stream);
+            dispatch_dense_bf16(lw.wk, d_mixed_bf16, d_attn_k, nullptr, n_tokens, 0, stream);
+            dispatch_dense_bf16(lw.wv, d_mixed_bf16, d_attn_v, nullptr, n_tokens, 0, stream);
+        } else {
+            m4::project(lw.wq, d_mixed_q8, d_mixed_d, d_qkv_split, d_ctrl, nullptr, false, nullptr, stream);
+            m4::project(lw.wk, d_mixed_q8, d_mixed_d, d_attn_k, d_ctrl, nullptr, false, nullptr, stream);
+            m4::project(lw.wv, d_mixed_q8, d_mixed_d, d_attn_v, d_ctrl, nullptr, false, nullptr, stream);
+        }
+
+        const bool use_qsa = (n_kv > kQSATopK + kQSARatio - 1);
+        if (!use_qsa && is_prefill) {
+            // Fast path: FlashAttention FP16 WMMA prefill (exact match for n_kv <= 2051!)
+            hipError_t fa_err =
+                cfg.kv_q8 ?
+                    gungnir_flash_attention_bf16_kvq8(d_qkv_split, d_attn_k, d_attn_v, lw.q_norm, lw.k_norm, n_tokens,
+                                                      base_pos, cfg.capacity, 16, 2, 256, 64, freq_base, st.kc, st.vc,
+                                                      d_out4k_bf16, d_attn_work, attn_work_fl, rms_eps, stream) :
+                    gungnir_flash_attention_bf16(d_qkv_split, d_attn_k, d_attn_v, lw.q_norm, lw.k_norm, n_tokens,
+                                                 base_pos, cfg.capacity, 16, 2, 256, 64, freq_base, st.kc, st.vc,
+                                                 d_out4k_bf16, d_attn_work, attn_work_fl, rms_eps, stream);
+            hip_check(fa_err, "qwen4 flash_attention_bf16");
+            dispatch_dense_bf16(lw.wo, d_out4k_bf16, d_block_out, nullptr, n_tokens, 0, stream);
+            return;
+        }
+
+        if (!use_qsa && !is_prefill) {
+            // Fast Batched Split-KV GQA decode path (n_kv <= 2051): graph-capture-safe via d_attn_base!
+            m4::attention_batch_splitkv_dev(d_qkv_split, d_attn_k, d_attn_v, lw.q_norm, lw.k_norm, n_tokens,
+                                            d_attn_base, cfg.capacity, st.kc, st.vc, d_attn_out, d_out4k_q8, d_out4k_d,
+                                            d_out4k_sum, d_attn_work, d_attn_norm, cfg.kv_q8, rms_eps, stream);
+            m4::project(lw.wo, d_out4k_q8, d_out4k_d, d_block_out, d_ctrl, nullptr, false, nullptr, stream);
+            return;
+        }
+
+        // Norm + RoPE + KV store + gate split (for QSA sparse path n_kv > 2051)
+        qwen4_attn_prep_kv_kernel<<<dim3(18, n_tokens), 256, 0, stream>>>(
+            d_qkv_split, d_attn_k, d_attn_v, lw.q_norm, lw.k_norm, d_attn_q, d_attn_gate, st.kc, st.vc, base_pos,
+            cfg.capacity, n_tokens, cfg.kv_q8, freq_base, rms_eps);
+
+        // QSA Sparse Attention path (n_kv > 2051): pool newly completed 4-token blocks, score, select top-512 blocks!
+        const int complete_blks = n_kv / kQSARatio;
+        if (complete_blks > st.pooled_blks) {
+            const int n_new = complete_blks - st.pooled_blks;
+            qsa_pool_norm_rope_kernel<<<n_new, kIdxDim, 0, stream>>>(st.idx_k_cache, lw.idx_k_norm, st.idx_k_blk,
+                                                                     st.pooled_blks, n_new, freq_base, rms_eps);
+            st.pooled_blks = complete_blks;
+        }
+        if (is_prefill) {
+            dispatch_dense_bf16(lw.idx_q_proj, d_mixed_bf16, d_idx_q, nullptr, n_tokens, 0, stream);
+        } else {
+            bf16_matvec_kernel<<<(kIdxHeads * kIdxDim + 3) / 4, 128, 0, stream>>>(lw.idx_q_proj, d_mixed, d_idx_q,
+                                                                                  n_tokens);
+        }
+        qsa_norm_rope_q_kernel<<<dim3(kIdxHeads, n_tokens), kIdxDim, 0, stream>>>(d_idx_q, lw.idx_q_norm, base_pos,
+                                                                                  n_tokens, freq_base, rms_eps);
+        qsa_score_blocks_kernel<<<dim3((complete_blks + 3) / 4, n_tokens), 128, 0, stream>>>(
+            d_idx_q, st.idx_k_blk, d_qsa_scores, base_pos, n_tokens, complete_blks);
+        qsa_select_topk_kernel<<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, base_pos, n_tokens,
+                                                             complete_blks);
+        qsa_sparse_gqa_kernel<<<dim3(2, n_tokens), 256, 0, stream>>>(
+            d_attn_q, static_cast<const __half *>(st.kc), static_cast<const __half *>(st.vc), d_qsa_sel, d_qsa_cnt,
+            d_attn_out, cfg.capacity, n_tokens, cfg.kv_q8);
+
+        if (is_prefill) {
+            qwen4_attn_gate_quant_kernel<<<dim3(128 / 8, n_tokens), 256, 0, stream>>>(d_attn_out, d_attn_gate, nullptr,
+                                                                                      nullptr, d_out4k_bf16, n_tokens);
+            dispatch_dense_bf16(lw.wo, d_out4k_bf16, d_block_out, nullptr, n_tokens, 0, stream);
+        } else {
+            qwen4_attn_gate_quant_kernel<<<dim3(128 / 8, n_tokens), 256, 0, stream>>>(
+                d_attn_out, d_attn_gate, d_out4k_q8, d_out4k_d, nullptr, n_tokens);
+            m4::project(lw.wo, d_out4k_q8, d_out4k_d, d_block_out, d_ctrl, nullptr, false, nullptr, stream);
+        }
+        hip_check(hipGetLastError(), "run_attention_qsa");
+    }
+
+    // Run HC mix for PREFILL (T > 4): grouped norm -> down_inject -> silu -> up -> pre_gated -> d_mixed + d_mixed_bf16.
+    void run_hc_mix_prefill(const float * w_norm, Matrix w_down, Matrix w_up, bool has_inject, int n_tokens) {
+        hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(d_res_hc, w_norm, d_xn, nullptr, nullptr,
+                                                                              d_xn_bf16, n_tokens, rms_eps);
+        dispatch_dense_bf16(w_down, d_xn_bf16, d_lo_inj, nullptr, n_tokens, 0, stream);
+        hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16,
+                                                          has_inject ? d_inject : nullptr,
+                                                          has_inject ? kHCDownRows : kHCLowRank, n_tokens);
+        dispatch_dense_bf16(w_up, d_lo_bf16, d_hc_gate, nullptr, n_tokens, 0, stream);
+        hc_pre_gated_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(d_xn, d_hc_gate, d_mixed, d_mixed_bf16,
+                                                                            n_tokens);
+    }
+
+    // Run HC mix for DECODE (T=1..4): fused zero-DRAM up+collapse! Assumes d_xn/d_xn_q8/d_xn_d are ready if already_normed.
+    void run_hc_mix_decode(const float * w_norm,
+                           Matrix        w_down,
+                           Matrix        w_up,
+                           bool          has_inject,
+                           bool          already_normed,
+                           int           n_tokens) {
+        if (!already_normed) {
+            hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(d_res_hc, w_norm, d_xn, d_xn_q8,
+                                                                                  d_xn_d, nullptr, n_tokens, rms_eps);
+        }
+        dispatch_hc_down_splitk(w_down, d_xn_q8, d_xn_d, d_lo_inj, d_ctrl, n_tokens, stream);
+        hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, d_lo_q8, d_lo_d, nullptr,
+                                                          has_inject ? d_inject : nullptr,
+                                                          has_inject ? kHCDownRows : kHCLowRank, n_tokens);
+        dispatch_hc_up_collapse_decode(w_up, d_lo_q8, d_lo_d, d_xn, d_mixed, n_tokens, stream);
+        qwen4_quant_f32_kernel<<<(n_tokens * 64 + 7) / 8, 256, 0, stream>>>(d_mixed, d_mixed_q8, d_mixed_d,
+                                                                            n_tokens * 64);
+    }
+
+    // Run FFN (Routed MoE + Shared Expert) for PREFILL -> writes d_block_out [n_tokens, 2048].
+    void run_ffn_prefill(const Qwen4LayerWeights & lw, int n_tokens) {
+        dispatch_dense_bf16(lw.router, d_mixed_bf16, d_router, nullptr, n_tokens, 0, stream);
+        prefill_fast::route_topk_batch_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
+        prefill_fast::shared_router_dot_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(lw.shared_router, d_mixed_bf16,
+                                                                                       d_sh_router, n_tokens);
+        const int bm = (n_tokens >= 1024) ? 64 : 32;
+        prefill_fast::moe_build_routing_kernel<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_pf_route, bm);
+
+        // Routed MoE Gate+Up+SiLU -> d_ea_bf16
+        if (bm == 64) {
+            if (lw.exp_gate.type == 12) {
+                launch_moe_gu_impl<12, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+            } else if (lw.exp_gate.type == 13) {
+                launch_moe_gu_impl<13, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+            } else if (lw.exp_gate.type == 14) {
+                launch_moe_gu_impl<14, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+            } else {
+                launch_moe_gu_impl<8, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+            }
+        } else {
+            if (lw.exp_gate.type == 12) {
+                launch_moe_gu_impl<12, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+            } else if (lw.exp_gate.type == 13) {
+                launch_moe_gu_impl<13, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+            } else if (lw.exp_gate.type == 14) {
+                launch_moe_gu_impl<14, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+            } else {
+                launch_moe_gu_impl<8, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+            }
+        }
+
+        // Routed MoE Down -> d_eo_bf16
+        if (bm == 64) {
+            if (lw.exp_down.type == 13) {
+                launch_moe_down_impl<13, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+            } else if (lw.exp_down.type == 14) {
+                launch_moe_down_impl<14, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+            } else if (lw.exp_down.type == 12) {
+                launch_moe_down_impl<12, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+            } else {
+                launch_moe_down_impl<8, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+            }
+        } else {
+            if (lw.exp_down.type == 13) {
+                launch_moe_down_impl<13, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+            } else if (lw.exp_down.type == 14) {
+                launch_moe_down_impl<14, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+            } else if (lw.exp_down.type == 12) {
+                launch_moe_down_impl<12, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+            } else {
+                launch_moe_down_impl<8, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+            }
+        }
+
+        // Shared expert -> d_block_out = gated shared expert, then combine_bf16_vec adds weighted routed experts!
+        dispatch_dense_bf16(lw.sh_gate, d_mixed_bf16, d_sg, nullptr, n_tokens, 0, stream);
+        dispatch_dense_bf16(lw.sh_up, d_mixed_bf16, d_su, nullptr, n_tokens, 0, stream);
+        const int sa_cnt4 = (n_tokens * 512) / 4;
+        prefill_fast::silu_mul_to_bf16_kernel<<<(sa_cnt4 + 255) / 256, 256, 0, stream>>>(d_sg, d_su, d_sa_bf16,
+                                                                                         sa_cnt4);
+        hip_check(hipMemsetAsync(d_block_out, 0, size_t(n_tokens) * kDim * sizeof(float), stream), "zero block_out");
+        dispatch_dense_bf16(lw.sh_down, d_sa_bf16, d_block_out, d_sh_router, n_tokens, 2, stream);
+        prefill_fast::combine_bf16_vec_kernel<<<dim3(1, n_tokens), 256, 0, stream>>>(d_block_out, d_eo_bf16, d_top_w,
+                                                                                     n_tokens);
+    }
+
+    // Run FFN for DECODE (T=1..4) -> writes d_block_out [n_tokens, 2048].
+    void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens) {
+        m4::project_f32(lw.router, d_mixed, d_router, d_ctrl, nullptr, stream);
+        qwen4_shared_router_kernel<<<n_tokens, 256, 0, stream>>>(d_mixed, lw.shared_router, d_sh_router, n_tokens);
+        qwen4_route_compact_kernel<<<n_tokens, 256, 0, stream>>>(d_router, d_top_ids, d_top_w, d_union, n_tokens);
+        m4::compact(d_top_ids, d_ctrl, 256, d_union, stream);
+
+        // Shared expert gate + up + silu
+        m4::project(lw.sh_gate, d_mixed_q8, d_mixed_d, d_sg, d_ctrl, nullptr, false, nullptr, stream);
+        m4::project(lw.sh_up, d_mixed_q8, d_mixed_d, d_su, d_ctrl, nullptr, false, nullptr, stream);
+        qwen4_silu_mul_quant_kernel<<<(n_tokens * 16 + 7) / 8, 256, 0, stream>>>(d_sg, d_su, d_sa_q8, d_sa_d,
+                                                                                 n_tokens * 16);
+        m4::project(lw.sh_down, d_sa_q8, d_sa_d, d_so, d_ctrl, nullptr, false, nullptr, stream);
+
+        // Routed experts gate + up + silu + down
+        m4::project(lw.exp_gate, d_mixed_q8, d_mixed_d, d_eg, d_ctrl, d_union, false, nullptr, stream);
+        m4::project(lw.exp_up, d_mixed_q8, d_mixed_d, d_eu, d_ctrl, d_union, false, nullptr, stream);
+        qwen4_silu_mul_quant_kernel<<<(n_tokens * 8 * 16 + 7) / 8, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
+                                                                                     n_tokens * 8 * 16);
+        m4::project(lw.exp_down, d_ea_q8, d_ea_d, d_eo, d_ctrl, d_union, true, nullptr, stream);
+
+        qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
+            d_eo, d_top_w, d_so, d_sh_router, d_block_out, n_tokens);
+    }
+
+    // Prefill a chunk of `n_tokens` starting at `base_pos`, computing logits for the LAST token if `want_logits`.
+    void prefill_chunk(const int32_t * tokens, int base_pos, int n_tokens, bool want_logits) {
+        if (n_tokens <= 4) {
+            decode_batch(tokens, base_pos, n_tokens, want_logits, true);
+            return;
+        }
+        hip_check(hipMemcpyAsync(d_tokens, tokens, size_t(n_tokens) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                  "pf tokens h2d");
+        embed_init_kernel<true>
+            <<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(embedding, d_tokens, d_res_hc, n_tokens);
+        if (has_ple) {
+            gather_ple_upload(base_pos, n_tokens, true);
+        }
+
+        GDNConfig gc{ 16, 32, 128, 4 };
+        for (int i = 0; i < n_layers; ++i) {
+            const auto & lw = layers[i];
+            if (lw.has_ple) {
+                run_ple(lw, n_tokens, true, true);
+            }
+            run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, n_tokens);
+            if (!lw.is_attn) {
+                dispatch_dense_bf16(lw.qkv_gate, d_mixed_bf16, d_qkv_gate, nullptr, n_tokens, 0, stream);
+                dispatch_dense_bf16(lw.beta_alpha, d_mixed_bf16, d_ba, nullptr, n_tokens, 0, stream);
+                split_qkv_z_prefill_kernel<<<dim3(12288 / 256, n_tokens), 256, 0, stream>>>(d_qkv_gate, d_qkv_split,
+                                                                                            d_z_split, n_tokens);
+                split_ba_prefill_kernel<<<n_tokens, 64, 0, stream>>>(d_ba, d_beta_s, d_alpha_s, n_tokens);
+                prefill_gdn_ordered(gc, d_qkv_split, d_z_split, d_alpha_s, d_beta_s, lw.conv_w, lw.dt_bias, lw.decay_a,
+                                    lw.ssm_norm, states[i].conv_hist, states[i].gdn_state, nullptr, d_gdn_work,
+                                    gdn_work_fl, n_tokens, base_pos, cfg.capacity, rms_eps, stream, d_out4k_bf16,
+                                    /*sigmoid_gate=*/true);
+                dispatch_dense_bf16(lw.ssm_out, d_out4k_bf16, d_block_out, nullptr, n_tokens, 0, stream);
+            } else {
+                run_attention(lw, states[i], base_pos, n_tokens, true);
+            }
+            // Combine attn output into res_hc + immediately compute FFN grouped norm!
+            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, d_xn, nullptr, nullptr, d_xn_bf16, n_tokens, rms_eps);
+            dispatch_dense_bf16(lw.hc_ffn_down_inject, d_xn_bf16, d_lo_inj, nullptr, n_tokens, 0, stream);
+            hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16, d_inject,
+                                                              kHCDownRows, n_tokens);
+            dispatch_dense_bf16(lw.hc_ffn_up, d_lo_bf16, d_hc_gate, nullptr, n_tokens, 0, stream);
+            hc_pre_gated_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(d_xn, d_hc_gate, d_mixed, d_mixed_bf16,
+                                                                                n_tokens);
+
+            run_ffn_prefill(lw, n_tokens);
+            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, nullptr, nullptr, nullptr, nullptr, nullptr, n_tokens, rms_eps);
+        }
+
+        if (want_logits) {
+            // Save final token's res_hc [8192] for MTP handoff and compute final head logits for last token only!
+            hip_check(hipMemcpyAsync(d_trunk_last, d_res_hc + size_t(n_tokens - 1) * kHCDim, kHCDim * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream),
+                      "save trunk last");
+            hip_check(hipMemcpyAsync(d_res_hc, d_trunk_last, kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                      "copy last res");
+            m4::Control ctrl{};
+            ctrl.tokens = 1;
+            hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl=1");
+            run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, 1);
+            m4::project(head, d_mixed_q8, d_mixed_d, d_logits, d_ctrl, nullptr, false, nullptr, stream);
+            qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, vocab);
+            qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
+        }
+    }
+
+    // Emit the full 40-layer Qwen 4 decode body + logits + argmax onto `stream` (graph-capture-safe!).
+    void emit_decode_body(int base_pos, int n_tokens, bool want_logits, bool commit_state) {
+        embed_init_kernel<true>
+            <<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(embedding, d_tokens, d_res_hc, n_tokens);
+        for (int i = 0; i < n_layers; ++i) {
+            const auto & lw = layers[i];
+            if (lw.has_ple) {
+                run_ple(lw, n_tokens, false, commit_state);
+            }
+            const bool already_normed = (i > 0 && !lw.has_ple);
+            run_hc_mix_decode(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, already_normed, n_tokens);
+
+            if (!lw.is_attn) {
+                m4::project(lw.qkv_gate, d_mixed_q8, d_mixed_d, d_qkv_gate, d_ctrl, nullptr, false, nullptr, stream);
+                m4::project(lw.beta_alpha, d_mixed_q8, d_mixed_d, d_ba, d_ctrl, nullptr, false, nullptr, stream);
+                qwen4_gdn_conv_norm_kernel<<<64, 128, 0, stream>>>(d_qkv_gate, lw.conv_w, states[i].conv_hist,
+                                                                   (n_tokens > 1) ? states[i].conv_hist_bak : nullptr,
+                                                                   d_qkv_split, n_tokens, commit_state, rms_eps);
+                qwen4_gdn_recur_sigmoid_quant_kernel<<<32, 128, 0, stream>>>(
+                    d_qkv_split, d_qkv_gate, d_ba, lw.dt_bias, lw.decay_a, lw.ssm_norm, states[i].gdn_state,
+                    (n_tokens > 1) ? states[i].gdn_state_bak : nullptr, d_out4k_q8, d_out4k_d, n_tokens, commit_state,
+                    rms_eps);
+                m4::project(lw.ssm_out, d_out4k_q8, d_out4k_d, d_block_out, d_ctrl, nullptr, false, nullptr, stream);
+            } else {
+                run_attention(lw, states[i], base_pos, n_tokens, false);
+            }
+
+            // Fused HC combine + next FFN grouped RMSNorm + Q8_1!
+            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, d_xn, d_xn_q8, d_xn_d, nullptr, n_tokens, rms_eps);
+            run_hc_mix_decode(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, true, n_tokens);
+            run_ffn_decode(lw, n_tokens);
+
+            // Fused HC combine + next layer's attn grouped norm (unless next layer is blk.1 PLE or end of trunk!)
+            const bool fuse_next = (i + 1 < n_layers) && !layers[i + 1].has_ple;
+            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, fuse_next ? layers[i + 1].hc_attn_norm : nullptr,
+                fuse_next ? d_xn : nullptr, fuse_next ? d_xn_q8 : nullptr, fuse_next ? d_xn_d : nullptr, nullptr,
+                n_tokens, rms_eps);
+        }
+
+        hip_check(hipMemcpyAsync(d_trunk_last, d_res_hc, size_t(n_tokens) * kHCDim * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream),
+                  "save trunk res_hc");
+
+        if (want_logits) {
+            run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, n_tokens);
+            m4::project(head, d_mixed_q8, d_mixed_d, d_logits, d_ctrl, nullptr, false, nullptr, stream);
+            for (int t = 0; t < n_tokens; ++t) {
+                qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits + size_t(t) * vocab, d_amx_val, d_amx_idx,
+                                                                    vocab);
+                qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax + t, 128);
+            }
+        }
+    }
+
+    // Decode 1..4 tokens starting at `base_pos`. Uses Retained-PM4 HIP Graph for n_kv <= 2051!
+    void decode_batch(const int32_t * tokens, int base_pos, int n_tokens, bool want_logits, bool commit_state) {
+        m4::Control ctrl{};
+        ctrl.tokens = n_tokens;
+        hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl h2d");
+        hip_check(hipMemcpyAsync(d_attn_base, &base_pos, sizeof(int), hipMemcpyHostToDevice, stream), "base h2d");
+        hip_check(hipMemcpyAsync(d_tokens, tokens, size_t(n_tokens) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                  "dec tokens h2d");
+        if (has_ple) {
+            gather_ple_upload(base_pos, n_tokens, false);
+        }
+
+        const bool graphable = want_logits && commit_state && n_tokens >= 1 && n_tokens <= 4 &&
+                               (base_pos + n_tokens <= kQSATopK + kQSARatio - 1);
+        if (graphable) {
+            hipGraphExec_t & exec = graph_exec[n_tokens - 1];
+            if (!exec) {
+                hipGraph_t graph = nullptr;
+                hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "qwen4 graph begin");
+                emit_decode_body(0, n_tokens, true, true);
+                hip_check(hipStreamEndCapture(stream, &graph), "qwen4 graph end");
+                hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "qwen4 graph instantiate");
+                (void) hipGraphDestroy(graph);
+            }
+            hip_check(hipGraphLaunch(exec, stream), "qwen4 graph launch");
+            return;
+        }
+        emit_decode_body(base_pos, n_tokens, want_logits, commit_state);
+    }
+
+    // Run 1 step of in-file Qwen 4 MTP drafter (`blk.40`) using a captured Retained-PM4 HIP Graph (for pos <= 2050)!
+    int32_t run_mtp_step(int32_t token_id, int pos, int head_rows_limit) {
+        hip_check(hipMemcpyAsync(d_tokens, &token_id, sizeof(int32_t), hipMemcpyHostToDevice, stream), "mtp tok");
+        hip_check(hipMemcpyAsync(d_attn_base, &pos, sizeof(int), hipMemcpyHostToDevice, stream), "mtp pos");
+
+        auto emit_mtp = [&]() {
+            embed_init_kernel<false><<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens, d_mtp_emb, 1);
+            qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, d_mtp_h, mtp_enorm, mtp_hnorm, d_mtp_eh_q8,
+                                                              d_mtp_eh_d, rms_eps);
+            m4::project(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, d_res_hc, d_ctrl4, nullptr, false, nullptr, stream);
+            // Set d_ctrl = 1 via D2D copy from permanent d_ctrl1 (graph-safe!)
+            hip_check(hipMemcpyAsync(d_ctrl, d_ctrl1, sizeof(m4::Control), hipMemcpyDeviceToDevice, stream), "mtp c1");
+            run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true, false,
+                              1);
+            run_attention(mtp_layer, mtp_state, pos, 1, false);
+            hc_combine_norm_quant_kernel<<<dim3(kHC, 1), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, mtp_layer.hc_ffn_norm, d_xn, d_xn_q8, d_xn_d, nullptr, 1, rms_eps);
+            run_hc_mix_decode(mtp_layer.hc_ffn_norm, mtp_layer.hc_ffn_down_inject, mtp_layer.hc_ffn_up, true, true, 1);
+            run_ffn_decode(mtp_layer, 1);
+            hc_combine_norm_quant_kernel<<<dim3(kHC, 1), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, nullptr, nullptr, nullptr, nullptr, nullptr, 1, rms_eps);
+            hip_check(hipMemcpyAsync(d_mtp_h, d_res_hc, kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                      "mtp h_out");
+            run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, false, 1);
+            Matrix hmat = head;
+            if (head_rows_limit > 0 && head_rows_limit < vocab) {
+                hmat = slice_rows(head, 0, head_rows_limit);
+            }
+            m4::project(hmat, d_mixed_q8, d_mixed_d, d_logits, d_ctrl1, nullptr, false, nullptr, stream);
+            qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows);
+            qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
+        };
+
+        if (pos + 1 <= kQSATopK + kQSARatio - 1) {
+            if (!mtp_graph || mtp_graph_lim != head_rows_limit) {
+                if (mtp_graph) {
+                    (void) hipGraphExecDestroy(mtp_graph);
+                    mtp_graph = nullptr;
+                }
+                hipGraph_t g = nullptr;
+                hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp graph begin");
+                emit_mtp();
+                hip_check(hipStreamEndCapture(stream, &g), "mtp graph end");
+                hip_check(hipGraphInstantiate(&mtp_graph, g, nullptr, nullptr, 0), "mtp graph inst");
+                (void) hipGraphDestroy(g);
+                mtp_graph_lim = head_rows_limit;
+            }
+            hip_check(hipGraphLaunch(mtp_graph, stream), "mtp graph launch");
+        } else {
+            emit_mtp();
+        }
+        int32_t pred = 0;
+        hip_check(hipMemcpyAsync(&pred, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost, stream), "mtp pred d2h");
+        hip_check(hipStreamSynchronize(stream), "mtp sync");
+        return pred;
+    }
+
+    int32_t run_prefill_all(const std::vector<int32_t> & prompt) {
+        reset();
+        const int n = int(prompt.size());
+        if (n <= 0 || n >= cfg.capacity) {
+            throw std::invalid_argument("invalid Qwen4 prompt length");
+        }
+        token_history = prompt;
+        for (int off = 0; off < n; off += prefill_ub) {
+            const int cnt = std::min(prefill_ub, n - off);
+            prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n));
+        }
+        int32_t first_tok = 0;
+        hip_check(hipMemcpyAsync(&first_tok, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost, stream),
+                  "first tok d2h");
+        hip_check(hipStreamSynchronize(stream), "prefill sync");
+        return first_tok;
+    }
+};
+
+Qwen4Engine::Qwen4Engine(const EngineConfig & cfg, GGUFFile && gguf, Tokenizer && tok) :
+    impl_(std::make_unique<Impl>(cfg, std::move(gguf), std::move(tok))) {}
+
+Qwen4Engine::~Qwen4Engine() = default;
+
+const Tokenizer & Qwen4Engine::tokenizer() const {
+    return impl_->tok;
+}
+
+const EngineConfig & Qwen4Engine::config() const {
+    return impl_->cfg;
+}
+
+int Qwen4Engine::vocab_size() const {
+    return impl_->vocab;
+}
+
+int Qwen4Engine::capacity() const {
+    return impl_->cfg.capacity;
+}
+
+bool Qwen4Engine::has_mtp() const {
+    return impl_->has_mtp_block;
+}
+
+size_t Qwen4Engine::gpu_allocated_bytes() const {
+    return impl_->allocated_bytes;
+}
+
+void Qwen4Engine::reset() {
+    impl_->reset();
+}
+
+std::vector<float> Qwen4Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {
+    (void) impl_->run_prefill_all(prompt_tokens);
+    std::vector<float> out(size_t(impl_->vocab));
+    hip_check(hipMemcpy(out.data(), impl_->d_logits, out.size() * sizeof(float), hipMemcpyDeviceToHost),
+              "eval_last_logits d2h");
+    return out;
+}
+
+GenerationResult Qwen4Engine::generate_ar(const std::vector<int32_t> & prompt_tokens,
+                                          int                          max_tokens,
+                                          bool                         ignore_eos,
+                                          const TokenCallback &        on_token) {
+    GenerationResult res{};
+    res.prompt_tokens = int(prompt_tokens.size());
+    if (max_tokens <= 0) {
+        return res;
+    }
+    const auto t0      = Clock::now();
+    int32_t    token   = impl_->run_prefill_all(prompt_tokens);
+    const auto t_first = Clock::now();
+    res.prefill_ms     = elapsed_ms(t0, t_first);
+    res.ttft_ms        = res.prefill_ms;
+    res.prefill_tps    = (res.prefill_ms > 0.0) ? (1000.0 * res.prompt_tokens / res.prefill_ms) : 0.0;
+
+    res.tokens.reserve(size_t(max_tokens));
+    res.tokens.push_back(token);
+    if (!ignore_eos && impl_->tok.is_eog(token)) {
+        res.stopped_eog = true;
+    }
+    bool cancelled = on_token && !on_token(token);
+
+    int pos = res.prompt_tokens;
+    if (!res.stopped_eog && !cancelled) {
+        while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
+            impl_->token_history.push_back(token);
+            impl_->decode_batch(&token, pos, 1, true, true);
+            hip_check(hipMemcpyAsync(&token, impl_->d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream),
+                      "ar tok d2h");
+            hip_check(hipStreamSynchronize(impl_->stream), "ar sync");
+            ++pos;
+            res.tokens.push_back(token);
+            if (!ignore_eos && impl_->tok.is_eog(token)) {
+                res.stopped_eog = true;
+                break;
+            }
+            if (on_token && !on_token(token)) {
+                break;
+            }
+        }
+    }
+
+    const auto t_end = Clock::now();
+    res.total_ms     = elapsed_ms(t0, t_end);
+    res.decode_ms    = elapsed_ms(t_first, t_end);
+    const int gen    = int(res.tokens.size()) - 1;
+    res.decode_tps   = (gen > 0 && res.decode_ms > 0.0) ? (1000.0 * gen / res.decode_ms) : 0.0;
+    return res;
+}
+
+GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_tokens,
+                                           int                          max_tokens,
+                                           int                          draft_depth,
+                                           bool                         ignore_eos,
+                                           const TokenCallback &        on_token) {
+    if (!impl_->has_mtp_block || draft_depth <= 0) {
+        return generate_ar(prompt_tokens, max_tokens, ignore_eos, on_token);
+    }
+    draft_depth = std::min(draft_depth, 3);
+
+    GenerationResult res{};
+    res.prompt_tokens = int(prompt_tokens.size());
+    if (max_tokens <= 0) {
+        return res;
+    }
+    const auto t0      = Clock::now();
+    int32_t    token   = impl_->run_prefill_all(prompt_tokens);
+    const auto t_first = Clock::now();
+    res.prefill_ms     = elapsed_ms(t0, t_first);
+    res.ttft_ms        = res.prefill_ms;
+    res.prefill_tps    = (res.prefill_ms > 0.0) ? (1000.0 * res.prompt_tokens / res.prefill_ms) : 0.0;
+
+    res.tokens.reserve(size_t(max_tokens));
+    res.tokens.push_back(token);
+    if (!ignore_eos && impl_->tok.is_eog(token)) {
+        res.stopped_eog = true;
+    }
+    bool cancelled = on_token && !on_token(token);
+
+    int pos        = res.prompt_tokens;
+    impl_->mtp_pos = 0;  // MTP KV starts fresh from first handed-over state (mirrors sliding/local draft KV)
+
+    // Scratch device buffer for chained MTP hidden state
+    float * d_h_cur = impl_->d_res_hc;
+    float * d_h_src = impl_->d_trunk_last;
+    (void) d_h_cur;
+
+    if (!res.stopped_eog && !cancelled) {
+        while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
+            const int rem   = std::min(max_tokens - int(res.tokens.size()), impl_->cfg.capacity - pos);
+            const int depth = std::min(draft_depth, std::max(0, rem - 1));
+
+            // 1. Draft `depth` tokens sequentially using blk.40 MTP head
+            int32_t batch[4] = { token, 0, 0, 0 };
+            if (depth > 0) {
+                int32_t cur_tok = token;
+                // Copy saved trunk final res_hc [8192] as initial MTP hidden input
+                hip_check(hipMemcpyAsync(impl_->d_mtp_h, d_h_src, kHCDim * sizeof(float), hipMemcpyDeviceToDevice,
+                                         impl_->stream),
+                          "mtp init h");
+                for (int d = 0; d < depth; ++d) {
+                    const int mpos = impl_->mtp_pos + d;
+                    if (mpos >= impl_->cfg.capacity) {
+                        break;
+                    }
+                    cur_tok      = impl_->run_mtp_step(cur_tok, mpos, impl_->cfg.draft_vocab_limit);
+                    batch[1 + d] = cur_tok;
+                }
+            }
+
+            // 2. Verify all `rows` tokens in ONE parallel Retained-PM4 HIP Graph pass (snapshots t=0,1,2 in-kernel!)
+            const int    rows    = 1 + depth;
+            const size_t hist_sz = impl_->token_history.size();
+            for (int r = 0; r < rows; ++r) {
+                impl_->token_history.push_back(batch[r]);
+            }
+            impl_->decode_batch(batch, pos, rows, true, true);
+            int32_t verified[4] = {};
+            hip_check(hipMemcpyAsync(verified, impl_->d_argmax, size_t(rows) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                     impl_->stream),
+                      "verify argmax d2h");
+            hip_check(hipStreamSynchronize(impl_->stream), "verify sync");
+
+            // 3. Greedy speculative acceptance check
+            int accepted = 0;
+            while (accepted < depth && verified[accepted] == batch[1 + accepted]) {
+                ++accepted;
+            }
+            const int32_t next_tok = verified[accepted];
+
+            // 4. O(1) ZERO-REPLAY rollback: restore exact saved post-token `accepted` snapshot (~0.3 ms vs 20 ms replay!)
+            if (accepted < depth) {
+                impl_->restore_snapshot_slot(accepted);
+                impl_->token_history.resize(hist_sz + size_t(accepted + 1));
+            }
+            // Copy accepted-row trunk hidden state into d_trunk_last[0..8191] for next cycle's MTP!
+            if (accepted > 0) {
+                hip_check(hipMemcpyAsync(impl_->d_trunk_last, impl_->d_trunk_last + size_t(accepted) * kHCDim,
+                                         kHCDim * sizeof(float), hipMemcpyDeviceToDevice, impl_->stream),
+                          "save accepted h");
+            }
+
+            res.spec_cycles += 1;
+            res.spec_drafted += depth;
+            res.spec_accepted += accepted;
+            pos += (accepted + 1);
+            impl_->mtp_pos = std::min(impl_->cfg.capacity - 4, impl_->mtp_pos + accepted + 1);
+
+            // Publish accepted drafts + bonus verified token
+            for (int a = 0; a < accepted; ++a) {
+                const int32_t t_pub = batch[1 + a];
+                res.tokens.push_back(t_pub);
+                if (!ignore_eos && impl_->tok.is_eog(t_pub)) {
+                    res.stopped_eog = true;
+                    break;
+                }
+                if (on_token && !on_token(t_pub)) {
+                    cancelled = true;
+                    break;
+                }
+            }
+            if (res.stopped_eog || cancelled) {
+                break;
+            }
+            if (int(res.tokens.size()) < max_tokens) {
+                res.tokens.push_back(next_tok);
+                token = next_tok;
+                if (!ignore_eos && impl_->tok.is_eog(next_tok)) {
+                    res.stopped_eog = true;
+                    break;
+                }
+                if (on_token && !on_token(next_tok)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    const auto t_end = Clock::now();
+    res.total_ms     = elapsed_ms(t0, t_end);
+    res.decode_ms    = elapsed_ms(t_first, t_end);
+    const int gen    = int(res.tokens.size()) - 1;
+    res.decode_tps   = (gen > 0 && res.decode_ms > 0.0) ? (1000.0 * gen / res.decode_ms) : 0.0;
+    return res;
+}
+
+}  // namespace gungnir::qwen4

@@ -32,7 +32,8 @@ set(GUNGNIR_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/decode
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mtp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/quantization)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/quantization
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen4)
 
 set(GUNGNIR_FLAGS -O3 -Wall -Wextra)
 
@@ -109,11 +110,19 @@ target_link_libraries(gungnir_gguf PUBLIC toks::toks)
 target_compile_options(gungnir_gguf PRIVATE ${GUNGNIR_FLAGS})
 set_target_properties(gungnir_gguf PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# Qwen 4 (qwen4exp) standalone C++/HIP engine (HC, PLE/Engram, sigmoid GDN, QSA sparse indexer, MTP)
+add_library(gungnir_qwen4 SHARED src/qwen4/qwen4_engine.hip)
+target_include_directories(gungnir_qwen4 PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_link_libraries(gungnir_qwen4 PUBLIC gungnir_gguf PRIVATE
+    gungnir_flash_attention gungnir_prefill_gdn gungnir_m4_trunk gungnir_m4 gungnir_m2)
+target_compile_options(gungnir_qwen4 PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_qwen4 PRIVATE "LINKER:-Bsymbolic")
+
 # Standalone C++/HIP inference engine
 add_library(gungnir_engine SHARED src/engine/engine.hip)
 target_include_directories(gungnir_engine PUBLIC ${GUNGNIR_INCLUDE_DIRS})
 target_link_libraries(gungnir_engine PUBLIC gungnir_gguf PRIVATE
-    gungnir_m2 gungnir_m4 gungnir_mtp gungnir_m4_trunk gungnir_prefill)
+    gungnir_qwen4 gungnir_m2 gungnir_m4 gungnir_mtp gungnir_m4_trunk gungnir_prefill)
 target_compile_options(gungnir_engine PRIVATE ${GUNGNIR_FLAGS})
 target_link_options(gungnir_engine PRIVATE "LINKER:-Bsymbolic")
 
@@ -226,6 +235,9 @@ add_test(NAME xdna-npu COMMAND gungnir-xdna-npu-test)
 
 gungnir_add_gpu_test(dflash gungnir-dflash-test tests/gpu/mtp/dflash_test.hip)
 target_link_libraries(gungnir-dflash-test PRIVATE gungnir_mtp gungnir_m2)
+
+gungnir_add_gpu_test(qwen4-kernels gungnir-qwen4-kernels-test tests/gpu/qwen4/qwen4_kernels_test.hip)
+target_link_libraries(gungnir-qwen4-kernels-test PRIVATE gungnir_qwen4 gungnir_m4 gungnir_m2)
 
 add_executable(gungnir-gguf-toks-test tests/gpu/e2e/gguf_toks_test.cpp)
 target_link_libraries(gungnir-gguf-toks-test PRIVATE gungnir_gguf)

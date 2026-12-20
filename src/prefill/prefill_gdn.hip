@@ -286,6 +286,15 @@ __global__ __launch_bounds__(256) void scan_head_tiled(GDNConfig     c,
 // State S[128][128] stays 100% resident in FP32 registers (32 VGPRs/lane).
 // Fuses 128-dim RMSNorm + nw * SiLU(z) + direct BF16/FP32 output -> zero raw buffer & zero gate launch!
 // ============================================================================
+template <bool SigmoidGate = false> __device__ __forceinline__ float gdn_gate_act(float x) {
+    if constexpr (SigmoidGate) {
+        return 1.f / (1.f + expf(-x));
+    } else {
+        return x / (1.f + expf(-x));
+    }
+}
+
+template <bool SigmoidGate = false>
 __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
                                                                  int       rows,
                                                                  const float * __restrict__ qkv,
@@ -570,10 +579,10 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
                 const float  inv = rsqrtf(ss / 128.f + eps);
                 const size_t pos = size_t(t0 + t) * nv + v0 + lv4;
                 const float4 zv  = *reinterpret_cast<const float4 *>(z + pos);
-                const float  o0  = ((inv * r0) * nw4.x) * silu(zv.x);
-                const float  o1  = ((inv * r1) * nw4.y) * silu(zv.y);
-                const float  o2  = ((inv * r2) * nw4.z) * silu(zv.z);
-                const float  o3  = ((inv * r3) * nw4.w) * silu(zv.w);
+                const float  o0  = ((inv * r0) * nw4.x) * gdn_gate_act<SigmoidGate>(zv.x);
+                const float  o1  = ((inv * r1) * nw4.y) * gdn_gate_act<SigmoidGate>(zv.y);
+                const float  o2  = ((inv * r2) * nw4.z) * gdn_gate_act<SigmoidGate>(zv.z);
+                const float  o3  = ((inv * r3) * nw4.w) * gdn_gate_act<SigmoidGate>(zv.w);
                 if (out_f32) {
                     *reinterpret_cast<float4 *>(out_f32 + pos) = make_float4(o0, o1, o2, o3);
                 }
@@ -609,11 +618,12 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
     }
 }
 
+template <bool SigmoidGate = false>
 __global__ void gate(const float * raw, const float * w, const float * z, float * out, uint16_t * out_bf16, float eps) {
     size_t base = size_t(blockIdx.x) * 128;
     float  r    = scale_rms(raw + base, eps);
     int    i    = threadIdx.x;
-    float  val  = ((r * raw[base + i]) * w[i]) * silu(z[base + i]);
+    float  val  = ((r * raw[base + i]) * w[i]) * gdn_gate_act<SigmoidGate>(z[base + i]);
     if (out) {
         out[base + i] = val;
     }
@@ -657,7 +667,8 @@ void prefill_gdn_ordered(GDNConfig     c,
                          int           capacity,
                          float         eps,
                          hipStream_t   stream,
-                         uint16_t *    out_bf16) {
+                         uint16_t *    out_bf16,
+                         bool          sigmoid_gate) {
     auto need = prefill_gdn_workspace_floats(c, rows);
     if (!qkv || !z || !alpha || !beta || !cw || !dt || !decay || !nw || (!history && c.conv_width > 1) || !state ||
         (!out && !out_bf16) || !work || work_floats < need || base < 0 || capacity < base || rows > capacity - base ||
@@ -673,8 +684,13 @@ void prefill_gdn_ordered(GDNConfig     c,
         check();
         conv_update_history<<<(n + 127) / 128, 128, 0, stream>>>(n, rows, qkv, history);
         check();
-        scan_and_gate_v128_c16<<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay, nw, state,
-                                                                  out, out_bf16, scale, eps);
+        if (sigmoid_gate) {
+            scan_and_gate_v128_c16<true><<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay,
+                                                                            nw, state, out, out_bf16, scale, eps);
+        } else {
+            scan_and_gate_v128_c16<false><<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay,
+                                                                             nw, state, out, out_bf16, scale, eps);
+        }
         check();
         return;
     }
@@ -683,13 +699,22 @@ void prefill_gdn_ordered(GDNConfig     c,
     normalize<<<dim3(2 * c.key_heads, rows), 256, 0, stream>>>(work, n, eps, scale);
     check();
     if (rows > 64) {
-        scan_and_gate_v128_c16<<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay, nw, state,
-                                                                  out, out_bf16, scale, eps);
+        if (sigmoid_gate) {
+            scan_and_gate_v128_c16<true><<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay,
+                                                                            nw, state, out, out_bf16, scale, eps);
+        } else {
+            scan_and_gate_v128_c16<false><<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay,
+                                                                             nw, state, out, out_bf16, scale, eps);
+        }
     } else {
         scan_head_tiled<<<c.value_heads * 2, 256, 0, stream>>>(c, rows, work, alpha, beta, dt, decay, state, raw,
                                                                scale);
         check();
-        gate<<<rows * c.value_heads, 128, 0, stream>>>(raw, nw, z, out, out_bf16, eps);
+        if (sigmoid_gate) {
+            gate<true><<<rows * c.value_heads, 128, 0, stream>>>(raw, nw, z, out, out_bf16, eps);
+        } else {
+            gate<false><<<rows * c.value_heads, 128, 0, stream>>>(raw, nw, z, out, out_bf16, eps);
+        }
     }
     check();
 }

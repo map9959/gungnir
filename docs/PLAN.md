@@ -107,6 +107,18 @@ Goal: break past the ~85 tok/s single-token AR bandwidth wall to **90–110+ tok
     - **`pp4096`:** `120.31` (`none`) → **`136.88 tok/s`** (`mq4`, **+13.8%**, `pp = 2,892 tok/s`)
     - **`pp8192`:** `113.46` (`none`) → **`127.58 tok/s`** (`mq4`, **+12.5%**, `pp = 2,625 tok/s`); with `--kv-q8` (`8K+64`): **`130.19 tok/s`** (**`3.65 s` total** vs `5.29 s` Vulkan)
 
+### Qwen 4 (`qwen4exp` — `Qwen4-35B-A3B`) Standalone Kernels & Engine (Complete)
+Built dedicated native C++/HIP kernels and engine (`src/qwen4/qwen4_kernels.hpp`, `src/qwen4/qwen4_engine.{hpp,hip}`, `tests/gpu/qwen4/qwen4_kernels_test.hip`) auto-dispatched by `Engine` when `general.architecture == "qwen4exp"`:
+- [x] **Multi-Shard GGUF & `IQ4_NL` (`src/gguf/gguf.{hpp,cpp}`):** Automatic multi-shard GGUF loading (`-00001-of-00002.gguf` + `-00002-of-00002.gguf`) keeping shard 0 (~21.3 GiB) on GPU and shard 1's 11.5 GiB `per_layer_token_embd.weight` (`IQ4_NL`) lazily `mmap`'d in host RAM (0 GPU VRAM).
+- [x] **Fused Hyper-Connections (`hc=4`, `low_rank=256`):** `embed_init_kernel<true>` (`IQ4_NL` + 4-stream init), `hc_grouped_norm_quant_kernel`, 4-way Split-K LDS-reduced `hc_down_splitk_kernel` (`K=8192 -> N=260`, 26 waves/CU saturation), zero-DRAM fused `hc_up_collapse_decode_kernel` (`Q8_0`/`RQ8`/`MQ4`/`Q5_K`/`Q4_K`), and fused `hc_combine_norm_quant_kernel`.
+- [x] **PLE / Engram N-Gram Module (`blk.1`):** Parallel host n-gram hashing + `madvise(MADV_WILLNEED)` + `IQ4_NL` gather, `BF16` WMMA/coalesced `uint4` projections, fused `ple_gate_norm_kernel` (signed-sqrt sigmoid gate + grouped RMSNorm), and `ple_dilated_conv_add_kernel` (`kernel=4, dilation=3, hist=9` with O(1) MTP rollback snapshots).
+- [x] **Qwen 4 GDN (`sigmoid(z)` Gate) & QSA Sparse Attention (`compress_ratio=4, top_k=2048`):** Added `sigmoid_gate` support to `prefill_gdn_ordered`, fused 2-kernel `qwen4_gdn_conv_norm_kernel` + `qwen4_gdn_recur_sigmoid_quant_kernel`, and full QSA lightning indexer (`qsa_store_k`, `qsa_pool_norm_rope`, `qsa_norm_rope_q`, `qsa_score_blocks`, parallel binary-search `qsa_select_topk`, and 8×-GQA-reuse tiled `qsa_sparse_gqa_kernel`).
+- [x] **In-File `blk.40` MTP Speculation + Retained-PM4 HIP Graphs + `--repack mq4`:** Captured HIP graphs for both trunk (`T=1..4`) and `blk.40` MTP draft steps with O(1) zero-replay state-snapshot rollback and load-time `MQ4`/`RQ8` repacking across all 40 layers' `Q8_0` dense/HC/GDN/attention/shared weights.
+- *Measured on `gfx1151` (100W PPT, `Qwen4-35B-A3B-UD-Q4_K_XL`, 3-rep medians, 28/28 `ctest` pass):*
+  - **Prefill (`--repack mq4`):** `pp512 =` **`1,732 tok/s`**, `pp2048 =` **`1,862 tok/s`** (peak `1,891`), `pp4096 =` **`1,509 tok/s`** (QSA sparse active past 2,051 tokens)
+  - **Autoregressive (`m3`):** `38.84` (`none`) → **`51.32 tok/s`** (`mq4`, **+32.1%**)
+  - **Speculative M4 (`blk.40`, `depth=3`, `--draft-vocab 65536`):** `79.38 tok/s` (`none`, lossless, `81.1%` accept) → **`87.41 tok/s`** (`mq4`, peak `87.58`, `83.8%` accept)
+
 ---
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
