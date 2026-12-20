@@ -185,7 +185,15 @@ void dispatch_hc_down_splitk(Matrix              w_down,
 // Slice an output row range [row_start, row_start + sub_rows) from a row-major quantized Matrix (zero copy!).
 Matrix slice_rows(Matrix m, int row_start, int sub_rows) {
     uint64_t be = 0, bb = 0;
-    ggml_type_info(static_cast<uint32_t>(m.type), be, bb);
+    if (m.type == repack::TypeMQ4) {
+        be = 256;
+        bb = 144;
+    } else if (m.type == repack::TypeRQ8) {
+        be = 256;
+        bb = 272;
+    } else {
+        ggml_type_info(static_cast<uint32_t>(m.type), be, bb);
+    }
     const size_t row_bytes = size_t(m.cols / be) * bb;
     Matrix       out       = m;
     out.data               = static_cast<const uint8_t *>(m.data) + size_t(row_start) * row_bytes;
@@ -689,39 +697,54 @@ struct Qwen4Engine::Impl {
             ple_head_vocabs  = gguf.kv("qwen4exp.ple.head_vocab_sizes").as_uint64_array();
         }
 
-        // Load-time weight repacking (Phase 6 MQ4 / RQ8) on all Q8_0 dense & HC matrices!
+        // Load-time weight repacking (Phase 6 MQ4 / RQ8) on dense, HC, blk.40 MTP (Q5_K->MQ4), and LM head (Q6_K->MQ4)!
         const int repack_dense_type = (cfg.repack_mode == "rq8")                                   ? repack::TypeRQ8 :
                                       (cfg.repack_mode == "mq4-dense" || cfg.repack_mode == "mq4") ? repack::TypeMQ4 :
                                                                                                      0;
-        auto      maybe_repack      = [&](Matrix m) -> Matrix {
-            if (!repack_dense_type || m.type != 8 || m.experts != 1 || (m.cols % 256) != 0) {
+        const int repack_head_type  = (cfg.repack_mode == "mq4") ? repack::TypeMQ4 : 0;
+        auto      maybe_repack      = [&](Matrix m, bool allow_kquant = false) -> Matrix {
+            if (!repack_dense_type || m.experts != 1 || (m.cols % 256) != 0) {
+                return m;
+            }
+            const bool ok = (repack_dense_type == repack::TypeRQ8) ?
+                                          (m.type == 8) :
+                                          (m.type == 8 || (allow_kquant && (m.type == 13 || m.type == 14)));
+            if (!ok) {
                 return m;
             }
             void * dst       = nullptr;
             size_t out_bytes = 0;
-            Matrix rm        = repack::repack_q8_matrix(m, repack_dense_type, dst, out_bytes, stream);
+            Matrix rm        = repack::repack_matrix(m, repack_dense_type, dst, out_bytes, stream);
             owned.push_back({ dst, out_bytes });
             allocated_bytes += out_bytes;
             return rm;
         };
 
-        embedding      = mat_from_shard0("token_embd.weight", kDim, vocab);
-        head           = mat_from_shard0("output.weight", kDim, vocab);
+        embedding = mat_from_shard0("token_embd.weight", kDim, vocab);
+        head      = mat_from_shard0("output.weight", kDim, vocab);
+        if (repack_head_type && (head.type == 8 || head.type == 13 || head.type == 14)) {
+            void * dst       = nullptr;
+            size_t out_bytes = 0;
+            head             = repack::repack_matrix(head, repack_head_type, dst, out_bytes, stream);
+            owned.push_back({ dst, out_bytes });
+            allocated_bytes += out_bytes;
+        }
         output_hc_norm = f32_from_shard0("output_hc_norm.weight");
         output_hc_down = maybe_repack(mat_from_shard0("output_hc_down.weight", kHCDim, kHCLowRank));
         output_hc_up   = maybe_repack(mat_from_shard0("output_hc_up.weight", kHCLowRank, kHCDim));
 
-        auto load_layer = [&](int i, Qwen4LayerWeights & lw, bool is_attn, bool is_ple) {
+        auto load_layer = [&](int i, Qwen4LayerWeights & lw, bool is_attn, bool is_ple, bool is_mtp = false) {
             const std::string p = "blk." + std::to_string(i) + ".";
             lw.is_attn          = is_attn;
             lw.has_ple          = is_ple;
             lw.hc_attn_norm     = f32_from_shard0(p + "hc_attn_norm.weight");
             lw.hc_attn_down_inject =
-                maybe_repack(mat_from_shard0(p + "hc_attn_down_inject.weight", kHCDim, kHCDownRows));
-            lw.hc_attn_up         = maybe_repack(mat_from_shard0(p + "hc_attn_up.weight", kHCLowRank, kHCDim));
-            lw.hc_ffn_norm        = f32_from_shard0(p + "hc_ffn_norm.weight");
-            lw.hc_ffn_down_inject = maybe_repack(mat_from_shard0(p + "hc_ffn_down_inject.weight", kHCDim, kHCDownRows));
-            lw.hc_ffn_up          = maybe_repack(mat_from_shard0(p + "hc_ffn_up.weight", kHCLowRank, kHCDim));
+                maybe_repack(mat_from_shard0(p + "hc_attn_down_inject.weight", kHCDim, kHCDownRows), is_mtp);
+            lw.hc_attn_up  = maybe_repack(mat_from_shard0(p + "hc_attn_up.weight", kHCLowRank, kHCDim), is_mtp);
+            lw.hc_ffn_norm = f32_from_shard0(p + "hc_ffn_norm.weight");
+            lw.hc_ffn_down_inject =
+                maybe_repack(mat_from_shard0(p + "hc_ffn_down_inject.weight", kHCDim, kHCDownRows), is_mtp);
+            lw.hc_ffn_up = maybe_repack(mat_from_shard0(p + "hc_ffn_up.weight", kHCLowRank, kHCDim), is_mtp);
 
             if (is_ple) {
                 lw.ple_key        = mat_from_shard0(p + "ple_key.weight", kDim, kHCDim);
@@ -732,18 +755,18 @@ struct Qwen4Engine::Impl {
                 lw.ple_conv1d     = f16_from_shard0(p + "ple_conv1d.weight");
             }
             if (!is_attn) {
-                lw.qkv_gate   = maybe_repack(mat_from_shard0(p + "attn_qkv_gate.weight", kDim, 12288));
-                lw.beta_alpha = maybe_repack(mat_from_shard0(p + "ssm_beta_alpha.weight", kDim, 64));
-                lw.ssm_out    = maybe_repack(mat_from_shard0(p + "ssm_out.weight", 4096, kDim));
+                lw.qkv_gate   = maybe_repack(mat_from_shard0(p + "attn_qkv_gate.weight", kDim, 12288), is_mtp);
+                lw.beta_alpha = maybe_repack(mat_from_shard0(p + "ssm_beta_alpha.weight", kDim, 64), is_mtp);
+                lw.ssm_out    = maybe_repack(mat_from_shard0(p + "ssm_out.weight", 4096, kDim), is_mtp);
                 lw.conv_w     = f32_from_shard0(p + "ssm_conv1d.weight");
                 lw.dt_bias    = f32_from_shard0(p + "ssm_dt.bias");
                 lw.decay_a    = f32_from_shard0(p + "ssm_a");
                 lw.ssm_norm   = f32_from_shard0(p + "ssm_norm.weight");
             } else {
-                lw.wq         = maybe_repack(mat_from_shard0(p + "attn_q.weight", kDim, 8192));
-                lw.wk         = maybe_repack(mat_from_shard0(p + "attn_k.weight", kDim, 512));
-                lw.wv         = maybe_repack(mat_from_shard0(p + "attn_v.weight", kDim, 512));
-                lw.wo         = maybe_repack(mat_from_shard0(p + "attn_output.weight", 4096, kDim));
+                lw.wq         = maybe_repack(mat_from_shard0(p + "attn_q.weight", kDim, 8192), is_mtp);
+                lw.wk         = maybe_repack(mat_from_shard0(p + "attn_k.weight", kDim, 512), is_mtp);
+                lw.wv         = maybe_repack(mat_from_shard0(p + "attn_v.weight", kDim, 512), is_mtp);
+                lw.wo         = maybe_repack(mat_from_shard0(p + "attn_output.weight", 4096, kDim), is_mtp);
                 lw.q_norm     = f32_from_shard0(p + "attn_q_norm.weight");
                 lw.k_norm     = f32_from_shard0(p + "attn_k_norm.weight");
                 lw.idx_q_proj = mat_from_shard0(p + "indexer.q_proj.weight", kDim, kIdxHeads * kIdxDim);
@@ -757,9 +780,9 @@ struct Qwen4Engine::Impl {
             lw.exp_gate      = mat_from_shard0(p + "ffn_gate_exps.weight", kDim, 512, 256);
             lw.exp_up        = mat_from_shard0(p + "ffn_up_exps.weight", kDim, 512, 256);
             lw.exp_down      = mat_from_shard0(p + "ffn_down_exps.weight", 512, kDim, 256);
-            lw.sh_gate       = maybe_repack(mat_from_shard0(p + "ffn_gate_shexp.weight", kDim, 512));
-            lw.sh_up         = maybe_repack(mat_from_shard0(p + "ffn_up_shexp.weight", kDim, 512));
-            lw.sh_down       = maybe_repack(mat_from_shard0(p + "ffn_down_shexp.weight", 512, kDim));
+            lw.sh_gate       = maybe_repack(mat_from_shard0(p + "ffn_gate_shexp.weight", kDim, 512), is_mtp);
+            lw.sh_up         = maybe_repack(mat_from_shard0(p + "ffn_up_shexp.weight", kDim, 512), is_mtp);
+            lw.sh_down       = maybe_repack(mat_from_shard0(p + "ffn_down_shexp.weight", 512, kDim), is_mtp);
         };
 
         for (int i = 0; i < n_layers; ++i) {
@@ -792,16 +815,17 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        // Load in-file blk.40 MTP block if requested and present
+        // Load in-file blk.40 MTP block if requested and present (repacks Q5_K -> MQ4 when enabled!)
         if (cfg.enable_mtp && gguf.has_tensor("blk.40.nextn.eh_proj.weight")) {
             has_mtp_block = true;
-            load_layer(40, mtp_layer, true, false);
-            mtp_eh_proj      = mat_from_shard0("blk.40.nextn.eh_proj.weight", 4096, kDim);
+            load_layer(40, mtp_layer, true, false, /*is_mtp=*/true);
+            mtp_eh_proj      = maybe_repack(mat_from_shard0("blk.40.nextn.eh_proj.weight", 4096, kDim), true);
             mtp_enorm        = f32_from_shard0("blk.40.nextn.enorm.weight");
             mtp_hnorm        = f32_from_shard0("blk.40.nextn.hnorm.weight");
             mtp_hc_head_norm = f32_from_shard0("blk.40.nextn.hc_head_norm.weight");
-            mtp_hc_head_down = mat_from_shard0("blk.40.nextn.hc_head_down.weight", kHCDim, kHCLowRank);
-            mtp_hc_head_up   = mat_from_shard0("blk.40.nextn.hc_head_up.weight", kHCLowRank, kHCDim);
+            mtp_hc_head_down =
+                maybe_repack(mat_from_shard0("blk.40.nextn.hc_head_down.weight", kHCDim, kHCLowRank), true);
+            mtp_hc_head_up = maybe_repack(mat_from_shard0("blk.40.nextn.hc_head_up.weight", kHCLowRank, kHCDim), true);
 
             mtp_state.is_attn = true;
             const size_t kv_bytes =
@@ -1291,11 +1315,25 @@ struct Qwen4Engine::Impl {
         qwen4_route_compact_kernel<<<n_tokens, 256, 0, stream>>>(d_router, d_top_ids, d_top_w, d_union, n_tokens);
         m4::compact(d_top_ids, d_ctrl, 256, d_union, stream);
 
-        // Shared expert gate + up + silu
-        m4::project(lw.sh_gate, d_mixed_q8, d_mixed_d, d_sg, d_ctrl, nullptr, false, nullptr, stream);
-        m4::project(lw.sh_up, d_mixed_q8, d_mixed_d, d_su, d_ctrl, nullptr, false, nullptr, stream);
-        qwen4_silu_mul_quant_kernel<<<(n_tokens * 16 + 7) / 8, 256, 0, stream>>>(d_sg, d_su, d_sa_q8, d_sa_d,
-                                                                                 n_tokens * 16);
+        // Shared expert gate + up + silu + Q8_1 (1 fused launch for Q8_0/RQ8/MQ4, zero sg/su DRAM!)
+        if (lw.sh_gate.type == lw.sh_up.type &&
+            (lw.sh_gate.type == 8 || lw.sh_gate.type == 100 || lw.sh_gate.type == 101)) {
+            if (lw.sh_gate.type == 100) {
+                qwen4_shared_gu_silu_quant_kernel<100>
+                    <<<16, 256, 0, stream>>>(lw.sh_gate, lw.sh_up, d_mixed_q8, d_mixed_d, d_sa_q8, d_sa_d, n_tokens);
+            } else if (lw.sh_gate.type == 101) {
+                qwen4_shared_gu_silu_quant_kernel<101>
+                    <<<16, 256, 0, stream>>>(lw.sh_gate, lw.sh_up, d_mixed_q8, d_mixed_d, d_sa_q8, d_sa_d, n_tokens);
+            } else {
+                qwen4_shared_gu_silu_quant_kernel<8>
+                    <<<16, 256, 0, stream>>>(lw.sh_gate, lw.sh_up, d_mixed_q8, d_mixed_d, d_sa_q8, d_sa_d, n_tokens);
+            }
+        } else {
+            m4::project(lw.sh_gate, d_mixed_q8, d_mixed_d, d_sg, d_ctrl, nullptr, false, nullptr, stream);
+            m4::project(lw.sh_up, d_mixed_q8, d_mixed_d, d_su, d_ctrl, nullptr, false, nullptr, stream);
+            qwen4_silu_mul_quant_kernel<<<(n_tokens * 16 + 7) / 8, 256, 0, stream>>>(d_sg, d_su, d_sa_q8, d_sa_d,
+                                                                                     n_tokens * 16);
+        }
         m4::project(lw.sh_down, d_sa_q8, d_sa_d, d_so, d_ctrl, nullptr, false, nullptr, stream);
 
         // Routed experts gate + up + silu + down

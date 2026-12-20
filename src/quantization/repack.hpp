@@ -45,22 +45,8 @@ q8_to_rq8_sb_kernel(const unsigned char * __restrict__ src, unsigned char * __re
     }
 }
 
-// Convert Q8_0 [rows, cols] (cols % 256 == 0) -> contiguous 144-byte MQ4 superblocks on GPU.
-// 1 CTA (256 threads = 8 waves) per 256-element superblock!
-// Exact zero at q=8, signed range [-8..+7], d = max_abs / 7.0f; byte[0..15] packs (q[i] | q[i+16]<<4).
-[[maybe_unused]] static __global__ __launch_bounds__(256) void
-q8_to_mq4_sb_kernel(const unsigned char * __restrict__ src, unsigned char * __restrict__ dst, size_t total_sbs) {
-    const size_t sb   = size_t(blockIdx.x);
-    const int    g    = int(threadIdx.x) >> 5;  // 0..7
-    const int    lane = int(threadIdx.x) & 31;  // 0..31
-    if (sb >= total_sbs) {
-        return;
-    }
-    const unsigned char * sp  = src + (sb * 8 + size_t(g)) * 34;
-    unsigned char *       dp  = dst + sb * 144;
-    const float           d8  = __half2float(__ushort_as_half(unsigned(sp[0]) | (unsigned(sp[1]) << 8)));
-    const float           val = d8 * float(reinterpret_cast<const int8_t *>(sp + 2)[lane]);
-    float                 mx  = fabsf(val);
+__device__ __forceinline__ void pack_wave_mq4(float val, int g, int lane, unsigned char * dp) {
+    float mx = fabsf(val);
 #pragma unroll
     for (int m = 16; m; m >>= 1) {
         mx = fmaxf(mx, __shfl_xor(mx, m, 32));
@@ -78,14 +64,76 @@ q8_to_mq4_sb_kernel(const unsigned char * __restrict__ src, unsigned char * __re
     }
 }
 
-inline Matrix repack_q8_matrix(Matrix      src,
-                               int         target_type,
-                               void *&     dst_out,
-                               size_t &    out_bytes,
-                               hipStream_t stream = nullptr) {
-    if (src.type != 8 || src.experts != 1 || src.cols % 256 != 0 ||
-        (target_type != TypeMQ4 && target_type != TypeRQ8)) {
-        throw std::invalid_argument("repack_q8_matrix expects single-expert Q8_0 (cols%256==0) and MQ4/RQ8 target");
+// Convert Q8_0 [rows, cols] (cols % 256 == 0) -> contiguous 144-byte MQ4 superblocks on GPU.
+[[maybe_unused]] static __global__ __launch_bounds__(256) void
+q8_to_mq4_sb_kernel(const unsigned char * __restrict__ src, unsigned char * __restrict__ dst, size_t total_sbs) {
+    const size_t sb   = size_t(blockIdx.x);
+    const int    g    = int(threadIdx.x) >> 5;  // 0..7
+    const int    lane = int(threadIdx.x) & 31;  // 0..31
+    if (sb >= total_sbs) {
+        return;
+    }
+    const unsigned char * sp  = src + (sb * 8 + size_t(g)) * 34;
+    const float           d8  = __half2float(__ushort_as_half(unsigned(sp[0]) | (unsigned(sp[1]) << 8)));
+    const float           val = d8 * float(reinterpret_cast<const int8_t *>(sp + 2)[lane]);
+    pack_wave_mq4(val, g, lane, dst + sb * 144);
+}
+
+// Convert Q5_K (Type 13, 176 B / 256) -> contiguous 144-byte MQ4 superblocks on GPU.
+[[maybe_unused]] static __global__ __launch_bounds__(256) void
+q5k_to_mq4_sb_kernel(const unsigned char * __restrict__ src, unsigned char * __restrict__ dst, size_t total_sbs) {
+    const size_t sb   = size_t(blockIdx.x);
+    const int    g    = int(threadIdx.x) >> 5;
+    const int    lane = int(threadIdx.x) & 31;
+    if (sb >= total_sbs) {
+        return;
+    }
+    const unsigned char * sp  = src + sb * 176;
+    const float           d   = __half2float(__ushort_as_half(unsigned(sp[0]) | (unsigned(sp[1]) << 8)));
+    const float           dm  = __half2float(__ushort_as_half(unsigned(sp[2]) | (unsigned(sp[3]) << 8)));
+    const unsigned char * s   = sp + 4;
+    const int             sc  = (g < 4) ? (s[g] & 63) : ((s[g + 4] & 15) | ((s[g - 4] >> 6) << 4));
+    const int             mn  = (g < 4) ? (s[g + 4] & 63) : ((s[g + 4] >> 4) | ((s[g] >> 6) << 4));
+    const int             qlo = (sp[48 + (g >> 1) * 32 + lane] >> ((g & 1) * 4)) & 15;
+    const int             qhi = (sp[16 + lane] >> g) & 1;
+    const float           val = fmaf(d * float(sc), float(qlo | (qhi << 4)), -(dm * float(mn)));
+    pack_wave_mq4(val, g, lane, dst + sb * 144);
+}
+
+// Convert Q6_K (Type 14, 210 B / 256) -> contiguous 144-byte MQ4 superblocks on GPU.
+[[maybe_unused]] static __global__ __launch_bounds__(256) void
+q6k_to_mq4_sb_kernel(const unsigned char * __restrict__ src, unsigned char * __restrict__ dst, size_t total_sbs) {
+    const size_t sb   = size_t(blockIdx.x);
+    const int    g    = int(threadIdx.x) >> 5;
+    const int    lane = int(threadIdx.x) & 31;
+    if (sb >= total_sbs) {
+        return;
+    }
+    const unsigned char * sp    = src + sb * 210;
+    const float           d     = __half2float(__ushort_as_half(unsigned(sp[208]) | (unsigned(sp[209]) << 8)));
+    const int             hblk  = g >> 2;
+    const int             plane = g & 3;
+    const int8_t *        scs   = reinterpret_cast<const int8_t *>(sp + 192);
+    const float           sc    = float(scs[g * 2 + (lane >> 4)]);
+    const int             qlo   = (sp[hblk * 64 + (plane & 1) * 32 + lane] >> ((plane >> 1) * 4)) & 15;
+    const int             qhi   = (sp[128 + hblk * 32 + lane] >> (2 * plane)) & 3;
+    const float           val   = (d * sc) * float((qlo | (qhi << 4)) - 32);
+    pack_wave_mq4(val, g, lane, dst + sb * 144);
+}
+
+inline Matrix repack_matrix(Matrix      src,
+                            int         target_type,
+                            void *&     dst_out,
+                            size_t &    out_bytes,
+                            hipStream_t stream = nullptr) {
+    if (src.experts != 1 || src.cols % 256 != 0 || (target_type != TypeMQ4 && target_type != TypeRQ8)) {
+        throw std::invalid_argument("repack_matrix expects single-expert matrix (cols%256==0) and MQ4/RQ8 target");
+    }
+    if (target_type == TypeRQ8 && src.type != 8) {
+        throw std::invalid_argument("TypeRQ8 repacking requires Q8_0 source");
+    }
+    if (target_type == TypeMQ4 && src.type != 8 && src.type != 13 && src.type != 14) {
+        throw std::invalid_argument("TypeMQ4 repacking requires Q8_0, Q5_K, or Q6_K source");
     }
     const size_t total_sbs = size_t(src.rows) * (size_t(src.cols) / 256);
     out_bytes              = (target_type == TypeMQ4) ? mq4_bytes(src.rows, src.cols) : rq8_bytes(src.rows, src.cols);
@@ -94,12 +142,18 @@ inline Matrix repack_q8_matrix(Matrix      src,
         throw std::runtime_error("hipMalloc failed during load-time weight repacking");
     }
     const dim3 grid(static_cast<unsigned>(total_sbs));
-    if (target_type == TypeMQ4) {
-        q8_to_mq4_sb_kernel<<<grid, 256, 0, stream>>>(static_cast<const unsigned char *>(src.data),
-                                                      static_cast<unsigned char *>(dst), total_sbs);
-    } else {
+    if (target_type == TypeRQ8) {
         q8_to_rq8_sb_kernel<<<grid, 256, 0, stream>>>(static_cast<const unsigned char *>(src.data),
                                                       static_cast<unsigned char *>(dst), total_sbs);
+    } else if (src.type == 8) {
+        q8_to_mq4_sb_kernel<<<grid, 256, 0, stream>>>(static_cast<const unsigned char *>(src.data),
+                                                      static_cast<unsigned char *>(dst), total_sbs);
+    } else if (src.type == 13) {
+        q5k_to_mq4_sb_kernel<<<grid, 256, 0, stream>>>(static_cast<const unsigned char *>(src.data),
+                                                       static_cast<unsigned char *>(dst), total_sbs);
+    } else {
+        q6k_to_mq4_sb_kernel<<<grid, 256, 0, stream>>>(static_cast<const unsigned char *>(src.data),
+                                                       static_cast<unsigned char *>(dst), total_sbs);
     }
     if (hipGetLastError() != hipSuccess) {
         (void) hipFree(dst);
@@ -107,6 +161,14 @@ inline Matrix repack_q8_matrix(Matrix      src,
     }
     dst_out = dst;
     return Matrix{ dst, target_type, src.cols, src.rows, 1, out_bytes };
+}
+
+inline Matrix repack_q8_matrix(Matrix      src,
+                               int         target_type,
+                               void *&     dst_out,
+                               size_t &    out_bytes,
+                               hipStream_t stream = nullptr) {
+    return repack_matrix(src, target_type, dst_out, out_bytes, stream);
 }
 
 }  // namespace gungnir::repack

@@ -623,6 +623,151 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
     }
 }
 
+// Fused SharedGate + SharedUp + SiLU + Q8_1 quantization in ONE launch (K=2048, N=512, T=1..4)!
+// Grid: 16 blocks (512 / 32 = 16 groups of 32 output rows!), Block: 256 threads (8 waves, 4 rows/wave -> 1 CTA = 1 Q8 group of 32 rows!).
+// Each CTA computes 32 contiguous output rows (1 exact Q8_1 group!) and quantizes directly in LDS with ZERO intermediate DRAM!
+template <int Type>
+__global__ __launch_bounds__(256) void qwen4_shared_gu_silu_quant_kernel(Matrix wg,
+                                                                         Matrix wu,
+                                                                         const int8_t * __restrict__ x_q8,
+                                                                         const float * __restrict__ x_d,
+                                                                         int8_t * __restrict__ out_q8,
+                                                                         float * __restrict__ out_d,
+                                                                         int n_tokens) {
+    __shared__ float sm_val[4][32];                    // [t][row_in_group]
+    const int        grp_row = int(blockIdx.x);        // 0..15 (output Q8 group of 32 rows)
+    const int        wave    = int(threadIdx.x) >> 5;  // 0..7
+    const int        lane    = int(threadIdx.x) & 31;
+    const int        g       = lane >> 2;              // 0..7
+    const int        sub     = lane & 3;               // 0..3
+    const int        groups  = kDim >> 5;              // 64
+
+    for (int r_off = wave; r_off < 32; r_off += 8) {
+        const int row   = grp_row * 32 + r_off;
+        float     ga[4] = {};
+        float     ua[4] = {};
+        if constexpr (Type == 100) {
+            const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * 8 * 144;
+            const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * 8 * 144;
+#pragma unroll 2
+            for (int sb = 0; sb < 8; ++sb) {
+                const unsigned char * gp  = gr + size_t(sb) * 144;
+                const unsigned char * up  = ur + size_t(sb) * 144;
+                const unsigned        ghd = (lane < 4) ? reinterpret_cast<const unsigned *>(gp)[lane] : 0u;
+                const unsigned        uhd = (lane < 4) ? reinterpret_cast<const unsigned *>(up)[lane] : 0u;
+                const unsigned        gs2 = __shfl(ghd, g >> 1, 32);
+                const unsigned        us2 = __shfl(uhd, g >> 1, 32);
+                const float    dg  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (gs2 >> 16) : (gs2 & 0xFFFFu))));
+                const float    du  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (us2 >> 16) : (us2 & 0xFFFFu))));
+                const unsigned gw  = reinterpret_cast<const unsigned *>(gp + 16)[lane];
+                const unsigned uw  = reinterpret_cast<const unsigned *>(up + 16)[lane];
+                const unsigned glo = (((gw & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                const unsigned ghi = ((((gw >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                const unsigned ulo = (((uw & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                const unsigned uhi = ((((uw >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                const int      blk = sb * 8 + g;
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < n_tokens) {
+                        const size_t   grp   = size_t(t) * groups + blk;
+                        const unsigned xv_lo = q4_packed_at(x_q8 + grp * 32 + 4 * sub);
+                        const unsigned xv_hi = q4_packed_at(x_q8 + grp * 32 + 16 + 4 * sub);
+                        int            dotg  = __builtin_amdgcn_sudot4(true, glo, true, xv_lo, 0, false);
+                        dotg                 = __builtin_amdgcn_sudot4(true, ghi, true, xv_hi, dotg, false);
+                        int dotu             = __builtin_amdgcn_sudot4(true, ulo, true, xv_lo, 0, false);
+                        dotu                 = __builtin_amdgcn_sudot4(true, uhi, true, xv_hi, dotu, false);
+                        const float dx       = x_d[grp];
+                        ga[t] += (dg * dx) * float(dotg);
+                        ua[t] += (du * dx) * float(dotu);
+                    }
+                }
+            }
+        } else if constexpr (Type == 101) {
+            const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * 8 * 272;
+            const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * 8 * 272;
+#pragma unroll 2
+            for (int sb = 0; sb < 8; ++sb) {
+                const unsigned char * gp  = gr + size_t(sb) * 272;
+                const unsigned char * up  = ur + size_t(sb) * 272;
+                const unsigned        ghd = (lane < 4) ? reinterpret_cast<const unsigned *>(gp)[lane] : 0u;
+                const unsigned        uhd = (lane < 4) ? reinterpret_cast<const unsigned *>(up)[lane] : 0u;
+                const unsigned        gs2 = __shfl(ghd, g >> 1, 32);
+                const unsigned        us2 = __shfl(uhd, g >> 1, 32);
+                const float dg  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (gs2 >> 16) : (gs2 & 0xFFFFu))));
+                const float du  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (us2 >> 16) : (us2 & 0xFFFFu))));
+                const uint2 gq  = reinterpret_cast<const uint2 *>(gp + 16)[lane];
+                const uint2 uq  = reinterpret_cast<const uint2 *>(up + 16)[lane];
+                const int   blk = sb * 8 + g;
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < n_tokens) {
+                        const size_t   grp  = size_t(t) * groups + blk;
+                        const unsigned xv0  = q4_packed_at(x_q8 + grp * 32 + 8 * sub);
+                        const unsigned xv1  = q4_packed_at(x_q8 + grp * 32 + 8 * sub + 4);
+                        int            dotg = __builtin_amdgcn_sudot4(true, gq.x, true, xv0, 0, false);
+                        dotg                = __builtin_amdgcn_sudot4(true, gq.y, true, xv1, dotg, false);
+                        int dotu            = __builtin_amdgcn_sudot4(true, uq.x, true, xv0, 0, false);
+                        dotu                = __builtin_amdgcn_sudot4(true, uq.y, true, xv1, dotu, false);
+                        const float dx      = x_d[grp];
+                        ga[t] += (dg * dx) * float(dotg);
+                        ua[t] += (du * dx) * float(dotu);
+                    }
+                }
+            }
+        } else {
+            const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * groups * 34;
+            const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * groups * 34;
+#pragma unroll 2
+            for (int blk = g; blk < groups; blk += 8) {
+                const unsigned char * gp  = gr + size_t(blk) * 34;
+                const unsigned char * up  = ur + size_t(blk) * 34;
+                const float           dg  = q4_half_at(gp);
+                const float           du  = q4_half_at(up);
+                const unsigned        gq0 = q4_packed_at(gp + 2 + 8 * sub);
+                const unsigned        gq1 = q4_packed_at(gp + 2 + 8 * sub + 4);
+                const unsigned        uq0 = q4_packed_at(up + 2 + 8 * sub);
+                const unsigned        uq1 = q4_packed_at(up + 2 + 8 * sub + 4);
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < n_tokens) {
+                        const size_t   grp  = size_t(t) * groups + blk;
+                        const unsigned xv0  = q4_packed_at(x_q8 + grp * 32 + 8 * sub);
+                        const unsigned xv1  = q4_packed_at(x_q8 + grp * 32 + 8 * sub + 4);
+                        int            dotg = __builtin_amdgcn_sudot4(true, gq0, true, xv0, 0, false);
+                        dotg                = __builtin_amdgcn_sudot4(true, gq1, true, xv1, dotg, false);
+                        int dotu            = __builtin_amdgcn_sudot4(true, uq0, true, xv0, 0, false);
+                        dotu                = __builtin_amdgcn_sudot4(true, uq1, true, xv1, dotu, false);
+                        const float dx      = x_d[grp];
+                        ga[t] += (dg * dx) * float(dotg);
+                        ua[t] += (du * dx) * float(dotu);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < n_tokens) {
+                const float gv = q4_wave_sum(ga[t]);
+                const float uv = q4_wave_sum(ua[t]);
+                if (lane == 0) {
+                    sm_val[t][r_off] = (gv / (1.0f + expf(-gv))) * uv;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // Wave `t` (t < n_tokens) quantizes all 32 values of group `grp_row` directly to Q8_1!
+    if (wave < n_tokens) {
+        const float v                                    = sm_val[wave][lane];
+        const float mx                                   = q4_wave_max(fabsf(v));
+        const float d                                    = mx / 127.0f;
+        out_q8[size_t(wave) * 512 + grp_row * 32 + lane] = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / d));
+        if (lane == 0) {
+            out_d[size_t(wave) * 16 + grp_row] = __half2float(__float2half_rn(d));
+        }
+    }
+}
+
 // ============================================================================
 // 3. BF16 Matrix-Vector Projection (T=1..4, used for PLE key/value & QSA indexer Q/K)
 // ============================================================================
