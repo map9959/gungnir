@@ -63,11 +63,16 @@ docs/
 - [x] **Frozen Reference Oracle (`--dump-oracle` / `--check-oracle`):** Verified 0.0 KLD, 0.0 max-abs-diff, and 64/64 exact greedy-token parity between standalone M3 and M4 (with and without draft shortlist) on `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`.
   - *Baseline measured on `gfx1151` (23-tok prompt, 128 out):* M3 **62.7 tok/s** decode / **158 tok/s** standalone prefill; M4 (`depth=3`) **78.0 tok/s** decode (65.1% accept). Note: naive `0..N` prefix shortlists hurt acceptance (46.5% at 32K) because common BPE IDs sit above 32K—Phase 5 will use frequency-ranked shortlists / DFlash instead.
 
-### Phase 3 — Standalone `gfx1151` Prefill Stack (`src/prefill/`)
-Goal: match and beat current `strix-llama.cpp` (~3,500–4,100 tok/s short, >1,000 tok/s at depth) with zero `ggml` code.
-- [ ] **RDNA 3.5 WMMA Flash Attention (`D=256`):** Rewrite `src/prefill/flash_attention.hip` around `gfx1151` WMMA tiles; explicitly cap LDS occupancy to **64 KiB** (avoiding newer ROCm runtimes' 128 KiB WGP reporting trap that doubles KV splits and hurts deep-context decode).
-- [ ] **Tiled Quantized Prefill GEMM & Routed MoE:** Replace slow `prefill_matrix.hip` with WMMA-backed tiled `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` matrix kernels, one-pass expert histogram/sorting, and BF16/F16 intermediate staging.
-- [ ] **Chunked GDN Prefill:** Upgrade `src/prefill/prefill_gdn_chunked.hip` to match or beat tiled/DPP chunked Gated DeltaNet prefill with in-place state update.
+### Phase 3 — Standalone `gfx1151` Prefill Stack & Split-KV Decode Attention (Complete)
+- [x] **RDNA 3.5 WMMA Flash Attention (`D=256`, `src/prefill/flash_attention.hip`):** Replaced scalar FA with FP16 WMMA `BQ=32, BKV=32` (`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32`, 28.5 KiB LDS < 32 KiB → 2 CTAs/CU under 64 KiB cap): `attn` dropped `18.1 ms → 5.6 ms` at `pp512` and `~200 ms → 50.8 ms` at `pp2048`.
+- [x] **Tiled Quantized Prefill GEMM & Routed MoE (`src/prefill/prefill_wmma.hpp`, `src/prefill/prefill.hip`):** Upgraded microbatching to `ub = 2048`, added native RDNA 3.5 **INT8 WMMA** (`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`, 5.6 KiB LDS) for `Q8_0` dense projections, adaptive `64×32` / `64×64` BF16 WMMA routed MoE with 1-pass GPU histogram/tile-list, and batched router/combine kernels.
+- [x] **Persistent-State WY-Chunked WMMA GDN Prefill (`src/prefill/prefill_gdn.hip`):** Added parallel 2D causal conv1d + persistent-state `C=16` FP16 WMMA WY-chunked scan with 0-barrier 1-wave 16×16 inversion (`gdn` dropped `68.4 ms → 28.6 ms` at `pp512`, `200.9 ms → 126.6 ms` at `pp2048`).
+- [x] **In-Megakernel Split-KV GQA Decode Attention (`src/decode/megakernel.hip`):** Added single-launch split-KV 8:1 GQA online-softmax attention for `pos >= 256` (`max_abs <= 4.7e-6`, `51.3 us` at `pos=2047`), lifting M3 decode from `54.1 → 60.7 tok/s` at 2K and `54.8 tok/s` at 8K.
+- *Measured on `gfx1151` (`Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`, F16 KV, 24/24 `ctest` pass, 64/64 exact greedy oracle pass at `KLD = 9.18e-5`):*
+  - **`pp512`:** `75.2 → 1,930 tok/s` (`265 ms`, **25.7×**)
+  - **`pp2048`:** `77.3 → 2,337 tok/s` (`877 ms`, **30.2×**)
+  - **`pp8192`:** **`2,024 tok/s`** (`4.05 s`, beating upstream `llama.cpp` ROCm `5.19 s` by +28%)
+  - **M3 decode:** `62.9` (short) / `62.4` (512) / `60.7` (2K) / `54.8 tok/s` (8K); **8K+128 total: `6.37 s` vs upstream ROCm `7.65 s`**.
 
 ### Phase 4 — Unified Persistent Megakernel & Low-Overhead Dispatch
 Goal: eliminate M4's 1,407 per-step kernel launches and ~4.9 ms dispatch gap while preserving M3's cooperative decode advantage.

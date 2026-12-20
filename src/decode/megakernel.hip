@@ -35,6 +35,7 @@ struct Device {
     const float *        outputnorm;
     Buffers *            b;
     float *              scores;
+    float *              attn_partial;
     unsigned long long * arrivals;
     float *              maxima;
     int *                indices;
@@ -693,6 +694,154 @@ __device__ void attention(const Layer & l, Device * dev, int pos, Grid<Profile> 
     if constexpr (PrepareOnly) {
         return;
     }
+    // Split-KV GQA Online-Softmax Attention for pos >= 256 (stays inside the single cooperative launch!).
+    // Splits the 40 resident CTAs across 2 KV heads (20 splits/KV head). Each CTA cooperatively loads
+    // 4 KV tokens at a time with 100% coalesced half2 reads and reuses each K/V token across all 8 Q heads!
+    if (pos >= 256 && gridDim.x >= 2) {
+        grid.mark(MKAttentionQK);
+        __shared__ __half kv_k[4][256];
+        __shared__ __half kv_v[4][256];
+        __shared__ float  red_m[8][4];
+        __shared__ float  red_l[8][4];
+        __shared__ float  red_o[8][256];
+
+        const int kv_h       = blockIdx.x & 1;
+        const int split      = blockIdx.x >> 1;
+        const int num_splits = (gridDim.x + (1 - kv_h)) >> 1;
+        const int total_kv   = pos + 1;
+        const int chunk      = (total_kv + num_splits - 1) / num_splits;
+        const int t_begin    = split * chunk;
+        const int t_end      = min(total_kv, t_begin + chunk);
+
+        const int wid     = threadIdx.x >> 5; // 0..31
+        const int lane    = threadIdx.x & 31; // 0..31
+        const int h_local = wid >> 2;         // 0..7 (query head within this KV group)
+        const int sub_t   = wid & 3;          // 0..3 (which of the 4 staged tokens this wave processes)
+        const int h_abs   = kv_h * 8 + h_local;
+
+        // Keep this wave's 8 query dims and 8 output accumulators in registers (18 VGPRs total!).
+        float q_reg[8];
+        float o_reg[8] = {};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            q_reg[j] = b->query[h_abs * 256 + lane + j * 32] * (1.0f / 16.0f);
+        }
+        float m_reg = -INFINITY;
+        float l_reg = 0.0f;
+
+        const __half * k_head = kc + size_t(kv_h) * cap * 256;
+        const __half * v_head = vc + size_t(kv_h) * cap * 256;
+
+        for (int tb = t_begin; tb < t_end; tb += 4) {
+            // All 1024 threads load 4 tokens x 256 halfs of K and V (coalesced: 1 half/thread per array!).
+            const int lt = threadIdx.x >> 8;  // 0..3
+            const int d  = threadIdx.x & 255; // 0..255
+            const int t  = tb + lt;
+            if (t < t_end) {
+                const size_t off = size_t(t) * 256 + d;
+                kv_k[lt][d]      = k_head[off];
+                kv_v[lt][d]      = v_head[off];
+            }
+            __syncthreads();
+
+            const int my_t = tb + sub_t;
+            if (my_t < t_end) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    dot = fmaf(q_reg[j], __half2float(kv_k[sub_t][lane + j * 32]), dot);
+                }
+                dot = wave(dot);
+
+                const float m_new = fmaxf(m_reg, dot);
+                const float alpha = isfinite(m_reg) ? expf(m_reg - m_new) : 0.0f;
+                const float p     = expf(dot - m_new);
+                l_reg             = l_reg * alpha + p;
+                m_reg             = m_new;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o_reg[j] = fmaf(p, __half2float(kv_v[sub_t][lane + j * 32]), o_reg[j] * alpha);
+                }
+            }
+            __syncthreads();
+        }
+
+        // Reduce the 4 sub_t waves per query head h_local in LDS.
+        if (lane == 0) {
+            red_m[h_local][sub_t] = m_reg;
+            red_l[h_local][sub_t] = l_reg;
+        }
+        __syncthreads();
+
+        float m_blk = fmaxf(fmaxf(red_m[h_local][0], red_m[h_local][1]), fmaxf(red_m[h_local][2], red_m[h_local][3]));
+        const float w_sub = isfinite(m_reg) && isfinite(m_blk) ? expf(m_reg - m_blk) : 0.0f;
+        const float l_blk = (isfinite(red_m[h_local][0]) ? red_l[h_local][0] * expf(red_m[h_local][0] - m_blk) : 0.0f) +
+                            (isfinite(red_m[h_local][1]) ? red_l[h_local][1] * expf(red_m[h_local][1] - m_blk) : 0.0f) +
+                            (isfinite(red_m[h_local][2]) ? red_l[h_local][2] * expf(red_m[h_local][2] - m_blk) : 0.0f) +
+                            (isfinite(red_m[h_local][3]) ? red_l[h_local][3] * expf(red_m[h_local][3] - m_blk) : 0.0f);
+
+        // Sequentially accumulate the 4 sub_t waves into red_o[h_local][256].
+        for (int st = 0; st < 4; ++st) {
+            if (sub_t == st) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int d = lane + j * 32;
+                    if (st == 0) {
+                        red_o[h_local][d] = o_reg[j] * w_sub;
+                    } else {
+                        red_o[h_local][d] += o_reg[j] * w_sub;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // Write per-split partial [m_blk, l_blk, o[256]] to dev->attn_partial.
+        // Layout: [h_abs (0..15)][split (0..num_splits-1)][258]
+        const int max_splits = (gridDim.x + 1) >> 1;
+        if (sub_t == 0) {
+            float * dst = dev->attn_partial + (size_t(h_abs) * max_splits + split) * 258;
+            if (lane == 0) {
+                dst[0] = m_blk;
+                dst[1] = l_blk;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dst[2 + lane + j * 32] = red_o[h_local][lane + j * 32];
+            }
+        }
+        grid.sync();
+
+        // Combine splits: CTAs 0..15 each finalize 1 query head h = blockIdx.x.
+        grid.mark(MKAttentionPV);
+        if (blockIdx.x < 16) {
+            const int h        = blockIdx.x;
+            const int my_kvh   = h >> 3;
+            const int n_splits = (gridDim.x + (1 - my_kvh)) >> 1;
+            const int d        = threadIdx.x;
+            if (d < 256) {
+                const float * base_p = dev->attn_partial + size_t(h) * max_splits * 258;
+                float         gm     = -INFINITY;
+                for (int sp = 0; sp < n_splits; ++sp) {
+                    gm = fmaxf(gm, base_p[size_t(sp) * 258 + 0]);
+                }
+                float gl = 0.0f;
+                float go = 0.0f;
+                for (int sp = 0; sp < n_splits; ++sp) {
+                    const float sm = base_p[size_t(sp) * 258 + 0];
+                    if (isfinite(sm)) {
+                        const float sc = expf(sm - gm);
+                        gl += base_p[size_t(sp) * 258 + 1] * sc;
+                        go += base_p[size_t(sp) * 258 + 2 + d] * sc;
+                    }
+                }
+                const float val        = (gl > 0.0f) ? (go / gl) : 0.0f;
+                b->mixed[h * 256 + d]  = val * (1.0f / (1.0f + expf(-b->qkv[(2 * h + 1) * 256 + d])));
+            }
+        }
+        grid.sync();
+        return;
+    }
     constexpr int qk_groups = NT / 128;
     grid.mark(MKAttentionQK);
     const int qk_group = threadIdx.x / 128, qk_tid = threadIdx.x % 128;
@@ -1072,6 +1221,7 @@ MKHandle * mk_create(int capacity) {
         check(hipMalloc(&h->device, sizeof(Device)));
         check(hipMalloc(&h->host.b, sizeof(Buffers)));
         check(hipMalloc(&h->host.scores, size_t(capacity) * 16 * sizeof(float)));
+        check(hipMalloc(&h->host.attn_partial, size_t(16) * ((h->resources.blocks + 1) / 2) * 258 * sizeof(float)));
         check(hipMalloc(&h->host.arrivals, h->resources.blocks * sizeof(unsigned long long)));
         check(hipMalloc(&h->host.maxima, h->resources.blocks * sizeof(float)));
         check(hipMalloc(&h->host.indices, h->resources.blocks * sizeof(int)));
@@ -1284,6 +1434,7 @@ void mk_destroy(MKHandle * h) {
     (void) hipFree(h->ticks);
     (void) hipFree(h->host.maxima);
     (void) hipFree(h->host.arrivals);
+    (void) hipFree(h->host.attn_partial);
     (void) hipFree(h->host.scores);
     (void) hipFree(h->host.b);
     (void) hipFree(h->device);

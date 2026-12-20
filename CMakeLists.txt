@@ -205,6 +205,9 @@ target_compile_definitions(gungnir-prefill-test PRIVATE
 target_link_libraries(gungnir-prefill-test PRIVATE gungnir_prefill gungnir_m4_trunk gungnir_m4 gungnir_m2 ${CMAKE_DL_LIBS})
 set_target_properties(gungnir-prefill-test PROPERTIES BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}")
 
+gungnir_add_gpu_test(prefill-wmma gungnir-prefill-wmma-test tests/gpu/prefill/prefill_wmma_test.hip)
+target_link_libraries(gungnir-prefill-wmma-test PRIVATE gungnir_m2)
+
 add_executable(gungnir-gguf-toks-test tests/gpu/e2e/gguf_toks_test.cpp)
 target_link_libraries(gungnir-gguf-toks-test PRIVATE gungnir_gguf)
 target_compile_options(gungnir-gguf-toks-test PRIVATE ${GUNGNIR_FLAGS})
