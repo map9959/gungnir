@@ -13,31 +13,39 @@ for Strix Halo bandwidth math and empirical findings.
 > historical benchmark reports) is preserved at git tag
 > **`archive/pre-standalone-rewrite`** (`97a56e5`).
 
-## Build & Test (`gfx1151`)
+## Build, Test & Run (`gfx1151`)
 
-Requires CMake 3.24+, Ninja, and ROCm / TheRock with `gfx1151` support:
+Requires CMake 3.24+, Ninja, and ROCm / Clang with `gfx1151` support.
+`actual-computer/toks` (`v0.4.2`, C + AVX2 asm tokenizer) is fetched automatically via CMake `FetchContent` (or pass `-DGUNGNIR_TOKS_SOURCE=/path/to/toks`):
 
 ```sh
-export ROCM_PATH=/path/to/rocm
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
-  -DCMAKE_HIP_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
-  -DCMAKE_CXX_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
+  -DCMAKE_C_COMPILER=/usr/lib64/rocm/llvm/bin/clang \
+  -DCMAKE_CXX_COMPILER=/usr/lib64/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/usr/lib64/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_ARCHITECTURES=gfx1151
 cmake --build build -j
 ```
 
-Run GPU operator tests under exclusive GPU lock + cgroup teardown:
+Run all 23 GPU & tokenizer tests under exclusive GPU lock + cgroup teardown:
 
 ```sh
 scripts/run_gpu.sh -- ctest --test-dir build --output-on-failure
 ```
 
-Capture kernel trace / stats with `rocprofv3`:
+Benchmark M3 or speculative M4 directly from a GGUF:
 
 ```sh
-scripts/run_gpu.sh --profile /tmp/opencode/prof -- ./build/gungnir-m1
+scripts/run_gpu.sh -- ./build/gungnir-bench \
+  --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
+  --mode m4 --depth 3 --max-tokens 128 --warmup 1 --reps 3 --print-text
+```
+
+Serve OpenAI-compatible `/v1/chat/completions` (streaming & non-streaming):
+
+```sh
+./build/gungnir-serve --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf --mode m4 --port 8005
 ```
 
 ## Layout

@@ -24,7 +24,7 @@ CMakeLists.txt           # Single clean standalone HIP/C++ build (no 13-flag mat
 src/
   common/                # Shared tensor/matrix/quant types and HIP error helpers
   runtime/               # HIP allocator, stream/cooperative launch helpers, C API
-  gguf/                  # [Phase 2] mmap GGUF loader, load-time repacker, BPE tokenizer, chat template
+  gguf/                  # [Phase 2] mmap GGUF loader, load-time repacker, chat template (+ actual-computer/toks)
   prefill/               # Standalone prefill: RDNA3.5 WMMA D=256 FA, tiled GEMM/MoE, chunked GDN
   decode/                # M3 cooperative megakernel, M4 trunk, unified persistent task-graph megakernel
   quantization/          # Native Q4_K/Q5_K/Q6_K/Q8_0/WMMA kernels, wave32 union, staged down, paired GU
@@ -54,13 +54,14 @@ docs/
 - [x] Delete in place: `tools/` (including the 26.8k-LOC `tools/optimization/` Slurm/queue stack), `src/experimental/` (17.8k LOC), `tests/unit/` harness mocks (34.3k LOC), `cmake/` llama-bridge scripts, `stock_*` `llama.cpp` bridge files, and historical campaign reports.
 - [x] Simplify `CMakeLists.txt`: remove the 13+ experimental compile-flag matrix and `llama.cpp` dependencies; make proven wins (`q8_wmma_4096`, `parallel_union`, `staged_expert_down`, `grouped_generation_pv`, `head_blocked_gdn`, Q4_K shared metadata) clean defaults.
 - [x] Add `scripts/run_gpu.sh` (`flock` + `systemd-run --user --scope` + optional `rocprofv3` counters) and update `AGENTS.md` / `README.md` / `.opencode/skills/profiling-loop/`.
-- [ ] Verify clean configure + build + `ctest` on the `gfx1151` GPU host (note: gitignored `results/` remains untouched on disk until the user chooses to move or delete it).
+- [x] Verify clean configure + build + `ctest` on the `gfx1151` GPU host (22/22 GPU tests passed in 18.19s; note: gitignored `results/` remains untouched on disk until the user chooses to move or delete it).
 
-### Phase 2 — Standalone C++ Loader, Tokenizer, Engine & Frozen Oracle
-- [ ] **GGUF mmap loader (`src/gguf/gguf.cpp`):** Parse GGUF v2/v3 headers, metadata KV pairs, and tensor descriptors directly via `mmap`; validate shapes/types and upload one canonical weight bank to GPU (`32 GiB` cap / `2 GiB` reserve on unified memory).
-- [ ] **BPE Tokenizer & Chat Template (`src/gguf/tokenizer.cpp`):** Read vocab, merges, special/EOG token IDs directly from GGUF metadata; implement canonical Qwen3.5/3.6 chat formatting in C++.
-- [ ] **Pure C++ Runtime & Benchmark Driver (`src/engine/`, `bench/gungnir_bench.cpp`):** Replace all Python `ctypes` decode/prefill/speculation loops with C++; add `gungnir-bench` (ABBA warmup + timed prefill/TTFT/decode + JSON summary) and a minimal C++ OpenAI-compatible HTTP/SSE server (`gungnir-serve`).
-- [ ] **Frozen Reference Oracle (`tests/e2e/`):** Capture one small deterministic reference fixture (short / 2K / 8K prompts: input IDs, top-K logits, greedy tokens) from a verified baseline so standalone regressions check KLD + exact greedy tokens without linking `llama.cpp`.
+### Phase 2 — Standalone C++ Loader, `toks` Tokenizer, Engine & Frozen Oracle
+- [x] **GGUF mmap loader (`src/gguf/gguf.cpp`):** Parse GGUF v2/v3 headers, metadata KV pairs, and tensor descriptors directly via `mmap`; validate shapes/types and upload one canonical weight bank to GPU (`32 GiB` cap / `2 GiB` reserve on unified memory).
+- [x] **Tokenizer (`actual-computer/toks` + C++ chat formatter):** Linked `libtoks` v0.4.2 (`include/toks.h`, Apache-2.0 plain C + AVX2 asm — verified `TOKS_TIER_AVX2` on Strix Halo) with both `--tokenizer tokenizer.json` and direct GGUF metadata synthesis via `toks_load_mem_copy()`, plus canonical Qwen3.5/3.6 chat formatting and streaming UTF-8 decode.
+- [x] **Pure C++ Runtime, Benchmark Driver & Server (`src/engine/`, `bench/gungnir_bench.cpp`):** Standalone C++/HIP engine (`libgungnir_engine.so`), `gungnir-bench` (M3 & M4 + JSON output + oracle dump/check), and `gungnir-serve` (OpenAI-compatible `/health`, `/v1/models`, `/v1/chat/completions` streaming & non-streaming).
+- [x] **Frozen Reference Oracle (`--dump-oracle` / `--check-oracle`):** Verified 0.0 KLD, 0.0 max-abs-diff, and 64/64 exact greedy-token parity between standalone M3 and M4 (with and without draft shortlist) on `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`.
+  - *Baseline measured on `gfx1151` (23-tok prompt, 128 out):* M3 **62.7 tok/s** decode / **158 tok/s** standalone prefill; M4 (`depth=3`) **78.0 tok/s** decode (65.1% accept). Note: naive `0..N` prefix shortlists hurt acceptance (46.5% at 32K) because common BPE IDs sit above 32K—Phase 5 will use frequency-ranked shortlists / DFlash instead.
 
 ### Phase 3 — Standalone `gfx1151` Prefill Stack (`src/prefill/`)
 Goal: match and beat current `strix-llama.cpp` (~3,500–4,100 tok/s short, >1,000 tok/s at depth) with zero `ggml` code.

@@ -1,13 +1,34 @@
 cmake_minimum_required(VERSION 3.24)
-project(gungnir LANGUAGES CXX HIP)
+project(gungnir LANGUAGES C CXX HIP)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_HIP_STANDARD 17)
 set(CMAKE_HIP_ARCHITECTURES gfx1151)
 
+include(FetchContent)
+find_package(Threads REQUIRED)
+
+# actual-computer/toks: exact HF-ID C + AVX2/NEON tokenizer (Apache-2.0)
+set(TOKS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(TOKS_LIBRARY_TYPE STATIC CACHE STRING "" FORCE)
+set(TOKS_WARNINGS OFF CACHE BOOL "" FORCE)
+set(GUNGNIR_TOKS_SOURCE "" CACHE PATH "Optional local checkout of actual-computer/toks")
+if(GUNGNIR_TOKS_SOURCE)
+    add_subdirectory("${GUNGNIR_TOKS_SOURCE}" "${CMAKE_BINARY_DIR}/_deps/toks-build")
+else()
+    FetchContent_Declare(
+        toks
+        GIT_REPOSITORY https://github.com/actual-computer/toks.git
+        GIT_TAG        v0.4.2
+        GIT_SHALLOW    TRUE)
+    FetchContent_MakeAvailable(toks)
+endif()
+
 set(GUNGNIR_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common
     ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine
     ${CMAKE_CURRENT_SOURCE_DIR}/src/decode
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mtp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill
@@ -39,8 +60,7 @@ target_link_options(gungnir_m2 PRIVATE "LINKER:-Bsymbolic")
 add_library(gungnir_m4 SHARED
     src/mtp/m4_verify.hip
     src/mtp/m4_replay.hip
-    src/quantization/m4_quant.hip
-    src/quantization/m4_union.hip)
+    src/quantization/m4_quant.hip)
 target_include_directories(gungnir_m4 PUBLIC ${GUNGNIR_INCLUDE_DIRS})
 target_compile_options(gungnir_m4 PRIVATE ${GUNGNIR_FLAGS})
 target_link_options(gungnir_m4 PRIVATE "LINKER:-Bsymbolic")
@@ -77,6 +97,32 @@ target_include_directories(gungnir_prefill PUBLIC ${GUNGNIR_INCLUDE_DIRS})
 target_link_libraries(gungnir_prefill PRIVATE gungnir_flash_attention gungnir_prefill_gdn gungnir_m4_trunk gungnir_m4 gungnir_m2)
 target_compile_options(gungnir_prefill PRIVATE ${GUNGNIR_FLAGS})
 target_link_options(gungnir_prefill PRIVATE "LINKER:-Bsymbolic")
+
+# Standalone GGUF mmap loader + actual-computer/toks tokenizer
+add_library(gungnir_gguf STATIC
+    src/gguf/gguf.cpp
+    src/gguf/tokenizer.cpp)
+target_include_directories(gungnir_gguf PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_link_libraries(gungnir_gguf PUBLIC toks::toks)
+target_compile_options(gungnir_gguf PRIVATE ${GUNGNIR_FLAGS})
+set_target_properties(gungnir_gguf PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Standalone C++/HIP inference engine
+add_library(gungnir_engine SHARED src/engine/engine.hip)
+target_include_directories(gungnir_engine PUBLIC ${GUNGNIR_INCLUDE_DIRS})
+target_link_libraries(gungnir_engine PUBLIC gungnir_gguf PRIVATE
+    gungnir_m2 gungnir_m4 gungnir_mtp gungnir_m4_trunk gungnir_prefill)
+target_compile_options(gungnir_engine PRIVATE ${GUNGNIR_FLAGS})
+target_link_options(gungnir_engine PRIVATE "LINKER:-Bsymbolic")
+
+# Standalone ABBA benchmark / oracle CLI and OpenAI-compatible HTTP/SSE server
+add_executable(gungnir-bench bench/gungnir_bench.cpp)
+target_link_libraries(gungnir-bench PRIVATE gungnir_engine)
+target_compile_options(gungnir-bench PRIVATE ${GUNGNIR_FLAGS})
+
+add_executable(gungnir-serve src/engine/server.cpp)
+target_link_libraries(gungnir-serve PRIVATE gungnir_engine Threads::Threads)
+target_compile_options(gungnir-serve PRIVATE ${GUNGNIR_FLAGS})
 
 # Standalone GPU unit/operator test suite
 enable_testing()
@@ -158,3 +204,8 @@ target_compile_definitions(gungnir-prefill-test PRIVATE
     GUNGNIR_TEST_PREFILL_LIBRARY="$<TARGET_FILE:gungnir_prefill>")
 target_link_libraries(gungnir-prefill-test PRIVATE gungnir_prefill gungnir_m4_trunk gungnir_m4 gungnir_m2 ${CMAKE_DL_LIBS})
 set_target_properties(gungnir-prefill-test PROPERTIES BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}")
+
+add_executable(gungnir-gguf-toks-test tests/gpu/e2e/gguf_toks_test.cpp)
+target_link_libraries(gungnir-gguf-toks-test PRIVATE gungnir_gguf)
+target_compile_options(gungnir-gguf-toks-test PRIVATE ${GUNGNIR_FLAGS})
+add_test(NAME gguf-toks COMMAND gungnir-gguf-toks-test)
