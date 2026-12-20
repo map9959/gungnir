@@ -74,6 +74,7 @@ docs/
   - **`pp4096`:** **`2,919 tok/s`** median (`2,987` peak / `3,005 tok/s` GPU, `1.36 s` — **+37.6% vs `strix-llama.cpp` Vulkan**)
   - **`pp8192`:** **`2,571 tok/s`** (`3.19 s`, `2,694 tok/s` GPU — **+63% faster than upstream ROCm `5.19 s`**)
   - **M3 decode:** `62.9` (short) / `62.6` (512) / `61.0` (2K) / `58.6` (4K) / `54.8 tok/s` (8K).
+  - **Note on further prefill headroom (4,000+ tok/s target):** `3,012 tok/s` (`pp2048`, `671 ms`) / `2,987 tok/s` (`pp4096`, `1,363 ms`) is **not** a hardware ceiling on `gfx1151` (`57.3 TFLOPS` peak WMMA; `4,000 tok/s` needs `~512 ms` at 2K / `~1,024 ms` at 4K). Prefill can definitely be optimized further by: (1) software-pipelining VMEM/dequant with WMMA in the dense (`~21–28 TFLOPS`) and routed MoE (`~16–19 TFLOPS`) K-loops instead of serializing behind two barriers per K-step, (2) load-time weight repacking for coalesced `Q4_K`/`Q5_K`/`Q8_0` tile loads (reused in Phase 6), and (3) speeding up `attn` (`160 ms`), `shared` (`114 ms`), and `route` (`46 ms`) at `pp4096`.
 
 ### Phase 4 — Unified Persistent Megakernel & Low-Overhead Dispatch
 Goal: eliminate M4's 1,407 per-step kernel launches and ~4.9 ms dispatch gap while preserving M3's cooperative decode advantage.
