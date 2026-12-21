@@ -24,6 +24,10 @@ struct EngineConfig {
     std::string repack_mode          = "none";  // "none" | "rq8" (lossless) | "mq4-dense" | "mq4" (4-bit dense+head)
     size_t      memory_cap_bytes     = size_t(32) << 30;
     size_t      memory_reserve_bytes = size_t(2) << 30;
+    int         parallel             = 1;  // Independent resident histories, not speculative depth.
+    int         max_batch_rows       = 16;
+    int         prefill_chunk        = 256;
+    bool        batch_cooperative    = false;
 };
 
 struct GenerationResult {
@@ -54,11 +58,25 @@ class Engine {
     const Tokenizer &    tokenizer() const;
     const EngineConfig & config() const;
     int                  vocab_size() const;
+    const char *         model_id() const;
     int                  capacity() const;
     bool                 has_mtp() const;
     size_t               gpu_allocated_bytes() const;
 
     void reset();
+
+    // Single GPU owner only. All pointers here are host pointers; a call completes
+    // before a slot can be reused. Positions count consumed tokens, not samples.
+    void    batch_reset(int slot);
+    int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
+    void    batch_decode(const int * slots,
+                         const int * tokens,
+                         const int * positions,
+                         int         count,
+                         int *       out,
+                         float *     logits    = nullptr,
+                         bool        prefer_m3 = false);
+    int     batch_speculate(int token, int position, int rows, int * out);
 
     GenerationResult generate_m3(const std::vector<int32_t> & prompt_tokens,
                                  int                          max_tokens,

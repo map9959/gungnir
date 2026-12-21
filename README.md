@@ -79,6 +79,36 @@ Serve OpenAI-compatible `/v1/chat/completions` (streaming & non-streaming):
   --mode m4 --draft-vocab 65536 --repack mq4 --port 8005
 ```
 
+### Continuous batching for concurrent agents
+
+Use `--parallel 2` through `--parallel 16` to serve independent requests from
+one weight bank. The default (`1`) keeps single-request generation. `--ctx`
+is **per slot**. Reduce context or concurrency if the histories exceed GPU memory.
+
+```sh
+scripts/run_gpu.sh --timeout 3600 -- ./build/gungnir-serve \
+  --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
+  --parallel 4 --ctx 8192 --prefill-chunk 256 --mode m4 \
+  --draft-vocab 65536 --repack mq4 --port 8005
+```
+
+With multiple clients the server shares decode projections across requests.
+M4 can speculate when the first slot starts alone. It switches to autoregressive
+decode as other clients join. `--max-batch-rows` limits work per round (default
+16). `--batch-cooperative` selects the experimental Qwen 3.6 cooperative
+megakernel in place of HIP Graph dispatch. Tool execution stays with the caller;
+submit the updated transcript as a new request when a tool returns.
+
+With libcurl development files and pkg-config installed at configure time, run
+this from a second terminal to test midstream admission and slot replacement:
+
+```sh
+./build/gungnir-concurrent local 3 --agents --require-overlap \
+  --url http://127.0.0.1:8005/v1/chat/completions
+```
+
+See [continuous batching](docs/continuous-batching.md) for validation and limits.
+
 ## Layout
 
 - `src/` — Standalone HIP/C++ kernels and runtime (`common/`, `runtime/`, `gguf/`, `engine/`, `decode/`, `prefill/`, `mtp/`, `quantization/`, `qwen4/`, `npu/`).

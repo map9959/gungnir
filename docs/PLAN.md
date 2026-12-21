@@ -119,6 +119,12 @@ Built dedicated native C++/HIP kernels and engine (`src/qwen4/qwen4_kernels.hpp`
 
 ---
 
+### Phase 7 — [Continuous batching for agent workloads](continuous-batching.md) (Experimental)
+
+Share decode work across independent requests in the cooperative megakernels and
+HIP Graph paths. Admit returning tool calls between decode steps, isolate each
+sequence's state, and measure latency and throughput at 1–16 concurrent clients.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

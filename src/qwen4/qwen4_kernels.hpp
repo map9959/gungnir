@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace gungnir::qwen4 {
 
@@ -1002,14 +1003,32 @@ __global__ __launch_bounds__(256) void ple_dilated_conv_add_kernel(const float *
 // Kernel 1: Conv1d (width=4) + SiLU + L2-norm Q/K for T=1..4 tokens (reads from qkv_gate [T, 12288] rows 0..8191).
 // Optional `conv_snap` [3][8192*3] saves post-token conv history for t=0,1,2 (zero-replay MTP rollback!).
 // Grid: 64 blocks (8192 / 128), Block: 128 threads.
+// A second grid dimension addresses independent histories. In this specialization
+// each CTA sees exactly one token and never writes a speculative snapshot.
+struct GDNHistories {
+    float * rows[4];
+};
+
+template <typename History>
 __global__ __launch_bounds__(128) void qwen4_gdn_conv_norm_kernel(const float * __restrict__ qkv_gate,
                                                                   const float * __restrict__ conv_w,
-                                                                  float * __restrict__ conv_hist,
+                                                                  History history,
                                                                   float * __restrict__ conv_snap,
                                                                   float * __restrict__ conv_out,
                                                                   int   n_tokens,
                                                                   bool  update_hist,
                                                                   float eps) {
+    float * conv_hist;
+    if constexpr (std::is_same_v<History, GDNHistories>) {
+        const int r = int(blockIdx.y);
+        conv_hist   = history.rows[r];
+        qkv_gate += r * 12288;
+        conv_out += r * 8192;
+        conv_snap = nullptr;
+        n_tokens  = 1;
+    } else {
+        conv_hist = history;
+    }
     const int ch = int(blockIdx.x) * 128 + int(threadIdx.x);
     if (ch >= 8192) {
         return;
@@ -1071,19 +1090,34 @@ __global__ __launch_bounds__(128) void qwen4_gdn_conv_norm_kernel(const float * 
 // Kernel 2: GDN Recurrence + RMSNorm + SIGMOID(z) gate + Q8_1 quantize (for ssm_out)!
 // Optional `state_snap` [3][32*128*128] saves post-token state for t=0,1,2 (zero-replay MTP rollback!).
 // Grid: 32 blocks (1 per value head), Block: 128 threads (1 thread per V dim).
+template <typename History>
 __global__ __launch_bounds__(128) void qwen4_gdn_recur_sigmoid_quant_kernel(const float * __restrict__ conv_out,
                                                                             const float * __restrict__ qkv_gate,
                                                                             const float * __restrict__ beta_alpha,
                                                                             const float * __restrict__ dt_bias,
                                                                             const float * __restrict__ decay_a,
                                                                             const float * __restrict__ ssm_norm,
-                                                                            float * __restrict__ state,
+                                                                            History history,
                                                                             float * __restrict__ state_snap,
                                                                             int8_t * __restrict__ out_q8,
                                                                             float * __restrict__ out_d,
                                                                             int   n_tokens,
                                                                             bool  update_state,
                                                                             float eps) {
+    float * state;
+    if constexpr (std::is_same_v<History, GDNHistories>) {
+        const int r = int(blockIdx.y);
+        state       = history.rows[r];
+        conv_out += r * 8192;
+        qkv_gate += r * 12288;
+        beta_alpha += r * 64;
+        out_q8 += r * 4096;
+        out_d += r * 128;
+        state_snap = nullptr;
+        n_tokens   = 1;
+    } else {
+        state = history;
+    }
     __shared__ float q_s[128], k_s[128], sm_rms[4];
     const int        h    = int(blockIdx.x);   // 0..31
     const int        kh   = h & 15;            // 0..15 (16 key heads repeated across 32 value heads: h % 16)
@@ -1347,104 +1381,74 @@ __global__ __launch_bounds__(256) void qsa_select_topk_kernel(const float * __re
         return;
     }
 
-    // Parallel radix/histogram threshold search for exact top-512 out of `complete` blocks!
-    __shared__ float s_min, s_max, s_mid;
-    __shared__ int   s_cnt;
-    __shared__ float sm_lo[8], sm_hi[8];
-    const float *    sc   = scores + size_t(t) * n_blks;
-    const int        tid  = int(threadIdx.x);
-    const int        wave = tid >> 5;
-    const int        lane = tid & 31;
+    // Scores are sums of positive parts. Their unsigned float bits preserve
+    // order, including adjacent floats and large gaps. Find the exact kth key.
+    __shared__ int counts[8];
+    __shared__ int total_selected;
+    const float *  sc   = scores + size_t(t) * n_blks;
+    const int      tid  = int(threadIdx.x);
+    const int      wave = tid >> 5;
+    const int      lane = tid & 31;
 
-    float lo = INFINITY, hi = -INFINITY;
-    for (int b = tid; b < complete; b += 256) {
-        const float v = sc[b];
-        lo            = fminf(lo, v);
-        hi            = fmaxf(hi, v);
-    }
-#pragma unroll
-    for (int m = 16; m; m >>= 1) {
-        lo = fminf(lo, __shfl_xor(lo, m, 32));
-        hi = fmaxf(hi, __shfl_xor(hi, m, 32));
-    }
-    if (lane == 0) {
-        sm_lo[wave] = lo;
-        sm_hi[wave] = hi;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float glo = sm_lo[0], ghi = sm_hi[0];
-        for (int w = 1; w < 8; ++w) {
-            glo = fminf(glo, sm_lo[w]);
-            ghi = fmaxf(ghi, sm_hi[w]);
-        }
-        s_min = glo;
-        s_max = ghi;
-    }
-    __syncthreads();
-
-    // 24 binary search iterations converge threshold to float32 precision!
-    for (int it = 0; it < 24; ++it) {
-        if (tid == 0) {
-            s_mid = 0.5f * (s_min + s_max);
-            s_cnt = 0;
-        }
-        __syncthreads();
-        const float mid = s_mid;
-        int         c   = 0;
+    uint32_t threshold = 0;
+    for (int bit = 30; bit >= 0; --bit) {
+        const auto mid = threshold | (1u << bit);
+        int        c   = 0;
         for (int b = tid; b < complete; b += 256) {
-            c += (sc[b] > mid) ? 1 : 0;
+            c += __float_as_uint(sc[b]) >= mid;
         }
         for (int m = 16; m; m >>= 1) {
             c += __shfl_xor(c, m, 32);
         }
-        if (lane == 0 && c > 0) {
-            atomicAdd(&s_cnt, c);
+        if (!lane) {
+            counts[wave] = c;
         }
         __syncthreads();
-        if (tid == 0) {
-            if (s_cnt > kQSAMaxBlks) {
-                s_min = s_mid;
-            } else {
-                s_max = s_mid;
-            }
+        int total = 0;
+        for (int w = 0; w < 8; ++w) {
+            total += counts[w];
+        }
+        if (total >= kQSAMaxBlks) {
+            threshold = mid;
         }
         __syncthreads();
     }
-
-    if (tid == 0) {
-        s_cnt = 0;
+    // Emit in stable block order, then fill ties by ascending block ID.
+    // Atomic reservations made both ties and the softmax reduction order
+    // depend on wave scheduling when another sequence joined the batch.
+    if (!tid) {
+        total_selected = 0;
     }
     __syncthreads();
-    const float thr = s_max;
-    // Pass 1: emit blocks strictly > thr
-    for (int b = tid; b < complete; b += 256) {
-        if (sc[b] > thr) {
-            const int slot = atomicAdd(&s_cnt, 1);
-            if (slot < kQSAMaxBlks) {
-                out[slot * 4 + 0] = b * 4 + 0;
-                out[slot * 4 + 1] = b * 4 + 1;
-                out[slot * 4 + 2] = b * 4 + 2;
-                out[slot * 4 + 3] = b * 4 + 3;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int base = 0; base < complete; base += 256) {
+            const int  b = base + tid;
+            const bool take =
+                b < complete && (pass == 0 ? __float_as_uint(sc[b]) > threshold : __float_as_uint(sc[b]) == threshold);
+            const unsigned mask = unsigned(__ballot(take));
+            if (!lane) {
+                counts[wave] = __popc(mask);
             }
+            __syncthreads();
+            if (!tid) {
+                for (int w = 0; w < 8; ++w) {
+                    const int offset = total_selected;
+                    total_selected += counts[w];
+                    counts[w] = offset;
+                }
+            }
+            __syncthreads();
+            const int slot = counts[wave] + __popc(mask & ((1u << lane) - 1));
+            if (take && slot < kQSAMaxBlks) {
+                for (int j = 0; j < kQSARatio; ++j) {
+                    out[slot * kQSARatio + j] = b * kQSARatio + j;
+                }
+            }
+            __syncthreads();
         }
     }
-    __syncthreads();
-    // Pass 2: fill ties == thr up to kQSAMaxBlks
-    for (int b = tid; b < complete; b += 256) {
-        if (sc[b] <= thr && sc[b] >= s_min) {
-            const int slot = atomicAdd(&s_cnt, 1);
-            if (slot < kQSAMaxBlks) {
-                out[slot * 4 + 0] = b * 4 + 0;
-                out[slot * 4 + 1] = b * 4 + 1;
-                out[slot * 4 + 2] = b * 4 + 2;
-                out[slot * 4 + 3] = b * 4 + 3;
-            }
-        }
-    }
-    __syncthreads();
     if (tid == 0) {
-        const int n_b = min(s_cnt, kQSAMaxBlks);
+        const int n_b = min(total_selected, kQSAMaxBlks);
         for (int j = 0; j < tail_len; ++j) {
             out[n_b * 4 + j] = complete * 4 + j;
         }

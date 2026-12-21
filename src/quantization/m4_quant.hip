@@ -240,6 +240,28 @@ Matrix detail::validate_project(Matrix              w,
     return w;
 }
 
+void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream) {
+    const bool repacked = w.type == 100 || w.type == 101;
+    if (rows < 4 || rows > 16 || !w.data || !q || !scale || !out || w.experts != 1 || w.rows <= 0 ||
+        (w.type != 8 && !repacked) || w.cols <= 0 || w.cols % (repacked ? 256 : 32) ||
+        reinterpret_cast<uintptr_t>(w.data) % (repacked ? 16 : 2) || reinterpret_cast<uintptr_t>(q) % 4) {
+        throw std::invalid_argument("invalid M4 wide projection arguments");
+    }
+    const size_t bytes = multiply(multiply(size_t(w.cols / 32), w.type == 100 ? 18 : 34), w.rows);
+    if (w.expert_stride && w.expert_stride < bytes) {
+        throw std::invalid_argument("invalid M4 wide projection stride");
+    }
+    const int tiles = 1 + (w.rows - 1) / 16;
+    if (w.type == 8) {
+        wmma_wide_kernel<8><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
+    } else if (w.type == 100) {
+        wmma_wide_kernel<100><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
+    } else {
+        wmma_wide_kernel<101><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
+    }
+    check();
+}
+
 void project(Matrix               w,
              const int8_t *       q,
              const float *        scale,

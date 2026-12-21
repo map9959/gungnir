@@ -137,6 +137,23 @@ __device__ __forceinline__ void norm_quant_row_2048(float *       x_row,
     }
 }
 
+// Dense weights and the LM head can be repacked independently. Dispatch by
+// matrix so each wave uses the correct row stride and scale layout.
+__device__ __forceinline__ void dense_row_task(Matrix         w,
+                                               const int8_t * x,
+                                               const float *  scale,
+                                               float *        y,
+                                               int            tokens,
+                                               int            row) {
+    if (w.type == 100) {
+        m4::device::repacked_row_task<100>(w, x, scale, y, tokens, row);
+    } else if (w.type == 101) {
+        m4::device::repacked_row_task<101>(w, x, scale, y, tokens, row);
+    } else {
+        m4::device::union_row_task<8>(w, x, scale, y, tokens, nullptr, false, row);
+    }
+}
+
 // Fused SharedGate + SharedUp + SiLU*Mul (Q8_0, MQ4=100, or RQ8=101 weights, K=2048, N=512 -> 1 wave per row!).
 __device__ __forceinline__ void
 shared_gu_silu_row(Matrix wg, Matrix wu, const int8_t * x, const float * scale, float * sa, int tokens, int row) {
@@ -368,7 +385,9 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                                                                    int old_bank,
                                                                    float * __restrict__ out_logits,
                                                                    int * __restrict__ out_argmax,
-                                                                   float * __restrict__ out_hidden) {
+                                                                   float * __restrict__ out_hidden,
+                                                                   const int * __restrict__ slots     = nullptr,
+                                                                   const int * __restrict__ positions = nullptr) {
     __shared__ union {
         float scratch[64];
 
@@ -419,6 +438,14 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
     grid.sync();
 
     const m4::ReplayCycle cycle{ rows, previous_rows, accepted, old_bank };
+    // Independent rows supply distinct slots and their current absolute positions.
+    // Null arrays retain the single-sequence anchor + speculative prefix layout.
+    auto                  position = [&](int r) {
+        return slots ? positions[r] : base + r;
+    };
+    auto kv_offset = [&](int r) -> size_t {
+        return slots ? size_t(slots[r]) * d->capacity * 2 * (d->kv_q8 ? 272 : 512) : 0;
+    };
 
     // 2. 40-Layer Persistent Trunk Loop (ZERO host launches!).
     for (int layer = 0; layer < 40; ++layer) {
@@ -440,21 +467,20 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
             // 8192 (Q) + 512 (K) + 512 (V) = 9216 wave tasks.
             for (int task = gwid; task < 9216; task += num_waves) {
                 if (task < 8192) {
-                    m4::device::union_row_task<8>(l.m[Q], d->quant, d->scale, d->qkv, rows, nullptr, false, task);
+                    dense_row_task(l.m[Q], d->quant, d->scale, d->qkv, rows, task);
                 } else if (task < 8704) {
-                    m4::device::union_row_task<8>(l.m[K], d->quant, d->scale, d->key, rows, nullptr, false,
-                                                  task - 8192);
+                    dense_row_task(l.m[K], d->quant, d->scale, d->key, rows, task - 8192);
                 } else {
-                    m4::device::union_row_task<8>(l.m[V], d->quant, d->scale, d->value, rows, nullptr, false,
-                                                  task - 8704);
+                    dense_row_task(l.m[V], d->quant, d->scale, d->value, rows, task - 8704);
                 }
             }
             grid.sync();
 
             // 2c-Attn Phase 1: Fused Norm + RoPE + KV Cache Write (FP16 or Q8_0!).
             for (int task = blk; task < rows * 18; task += nblk) {
-                const int r = task / 18;
-                const int h = task % 18;
+                const int r   = task / 18;
+                const int h   = task % 18;
+                const int pos = position(r);
                 if (tid < 256) {
                     const float val = (h < 16) ? d->qkv[size_t(r) * 8192 + 2 * h * 256 + tid] :
                                                  d->key[size_t(r) * 512 + (h - 16) * 256 + tid];
@@ -477,7 +503,7 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                     float out_v = smem.norm_rope.x_s[tid];
                     if (tid < 64) {
                         const int   pair  = tid & 31;
-                        const float theta = float(base + r) * powf(d->theta, float(pair));
+                        const float theta = float(pos) * powf(d->theta, float(pair));
                         float       sn, cs;
                         sincosf(theta, &sn, &cs);
                         const float x0 = smem.norm_rope.x_s[pair], x1 = smem.norm_rope.x_s[pair + 32];
@@ -489,11 +515,13 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                         const int   kvh = h - 16;
                         const float vv  = d->value[size_t(r) * 512 + kvh * 256 + tid];
                         if (d->kv_q8) {
-                            const size_t blk_off = (size_t(kvh) * d->capacity + base + r) * 272 + size_t(wid) * 34;
+                            const size_t blk_off =
+                                kv_offset(r) + (size_t(kvh) * d->capacity + pos) * 272 + size_t(wid) * 34;
                             store_kv_q8_group(static_cast<unsigned char *>(l.v[KeyCache]) + blk_off, out_v, lane);
                             store_kv_q8_group(static_cast<unsigned char *>(l.v[ValueCache]) + blk_off, vv, lane);
                         } else {
-                            const size_t off = (size_t(kvh) * d->capacity + base + r) * 256 + tid;
+                            const size_t off =
+                                kv_offset(r) / sizeof(__half) + (size_t(kvh) * d->capacity + pos) * 256 + tid;
                             static_cast<__half *>(l.v[KeyCache])[off]   = __float2half(out_v);
                             static_cast<__half *>(l.v[ValueCache])[off] = __float2half(vv);
                         }
@@ -504,27 +532,40 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
             grid.sync();
 
             // 2c-Attn Phase 2: Batched Split-KV GQA Online-Softmax (nblk/2 splits x 2 KV heads!).
-            // 16 waves/CTA map cleanly to 4 rows x 4 GQA pairs (each wave owns 1 row r and 2 GQA heads h0, h1)!
-            // Cuts attention VGPRs in HALF (zero sub-split merge, 16 KiB LDS, 1 KV load for all 32 queries!).
-            const int half_grid  = max(1, nblk >> 1);
-            const int total_kv   = base + rows;
-            const int num_splits = min(half_grid, max(1, (total_kv + 63) / 64));
-            const int kv_h       = blk / half_grid;
-            const int split      = blk % half_grid;
-            if (kv_h < 2 && split < num_splits) {
-                const int r       = wid >> 2;  // 0..3 (row)
-                const int qpair   = wid & 3;   // 0..3 -> handles local heads 2*qpair and 2*qpair+1
-                const int h0_abs  = kv_h * 8 + qpair * 2;
-                const int h1_abs  = h0_abs + 1;
-                const int chunk   = (total_kv + num_splits - 1) / num_splits;
-                const int t_begin = split * chunk;
-                const int t_end   = min(total_kv, t_begin + chunk);
+            // Each CTA stages one sequence's KV tile. Speculative rows share it;
+            // independent sequences get separate tasks, interleaved by split.
+            const int half_grid = max(1, nblk >> 1);
+            const int sequences = slots ? rows : 1;
+            auto      kv_length = [&](int seq) {
+                return slots ? positions[seq] + 1 : base + rows;
+            };
+            auto split_count = [&](int length) {
+                return min(half_grid, max(1, (length + 63) / 64));
+            };
+            for (int task = blk; task < sequences * 2 * half_grid; task += nblk) {
+                const int seq        = (task >> 1) % sequences;
+                const int kv_h       = task & 1;
+                const int split      = (task >> 1) / sequences;
+                const int total_kv   = kv_length(seq);
+                const int num_splits = split_count(total_kv);
+                if (split >= num_splits) {
+                    continue;
+                }
+                const size_t slot_bytes = kv_offset(seq);
+                const int    r          = slots ? seq : wid >> 2;
+                const bool   active     = slots ? wid < 4 : r < rows;
+                const int    qpair      = wid & 3;  // 0..3 -> handles local heads 2*qpair and 2*qpair+1
+                const int    h0_abs     = kv_h * 8 + qpair * 2;
+                const int    h1_abs     = h0_abs + 1;
+                const int    chunk      = (total_kv + num_splits - 1) / num_splits;
+                const int    t_begin    = split * chunk;
+                const int    t_end      = min(total_kv, t_begin + chunk);
 
                 float q0_reg[8], q1_reg[8];
                 float o0_acc[8] = {}, o1_acc[8] = {};
                 float m0 = -INFINITY, d0 = 0.0f;
                 float m1 = -INFINITY, d1 = 0.0f;
-                if (r < rows) {
+                if (active) {
                     const float4 * p0 = reinterpret_cast<const float4 *>(d->attention_normalized + size_t(r) * 4096 +
                                                                          h0_abs * 256 + lane * 8);
                     const float4 * p1 = reinterpret_cast<const float4 *>(d->attention_normalized + size_t(r) * 4096 +
@@ -551,17 +592,17 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                 for (int t0 = t_begin; t0 < t_end; t0 += 16) {
                     const int cnt = min(16, t_end - t0);
                     if (d->kv_q8) {
-                        const unsigned char * kh =
-                            static_cast<const unsigned char *>(l.v[KeyCache]) + size_t(kv_h) * d->capacity * 272;
-                        const unsigned char * vh =
-                            static_cast<const unsigned char *>(l.v[ValueCache]) + size_t(kv_h) * d->capacity * 272;
+                        const unsigned char * kh = static_cast<const unsigned char *>(l.v[KeyCache]) + slot_bytes +
+                                                   size_t(kv_h) * d->capacity * 272;
+                        const unsigned char * vh = static_cast<const unsigned char *>(l.v[ValueCache]) + slot_bytes +
+                                                   size_t(kv_h) * d->capacity * 272;
                         unpack_kv_q8_tile_to_half(kh, t0, cnt, smem.attn.k_s);
                         unpack_kv_q8_tile_to_half(vh, t0, cnt, smem.attn.v_s);
                     } else {
-                        const __half * kh =
-                            static_cast<const __half *>(l.v[KeyCache]) + size_t(kv_h) * d->capacity * 256;
-                        const __half * vh =
-                            static_cast<const __half *>(l.v[ValueCache]) + size_t(kv_h) * d->capacity * 256;
+                        const __half * kh = static_cast<const __half *>(l.v[KeyCache]) + slot_bytes / sizeof(__half) +
+                                            size_t(kv_h) * d->capacity * 256;
+                        const __half * vh = static_cast<const __half *>(l.v[ValueCache]) + slot_bytes / sizeof(__half) +
+                                            size_t(kv_h) * d->capacity * 256;
                         const int lt = tid >> 5;
                         const int d8 = (tid & 31) << 3;
                         uint4 *   kd = reinterpret_cast<uint4 *>(&smem.attn.k_s[lt][d8]);
@@ -576,9 +617,9 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                     }
                     __syncthreads();
 
-                    if (r < rows) {
+                    if (active) {
                         for (int lt = 0; lt < cnt; ++lt) {
-                            if (t0 + lt > base + r) {
+                            if (!slots && t0 + lt > base + r) {
                                 break;
                             }
                             const __half2 * kp = reinterpret_cast<const __half2 *>(&smem.attn.k_s[lt][lane * 8]);
@@ -638,7 +679,7 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                     __syncthreads();
                 }
 
-                if (r < rows) {
+                if (active) {
                     float * dst0 = d->workspace + ((size_t(split) * rows + r) * 16 + h0_abs) * 258;
                     float * dst1 = d->workspace + ((size_t(split) * rows + r) * 16 + h1_abs) * 258;
                     if (lane == 0) {
@@ -661,8 +702,9 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
 
             // 2c-Attn Phase 3: Merge splits + Q-gate sigmoid + FUSED Q8_1 Quantize directly into d->quant/scale!
             for (int task = blk; task < rows * 16; task += nblk) {
-                const int r = task >> 4;
-                const int h = task & 15;
+                const int r          = task >> 4;
+                const int h          = task & 15;
+                const int num_splits = split_count(kv_length(r));
                 if (tid < 256) {
                     float m = -INFINITY;
                     for (int s = 0; s < num_splits; ++s) {
@@ -697,10 +739,9 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
             // GDN Sibling Input Projections: Qkv (8192) + GateZ (4096) + Alpha (32 F32) + Beta (32 F32) in ONE barrier!
             for (int task = gwid; task < 12288; task += num_waves) {
                 if (task < 8192) {
-                    m4::device::union_row_task<8>(l.m[Qkv], d->quant, d->scale, d->qkv, rows, nullptr, false, task);
+                    dense_row_task(l.m[Qkv], d->quant, d->scale, d->qkv, rows, task);
                 } else {
-                    m4::device::union_row_task<8>(l.m[GateZ], d->quant, d->scale, d->z, rows, nullptr, false,
-                                                  task - 8192);
+                    dense_row_task(l.m[GateZ], d->quant, d->scale, d->z, rows, task - 8192);
                 }
             }
             for (int task = blk; task < 64; task += nblk) {
@@ -713,13 +754,38 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
             grid.sync();
 
             // 2c-GDN Fused In-Megakernel Replay + GatedNorm + Q8_1 Quantize (ZERO host launches!).
-            m4::replay_conv(l.replay, cycle, d->qkv, v(ConvWeight), d->conv);
+            // Every independent row commits as a single anchor, without journals.
+            // Distinct slots allow all rows to share the same phase barriers.
+            auto slot_view = [&](int r) {
+                m4::ReplayView view{};
+                view.convhistory = v(ConvHistory) + size_t(slots[r]) * m4::replay_history_floats;
+                view.state       = v(Recurrent) + size_t(slots[r]) * m4::replay_state_floats;
+                return view;
+            };
+            if (slots) {
+                for (int r = 0; r < rows; ++r) {
+                    const int offset = r * m4::replay_channels;
+                    m4::replay_conv(slot_view(r), m4::ReplayCycle{}, d->qkv + offset, v(ConvWeight), d->conv + offset);
+                }
+            } else {
+                m4::replay_conv(l.replay, cycle, d->qkv, v(ConvWeight), d->conv);
+            }
             grid.sync();
             m4::replay_normalize(cycle, d->conv, 1.e-6f, smem.scratch);
             grid.sync();
             const m4::ReplayInput gates{ d->conv, d->alpha, d->beta, v(Dt), v(Decay), m4::ReplayGates::logits };
-            m4::replay_save(l.replay, cycle, gates);
-            m4::replay_recur(l.replay, cycle, gates, d->raw);
+            if (slots) {
+                for (int r = 0; r < rows; ++r) {
+                    auto row = gates;
+                    row.qkv += r * m4::replay_channels;
+                    row.g += r * m4::replay_value_heads;
+                    row.beta += r * m4::replay_value_heads;
+                    m4::replay_recur(slot_view(r), m4::ReplayCycle{}, row, d->raw + r * m4::replay_values);
+                }
+            } else {
+                m4::replay_save(l.replay, cycle, gates);
+                m4::replay_recur(l.replay, cycle, gates, d->raw);
+            }
             grid.sync();
 
             // Fused GatedNorm + Q8_1 Quantize (zero d->mixed DRAM write!).
@@ -760,7 +826,7 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
         // 2d. Output projection (O or SOut, 2048 rows across 640 waves).
         const Matrix & out_m = l.m[l.attention ? O : SOut];
         for (int row = gwid; row < 2048; row += num_waves) {
-            m4::device::union_row_task<8>(out_m, d->quant, d->scale, d->update, rows, nullptr, false, row);
+            dense_row_task(out_m, d->quant, d->scale, d->update, rows, row);
         }
         grid.sync();
 
@@ -860,8 +926,7 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                     m4::device::union_row_task<12>(l.m[ExpertDown], d->quant, d->scale, d->eo, rows, entry, true, drow);
                 }
             } else {
-                m4::device::union_row_task<8>(l.m[SharedDown], d->quant_sa, d->scale_sa, d->so, rows, nullptr, false,
-                                              task - dn_tasks);
+                dense_row_task(l.m[SharedDown], d->quant_sa, d->scale_sa, d->so, rows, task - dn_tasks);
             }
         }
         grid.sync();
@@ -904,7 +969,7 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
         grid.sync();
         // 4. Cooperative LM Head across all 640 waves!
         for (int row = gwid; row < d->head.rows; row += num_waves) {
-            m4::device::union_row_task<8>(d->head, d->quant, d->scale, out_logits, rows, nullptr, false, row);
+            dense_row_task(d->head, d->quant, d->scale, out_logits, rows, row);
         }
         if (out_argmax) {
             grid.sync();

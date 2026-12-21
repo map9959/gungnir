@@ -1,0 +1,317 @@
+# Continuous batching for agent workloads
+
+**Status: experimental · Phase 7 · Strix Halo (`gfx1151`)**
+
+An agent can be generating a long patch when several subagents return from tool
+calls with fresh prompts. Give each ready request a turn at the next decode
+boundary. A short response should be able to finish and free its slot while the
+patch is still streaming. Keep one copy of the weights and reuse each weight tile
+across independent requests in the GPU kernels.
+
+**First acceptance test:** start A and B with different prompt lengths. Submit C
+after A starts streaming. Have B finish early, then admit D into B's slot. C and D
+must both emit text before A finishes. Trace a shared projection containing rows
+from different requests and compare each token stream to its isolated run.
+Run this test on both the cooperative and graph paths.
+
+## Running the implementation
+
+Start `gungnir-serve` with `--parallel N` (2–16). The server uses a bounded set
+of HTTP workers, one `BatchScheduler` GPU owner, and one weight bank. Workers
+deliver tokens and check disconnects outside the GPU thread. Each GPU call
+completes before slot reuse, so a request's shared object serves as its identity;
+there are no outstanding device callbacks needing a generation counter.
+`--prefill-chunk` sets the total prefill budget per iteration. Up to three short
+prompts (≤64 tokens each) can share that budget. Longer chunks run one per turn.
+`--max-batch-rows` bounds the ready set per round and rotates it when oversubscribed.
+
+Qwen 3.6 uses HIP Graphs by default. Its wide WMMA path shares dense projections
+across up to 16 rows; expert dispatch uses groups of four to preserve the
+existing routing ABI. `--batch-cooperative` selects the cooperative megakernel
+with up to four independent rows per launch. Qwen 4 uses its dedicated tiled
+decode path. Both use fixed slot storage. M4 is adaptive: one predictor serves
+slot zero when it starts alone. A new arrival triggers a final one-row commit,
+then shared autoregressive decode for the rest of that request. Concurrent
+speculation at independent depths and paged KV are future work.
+
+Run model-backed checks separately from the model-free CTest suite:
+
+```sh
+scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --wide --repack mq4
+scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --long --kv-q8
+scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --mtp --repack mq4
+# Qwen 3.6 only:
+scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --cooperative --wide
+```
+
+With the server listening on loopback port 18476, run `gungnir-concurrent local 4`
+for the burst panel. Add `--agents --require-overlap` for staggered arrivals and
+`--disconnect` to cancel a stream. Set `--parallel 3` to force reuse in this
+four-request scenario. Each benchmark validates HTTP status, SSE completion and
+output counts. The client uses the first nonempty text delta for timing.
+`--turns 4` runs four requests per client without waiting for its peers.
+`--agents --tool-tokens 8192` simulates a large incoming tool response using
+repeated text. Allow context for the prompt plus its output (e.g. `--ctx 8448`).
+
+## Baseline and goals
+
+Before Phase 7, `src/engine/server.cpp` accepted a connection, ran generation to completion and
+wrote the response before accepting another. `Engine::generate_m3/m4` own the
+whole generation loop. The four M4 verification rows represent consecutive
+positions in **one** history. Reusing that layout for four clients would mix
+their attention and recurrent state.
+
+Measured on Radeon 8060S, Qwen3.6-35B-A3B-UD-Q4_K_XL. Four synchronized bursts
+per configuration, 33 input and 64 output tokens per request, distinct prompts,
+greedy streaming over loopback. Throughput is the median of total output tokens
+divided by elapsed time from burst release to last completion, including queueing
+and prefill. First text is the median time to the first nonempty content delta.
+
+| Clients | Gungnir M3 tok/s | Gungnir M4 MQ4 tok/s | Strix Vulkan tok/s | First text, M4 / Strix (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 60.2 | 85.0 | 55.1 | 97 / 141 |
+| 2 | 60.1 | 87.2 | 65.5 | 453 / 275 |
+| 4 | 60.1 | 83.7 | 88.9 | 1,249 / 409 |
+| 8 | 60.1 | 80.0 | 105.7 | 2,807 / 736 |
+| 16 | 60.1 | 82.3 | 153.9 | 6,038 / 905 |
+
+M3 used original weights. M4 used lossy MQ4 repacking, depth 3 and a 65,536-token
+draft vocabulary. Strix `4e0d91775` used 16 slots of 512 tokens, continuous
+batching and no prompt cache. Strix varied from 47.7 to 122.1 tok/s at four
+clients. Rerun the control alongside each candidate. These short prompts measure
+burst behavior; they do not establish performance on long tool transcripts.
+
+Proposed performance gates for the same short workload:
+
+- Keep single-client throughput within 5% of the matching existing mode, with
+  no artificial delay to fill a batch.
+- At 16 clients target ≥154 output tok/s, median first text ≤1 s and p95 first
+  text ≤1.5 s. Current M4 p95 is 11.65 s. Report native and MQ4 separately.
+- Require progress for every ready stream under sustained arrivals. Measure the
+  longest gap between emitted tokens as well as aggregate throughput.
+
+### Phase 7 measurements
+
+The same Qwen 3.6 burst workload, four repetitions with `--parallel 16 --ctx 512
+--mode m4 --draft-vocab 65536 --repack mq4` and default graph dispatch:
+
+| Clients | Output tok/s (median) | First text p50 / p95 (ms) | Completion p50 / p95 (s) |
+| ---: | ---: | ---: | ---: |
+| 1 | 87.4 | 74 / 75 | 0.73 / 0.74 |
+| 2 | 88.7 | 117 / 166 | 1.43 / 1.45 |
+| 4 | 123.4 | 193 / 308 | 2.07 / 2.09 |
+| 8 | 147.9 | 358 / 673 | 3.43 / 3.46 |
+| 16 | 166.5 | 707 / 1,378 | 6.04 / 6.15 |
+
+All 124 measured streams completed. At 16 clients the throughput range was
+166.0–169.4 tok/s. The earlier four-row implementation reached 122.6 tok/s
+in a single trial. The wider kernel and short-prompt admission policy were
+measured together. The Strix results above are historical controls; Strix
+used the original GGUF weights while this Gungnir run used lossy MQ4.
+
+Additional burst results (aggregate output tok/s):
+
+| Mode | 1 | 2 | 4 | 8 | 16 | 16-client first text p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen 3.6 M3 native, two runs | 60.0 | 67.3 | 112.3 | 141.1 | 160.6 | 712 / 1,381 ms |
+| Qwen 4 M4 MQ4, one run | 50.1 | 69.3 | 85.3 | 84.9 | 81.8 | 926 / 1,895 ms |
+
+Qwen 3.6 M3 uses its existing single-token megakernel when slot zero is
+alone. Qwen 4 throughput plateaued at four clients; start with `--parallel 4`
+for this workload. The installed Strix build could not load Qwen 4. Both
+models passed staggered HTTP arrivals, replacement and disconnect checks.
+
+In separate three-slot Qwen 3.6 agent runs, a joining request with a 2,042-
+or 8,188-token synthetic prompt and a replacement request both emitted content
+before the 192-token anchor stream ended. Maximum observed gaps between text
+deltas were 183 ms and 217 ms respectively. These were single trials. With
+two slots and twelve simultaneous nonstreaming requests, the overload test
+returned five completions and seven HTTP 429s; a subsequent request succeeded.
+
+For both models the slot tests compare against isolated execution using the
+same chunks and precision. The reference includes a different test against the
+original M3 path. Greedy continuations can change when prefill is split into
+different chunk sizes or when switching decode implementations. Qwen 4 also
+uses deterministic sparse block ordering: earlier runs could select different
+blocks on ties or reduce values in different orders. This affects long-context
+single-request runs too. There is no independent Qwen 4 oracle here.
+
+The wide MQ4 interleaving tests reported zero maximum KLD and absolute
+error for both models. Mixed-length Q8 KV tests also reported zero KLD.
+On the code completion prompt, transitions from solo speculation to shared
+decode preserved the tested next greedy token at depths 1–3 (maximum KLD
+0.000471). These tests use the same model as their reference.
+
+Separately, single-request native Qwen 3.6 M3 matched the previous build's
+512-token synthetic control (64/64 greedy, top-64 KLD 0). The older frozen
+exact oracle **failed** on both builds with the same 33/64 greedy prefix and
+top-64 KLD 0.000119 using default prefill. Switching to exact attention and
+step GDN also produced 33/64 on both. This discrepancy remains unresolved.
+
+## Design and remaining work
+
+Use one C++ engine owner and one HIP compute stream initially. Network I/O and
+tokenization can progress while a step runs. Keep the existing synchronous API
+as a single-request entry point and retain the current fast path when batching
+is disabled. A batch is rebuilt at every iteration; it has no fixed membership.
+
+| Lifetime | Contents |
+| --- | --- |
+| Model | Immutable weights, tokenizer metadata, repacked matrices and graph executables |
+| Request | ID, prompt cursor, output budget, stop policy, stream decoder, cancellation and bounded output queue |
+| Resident slot | Generation counter, committed position, pending token, KV bounds, GDN matrix and convolution history, model-specific state, optional predictor and rollback storage |
+| Step | Packed row descriptors, sequence spans, projection scratch, expert maps, reductions and per-slot results |
+
+Use a stable `(slot_id, generation)` handle. A packed row carries that handle,
+input token, absolute position and offset within its sequence span. A span gives
+the first row, number of rows, committed cache length and state addresses.
+Packing moves descriptors, never the histories. Track processed input tokens
+separately from the last sampled token awaiting consumption. An emitted token
+must enter the cache exactly once on the following step.
+
+### One iteration
+
+1. Retire completed GPU work, validate handles, commit each sequence's accepted
+   state and publish only its verified output. Apply EOS, stop and token limits
+   independently. Discard cancelled results.
+2. Reclaim finished slots after their last GPU event. Admit queued requests in
+   arrival order subject to memory and slot limits. Age large requests so a
+   steady stream of short requests cannot bypass them indefinitely.
+3. Give ready decoders one row each before allocating spare rows to speculation.
+   Rotate the starting slot when a launch cannot cover all ready sequences.
+   Run at most one bounded prefill chunk between decode rounds while streams
+   are active. Rotate partially prefilled prompts; use larger chunks when idle.
+4. Pack rows by sequence, upload descriptors once, dispatch the selected kernel
+   or graph and collect compact token/acceptance results. Repeat immediately.
+   A returning tool result joins as a new request with its supplied transcript.
+
+Start with separate prefill and decode launches. Tune the prefill chunk limit
+against p95 inter-token gaps with 2K and 8K tool results. Preserve absolute
+positions, attention history and recurrent state across chunks. Run the final
+prompt token through the decode handoff exactly once. Never reset the entire
+engine to admit a request.
+
+## Kernel changes
+
+### 1. Separate independent sequences from speculative depth
+
+In `src/decode/megakernel.hip`, `m4_megakernel.hpp` and `m4_trunk.hip`, replace
+single-history state lookups with the same device-side span table. Split the
+scalar `CycleState` into per-slot entries. Let `B` count sequences and `R` count
+packed rows. For ordinary decode `R = B`; for verification
+`R = sum(1 + draft_depth[i])`. Keep the initial row budget at 16, with up to
+four consecutive rows per sequence. At saturation all 16 can decode one token.
+Audit every fixed four-row buffer, stride, launch dimension and bit mask before
+increasing `R`. Exercise partial batches such as 3, 7 and 15.
+
+- **Cooperative launch:** distribute projection tiles and sequence-local work
+  across the resident grid. All blocks must reach every grid barrier, including
+  blocks with masked rows. Derive the grid limit from occupancy for each
+  specialization. Keep per-row scratch out of per-thread register arrays.
+- **HIP Graphs:** retain stable descriptor and scratch addresses. Capture row
+  capacities 1, 2, 4, 8 and 16 as needed. Mask unused rows before reading
+  descriptors or writing state. Avoid graph recapture when membership changes.
+  Keep the existing specialized kernels as a performance control: the previous
+  monolithic M4 kernel hit 249 VGPRs and 48 bytes of spills.
+- **Dense and shared projections:** load a weight tile once for several active
+  rows. Compare dot4 and WMMA across row counts and weight formats. Compute
+  normalization, scales, logits and argmax independently per row. Return only
+  selected tokens to the host outside diagnostic runs.
+- **MoE:** route top-8 per row, group `(expert, row, rank)` assignments by
+  expert and scatter weighted results to their source rows. Size maps for up to
+  `8 × R` assignments, including all-distinct and all-overlapping routes. Check
+  `m4_router.hpp` and the quantized expert dispatch for four-row assumptions.
+
+### 2. Isolate all history-dependent operations
+
+- **Attention (`src/decode/m4_attention.hip`):** index KV by slot, layer, head
+  and position. Use each row's absolute RoPE position and causal upper bound.
+  Split-KV partials and reductions belong to one query. Share KV reads across
+  GQA heads and consecutive rows of the same span only. Test FP16 and Q8 KV.
+- **GDN and convolution:** parallelize across slots and heads, process rows
+  within a span in time order. Each slot owns its recurrence, convolution
+  cursor and replay banks. Ensure chunked prefill and decode refer to the
+  same slot storage.
+- **Speculation (`src/mtp/`):** first validate one-row decode. Then give each
+  sequence independent draft tokens, predictor KV, acceptance count, replay
+  metadata and cache cursors. On rejection commit only the verified prefix,
+  invalidate the remaining speculative tail and retain the correction token
+  for the next step. Handle EOS inside a prefix. Switching depth (including
+  zero) must leave predictor state synchronized or explicitly rebuild it.
+- **Qwen 4 (`src/qwen4/`):** apply the same contract to its dedicated graph
+  engine. Isolate PLE convolution history, QSA index cache and top-k selection,
+  hyper-connection scratch and `blk.40` predictor state. Index GDN/PLE rollback
+  snapshots by both sequence and draft offset. Keep the IQ4_NL table shared
+  and host-mapped. Test mixed lengths on both sides of the QSA threshold.
+
+### 3. Bound memory before admission
+
+Start with fixed per-slot KV slices and persistent state pools for a configured
+context. Keep `--ctx` per sequence. Add proposed `--parallel`, `--max-batch-rows`
+and `--prefill-chunk` options; default to one slot until validated. Report the
+effective slot count and memory breakdown at startup.
+
+```text
+peak = shared weights and repacks + graphs and scratch + prefill workspace
+     + slots × (KV + recurrent and convolution state + model-specific caches)
+     + speculative slots × (predictor state + rollback storage)
+```
+
+Compute bytes from actual tensor layouts, including alignment, quantization
+scales, temporary allocations and graph capture peaks. Enforce the 32 GiB cap
+and leave 2 GiB free. Reject impossible configurations with the required bytes;
+queue transient pressure within a bounded limit. Reserve space through the
+requested output limit before admission. Never evict a live recurrence to
+make progress. If fixed slices constrain long transcripts, add a paged KV pool
+behind the same span interface and retest page reuse and fragmentation.
+
+## Serving agent traffic
+
+Separate socket reads and SSE writes from GPU execution in `src/engine/server.cpp`.
+Use bounded queues and per-request decoders. A blocked writer pauses only its
+request; cancel on disconnect or sustained timeout. Return HTTP 429 on queue
+overflow before streaming starts. Reject oversized contexts before allocation.
+On slot reuse clear recurrent state, reset length metadata and ensure no old KV,
+pending write or callback can be observed by the next client.
+
+Tool execution stays with the caller. Release the slot when the model finishes
+its turn. Initially re-prefill returning transcripts; measure that cost explicitly.
+Later, evaluate immutable shared-prefix checkpoints containing KV **and** the
+matching recurrent, convolution and position state. Require exact token-prefix,
+model, configuration and tenant matches. Keep tool-call message formatting and
+structured tool parsing as separate API compatibility work.
+
+## Delivery and validation
+
+- [x] **State isolation:** introduce slot allocation and step APIs in
+  `src/engine/engine.hpp` and `engine.hip`. Establish single-slot parity and
+  verify interleaved two-slot execution against isolated runs.
+- [x] **Shared decode:** implement Qwen 3.6 cooperative and graph multi-sequence
+  decode. Check staggered slot reuse and verify up to 16 rows against isolated
+  execution. Hardware counter measurements remain outstanding.
+- [x] **Live serving:** wire asynchronous admission, streaming, chunked prefill
+  and cancellation. Test queue overflow and slot reuse over HTTP.
+- [ ] Stress slow readers and sustained replacement under load.
+- [ ] **M4 and Qwen 4:** enable mixed draft depths and independent rollback.
+  Repeat the isolation and serving gates for Qwen 4, first without speculation,
+  then with `blk.40`. Keep unsupported combinations explicitly disabled.
+- [x] **Performance:** extend the C++ benchmark with synchronized bursts,
+  staggered arrivals and sustained replacement. Compare native and repacked
+  modes against their own single-request controls and Strix where supported.
+
+For every stage run C++/HIP `ctest` under `scripts/run_gpu.sh`. Compare
+per-position logits, finiteness, SNR, max error, KLD and greedy tokens against
+isolated execution at the same precision. Use an independent oracle where
+available; Qwen 4 isolated parity alone cannot establish model correctness.
+Investigate token divergences before enabling a path. Force rejection at each
+draft offset, cancellation mid-prefill and mid-verify, slot permutation, context
+exhaustion and stale handles. Verify each stream's usage counts and finish reason.
+
+Replay a long coordinator stream alongside short subagent turns, simultaneous
+tool returns and a stalled consumer. Record queue time, prefill time, first text,
+inter-token gaps, completion p50/p95/p99, aggregate and per-client tok/s, active
+rows, acceptance, peak memory, errors and starvation. Use enough sustained
+samples for tail percentiles. Run warm interleaved ABBA comparisons and report
+range and median. Profile bandwidth, VMEM waits, VGPR spills and occupancy with
+`rocprofv3` before choosing dispatch thresholds. Publish the measured crossover
+for speculation versus independent rows.

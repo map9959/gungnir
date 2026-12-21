@@ -391,6 +391,18 @@ void test_qsa_topk_selection() {
     if (cnt != 2051 || min_tok < 352) {
         throw std::runtime_error("qsa_select_topk mismatch");
     }
+    // A tie at the cutoff must resolve the same way across graph launches.
+    std::fill(h_scores.begin(), h_scores.end(), 0.f);
+    h_scores.back() = 1.f;
+    check_hip(hipMemcpy(d_sc, h_scores.data(), h_scores.size() * 4, hipMemcpyHostToDevice), "tie scores");
+    qsa_select_topk_kernel<<<1, 256>>>(d_sc, d_sel, d_cnt, n_kv - 1, 1, n_blks);
+    check_hip(hipMemcpy(sel.data(), d_sel, sel.size() * 4, hipMemcpyDeviceToHost), "tie selection");
+    for (int i = 0; i < 2051; ++i) {
+        const int expected = i < 4 ? 2396 + i : (i < 2048 ? i - 4 : 2400 + i - 2048);
+        if (sel[i] != expected) {
+            throw std::runtime_error("unstable QSA tie or tail ordering");
+        }
+    }
     (void) hipFree(d_sc);
     (void) hipFree(d_sel);
     (void) hipFree(d_cnt);

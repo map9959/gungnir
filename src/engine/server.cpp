@@ -1,15 +1,21 @@
+#include "batch.hpp"
 #include "engine.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -18,15 +24,34 @@
 namespace {
 
 using namespace gungnir;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
 
+static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> g_stop{ false };
-int               g_listen_fd = -1;
+std::mutex        tokenizer_mu;
 
 void on_signal(int) {
     g_stop.store(true);
-    if (g_listen_fd >= 0) {
-        ::shutdown(g_listen_fd, SHUT_RDWR);
+}
+
+bool wait_socket(int fd, short events, Clock::time_point deadline) {
+    pollfd p{ fd, events, 0 };
+    while (!g_stop && Clock::now() < deadline) {
+        int n = ::poll(&p, 1, 100);
+        if (n > 0) {
+            return (p.revents & events) != 0;
+        }
+        if (n < 0 && errno != EINTR) {
+            break;
+        }
     }
+    return false;
+}
+
+bool disconnected(int fd) {
+    pollfd p{ fd, POLLRDHUP, 0 };
+    return g_stop || ::poll(&p, 1, 0) > 0;
 }
 
 std::string json_escape(const std::string & s) {
@@ -71,8 +96,15 @@ std::string json_escape(const std::string & s) {
 }
 
 bool send_all(int fd, const char * data, size_t len) {
+    const auto deadline = Clock::now() + 10s;
     while (len > 0) {
-        const ssize_t n = ::send(fd, data, len, MSG_NOSIGNAL);
+        if (g_stop || Clock::now() >= deadline) {
+            return false;
+        }
+        const ssize_t n = ::send(fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN) && wait_socket(fd, POLLOUT, deadline)) {
+            continue;
+        }
         if (n <= 0) {
             return false;
         }
@@ -176,7 +208,10 @@ struct JsonCursor {
         return out;
     }
 
-    void skip_value() {
+    void skip_value(int depth = 0) {
+        if (depth > 64) {
+            throw std::runtime_error("JSON nesting too deep");
+        }
         skip_ws();
         if (p >= s.size()) {
             throw std::runtime_error("unexpected EOF in JSON");
@@ -196,7 +231,7 @@ struct JsonCursor {
                 if (p >= s.size() || s[p++] != ':') {
                     throw std::runtime_error("expected ':'");
                 }
-                skip_value();
+                skip_value(depth + 1);
                 skip_ws();
                 if (p < s.size() && s[p] == ',') {
                     ++p;
@@ -215,7 +250,7 @@ struct JsonCursor {
                 return;
             }
             while (true) {
-                skip_value();
+                skip_value(depth + 1);
                 skip_ws();
                 if (p < s.size() && s[p] == ',') {
                     ++p;
@@ -325,6 +360,7 @@ ChatRequest parse_chat_request(const std::string & body) {
                 c.skip_ws();
                 if (c.p < body.size() && body[c.p] == ',') {
                     ++c.p;
+                    c.skip_ws();
                 }
             }
             if (c.p >= body.size() || body[c.p++] != ']') {
@@ -345,18 +381,29 @@ ChatRequest parse_chat_request(const std::string & body) {
 }
 
 bool read_http_request(int fd, std::string & method, std::string & path, std::string & body) {
-    std::string raw;
-    char        buf[4096];
-    size_t      header_end     = std::string::npos;
-    size_t      content_length = 0;
-    while (raw.size() < (4u << 20)) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    std::string      raw;
+    char             buf[4096];
+    size_t           header_end     = std::string::npos;
+    size_t           content_length = 0;
+    constexpr size_t max_body       = 4u << 20;
+    const auto       deadline       = Clock::now() + 15s;
+    while (true) {
+        if (!wait_socket(fd, POLLIN, deadline)) {
+            return false;
+        }
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+            continue;
+        }
         if (n <= 0) {
             return false;
         }
         raw.append(buf, static_cast<size_t>(n));
         if (header_end == std::string::npos) {
             header_end = raw.find("\r\n\r\n");
+            if (raw.size() > 65536 && header_end == std::string::npos) {
+                throw std::runtime_error("headers too large");
+            }
             if (header_end != std::string::npos) {
                 std::string headers = raw.substr(0, header_end);
                 size_t      cl      = headers.find("Content-Length:");
@@ -365,15 +412,15 @@ bool read_http_request(int fd, std::string & method, std::string & path, std::st
                 }
                 if (cl != std::string::npos) {
                     content_length = static_cast<size_t>(std::stoul(headers.substr(cl + 15)));
+                    if (content_length > max_body) {
+                        throw std::runtime_error("body too large");
+                    }
                 }
             }
         }
         if (header_end != std::string::npos && raw.size() >= header_end + 4 + content_length) {
             break;
         }
-    }
-    if (header_end == std::string::npos) {
-        return false;
     }
     const size_t sp1 = raw.find(' ');
     const size_t sp2 = raw.find(' ', sp1 + 1);
@@ -384,6 +431,191 @@ bool read_http_request(int fd, std::string & method, std::string & path, std::st
     path   = raw.substr(sp1 + 1, sp2 - sp1 - 1);
     body   = raw.substr(header_end + 4, content_length);
     return true;
+}
+
+constexpr char busy_response[] =
+    "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Type: application/json\r\n"
+    "Retry-After: 1\r\nContent-Length: 30\r\n\r\n{\"error\":\"request queue full\"}";
+
+std::string usage(const GenerationResult & result) {
+    return "\"usage\":{\"prompt_tokens\":" + std::to_string(result.prompt_tokens) +
+           ",\"completion_tokens\":" + std::to_string(result.tokens.size()) +
+           ",\"total_tokens\":" + std::to_string(result.prompt_tokens + result.tokens.size()) + "}";
+}
+
+class Generator {
+    Engine &                        engine;
+    int                             depth;
+    std::timed_mutex                single;
+    std::unique_ptr<BatchScheduler> batch;
+
+  public:
+    Generator(Engine & e, int d) : engine(e), depth(d) {
+        if (e.config().parallel > 1) {
+            batch = std::make_unique<BatchScheduler>(e, d);
+        }
+    }
+
+    GenerationResult generate(const std::vector<int32_t> &  prompt,
+                              int                           limit,
+                              const TokenCallback &         callback,
+                              const std::function<bool()> & cancelled) {
+        if (batch) {
+            return batch->generate(prompt, limit, callback, cancelled);
+        }
+        // The HTTP worker limit bounds the waiters for the legacy single slot.
+        std::unique_lock lock(single, std::defer_lock);
+        while (!cancelled()) {
+            if (lock.try_lock_for(50ms)) {
+                if (cancelled()) {
+                    break;
+                }
+                auto publish = [&](int32_t token) {
+                    return !cancelled() && (!callback || callback(token));
+                };
+                return engine.config().enable_mtp ? engine.generate_m4(prompt, limit, depth, false, publish) :
+                                                    engine.generate_m3(prompt, limit, false, publish);
+            }
+        }
+        return {};
+    }
+};
+
+// BatchScheduler delivers tokens on the HTTP worker and bounds its backlog.
+class TokenStream {
+    int                      fd;
+    Tokenizer::StreamDecoder decoder;
+    bool                     started = false;
+    std::string              prefix;
+
+    bool start() {
+        if (started) {
+            return true;
+        }
+        started = true;
+        return send_all(fd,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                        "Connection: close\r\n\r\n");
+    }
+
+    bool delta(const std::string & text) {
+        return text.empty() || (start() && send_all(fd, prefix + "{\"content\":\"" + json_escape(text) +
+                                                            "\"},\"finish_reason\":null}]}\n\n"));
+    }
+
+    bool write_token(int32_t token) {
+        std::unique_lock lock(tokenizer_mu);
+        const auto       text = decoder.push(token);
+        lock.unlock();
+        return delta(text);
+    }
+
+  public:
+    TokenStream(int client, const Tokenizer & tok, const std::string & id, const char * model) :
+        fd(client),
+        decoder(tok, true),
+        prefix("data: {\"id\":\"" + id +
+               "\",\"object\":\"chat.completion.chunk\","
+               "\"model\":\"" +
+               model + "\",\"choices\":[{\"index\":0,\"delta\":") {}
+
+    void run(Generator & scheduler, const std::vector<int32_t> & prompt, int limit) {
+        bool writable = true;
+        try {
+            auto result = scheduler.generate(
+                prompt, limit,
+                [&](int32_t token) {
+                    writable = write_token(token);
+                    return writable;
+                },
+                [&] { return disconnected(fd); });
+            if (!writable || disconnected(fd)) {
+                return;
+            }
+            std::unique_lock lock(tokenizer_mu);
+            const auto       tail = decoder.flush();
+            lock.unlock();
+            // Delay the HTTP status until admission, including zero-delta completions.
+            if (delta(tail) && start()) {
+                send_all(fd, prefix + "{},\"finish_reason\":\"" + (result.stopped_eog ? "stop" : "length") + "\"}]," +
+                                 usage(result) + "}\n\ndata: [DONE]\n\n");
+            }
+        } catch (...) {
+            if (!started) {
+                throw;
+            }
+            // Truncate a failed stream; a second HTTP status or [DONE] would be misleading.
+        }
+    }
+};
+
+void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const EngineConfig & cfg, const char * model) {
+    std::string method, path, body;
+    if (!read_http_request(fd, method, path, body)) {
+        return;
+    }
+    if (method == "GET" && path == "/health") {
+        send_json(fd, 200, "OK",
+                  std::string("{\"status\":\"ok\",\"mode\":\"") + (cfg.enable_mtp ? "m4" : "m3") + "\",\"capacity\":" +
+                      std::to_string(cfg.capacity) + ",\"parallel\":" + std::to_string(cfg.parallel) + "}");
+        return;
+    }
+    if (method == "GET" && path == "/v1/models") {
+        send_json(fd, 200, "OK",
+                  std::string("{\"object\":\"list\",\"data\":[{\"id\":\"") + model + "\",\"object\":\"model\"}]}");
+        return;
+    }
+    if (method != "POST" || path != "/v1/chat/completions") {
+        send_json(fd, 404, "Not Found", "{\"error\":\"not found\"}");
+        return;
+    }
+    const auto req = parse_chat_request(body);
+    if (req.max_tokens < 0 || req.max_tokens >= cfg.capacity) {
+        throw std::invalid_argument("max_tokens must be nonnegative and smaller than capacity");
+    }
+    const auto           rendered = Tokenizer::format_chat(req.messages, req.thinking);
+    std::vector<int32_t> prompt;
+    {
+        std::lock_guard lock(tokenizer_mu);
+        if (disconnected(fd)) {
+            return;
+        }
+        prompt = tokenizer.encode(rendered, true);
+    }
+    if (prompt.size() > static_cast<size_t>(cfg.capacity - req.max_tokens)) {
+        throw std::invalid_argument("prompt + max_tokens exceeds capacity");
+    }
+    static std::atomic<uint64_t> next_id{ 1 };
+    const auto                   id = "chatcmpl-gungnir-" + std::to_string(next_id++);
+    try {
+        if (req.stream) {
+            std::unique_lock lock(tokenizer_mu);
+            TokenStream      stream(fd, tokenizer, id, model);
+            lock.unlock();
+            stream.run(scheduler, prompt, req.max_tokens);
+            return;
+        }
+        const auto result = scheduler.generate(prompt, req.max_tokens, {}, [&] { return disconnected(fd); });
+        if (disconnected(fd)) {
+            return;
+        }
+        std::unique_lock lock(tokenizer_mu);
+        const auto       text = tokenizer.decode(result.tokens, true);
+        lock.unlock();
+        send_json(fd, 200, "OK",
+                  "{\"id\":\"" + id +
+                      "\",\"object\":\"chat.completion\","
+                      "\"model\":\"" +
+                      model +
+                      "\",\"choices\":[{\"index\":0,"
+                      "\"message\":{\"role\":\"assistant\",\"content\":\"" +
+                      json_escape(text) + "\"},\"finish_reason\":\"" + (result.stopped_eog ? "stop" : "length") +
+                      "\"}]," + usage(result) + "}");
+    } catch (const BatchQueueFull &) {
+        send_all(fd, busy_response);
+    } catch (const std::exception & e) {
+        send_json(fd, 500, "Internal Server Error", "{\"error\":\"" + json_escape(e.what()) + "\"}");
+    }
 }
 
 }  // namespace
@@ -414,6 +646,14 @@ int main(int argc, char ** argv) {
                 port = std::stoi(need(i, "--port"));
             } else if (a == "--ctx") {
                 cfg.capacity = std::stoi(need(i, "--ctx"));
+            } else if (a == "--parallel") {
+                cfg.parallel = std::stoi(need(i, "--parallel"));
+            } else if (a == "--max-batch-rows") {
+                cfg.max_batch_rows = std::stoi(need(i, "--max-batch-rows"));
+            } else if (a == "--prefill-chunk") {
+                cfg.prefill_chunk = std::stoi(need(i, "--prefill-chunk"));
+            } else if (a == "--batch-cooperative") {
+                cfg.batch_cooperative = true;
             } else if (a == "--mode") {
                 mode = need(i, "--mode");
             } else if (a == "--depth") {
@@ -432,132 +672,82 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr,
                          "Usage: gungnir-serve --model MODEL.gguf [--host 127.0.0.1] [--port 8005] "
                          "[--ctx 8448] [--mode m3|m4] [--depth 3] [--draft-vocab 0] [--kv-q8] "
-                         "[--repack none|rq8|mq4-dense|mq4]\n");
+                         "[--repack none|rq8|mq4-dense|mq4] [--parallel 1] [--max-batch-rows 16] "
+                         "[--prefill-chunk 256] [--batch-cooperative]\n");
             return 2;
+        }
+        if (mode != "m3" && mode != "m4") {
+            throw std::invalid_argument("--mode must be m3 or m4");
+        }
+        if (cfg.parallel < 1 || cfg.parallel > 16 || cfg.max_batch_rows < 1 || cfg.max_batch_rows > 16 ||
+            cfg.prefill_chunk < 1 || cfg.capacity < 1) {
+            throw std::invalid_argument(
+                "--parallel and --max-batch-rows must be 1..16; --prefill-chunk and --ctx must be positive");
         }
         cfg.enable_mtp = (mode == "m4");
 
         std::fprintf(stderr, "Loading model %s (mode=%s, ctx=%d)...\n", cfg.model_path.c_str(), mode.c_str(),
                      cfg.capacity);
-        Engine engine(cfg);
-        std::fprintf(stderr, "Ready (%.2f GiB GPU allocated, toks tier=%u). Listening on http://%s:%d\n",
-                     double(engine.gpu_allocated_bytes()) / double(1ull << 30), engine.tokenizer().info().tier,
-                     host.c_str(), port);
+        Engine       engine(cfg);
+        Generator    scheduler(engine, cfg.enable_mtp ? depth : 0);
+        const auto & tokenizer = engine.tokenizer();
 
         signal(SIGINT, on_signal);
         signal(SIGTERM, on_signal);
 
-        g_listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        int opt     = 1;
-        ::setsockopt(g_listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        int       opt       = 1;
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port   = htons(static_cast<uint16_t>(port));
         if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
             throw std::runtime_error("invalid bind host: " + host);
         }
-        if (::bind(g_listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
-            ::listen(g_listen_fd, 16) != 0) {
+        if (::bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+            ::listen(listen_fd, 128) != 0) {
             throw std::runtime_error("failed to bind/listen on " + host + ":" + std::to_string(port));
         }
 
-        std::mutex gpu_mu;
-        while (!g_stop.load()) {
-            const int client = ::accept(g_listen_fd, nullptr, nullptr);
+        std::fprintf(stderr,
+                     "Ready (%.2f GiB GPU allocated, toks tier=%u, parallel=%d, rows=%d, chunk=%d). "
+                     "Listening on http://%s:%d\n",
+                     double(engine.gpu_allocated_bytes()) / double(1ull << 30), tokenizer.info().tier, cfg.parallel,
+                     cfg.max_batch_rows, cfg.prefill_chunk, host.c_str(), port);
+
+        // Bound even clients that haven't sent headers. Each worker owns its fd
+        // until generation and response delivery have both finished.
+        std::array<std::future<void>, 32> workers;
+        while (wait_socket(listen_fd, POLLIN, Clock::time_point::max())) {
+            const int client = ::accept(listen_fd, nullptr, nullptr);
             if (client < 0) {
-                continue;
-            }
-            try {
-                std::string method, path, body;
-                if (!read_http_request(client, method, path, body)) {
-                    ::close(client);
+                if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) {
                     continue;
                 }
-                if (method == "GET" && path == "/health") {
-                    send_json(client, 200, "OK",
-                              "{\"status\":\"ok\",\"mode\":\"" + mode +
-                                  "\",\"capacity\":" + std::to_string(engine.capacity()) + "}");
-                } else if (method == "GET" && path == "/v1/models") {
-                    send_json(client, 200, "OK",
-                              "{\"object\":\"list\",\"data\":[{\"id\":\"gungnir-qwen3.6\",\"object\":\"model\"}]}");
-                } else if (method == "POST" && path == "/v1/chat/completions") {
-                    const ChatRequest req      = parse_chat_request(body);
-                    const std::string rendered = Tokenizer::format_chat(req.messages, req.thinking);
-                    const auto        prompt   = engine.tokenizer().encode(rendered, true);
-                    if (static_cast<int>(prompt.size()) + req.max_tokens > engine.capacity()) {
-                        send_json(client, 400, "Bad Request", "{\"error\":\"prompt + max_tokens exceeds capacity\"}");
-                        ::close(client);
-                        continue;
-                    }
-
-                    std::lock_guard<std::mutex> lock(gpu_mu);
-                    if (req.stream) {
-                        const std::string hdr =
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                            "Connection: close\r\n\r\n";
-                        if (!send_all(client, hdr)) {
-                            ::close(client);
-                            continue;
-                        }
-                        Tokenizer::StreamDecoder decoder(engine.tokenizer(), true);
-                        auto                     on_tok = [&](int32_t tok_id) -> bool {
-                            const std::string delta = decoder.push(tok_id);
-                            if (delta.empty()) {
-                                return true;
-                            }
-                            const std::string chunk =
-                                "data: {\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion.chunk\","
-                                                    "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
-                                json_escape(delta) + "\"},\"finish_reason\":null}]}\n\n";
-                            return send_all(client, chunk);
-                        };
-                        const GenerationResult res =
-                            (mode == "m4") ? engine.generate_m4(prompt, req.max_tokens, depth, false, on_tok) :
-                                             engine.generate_m3(prompt, req.max_tokens, false, on_tok);
-                        const std::string tail = decoder.flush();
-                        if (!tail.empty()) {
-                            (void) send_all(
-                                client,
-                                "data: {\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion.chunk\","
-                                "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
-                                    json_escape(tail) + "\"},\"finish_reason\":null}]}\n\n");
-                        }
-                        const char * reason = res.stopped_eog ? "stop" : "length";
-                        (void) send_all(
-                            client,
-                            std::string("data: {\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion.chunk\","
-                                        "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,\"delta\":{},"
-                                        "\"finish_reason\":\"") +
-                                reason + "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(res.prompt_tokens) +
-                                ",\"completion_tokens\":" + std::to_string(res.tokens.size()) + ",\"total_tokens\":" +
-                                std::to_string(res.prompt_tokens + res.tokens.size()) + "}}\n\ndata: [DONE]\n\n");
-                    } else {
-                        const GenerationResult res    = (mode == "m4") ?
-                                                            engine.generate_m4(prompt, req.max_tokens, depth, false) :
-                                                            engine.generate_m3(prompt, req.max_tokens, false);
-                        const std::string      text   = engine.tokenizer().decode(res.tokens, true);
-                        const char *           reason = res.stopped_eog ? "stop" : "length";
-                        const std::string      resp =
-                            "{\"id\":\"chatcmpl-gungnir\",\"object\":\"chat.completion\","
-                            "\"model\":\"gungnir-qwen3.6\",\"choices\":[{\"index\":0,"
-                            "\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                            json_escape(text) + "\"},\"finish_reason\":\"" + reason +
-                            "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(res.prompt_tokens) +
-                            ",\"completion_tokens\":" + std::to_string(res.tokens.size()) +
-                            ",\"total_tokens\":" + std::to_string(res.prompt_tokens + res.tokens.size()) + "}}";
-                        send_json(client, 200, "OK", resp);
-                    }
-                } else {
-                    send_json(client, 404, "Not Found", "{\"error\":\"not found\"}");
-                }
-            } catch (const std::exception & e) {
-                send_json(client, 400, "Bad Request", "{\"error\":\"" + json_escape(e.what()) + "\"}");
+                g_stop = true;
+                throw std::runtime_error("accept failed");
             }
-            ::close(client);
+            auto slot = std::find_if(workers.begin(), workers.end(), [](auto & worker) {
+                return !worker.valid() || worker.wait_for(0s) == std::future_status::ready;
+            });
+            if (slot == workers.end()) {
+                ::send(client, busy_response, sizeof(busy_response) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+                ::shutdown(client, SHUT_WR);
+                ::close(client);
+                continue;
+            }
+            *slot = std::async(std::launch::async, [&, client] {
+                try {
+                    serve(client, scheduler, tokenizer, cfg, engine.model_id());
+                } catch (const std::exception & e) {
+                    send_json(client, 400, "Bad Request", "{\"error\":\"" + json_escape(e.what()) + "\"}");
+                }
+                ::close(client);
+            });
         }
-        if (g_listen_fd >= 0) {
-            ::close(g_listen_fd);
-        }
+        g_stop = true;
+        ::close(listen_fd);
+        // Destruction of async futures joins workers before scheduler teardown.
         return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "gungnir-serve error: %s\n", e.what());

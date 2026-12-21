@@ -59,6 +59,19 @@ void        mk4_verify(MK4Handle *,
                        float *     logits,
                        int *       argmax,
                        float *     hidden);
+// Default-stream decode: one committed token per independent row (1..4).
+// Device arrays in row order. Caller supplies distinct allocated slots, each
+// with its own initialized state and position in [0, capacity). Keep addresses
+// stable for graph reuse; contents may change between calls. Outputs optional.
+// Reset replay metadata before switching back to speculative verification.
+void        mk4_batch_step(MK4Handle *,
+                           const int * tokens,
+                           const int * slots,
+                           const int * positions,
+                           int         rows,
+                           float *     logits,
+                           int *       argmax,
+                           float *     hidden);
 void        mk4_sync(MK4Handle *);
 // Blocking default-stream readback of the retained GPU maps (31,040 bytes).
 // Include this cost in cycle benchmarks when called per cycle. No host routing.

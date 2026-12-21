@@ -31,6 +31,19 @@ class Qwen4Engine {
 
     void reset();
 
+    // Synchronous host API. Positions count committed inputs, excluding the pending token.
+    void    batch_reset(int slot);
+    int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
+    // Optionally copy count x vocab_size() diagnostic logits to the host.
+    void    batch_decode(const int * slots,
+                         const int * tokens,
+                         const int * positions,
+                         int         count,
+                         int *       out,
+                         float *     logits = nullptr);
+    // Solo slot 0 only, immediately after prefill or another speculative round.
+    int     batch_speculate(int token, int position, int rows, int * out);
+
     GenerationResult generate_ar(const std::vector<int32_t> & prompt_tokens,
                                  int                          max_tokens,
                                  bool                         ignore_eos = false,

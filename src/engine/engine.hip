@@ -111,10 +111,15 @@ struct Engine::Impl {
     float *          d_trunk_hidden   = nullptr;  // [4, 2048]
     int *            d_trunk_argmax   = nullptr;  // [4]
     M4Verification * d_verify         = nullptr;
+    int *            d_batch          = nullptr;
+    int              consumed[16]{};
+    M4Verification   previous{};
+    bool             can_speculate = false;
 
     void * alloc_bytes(size_t bytes, bool zero = false) {
         if (cfg.memory_cap_bytes > 0 && allocated_bytes + bytes > cfg.memory_cap_bytes) {
-            throw std::runtime_error("GPU memory cap exceeded");
+            throw std::runtime_error("GPU memory cap exceeded: need at least " +
+                                     std::to_string(allocated_bytes + bytes) + " bytes; reduce --parallel or --ctx");
         }
         size_t free_b = 0, total_b = 0;
         hip_check(hipMemGetInfo(&free_b, &total_b), "hipMemGetInfo");
@@ -179,6 +184,12 @@ struct Engine::Impl {
     }
 
     void init() {
+        if (cfg.parallel < 1 || cfg.parallel > 16 || cfg.max_batch_rows < 1 || cfg.max_batch_rows > 16 ||
+            cfg.prefill_chunk < 1 || cfg.prefill_chunk > 262144 || (cfg.batch_cooperative && cfg.parallel == 1)) {
+            throw std::invalid_argument(
+                "parallel and max-batch-rows must be 1..16, prefill-chunk 1..262144; batch-cooperative needs parallel "
+                "> 1");
+        }
         if (cfg.capacity < 256 || cfg.capacity % 256 != 0 || cfg.capacity > 262144) {
             throw std::invalid_argument("capacity must be a multiple of 256 in [256, 262144]");
         }
@@ -195,6 +206,9 @@ struct Engine::Impl {
         }
 
         if (arch == "qwen4exp") {
+            if (cfg.batch_cooperative) {
+                throw std::invalid_argument("Qwen4 batching requires graph dispatch");
+            }
             qwen4 = std::make_unique<qwen4::Qwen4Engine>(cfg, std::move(gguf), std::move(tok));
             return;
         }
@@ -254,24 +268,26 @@ struct Engine::Impl {
                 const size_t conv_bytes = size_t(qkv_width) * (gdn_cfg.conv_width - 1) * sizeof(float);
                 const size_t rec_bytes =
                     size_t(gdn_cfg.value_heads) * gdn_cfg.head_dim * gdn_cfg.head_dim * sizeof(float);
-                states[i].conv_state = alloc_bytes(conv_bytes, true);
-                states[i].recurrent  = alloc_bytes(rec_bytes, true);
+                states[i].conv_state = alloc_bytes(conv_bytes * cfg.parallel, true);
+                states[i].recurrent  = alloc_bytes(rec_bytes * cfg.parallel, true);
                 state_buffers.push_back({ states[i].conv_state, conv_bytes });
                 state_buffers.push_back({ states[i].recurrent, rec_bytes });
             } else {
                 const size_t kv_bytes = cfg.kv_q8 ? (size_t(kv_width / 256) * cfg.capacity * 272) :
                                                     (size_t(kv_width) * cfg.capacity * sizeof(uint16_t));
-                states[i].kc          = alloc_bytes(kv_bytes, true);
-                states[i].vc          = alloc_bytes(kv_bytes, true);
+                states[i].kc          = alloc_bytes(kv_bytes * cfg.parallel, true);
+                states[i].vc          = alloc_bytes(kv_bytes * cfg.parallel, true);
                 state_buffers.push_back({ states[i].kc, kv_bytes });
                 state_buffers.push_back({ states[i].vc, kv_bytes });
             }
         }
 
         // Initialize M3 megakernel + standalone prefiller.
-        mk     = mk_create(cfg.capacity);
-        int pb = cfg.prefill_block_rows;
-        while (pb > cfg.capacity && pb > 64) {
+        mk           = mk_create(cfg.capacity);
+        int       pb = cfg.prefill_block_rows;
+        const int block_limit =
+            cfg.parallel > 1 ? std::min(cfg.capacity, std::max(128, cfg.prefill_chunk)) : cfg.capacity;
+        while (pb > block_limit && pb > 64) {
             pb >>= 1;
         }
         prefiller = prefill_create(cfg.capacity, pb);
@@ -280,7 +296,7 @@ struct Engine::Impl {
         prefill_set_kv_q8(prefiller, cfg.kv_q8);
 
         const bool want_mtp = cfg.enable_mtp && gguf.has_tensor("blk.40.nextn.eh_proj.weight");
-        if (want_mtp) {
+        if (want_mtp || cfg.parallel > 1) {
             trunk = mk4_create(cfg.capacity);
         }
 
@@ -386,12 +402,19 @@ struct Engine::Impl {
         prefill_finalize(prefiller, embedding, target_head, output_norm);
         if (trunk) {
             mk4_finalize(trunk, embedding, target_head, output_norm);
-            mk4_set_graph_mode(trunk, true);
+            mk4_set_graph_mode(trunk, !cfg.batch_cooperative);
+            if (cfg.batch_cooperative) {
+                mk4_set_persistent(trunk, true);
+            }
             mk4_set_kv_q8(trunk, cfg.kv_q8);
         }
 
-        d_logits = alloc<float>(vocab);
-        d_argmax = alloc<int>(1);
+        d_logits = alloc<float>(size_t(vocab) * cfg.parallel);
+        d_argmax = alloc<int>(cfg.parallel);
+        if (cfg.parallel > 1) {
+            d_batch = alloc<int>(3 * 16);
+            alloc_scratch_hidden(1);
+        }
 
         if (want_mtp) {
             init_mtp();
@@ -496,11 +519,77 @@ struct Engine::Impl {
         }
         return scratch_hidden_;
     }
+
+    M4Verification verify_cycle(int position, int rows, const M4Verification & prev, int eos_id) {
+        int * inputs = d_verify->inputs;
+        if (rows > 1) {
+            float * hidden = d_mtp_hidden;
+            if (!prev.rows) {
+                mtp_step_device(predictor, inputs, position, d_hidden_history + size_t(position - 1) * dim, hidden,
+                                d_mtp_logits, d_mtp_argmax);
+            } else {
+                const int a = prev.replay_rows;
+                mtp_rewind(predictor, prev.position + 1);
+                if (a) {
+                    hip_check(
+                        hipMemcpyAsync(d_catchup_tokens, inputs + 1, size_t(a) * sizeof(int), hipMemcpyDeviceToDevice),
+                        "mtp catchup");
+                }
+                hip_check(
+                    hipMemcpyAsync(d_catchup_tokens + a, &d_verify->next_anchor, sizeof(int), hipMemcpyDeviceToDevice),
+                    "catchup anchor");
+                mtp_batch_device(predictor, d_catchup_tokens, prev.position + 1, d_trunk_hidden, a + 1, d_mtp_hidden,
+                                 d_mtp_logits, d_mtp_argmax, MTPHeadLast);
+                hidden += size_t(a) * dim;
+            }
+            for (int rank = 1; rank < rows; ++rank) {
+                if (rank > 1) {
+                    mtp_step_device(predictor, inputs + rank - 1, position + rank - 1, hidden, d_mtp_hidden,
+                                    d_mtp_logits, d_mtp_argmax);
+                    hidden = d_mtp_hidden;
+                }
+                hip_check(hipMemcpyAsync(inputs + rank, d_mtp_argmax, sizeof(int), hipMemcpyDeviceToDevice), "draft");
+            }
+        }
+        if (prev.rows) {
+            hip_check(hipMemcpyAsync(inputs, &d_verify->next_anchor, sizeof(int), hipMemcpyDeviceToDevice),
+                      "next anchor");
+        }
+        mk4_verify(trunk, inputs, rows, position, prev.replay_rows, nullptr, d_trunk_argmax, d_trunk_hidden);
+        const int meta[5] = { rows, position, cfg.capacity, vocab, eos_id };
+        hip_check(hipMemcpyAsync(&d_verify->rows, meta, sizeof(meta), hipMemcpyHostToDevice), "verify meta");
+        hip_check(
+            hipMemcpyAsync(d_verify->target_top, d_trunk_argmax, size_t(rows) * sizeof(int), hipMemcpyDeviceToDevice),
+            "verify targets");
+        m4_verify_greedy(d_verify);
+        M4Verification cur{};
+        hip_check(hipMemcpy(&cur, d_verify, sizeof(cur), hipMemcpyDeviceToHost), "verify readback");
+        if (cur.error) {
+            throw std::runtime_error("M4 GPU verification error: " + std::to_string(cur.error));
+        }
+        return cur;
+    }
 };
 
 Engine::Engine(const EngineConfig & cfg) : impl_(std::make_unique<Impl>()) {
+    size_t before = 0, total = 0;
+    if (cfg.parallel > 1) {
+        hip_check(hipMemGetInfo(&before, &total), "batch memory baseline");
+    }
     impl_->cfg = cfg;
     impl_->init();
+    if (cfg.parallel > 1) {
+        // Include borrowed handles' private workspaces in the admission check.
+        // The predictor's BF16 prefill slab is allocated lazily (20 KiB/row).
+        size_t after = 0;
+        hip_check(hipMemGetInfo(&after, &total), "batch memory check");
+        const size_t resident = std::max(gpu_allocated_bytes(), before > after ? before - after : size_t(0));
+        const size_t extra    = impl_->predictor ? size_t(std::min(cfg.capacity, 2048)) * 20480 : 0;
+        if ((cfg.memory_cap_bytes && resident + extra > cfg.memory_cap_bytes) ||
+            after < cfg.memory_reserve_bytes + extra) {
+            throw std::runtime_error("insufficient memory for batch workspaces; reduce --parallel or --ctx");
+        }
+    }
 }
 
 Engine::~Engine() = default;
@@ -515,6 +604,10 @@ const EngineConfig & Engine::config() const {
 
 int Engine::vocab_size() const {
     return impl_->qwen4 ? impl_->qwen4->vocab_size() : impl_->vocab;
+}
+
+const char * Engine::model_id() const {
+    return impl_->qwen4 ? "gungnir-qwen4" : "gungnir-qwen3.6";
 }
 
 int Engine::capacity() const {
@@ -535,6 +628,145 @@ void Engine::reset() {
         return;
     }
     impl_->reset_state();
+}
+
+void Engine::batch_reset(int slot) {
+    auto & e = *impl_;
+    if (e.cfg.parallel < 2 || slot < 0 || slot >= e.cfg.parallel) {
+        throw std::invalid_argument("invalid batch slot");
+    }
+    e.consumed[slot] = 0;
+    if (!slot) {
+        e.previous      = {};
+        e.can_speculate = false;
+    }
+    if (e.qwen4) {
+        return e.qwen4->batch_reset(slot);
+    }
+    for (const auto & b : e.state_buffers) {
+        hip_check(hipMemsetAsync(static_cast<char *>(b.ptr) + slot * b.bytes, 0, b.bytes), "clear slot");
+    }
+    hip_check(hipStreamSynchronize(nullptr), "slot reset");
+}
+
+int32_t Engine::batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last) {
+    auto & e = *impl_;
+    if (e.cfg.parallel < 2 || slot < 0 || slot >= e.cfg.parallel || !tokens || position != e.consumed[slot] ||
+        count < 1 || count > e.cfg.capacity - position) {
+        throw std::invalid_argument("invalid prefill span");
+    }
+    int seed = -1;
+    if (e.qwen4) {
+        seed = e.qwen4->batch_prefill(slot, tokens, count, position, last);
+    } else {
+        const bool retain = e.mtp_ready && !slot;
+        float *    hidden = retain ? e.d_hidden_history + size_t(position) * e.dim : e.alloc_scratch_hidden(count);
+        prefill_select_slot(e.prefiller, slot, position);
+        prefill_run(e.prefiller, tokens, count, position, hidden, last ? e.d_logits : nullptr, nullptr);
+        if (retain) {
+            hip_check(
+                hipMemcpy(e.d_prompt_tokens + position, tokens, size_t(count) * sizeof(int), hipMemcpyHostToDevice),
+                "retain prompt");
+        }
+        if (last) {
+            argmax_f32_kernel<<<1, 256>>>(e.d_logits, e.vocab, e.d_argmax);
+            hip_check(hipMemcpy(&seed, e.d_argmax, sizeof(int), hipMemcpyDeviceToHost), "prefill seed");
+        }
+    }
+    e.consumed[slot] += count;
+    if (!slot) {
+        e.can_speculate = last && has_mtp();
+    }
+    return seed;
+}
+
+void Engine::batch_decode(const int * slots,
+                          const int * tokens,
+                          const int * positions,
+                          int         count,
+                          int *       out,
+                          float *     logits,
+                          bool        prefer_m3) {
+    auto & e = *impl_;
+    if (e.cfg.parallel < 2 || !slots || !tokens || !positions || !out || count < 1 || count > e.cfg.parallel ||
+        count > e.cfg.max_batch_rows) {
+        throw std::invalid_argument("invalid batch decode");
+    }
+    unsigned seen = 0;
+    int      descriptor[48]{};
+    for (int i = 0; i < count; ++i) {
+        const int s = slots[i];
+        if (s < 0 || s >= e.cfg.parallel || (seen & (1u << s)) || positions[i] != e.consumed[s] ||
+            positions[i] >= e.cfg.capacity || tokens[i] < 0 || tokens[i] >= vocab_size()) {
+            throw std::invalid_argument("invalid batch row");
+        }
+        seen |= 1u << s;
+        descriptor[i]      = tokens[i];
+        descriptor[16 + i] = s;
+        descriptor[32 + i] = positions[i];
+    }
+    if (seen & 1) {
+        if (e.previous.replay_rows) {
+            throw std::logic_error("pending speculative replay needs one final verification");
+        }
+        e.can_speculate = false;
+    }
+    if (e.qwen4) {
+        e.qwen4->batch_decode(slots, tokens, positions, count, out, logits);
+    } else if (prefer_m3 && count == 1 && slots[0] == 0) {
+        // The original cooperative M3 descriptor borrows slot zero. It can
+        // consume one token here and hand that same history back at a join.
+        mk_step(e.mk, tokens[0], positions[0], e.d_logits, e.d_argmax);
+        hip_check(hipMemcpy(out, e.d_argmax, sizeof(int), hipMemcpyDeviceToHost), "solo M3 token");
+        if (logits) {
+            hip_check(hipMemcpy(logits, e.d_logits, e.vocab * sizeof(float), hipMemcpyDeviceToHost), "solo M3 logits");
+        }
+    } else {
+        hip_check(hipMemcpy(e.d_batch, descriptor, sizeof(descriptor), hipMemcpyHostToDevice), "batch descriptor");
+        const int width = e.cfg.batch_cooperative ? 4 : 16;
+        for (int i = 0; i < count; i += width) {
+            const int n = std::min(width, count - i);
+            mk4_batch_step(e.trunk, e.d_batch + i, e.d_batch + 16 + i, e.d_batch + 32 + i, n,
+                           logits ? e.d_logits : nullptr, e.d_argmax + i, nullptr);
+            if (logits) {
+                hip_check(hipMemcpy(logits + size_t(i) * e.vocab, e.d_logits, size_t(n) * e.vocab * sizeof(float),
+                                    hipMemcpyDeviceToHost),
+                          "batch logits");
+            }
+        }
+        hip_check(hipMemcpy(out, e.d_argmax, count * sizeof(int), hipMemcpyDeviceToHost), "batch tokens");
+    }
+    for (int i = 0; i < count; ++i) {
+        ++e.consumed[slots[i]];
+    }
+}
+
+int Engine::batch_speculate(int token, int position, int rows, int * out) {
+    auto & e = *impl_;
+    if (!e.can_speculate || !out || token < 0 || token >= vocab_size() || position != e.consumed[0] || position < 2 ||
+        rows < 1 || rows > 4 || rows > e.cfg.capacity - position) {
+        throw std::invalid_argument("invalid speculative span");
+    }
+    if (e.qwen4) {
+        const int emitted = e.qwen4->batch_speculate(token, position, rows, out);
+        e.consumed[0] += emitted;
+        return emitted;
+    }
+    if (!e.previous.rows) {
+        mtp_reset(e.predictor, 1);
+        mtp_prefill_kv_cache(e.predictor, e.d_prompt_tokens + 1, 1, e.d_hidden_history, position - 1);
+        mk4_reset(e.trunk, position);
+        hip_check(hipMemcpy(e.d_verify->inputs, &token, sizeof(int), hipMemcpyHostToDevice), "batch anchor");
+    } else if (token != e.previous.next_anchor) {
+        throw std::logic_error("unexpected batch anchor");
+    }
+    e.previous = e.verify_cycle(position, rows, e.previous, e.tok.eos_id());
+    std::copy_n(e.previous.emitted, e.previous.emitted_count, out);
+    e.consumed[0] = e.previous.next_position;
+    if (rows == 1) {
+        e.can_speculate = false;
+    }
+    return e.previous.emitted_count;
 }
 
 std::vector<float> Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {
@@ -669,7 +901,6 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
               "seed anchor");
 
     int            position = prefix_len;
-    bool           has_prev = false;
     M4Verification prev{};
     bool           got_first = false;
     auto           t_first   = t_prefill_end;
@@ -682,61 +913,7 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
         const int rem  = max_tokens - static_cast<int>(res.tokens.size());
         const int rows = std::min({ draft_depth + 1, rem, impl_->cfg.capacity - position });
 
-        if (rows > 1) {
-            float * hidden_ptr = nullptr;
-            int *   top_ptr    = nullptr;
-            if (!has_prev) {
-                mtp_step_device(impl_->predictor, d_inputs, position,
-                                impl_->d_hidden_history + size_t(position - 1) * impl_->dim, impl_->d_mtp_hidden,
-                                impl_->d_mtp_logits, impl_->d_mtp_argmax);
-                hidden_ptr = impl_->d_mtp_hidden;
-                top_ptr    = impl_->d_mtp_argmax;
-            } else {
-                const int a = prev.replay_rows;
-                mtp_rewind(impl_->predictor, prev.position + 1);
-                if (a > 0) {
-                    hip_check(hipMemcpyAsync(impl_->d_catchup_tokens, d_inputs + 1, size_t(a) * sizeof(int32_t),
-                                             hipMemcpyDeviceToDevice),
-                              "mtp catchup copy");
-                }
-                hip_check(hipMemcpyAsync(impl_->d_catchup_tokens + a, &impl_->d_verify->next_anchor, sizeof(int32_t),
-                                         hipMemcpyDeviceToDevice),
-                          "mtp catchup anchor");
-                mtp_batch_device(impl_->predictor, impl_->d_catchup_tokens, prev.position + 1, impl_->d_trunk_hidden,
-                                 a + 1, impl_->d_mtp_hidden, impl_->d_mtp_logits, impl_->d_mtp_argmax, MTPHeadLast);
-                hidden_ptr = impl_->d_mtp_hidden + size_t(a) * impl_->dim;
-                top_ptr    = impl_->d_mtp_argmax;
-            }
-            hip_check(hipMemcpyAsync(d_inputs + 1, top_ptr, sizeof(int32_t), hipMemcpyDeviceToDevice), "draft 1");
-            for (int rank = 2; rank < rows; ++rank) {
-                mtp_step_device(impl_->predictor, d_inputs + (rank - 1), position + rank - 1, hidden_ptr,
-                                impl_->d_mtp_hidden, impl_->d_mtp_logits, impl_->d_mtp_argmax);
-                hidden_ptr = impl_->d_mtp_hidden;
-                hip_check(
-                    hipMemcpyAsync(d_inputs + rank, impl_->d_mtp_argmax, sizeof(int32_t), hipMemcpyDeviceToDevice),
-                    "draft rank");
-            }
-        }
-        if (has_prev) {
-            hip_check(hipMemcpyAsync(d_inputs, &impl_->d_verify->next_anchor, sizeof(int32_t), hipMemcpyDeviceToDevice),
-                      "next anchor");
-        }
-
-        mk4_verify(impl_->trunk, d_inputs, rows, position, has_prev ? prev.replay_rows : 0, nullptr,
-                   impl_->d_trunk_argmax, impl_->d_trunk_hidden);
-
-        const int meta[5] = { rows, position, impl_->cfg.capacity, impl_->vocab, eos_id };
-        hip_check(hipMemcpyAsync(&impl_->d_verify->rows, meta, sizeof(meta), hipMemcpyHostToDevice), "verify meta");
-        hip_check(hipMemcpyAsync(&impl_->d_verify->target_top[0], impl_->d_trunk_argmax, size_t(rows) * sizeof(int32_t),
-                                 hipMemcpyDeviceToDevice),
-                  "verify target_top");
-        m4_verify_greedy(impl_->d_verify);
-
-        M4Verification cur{};
-        hip_check(hipMemcpy(&cur, impl_->d_verify, sizeof(cur), hipMemcpyDeviceToHost), "verify readback");
-        if (cur.error != 0) {
-            throw std::runtime_error("M4 GPU verification error: " + std::to_string(cur.error));
-        }
+        const M4Verification cur = impl_->verify_cycle(position, rows, prev, eos_id);
 
         const auto now = Clock::now();
         if (!got_first) {
@@ -765,7 +942,6 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
 
         position = cur.next_position;
         prev     = cur;
-        has_prev = true;
         if (res.stopped_eog || cur.stopped || cancelled) {
             break;
         }

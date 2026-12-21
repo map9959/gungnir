@@ -49,17 +49,19 @@ struct CycleState {
 };
 
 struct Buffers {
-    float       attention_normalized[4 * 4608];
-    float       x[4 * 2048], norm[4 * 2048], update[4 * 2048], qkv[4 * 8192], z[4 * 4096], alpha[4 * 32], beta[4 * 32];
-    float       key[4 * 512], value[4 * 512], mixed[4 * 4096], conv[4 * 8192], raw[4 * 4096];
-    float       router[4 * 256], weights[4 * 8], eg[4 * 4096], eu[4 * 4096], ea[4 * 4096], eo[4 * 16384];
-    float       sg[4 * 512], su[4 * 512], sa[4 * 512], so[4 * 2048], gate[4];
-    int         ids[4 * 8];
-    int8_t      quant[4 * 4096];
-    float       scale[4 * 128], sum[4 * 128];
-    int8_t      quant_sa[4 * 512];
-    float       scale_sa[4 * 16], sum_sa[4 * 16];
+    static constexpr int N = 16;
+    float                attention_normalized[N * 4608];
+    float       x[N * 2048], norm[N * 2048], update[N * 2048], qkv[N * 8192], z[N * 4096], alpha[N * 32], beta[N * 32];
+    float       key[N * 512], value[N * 512], mixed[4 * 4096], conv[N * 8192], raw[4 * 4096];
+    float       router[N * 256], weights[N * 8], eg[4 * 4096], eu[4 * 4096], ea[4 * 4096], eo[N * 16384];
+    float       sg[4 * 512], su[4 * 512], sa[N * 512], so[N * 2048], gate[N];
+    int         ids[N * 8];
+    int8_t      quant[N * 4096];
+    float       scale[N * 128], sum[N * 128];
+    int8_t      quant_sa[4 * 8 * 512];
+    float       scale_sa[4 * 8 * 16], sum_sa[4 * 8 * 16];
     m4::Control control;
+    m4::Control tail;
     CycleState  cycle_state;
     // Retention captures actual GPU routing without extra per-layer launches or
     // host synchronization. stats() performs one readback after the traversal.
@@ -148,21 +150,31 @@ void norm_rows(const float * x, const float * weight, float * out, int rows) {
 // ============================================================================
 
 // Fused Kernel 1 of 2-Kernel GDN Decode: Causal Conv1D + SiLU + Q/K Head RMSNorm (1 block = 1 head of 128 ch!).
+template <bool Independent>
 __global__ __launch_bounds__(128) void replay_conv_norm_2k(m4::ReplayView v,
                                                            const CycleState * __restrict__ cs,
                                                            const float * __restrict__ input,
                                                            const float * __restrict__ weight,
-                                                           float * __restrict__ output) {
-    __shared__ float      wsum[4];
-    const int             blk  = int(blockIdx.x);  // 0..63 (0..31 = Q/K heads, 32..63 = V)
-    const int             tid  = int(threadIdx.x);
-    const int             ch   = blk * 128 + tid;
-    const int             lane = tid & 31;
-    const int             wid  = tid >> 5;
-    const m4::ReplayCycle c{ cs->rows, cs->previous_rows, cs->accepted, cs->old_bank };
-    const float *         old  = v.journal[c.old_bank];
-    float *               next = v.journal[c.old_bank ^ 1];
-    const int             acc  = m4::replay_accepted(c);
+                                                           float * __restrict__ output,
+                                                           const int * slots) {
+    __shared__ float wsum[4];
+    const int        blk  = int(blockIdx.x);  // 0..63 (0..31 = Q/K heads, 32..63 = V)
+    const int        tid  = int(threadIdx.x);
+    const int        ch   = blk * 128 + tid;
+    const int        lane = tid & 31;
+    const int        wid  = tid >> 5;
+    m4::ReplayCycle  c;
+    if constexpr (Independent) {
+        const int row = blockIdx.y;
+        v.convhistory += size_t(slots[row]) * m4::replay_history_floats;
+        input += row * m4::replay_channels;
+        output += row * m4::replay_channels;
+    } else {
+        c = { cs->rows, cs->previous_rows, cs->accepted, cs->old_bank };
+    }
+    const float * old  = v.journal[c.old_bank];
+    float *       next = v.journal[c.old_bank ^ 1];
+    const int     acc  = m4::replay_accepted(c);
 
     float h0 = v.convhistory[ch * 3 + 0];
     float h1 = v.convhistory[ch * 3 + 1];
@@ -205,6 +217,7 @@ __global__ __launch_bounds__(128) void replay_conv_norm_2k(m4::ReplayView v,
 //   Journal Save + State Replay/Recurrence + 128-dim RMSNorm + SsmNorm * SiLU(z) + Q8_1 Quantize!
 // 32 blocks (1 per value head) x 512 threads (16 waves = 8 V-cols/wave).
 // LDS caches Q/K/V and prior journal rows once per head (16x less DRAM traffic), ZERO raw/mixed DRAM writes!
+template <bool Independent>
 __global__ __launch_bounds__(512) void replay_recur_gatednorm_quant_2k(m4::ReplayView v,
                                                                        const CycleState * __restrict__ cs,
                                                                        const float * __restrict__ conv,
@@ -216,7 +229,8 @@ __global__ __launch_bounds__(512) void replay_recur_gatednorm_quant_2k(m4::Repla
                                                                        const float * __restrict__ z,
                                                                        int8_t * __restrict__ out_q8,
                                                                        float * __restrict__ out_scale,
-                                                                       float * __restrict__ out_sum) {
+                                                                       float * __restrict__ out_sum,
+                                                                       const int * slots) {
     __shared__ float q_s[4][128];
     __shared__ float k_s[4][128];
     __shared__ float v_s[4][128];
@@ -226,18 +240,31 @@ __global__ __launch_bounds__(512) void replay_recur_gatednorm_quant_2k(m4::Repla
     __shared__ float g_s[4], b_s[4], og_s[3], ob_s[3];
     __shared__ float sq_s[4][4];
 
-    const int             h    = int(blockIdx.x);  // 0..31
-    const int             kh   = h & 15;
-    const int             tid  = int(threadIdx.x);
-    const int             lane = tid & 31;
-    const int             wid  = tid >> 5;  // 0..15
-    const m4::ReplayCycle c{ cs->rows, cs->previous_rows, cs->accepted, cs->old_bank };
-    const int             rows = c.rows;
-    const int             acc  = m4::replay_accepted(c);
-    const float *         old  = v.journal[c.old_bank];
-    float *               next = v.journal[c.old_bank ^ 1];
-    const float           dth  = dt[h];
-    const float           dech = decay[h];
+    const int       h    = int(blockIdx.x);  // 0..31
+    const int       kh   = h & 15;
+    const int       tid  = int(threadIdx.x);
+    const int       lane = tid & 31;
+    const int       wid  = tid >> 5;  // 0..15
+    m4::ReplayCycle c;
+    if constexpr (Independent) {
+        const int row = blockIdx.y;
+        v.state += size_t(slots[row]) * m4::replay_state_floats;
+        conv += row * m4::replay_channels;
+        alpha += row * 32;
+        beta += row * 32;
+        z += row * 4096;
+        out_q8 += row * 4096;
+        out_scale += row * 128;
+        out_sum += row * 128;
+    } else {
+        c = { cs->rows, cs->previous_rows, cs->accepted, cs->old_bank };
+    }
+    const int     rows = c.rows;
+    const int     acc  = m4::replay_accepted(c);
+    const float * old  = v.journal[c.old_bank];
+    float *       next = v.journal[c.old_bank ^ 1];
+    const float   dth  = dt[h];
+    const float   dech = decay[h];
 
     // Load current Q/K/V + transformed gates into LDS & save speculative rows (r >= 1) to next journal.
     if (tid < 128) {
@@ -357,6 +384,151 @@ __global__ __launch_bounds__(512) void replay_recur_gatednorm_quant_2k(m4::Repla
             out_scale[grp] = __half2float(__float2half_rn(dq));
             out_sum[grp]   = __half2float(__float2half_rn(sm));
         }
+    }
+}
+
+// The graph captures addresses only. Both the selected slot and the length of
+// its prefix can change on every launch.
+struct BatchKV {
+    const int * slots;
+    const int * positions;
+    int         capacity;
+    void *      keys;
+    void *      values;
+
+    template <bool Q8> __device__ unsigned char * head(void * cache, int row, int h) const {
+        const size_t slot_bytes = size_t(capacity) * 2 * (Q8 ? 272 : 512);
+        return static_cast<unsigned char *>(cache) + slots[row] * slot_bytes + size_t(h) * capacity * (Q8 ? 272 : 512);
+    }
+};
+
+template <bool Q8>
+__global__ void batch_rope(Buffers * b, BatchKV kv, const float * qw, const float * kw, float theta) {
+    __shared__ float scratch[8], pair[64];
+    const int        r = blockIdx.y, h = blockIdx.x, i = threadIdx.x;
+    const int        pos = kv.positions[r];
+    const float      x   = h < 16 ? b->qkv[r * 8192 + h * 512 + i] : b->key[r * 512 + (h - 16) * 256 + i];
+    const float      sq  = norm_sum<256>(x * x, scratch);
+    float            y   = (rsqrtf(sq / 256.f + 1.e-6f) * x) * (h < 16 ? qw[i] : kw[i]);
+    if (i < 64) {
+        pair[i] = y;
+    }
+    __syncthreads();
+    if (i < 64) {
+        const int j = i & 31;
+        float     sn, cs;
+        sincosf(float(pos) * powf(theta, float(j)), &sn, &cs);
+        y = i < 32 ? pair[j] * cs - pair[j + 32] * sn : pair[j] * sn + pair[j + 32] * cs;
+    }
+    if (h < 16) {
+        b->attention_normalized[r * 4096 + h * 256 + i] = y * 0.0625f;
+        return;
+    }
+    auto        k     = kv.head<Q8>(kv.keys, r, h - 16);
+    auto        v     = kv.head<Q8>(kv.values, r, h - 16);
+    const float value = b->value[r * 512 + (h - 16) * 256 + i];
+    if constexpr (Q8) {
+        const int off = pos * 272 + (i >> 5) * 34;
+        m4_mk::store_kv_q8_group(k + off, y, i & 31);
+        m4_mk::store_kv_q8_group(v + off, value, i & 31);
+    } else {
+        reinterpret_cast<__half *>(k)[pos * 256 + i] = __float2half(y);
+        reinterpret_cast<__half *>(v)[pos * 256 + i] = __float2half(value);
+    }
+}
+
+template <bool Q8> __device__ __forceinline__ void load_kv8(const unsigned char * head, int t, int dim, __half * dst) {
+    if constexpr (Q8) {
+        const auto  block = head + t * 272 + (dim >> 5) * 34;
+        const float scale = m4_mk::half_at(block);
+        const auto  q     = reinterpret_cast<const int8_t *>(block + 2) + (dim & 31);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dst[i] = __float2half_rn(scale * float(q[i]));
+        }
+    } else {
+        *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(head + t * 512 + dim * 2);
+    }
+}
+
+// Same 20 splits and reduction order as single-row attention_batch_splitkv_dev.
+// Each CTA shares an 8-token KV tile across the eight query heads of one slot.
+constexpr int batch_splits = 20;
+
+template <bool Q8> __global__ void batch_attention_split(const Buffers * b, BatchKV kv, float * workspace) {
+    alignas(16) __shared__ __half keys[8][256], values[8][256];
+    const int                     r = blockIdx.z, split = blockIdx.x, kh = blockIdx.y;
+    const int                     wave = threadIdx.x >> 5, lane = threadIdx.x & 31, dim = lane * 8;
+    const int                     h = kh * 8 + wave;
+    const int                     n = kv.positions[r] + 1, chunk = (n + batch_splits - 1) / batch_splits;
+    const int                     end = min(n, (split + 1) * chunk);
+    const auto                    k   = kv.head<Q8>(kv.keys, r, kh);
+    const auto                    v   = kv.head<Q8>(kv.values, r, kh);
+    float                         q[8], acc[8]{};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        q[j] = b->attention_normalized[r * 4096 + h * 256 + dim + j];
+    }
+    float peak = -INFINITY, denom = 0;
+    for (int t = split * chunk; t < end; t += 8) {
+        const int count = min(8, end - t);
+        if (wave < count) {
+            load_kv8<Q8>(k, t + wave, dim, keys[wave] + dim);
+            load_kv8<Q8>(v, t + wave, dim, values[wave] + dim);
+        }
+        __syncthreads();
+        for (int i = 0; i < count; ++i) {
+            float dot = 0;
+#pragma unroll
+            for (int j = 7; j >= 0; --j) {
+                dot = fmaf(q[j], __half2float(keys[i][dim + j]), dot);
+            }
+            dot              = m4_mk::wave_red(dot);
+            const float next = fmaxf(peak, dot), a = expf(peak - next), p = expf(dot - next);
+            denom = denom * a + p;
+            peak  = next;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[j] = fmaf(acc[j], a, p * __half2float(values[i][dim + j]));
+            }
+        }
+        __syncthreads();
+    }
+    float * dst = workspace + ((r * 16 + h) * batch_splits + split) * 258;
+    if (!lane) {
+        dst[0] = peak;
+        dst[1] = denom;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        dst[2 + dim + j] = acc[j];
+    }
+}
+
+__global__ void batch_attention_reduce(Buffers * b, const float * workspace) {
+    const int     r = blockIdx.y, h = blockIdx.x, i = threadIdx.x;
+    const float * base = workspace + (r * 16 + h) * batch_splits * 258;
+    float         peak = -INFINITY, denom = 0, acc = 0;
+    for (int s = 0; s < batch_splits; ++s) {
+        peak = fmaxf(peak, base[s * 258]);
+    }
+    for (int s = 0; s < batch_splits; ++s) {
+        const float * p = base + s * 258;
+        if (p[1] > 0.f) {
+            const float w = expf(p[0] - peak);
+            denom += p[1] * w;
+            acc = fmaf(p[2 + i], w, acc);
+        }
+    }
+    const float gate = b->qkv[r * 8192 + h * 512 + 256 + i];
+    const float y    = (acc / denom) * (1.f / (1.f + expf(-gate)));
+    const int   idx  = r * 4096 + h * 256 + i;
+    const float dq   = m4_mk::wave_red<true>(fabsf(y)) / 127.f;
+    const float sum  = m4_mk::wave_red(y);
+    b->quant[idx]    = dq == 0.f ? 0 : int8_t(roundf(y / dq));
+    if (!(i & 31)) {
+        b->scale[idx / 32] = __half2float(__float2half_rn(dq));
+        b->sum[idx / 32]   = __half2float(__float2half_rn(sum));
     }
 }
 
@@ -490,16 +662,18 @@ void shape(Matrix & m, int cols, int rows, int experts, int type) {
 }  // namespace trunk
 
 struct GraphKey {
-    int         rows   = 0;
-    const int * tokens = nullptr;
-    float *     logits = nullptr;
-    int *       argmax = nullptr;
-    float *     hidden = nullptr;
-    bool        kv_q8  = false;
+    int         rows      = 0;
+    const int * tokens    = nullptr;
+    float *     logits    = nullptr;
+    int *       argmax    = nullptr;
+    float *     hidden    = nullptr;
+    bool        kv_q8     = false;
+    const int * slots     = nullptr;
+    const int * positions = nullptr;
 
     bool operator==(const GraphKey & o) const {
         return rows == o.rows && tokens == o.tokens && logits == o.logits && argmax == o.argmax && hidden == o.hidden &&
-               kv_q8 == o.kv_q8;
+               kv_q8 == o.kv_q8 && slots == o.slots && positions == o.positions;
     }
 };
 
@@ -578,10 +752,11 @@ MK4Handle * mk4_create(int capacity) {
     h->capacity = capacity;
     check(hipGetDevice(&h->gpu));
     h->b         = h->alloc<Buffers>(1);
-    h->workspace = h->alloc<float>(attention_workspace_floats({}, capacity));
-    h->logits    = h->alloc<float>(4 * 248320);
-    h->arrivals  = h->alloc<unsigned long long>(1);
-    h->d_desc    = h->alloc<m4_mk::DeviceDesc>(1);
+    h->workspace = h->alloc<float>(
+        std::max<size_t>(attention_workspace_floats({}, capacity), Buffers::N * 16 * batch_splits * 258));
+    h->logits   = h->alloc<float>(Buffers::N * 248320);
+    h->arrivals = h->alloc<unsigned long long>(1);
+    h->d_desc   = h->alloc<m4_mk::DeviceDesc>(1);
     check(hipStreamCreateWithFlags(&h->graph_stream, hipStreamNonBlocking));
     for (int i = 0; i < 40; ++i) {
         if (i % 4 != 3) {
@@ -755,68 +930,73 @@ void mk4_reset(MK4Handle * h, int first) {
     h->bank     = 0;
 }
 
-void mk4_verify(MK4Handle * h,
-                const int * tokens,
-                int         rows,
-                int         base,
-                int         accepted,
-                float *     logits,
-                int *       argmax,
-                float *     hidden) {
+static void run_trunk(MK4Handle * h,
+                      const int * tokens,
+                      int         rows,
+                      int         base,
+                      int         accepted,
+                      float *     logits,
+                      int *       argmax,
+                      float *     hidden,
+                      const int * slots,
+                      const int * positions) {
     using namespace trunk;
-    if (h) {
-        h->stats = {};
-    }
-    valid(h);
-    require(h->ready && tokens && rows >= 1 && rows <= 4 && base >= 0 && base <= h->capacity - rows && accepted >= 0 &&
-                accepted <= h->previous,
-            "invalid M4 verify");
-    require(base == (h->lastbase < 0 ? h->origin : h->lastbase + accepted + 1), "noncontiguous M4 replay position");
+    float * out_logits = logits ? logits : (argmax ? h->logits : nullptr);
 
     if (h->persistent && h->coop_blocks >= 2) {
-        float * out_logits = (logits || argmax) ? (logits ? logits : h->logits) : nullptr;
-        int     prev_rows  = h->previous;
-        int     old_bank   = h->bank;
-        void *  args[]     = { &h->d_desc, &tokens,   &rows,       &base,   &prev_rows,
-                               &accepted,  &old_bank, &out_logits, &argmax, &hidden };
+        int    prev_rows = slots ? 0 : h->previous;
+        int    old_bank  = slots ? 0 : h->bank;
+        void * args[]    = { &h->d_desc, &tokens,     &rows,   &base,   &prev_rows, &accepted,
+                             &old_bank,  &out_logits, &argmax, &hidden, &slots,     &positions };
         check(hipLaunchCooperativeKernel(reinterpret_cast<const void *>(m4_mk::mk4_persistent_megakernel),
                                          dim3(h->coop_blocks), dim3(m4_mk::NT), args, 0, nullptr));
-        h->stats.valid             = 1;
-        h->stats.ready_rows        = rows;
-        h->stats.previous_rows     = h->previous;
-        h->stats.prior_replay_rows = accepted;
-        h->stats.base_position     = base;
-        h->stats.head_projected    = logits || argmax;
-        h->lastbase                = base;
-        h->previous                = rows - 1;
-        h->bank ^= 1;
         return;
     }
 
-    if (h->graph_mode) {
-        auto             b = h->b;
-        const CycleState cs{ base, rows, h->previous, accepted, h->bank };
-        check(hipMemcpyAsync(&b->cycle_state, &cs, sizeof(cs), hipMemcpyHostToDevice, nullptr));
-        float *        out_logits = (logits || argmax) ? (logits ? logits : h->logits) : nullptr;
-        const GraphKey key{ rows, tokens, out_logits, argmax, hidden, h->kv_q8 };
+    if (h->graph_mode || slots) {
+        auto b = h->b;
+        if (!slots) {
+            const CycleState cs{ base, rows, h->previous, accepted, h->bank };
+            check(hipMemcpyAsync(&b->cycle_state, &cs, sizeof(cs), hipMemcpyHostToDevice, nullptr));
+        }
+        const GraphKey key{ rows, tokens, out_logits, argmax, hidden, h->kv_q8, slots, positions };
         hipGraphExec_t exec = nullptr;
-        for (const auto & e : h->graphs) {
-            if (e.key == key) {
-                exec = e.exec;
-                break;
+        if (h->graph_mode) {
+            for (const auto & e : h->graphs) {
+                if (e.key == key) {
+                    exec = e.exec;
+                    break;
+                }
             }
         }
         if (!exec) {
-            hipStream_t s = h->graph_stream;
-            check(hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal));
-            setup<<<1, 1, 0, s>>>(&b->control, rows);
-            embed<<<dim3(8, rows), 256, 0, s>>>(h->embedding, tokens, b->x);
-            auto quant = [&](const float * x, int n, bool sep = false) {
-                m4::quantize(x, b->quant, b->scale, b->sum, n, sep, &b->control, s);
+            hipStream_t s = h->graph_mode ? h->graph_stream : nullptr;
+            if (s) {
+                check(hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal));
+            }
+            setup<<<1, 1, 0, s>>>(&b->control, std::min(rows, 4));
+            if (rows > 4 && rows % 4) {
+                setup<<<1, 1, 0, s>>>(&b->tail, rows % 4);
+            }
+            auto control = [&](int i) {
+                return rows > 4 && rows - i < 4 ? &b->tail : &b->control;
             };
+            embed<<<dim3(8, rows), 256, 0, s>>>(h->embedding, tokens, b->x);
             m4::ExpertUnion * map     = nullptr;
-            auto              project = [&](Matrix w, float * out, bool expert = false, bool sep = false) {
-                m4::project(w, b->quant, b->scale, out, &b->control, expert ? map : nullptr, sep, nullptr, s);
+            auto              project = [&](Matrix w, float * out) {
+                if ((rows > 4 && (w.type == 8 || w.type == 101)) || (slots && rows >= 4 && w.type == 100)) {
+                    m4::project_wide(w, b->quant, b->scale, out, rows, s);
+                } else {
+                    for (int i = 0; i < rows; i += 4) {
+                        m4::project(w, b->quant + i * w.cols, b->scale + i * w.cols / 32, out + i * w.rows, control(i),
+                                                 nullptr, false, nullptr, s);
+                    }
+                }
+            };
+            auto project_float = [&](Matrix w, float * out) {
+                for (int i = 0; i < rows; i += 4) {
+                    m4::project_f32(w, b->norm + i * 2048, out + i * w.rows, control(i), nullptr, s);
+                }
             };
             for (auto & l : h->layer) {
                 map    = &b->maps[&l - h->layer];
@@ -829,33 +1009,68 @@ void mk4_verify(MK4Handle * h,
                     project(l.m[Q], b->qkv);
                     project(l.m[K], b->key);
                     project(l.m[V], b->value);
-                    m4::attention_batch_splitkv_dev(b->qkv, b->key, b->value, v(QueryNorm), v(KeyNorm), rows,
-                                                    &b->cycle_state.base, h->capacity, l.v[KeyCache], l.v[ValueCache],
-                                                    nullptr, b->quant, b->scale, b->sum, h->workspace,
-                                                    b->attention_normalized, h->kv_q8, 1.e-6f, s);
+                    if (slots) {
+                        const BatchKV kv{ slots, positions, h->capacity, l.v[KeyCache], l.v[ValueCache] };
+                        const float   theta = powf(10000000.f, -2.f / 64.f);
+                        if (h->kv_q8) {
+                            batch_rope<true><<<dim3(18, rows), 256, 0, s>>>(b, kv, v(QueryNorm), v(KeyNorm), theta);
+                            batch_attention_split<true>
+                                <<<dim3(batch_splits, 2, rows), 256, 0, s>>>(b, kv, h->workspace);
+                        } else {
+                            batch_rope<false><<<dim3(18, rows), 256, 0, s>>>(b, kv, v(QueryNorm), v(KeyNorm), theta);
+                            batch_attention_split<false>
+                                <<<dim3(batch_splits, 2, rows), 256, 0, s>>>(b, kv, h->workspace);
+                        }
+                        batch_attention_reduce<<<dim3(16, rows), 256, 0, s>>>(b, h->workspace);
+                    } else {
+                        m4::attention_batch_splitkv_dev(b->qkv, b->key, b->value, v(QueryNorm), v(KeyNorm), rows,
+                                                        &b->cycle_state.base, h->capacity, l.v[KeyCache],
+                                                        l.v[ValueCache], nullptr, b->quant, b->scale, b->sum,
+                                                        h->workspace, b->attention_normalized, h->kv_q8, 1.e-6f, s);
+                    }
                 } else {
                     project(l.m[Qkv], b->qkv);
                     project(l.m[GateZ], b->z);
-                    m4::project_f32(l.m[Alpha], b->norm, b->alpha, &b->control, nullptr, s);
-                    m4::project_f32(l.m[Beta], b->norm, b->beta, &b->control, nullptr, s);
-                    replay_conv_norm_2k<<<64, 128, 0, s>>>(l.replay, &b->cycle_state, b->qkv, v(ConvWeight), b->conv);
-                    replay_recur_gatednorm_quant_2k<<<32, 512, 0, s>>>(l.replay, &b->cycle_state, b->conv, b->alpha,
-                                                                       b->beta, v(Dt), v(Decay), v(SsmNorm), b->z,
-                                                                       b->quant, b->scale, b->sum);
+                    project_float(l.m[Alpha], b->alpha);
+                    project_float(l.m[Beta], b->beta);
+                    if (slots) {
+                        replay_conv_norm_2k<true>
+                            <<<dim3(64, rows), 128, 0, s>>>(l.replay, nullptr, b->qkv, v(ConvWeight), b->conv, slots);
+                        replay_recur_gatednorm_quant_2k<true><<<dim3(32, rows), 512, 0, s>>>(
+                            l.replay, nullptr, b->conv, b->alpha, b->beta, v(Dt), v(Decay), v(SsmNorm), b->z, b->quant,
+                            b->scale, b->sum, slots);
+                    } else {
+                        replay_conv_norm_2k<false>
+                            <<<64, 128, 0, s>>>(l.replay, &b->cycle_state, b->qkv, v(ConvWeight), b->conv, nullptr);
+                        replay_recur_gatednorm_quant_2k<false>
+                            <<<32, 512, 0, s>>>(l.replay, &b->cycle_state, b->conv, b->alpha, b->beta, v(Dt), v(Decay),
+                                                v(SsmNorm), b->z, b->quant, b->scale, b->sum, nullptr);
+                    }
                 }
                 project(l.m[l.attention ? O : SOut], b->update);
                 residual_norm_q8_kernel<true>
                     <<<rows, 512, 0, s>>>(b->x, b->update, v(PostNorm), b->norm, b->quant, b->scale, b->sum, nullptr);
-                m4::project_f32(l.m[Router], b->norm, b->router, &b->control, nullptr, s);
-                m4::project_f32(l.m[SharedRouter], b->norm, b->gate, &b->control, nullptr, s);
-                gung95::route(b->router, b->ids, b->weights, rows, s);
-                m4::compact(b->ids, &b->control, 256, map, s);
-                fusion::launch(l.m[ExpertGate], l.m[ExpertUp], b->quant, b->scale, b->ea, &b->control, map, s);
-                shared_gu_silu_batch_kernel<<<64, 256, 0, s>>>(l.m[SharedGate], l.m[SharedUp], b->quant, b->scale,
-                                                               b->sa, rows);
-                quant(b->ea, 512, true);
-                m4::project_staged_down(l.m[ExpertDown], b->quant, b->scale, b->eo, &b->control, map, true, nullptr, s);
-                quant(b->sa, 512);
+                project_float(l.m[Router], b->router);
+                project_float(l.m[SharedRouter], b->gate);
+                // ExpertUnion is a four-row ABI. Retain that bound and reuse
+                // scratch only after the corresponding expert down projection.
+                for (int i = 0; i < rows; i += 4) {
+                    auto      c = control(i);
+                    const int n = std::min(4, rows - i);
+                    gung95::route(b->router + i * 256, b->ids + i * 8, b->weights + i * 8, n, s);
+                    m4::compact(b->ids + i * 8, c, 256, map, s);
+                    fusion::launch(l.m[ExpertGate], l.m[ExpertUp], b->quant + i * 2048, b->scale + i * 64, b->ea, c,
+                                   map, s);
+                    shared_gu_silu_batch_kernel<<<64, 256, 0, s>>>(l.m[SharedGate], l.m[SharedUp], b->quant + i * 2048,
+                                                                   b->scale + i * 64, b->sa + i * 512, n);
+                    m4::quantize(b->ea, b->quant_sa, b->scale_sa, b->sum_sa, 512, true, c, s);
+                    m4::project_staged_down(l.m[ExpertDown], b->quant_sa, b->scale_sa, b->eo + i * 16384, c, map, true,
+                                            nullptr, s);
+                }
+                for (int i = 0; i < rows; i += 4) {
+                    m4::quantize(b->sa + i * 512, b->quant + i * 512, b->scale + i * 16, b->sum + i * 16, 512, false,
+                                 control(i), s);
+                }
                 project(l.m[SharedDown], b->so);
                 combine_experts_batch_kernel<<<dim3(8, rows), 256, 0, s>>>(b->x, b->eo, b->weights, b->so, b->gate);
             }
@@ -867,26 +1082,21 @@ void mk4_verify(MK4Handle * h,
                     argmax_rows<<<rows, 256, 0, s>>>(out_logits, h->head.rows, argmax);
                 }
             }
+            if (!s) {
+                check(hipGetLastError());
+                return;
+            }
             hipGraph_t graph = nullptr;
             check(hipStreamEndCapture(s, &graph));
             check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             (void) hipGraphDestroy(graph);
-            if (h->graphs.size() >= 8) {
+            if (h->graphs.size() >= 20) {
                 (void) hipGraphExecDestroy(h->graphs.front().exec);
                 h->graphs.erase(h->graphs.begin());
             }
             h->graphs.push_back({ key, exec });
         }
         check(hipGraphLaunch(exec, nullptr));
-        h->stats.valid             = 1;
-        h->stats.ready_rows        = rows;
-        h->stats.previous_rows     = h->previous;
-        h->stats.prior_replay_rows = accepted;
-        h->stats.base_position     = base;
-        h->stats.head_projected    = logits || argmax;
-        h->lastbase                = base;
-        h->previous                = rows - 1;
-        h->bank ^= 1;
         return;
     }
 
@@ -964,6 +1174,42 @@ void mk4_verify(MK4Handle * h,
         }
     }
     check(hipGetLastError());
+}
+
+void mk4_batch_step(MK4Handle * h,
+                    const int * tokens,
+                    const int * slots,
+                    const int * positions,
+                    int         rows,
+                    float *     logits,
+                    int *       argmax,
+                    float *     hidden) {
+    using namespace trunk;
+    valid(h);
+    h->stats = {};
+    require(h->ready && tokens && slots && positions && rows >= 1 && rows <= (h->persistent ? 4 : Buffers::N),
+            "invalid M4 batch");
+    run_trunk(h, tokens, rows, 0, 0, logits, argmax, hidden, slots, positions);
+}
+
+void mk4_verify(MK4Handle * h,
+                const int * tokens,
+                int         rows,
+                int         base,
+                int         accepted,
+                float *     logits,
+                int *       argmax,
+                float *     hidden) {
+    using namespace trunk;
+    if (h) {
+        h->stats = {};
+    }
+    valid(h);
+    require(h->ready && tokens && rows >= 1 && rows <= 4 && base >= 0 && base <= h->capacity - rows && accepted >= 0 &&
+                accepted <= h->previous,
+            "invalid M4 verify");
+    require(base == (h->lastbase < 0 ? h->origin : h->lastbase + accepted + 1), "noncontiguous M4 replay position");
+    run_trunk(h, tokens, rows, base, accepted, logits, argmax, hidden, nullptr, nullptr);
     h->stats.valid             = 1;
     h->stats.ready_rows        = rows;
     h->stats.previous_rows     = h->previous;
