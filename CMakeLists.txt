@@ -14,6 +14,7 @@ set(TOKS_LIBRARY_TYPE STATIC CACHE STRING "" FORCE)
 set(TOKS_WARNINGS OFF CACHE BOOL "" FORCE)
 set(GUNGNIR_TOKS_SOURCE "" CACHE PATH "Optional local checkout of actual-computer/toks")
 if(GUNGNIR_TOKS_SOURCE)
+    set(toks_SOURCE_DIR "${GUNGNIR_TOKS_SOURCE}")
     add_subdirectory("${GUNGNIR_TOKS_SOURCE}" "${CMAKE_BINARY_DIR}/_deps/toks-build")
 else()
     FetchContent_Declare(
@@ -23,6 +24,12 @@ else()
         GIT_SHALLOW    TRUE)
     FetchContent_MakeAvailable(toks)
 endif()
+
+# Stage the notices from the actual tokenizer checkout for binary distribution.
+foreach(notice IN ITEMS LICENSE NOTICE THIRD_PARTY_NOTICES.md)
+    configure_file("${toks_SOURCE_DIR}/${notice}"
+                   "${CMAKE_BINARY_DIR}/licenses/toks/${notice}" COPYONLY)
+endforeach()
 
 set(GUNGNIR_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common

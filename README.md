@@ -86,3 +86,19 @@ Serve OpenAI-compatible `/v1/chat/completions` (streaming & non-streaming):
 - `bench/` — Microbenchmarks (`gungnir-m1`) and `gungnir-bench` CLI benchmark / oracle verifier.
 - `scripts/run_gpu.sh` — `flock` + `systemd-run --user --scope` GPU wrapper.
 - `docs/PLAN.md` — Standalone v2 roadmap, benchmarks, and hardware invariants.
+
+## Acknowledgements
+
+Gungnir uses [toks](https://github.com/actual-computer/toks) for tokenization.
+Thanks to Actual Computer Inc. for releasing toks under the
+[Apache License 2.0](third_party/toks/LICENSE). This license applies to toks only.
+
+From the [toks NOTICE](third_party/toks/NOTICE):
+
+> toks\
+> Copyright 2026 Actual Computer Inc.
+
+CMake fetches toks at build time and links it statically. When distributing
+binaries that include toks, ship the entire `build/licenses/toks/` directory
+alongside them. It contains the license, copyright notice, and
+[third-party notices](third_party/toks/THIRD_PARTY_NOTICES.md).
