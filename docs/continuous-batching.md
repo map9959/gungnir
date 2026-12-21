@@ -1,6 +1,6 @@
 # Continuous batching for agent workloads
 
-**Status: experimental · Phase 7 · Strix Halo (`gfx1151`)**
+**Status: implemented, opt-in · Phase 7 · Strix Halo (`gfx1151`)**
 
 An agent can be generating a long patch when several subagents return from tool
 calls with fresh prompts. Give each ready request a turn at the next decode
@@ -28,11 +28,27 @@ prompts (≤64 tokens each) can share that budget. Longer chunks run one per tur
 Qwen 3.6 uses HIP Graphs by default. Its wide WMMA path shares dense projections
 across up to 16 rows; expert dispatch uses groups of four to preserve the
 existing routing ABI. `--batch-cooperative` selects the cooperative megakernel
-with up to four independent rows per launch. Qwen 4 uses its dedicated tiled
-decode path. Both use fixed slot storage. M4 is adaptive: one predictor serves
-slot zero when it starts alone. A new arrival triggers a final one-row commit,
-then shared autoregressive decode for the rest of that request. Concurrent
-speculation at independent depths and paged KV are future work.
+with up to four independent rows per launch. Qwen 4 shares supported dense and
+head projections across 16 rows, tiles hyper-connections and experts in groups
+of four, and retains four recent graph configurations keyed by slot membership
+or verification span. Sparse attention above 2,051 tokens uses direct launches.
+
+For M4, `--speculative-slots N` reserves independent predictors for the first
+N slots (default 1, maximum `--parallel`). Start with the default. At two
+clients shared autoregressive decode was faster on both models. With N > 1
+the scheduler first reserves a row per ready request, then divides spare rows
+among eligible predictors. Each predictor adapts its depth to acceptance, up
+to `--depth` (maximum 3). Verification spans run sequentially within the round;
+they share scratch and weights. They are not fused into one verification kernel.
+If live requests exceed N or fill the row budget, a final one-row verification
+commits any pending replay before switching to shared AR for the rest of the
+turn. Both models use fixed context slices. Paged KV remains future work.
+
+Startup reports the device weight bank including repacks, history memory per
+slot, other resident allocations and deferred predictor workspace. This is a
+startup estimate; HIP graph captures can increase memory later. `--batch-stats`
+logs per-request queue wait, prefill time, first token, completion time, decode
+rate, peak rows, drafted and accepted counts, cancellation and error status.
 
 Run model-backed checks separately from the model-free CTest suite:
 
@@ -40,6 +56,8 @@ Run model-backed checks separately from the model-free CTest suite:
 scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --wide --repack mq4
 scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --long --kv-q8
 scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --mtp --repack mq4
+scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --mtp --scheduler --repack mq4
+scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --long --mtp --repack mq4
 # Qwen 3.6 only:
 scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --cooperative --wide
 ```
@@ -49,7 +67,10 @@ for the burst panel. Add `--agents --require-overlap` for staggered arrivals and
 `--disconnect` to cancel a stream. Set `--parallel 3` to force reuse in this
 four-request scenario. Each benchmark validates HTTP status, SSE completion and
 output counts. The client uses the first nonempty text delta for timing.
-`--turns 4` runs four requests per client without waiting for its peers.
+`--clients 16 --turns 4` runs four requests per client without waiting for peers.
+`--agents --stall-ms 1800` pauses the anchor's HTTP reader after first text.
+The scheduler test also holds a token callback until a peer completes, directly
+exercising backpressure even when TCP buffers would absorb all output.
 `--agents --tool-tokens 8192` simulates a large incoming tool response using
 repeated text. Allow context for the prompt plus its output (e.g. `--ctx 8448`).
 
@@ -117,9 +138,48 @@ Additional burst results (aggregate output tok/s):
 | Qwen 4 M4 MQ4, one run | 50.1 | 69.3 | 85.3 | 84.9 | 81.8 | 926 / 1,895 ms |
 
 Qwen 3.6 M3 uses its existing single-token megakernel when slot zero is
-alone. Qwen 4 throughput plateaued at four clients; start with `--parallel 4`
-for this workload. The installed Strix build could not load Qwen 4. Both
+alone. The Qwen 4 row above is the original four-row implementation.
+The installed Strix build could not load Qwen 4. Both
 models passed staggered HTTP arrivals, replacement and disconnect checks.
+
+### Wider Qwen 4 decode and independent predictors
+
+On the same short workload, a warmup followed by one burst at each width
+per server start, in old/new/new/old order, gave these Qwen 4 M4 MQ4 medians:
+
+| Version | 1 | 2 | 4 | 8 | 16 | 16-client range (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Four-row control | 51.4 | 69.6 | 85.8 | 85.8 | 85.2 | 84.7–85.7 |
+| Wide | 51.9 | 70.0 | 86.6 | 92.8 | 93.2 | 93.1–93.4 |
+
+First text at 16 clients took 900–910 ms median and 1.82–1.83 s p95 on the
+wide path. Qwen 4 remains below the Qwen 3.6 throughput and tail latency goals.
+The control's `--wide --repack mq4` integration trace recorded 152,967 kernel
+dispatches, including 7,929 repacked WMMA calls (417 ms) and 1,881 wide WMMA
+calls (97 ms). The latter used 176 VGPRs with no reported scratch. The trace
+includes prefill and correctness checks. Hardware counter collection aborted
+on `SQ_WAVES`; these are dispatch timings and metadata only.
+
+At two clients, four bursts per policy in paired order gave shared AR versus
+two independent predictors of 88.6 vs 86.3 tok/s (Qwen 3.6) and 69.9 vs
+55.0 tok/s (Qwen 4). With 16 clients replenished for three turns each, all
+48 streams per model completed at 168.4 and 92.2 tok/s respectively. Maximum
+gaps were 293 and 434 ms. Three-slot tests combining a 1.8 s reader pause,
+a disconnect, replacement and five total verification rows passed on both.
+
+With `--parallel 3 --speculative-slots 3 --ctx 8448`, an 8,188-token tool
+return and the replacement stream both produced text before the anchor ended
+on each model. Across the four streams, the longest first-text wait and
+maximum inter-delta gap were 6.44 s and 250 ms on Qwen 3.6, and 9.58 s and
+656 ms on Qwen 4. These are single runs. The three trunk histories occupied
+683 MiB and 762 MiB respectively.
+
+A separate two-burst repeat with default predictor settings gave:
+
+| M4 MQ4 | 1 | 2 | 4 | 8 | 16 | 16-client first text p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen 3.6 | 87.3 | 88.7 | 122.6 | 147.5 | 165.2 | 712 / 1,382 ms |
+| Qwen 4 | 51.0 | 69.5 | 85.6 | 89.6 | 92.3 | 915 / 1,843 ms |
 
 In separate three-slot Qwen 3.6 agent runs, a joining request with a 2,042-
 or 8,188-token synthetic prompt and a replacement request both emitted content
@@ -148,7 +208,12 @@ exact oracle **failed** on both builds with the same 33/64 greedy prefix and
 top-64 KLD 0.000119 using default prefill. Switching to exact attention and
 step GDN also produced 33/64 on both. This discrepancy remains unresolved.
 
-## Design and remaining work
+## Design reference and follow-up work
+
+The sections below describe the original design goals. The implementation
+above uses synchronous ownership, four-row expert unions and separate
+verification launches. Generation-tagged device callbacks, fused mixed-span
+verification, paged KV and reusable transcript checkpoints remain extensions.
 
 Use one C++ engine owner and one HIP compute stream initially. Network I/O and
 tokenization can progress while a step runs. Keep the existing synchronous API
@@ -291,10 +356,11 @@ structured tool parsing as separate API compatibility work.
   execution. Hardware counter measurements remain outstanding.
 - [x] **Live serving:** wire asynchronous admission, streaming, chunked prefill
   and cancellation. Test queue overflow and slot reuse over HTTP.
-- [ ] Stress slow readers and sustained replacement under load.
-- [ ] **M4 and Qwen 4:** enable mixed draft depths and independent rollback.
-  Repeat the isolation and serving gates for Qwen 4, first without speculation,
-  then with `blk.40`. Keep unsupported combinations explicitly disabled.
+- [x] Stress slow readers and sustained replacement under load.
+- [x] **M4 and Qwen 4:** enable mixed draft depths and independent rollback.
+  Compare interleaved verification against isolated spans. The three-slot
+  schedules exercised rejection on both models, reused a retired slot and
+  matched subsequent AR logits exactly. Qwen 3.6 also passed cooperative mode.
 - [x] **Performance:** extend the C++ benchmark with synchronized bursts,
   staggered arrivals and sustained replacement. Compare native and repacked
   modes against their own single-request controls and Strix where supported.

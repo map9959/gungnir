@@ -119,11 +119,13 @@ Built dedicated native C++/HIP kernels and engine (`src/qwen4/qwen4_kernels.hpp`
 
 ---
 
-### Phase 7 — [Continuous batching for agent workloads](continuous-batching.md) (Experimental)
+### Phase 7 — [Continuous batching for agent workloads](continuous-batching.md) (Implemented, opt-in)
 
-Share decode work across independent requests in the cooperative megakernels and
-HIP Graph paths. Admit returning tool calls between decode steps, isolate each
-sequence's state, and measure latency and throughput at 1–16 concurrent clients.
+Both models support 1–16 independent slots, chunked prefill, streaming,
+cancellation and opt-in per-slot M4 predictors. Shared AR is the default at
+two or more clients. The 16-client short workload reached 166.5 tok/s on
+Qwen 3.6 and 93.2 tok/s on Qwen 4 with MQ4. See the linked measurements for
+precision, tail latency, the unresolved frozen-oracle discrepancy and limits.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

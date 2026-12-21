@@ -806,10 +806,11 @@ struct MTPStepGraphKey {
     float *       logits = nullptr;
     int *         argmax = nullptr;
     int           limit  = 0;
+    int           slot   = 0;
 
     bool operator==(const MTPStepGraphKey & o) const {
         return token == o.token && hidden == o.hidden && out == o.out && logits == o.logits && argmax == o.argmax &&
-               limit == o.limit;
+               limit == o.limit && slot == o.slot;
     }
 };
 
@@ -820,15 +821,22 @@ struct MTPStepGraphEntry {
 
 class MTPHandle {
   public:
-    int                   capacity, position = 0, origin = 0, cache_capacity;
-    bool                  ready = false, fast_mode = false;
-    Matrix                m[MTPMatrixCount], embedding, head;
-    const float *         v[MTPVectorCount]{};
-    hipStream_t           stream = nullptr, cap_stream = nullptr;
-    hipEvent_t            input = nullptr, output = nullptr;
-    Buffers *             b     = nullptr;
-    BatchBuffers *        batch = nullptr;
-    void *                kc = nullptr, *vc = nullptr;
+    int            capacity, position = 0, origin = 0, cache_capacity;
+    bool           ready = false, fast_mode = false;
+    Matrix         m[MTPMatrixCount], embedding, head;
+    const float *  v[MTPVectorCount]{};
+    hipStream_t    stream = nullptr, cap_stream = nullptr;
+    hipEvent_t     input = nullptr, output = nullptr;
+    Buffers *      b     = nullptr;
+    BatchBuffers * batch = nullptr;
+    void *         kc = nullptr, *vc = nullptr;
+    void *         keys = nullptr, *values = nullptr;
+    int            slot = 0, slots = 1;
+
+    struct History {
+        int origin, position;
+    } histories[16]{};
+
     float *               workspace = nullptr;
     AttentionConfig       attn;
     std::vector<MTPStats> stats;
@@ -871,8 +879,8 @@ class MTPHandle {
         (void) hipFree(b);
         (void) hipFree(batch);
         (void) hipFree(union_log);
-        (void) hipFree(kc);
-        (void) hipFree(vc);
+        (void) hipFree(keys);
+        (void) hipFree(values);
         (void) hipFree(workspace);
         (void) hipFree(draft_ids);
         (void) hipFree(draft_control_weights);
@@ -1056,7 +1064,12 @@ MTPBatchResources mtp_batch_resources() {
 }
 
 MTPHandle * mtp_create(int capacity) {
+    return mtp_create_slots(capacity, 1);
+}
+
+MTPHandle * mtp_create_slots(int capacity, int slots) {
     require(capacity > 0 && capacity <= 262144, "invalid MTP capacity");
+    require(slots >= 1 && slots <= 16, "invalid MTP slot count");
     auto h = std::make_unique<MTPHandle>(capacity);
     check(hipStreamCreateWithFlags(&h->stream, hipStreamNonBlocking));
     check(hipStreamCreateWithFlags(&h->cap_stream, hipStreamNonBlocking));
@@ -1065,8 +1078,12 @@ MTPHandle * mtp_create(int capacity) {
     check(hipMalloc(&h->b, sizeof(Buffers)));
     check(hipMalloc(&h->batch, sizeof(BatchBuffers)));
     check(hipMalloc(&h->union_log, h->stats.size() * sizeof(int)));
-    check(hipMalloc(&h->kc, size_t(h->cache_capacity) * 512 * 2));
-    check(hipMalloc(&h->vc, size_t(h->cache_capacity) * 512 * 2));
+    h->slots           = slots;
+    const size_t bytes = size_t(h->cache_capacity) * 512 * 2 * slots;
+    check(hipMalloc(&h->keys, bytes));
+    check(hipMalloc(&h->values, bytes));
+    h->kc = h->keys;
+    h->vc = h->values;
     check(hipMalloc(&h->workspace, attention_workspace_floats(h->attn, h->cache_capacity) * sizeof(float)));
     return h.release();
 }
@@ -1144,7 +1161,7 @@ void step(MTPHandle *   h,
     if (h->fast_mode && device_token) {
         const StepState st{ position, position - h->origin };
         check(hipMemcpyAsync(&b->step_state, &st, sizeof(st), hipMemcpyHostToDevice, s));
-        const MTPStepGraphKey key{ device_token, hidden, out_hidden, logits, argmax, h->draft_limit };
+        const MTPStepGraphKey key{ device_token, hidden, out_hidden, logits, argmax, h->draft_limit, h->slot };
         hipGraphExec_t        exec = nullptr;
         for (const auto & e : h->step_graphs) {
             if (e.key == key) {
@@ -1564,6 +1581,21 @@ void mtp_batch_device(MTPHandle *   h,
     check(hipEventRecord(h->output, s));
     check(hipStreamWaitEvent(nullptr, h->output, 0));
     h->position += rows;
+}
+
+void mtp_select_slot(MTPHandle * h, int slot) {
+    require(h && slot >= 0 && slot < h->slots, "invalid MTP slot");
+    if (slot == h->slot) {
+        return;
+    }
+    h->histories[h->slot] = { h->origin, h->position };
+    h->slot               = slot;
+    h->origin             = h->histories[slot].origin;
+    h->position           = h->histories[slot].position;
+    h->stats_size         = 0;
+    const size_t offset   = size_t(slot) * h->cache_capacity * 512 * 2;
+    h->kc                 = static_cast<char *>(h->keys) + offset;
+    h->vc                 = static_cast<char *>(h->values) + offset;
 }
 
 void mtp_rewind(MTPHandle * h, int position) {

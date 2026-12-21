@@ -648,12 +648,16 @@ int main(int argc, char ** argv) {
                 cfg.capacity = std::stoi(need(i, "--ctx"));
             } else if (a == "--parallel") {
                 cfg.parallel = std::stoi(need(i, "--parallel"));
+            } else if (a == "--speculative-slots") {
+                cfg.speculative_slots = std::stoi(need(i, "--speculative-slots"));
             } else if (a == "--max-batch-rows") {
                 cfg.max_batch_rows = std::stoi(need(i, "--max-batch-rows"));
             } else if (a == "--prefill-chunk") {
                 cfg.prefill_chunk = std::stoi(need(i, "--prefill-chunk"));
             } else if (a == "--batch-cooperative") {
                 cfg.batch_cooperative = true;
+            } else if (a == "--batch-stats") {
+                cfg.batch_stats = true;
             } else if (a == "--mode") {
                 mode = need(i, "--mode");
             } else if (a == "--depth") {
@@ -673,7 +677,7 @@ int main(int argc, char ** argv) {
                          "Usage: gungnir-serve --model MODEL.gguf [--host 127.0.0.1] [--port 8005] "
                          "[--ctx 8448] [--mode m3|m4] [--depth 3] [--draft-vocab 0] [--kv-q8] "
                          "[--repack none|rq8|mq4-dense|mq4] [--parallel 1] [--max-batch-rows 16] "
-                         "[--prefill-chunk 256] [--batch-cooperative]\n");
+                         "[--prefill-chunk 256] [--speculative-slots 1] [--batch-cooperative] [--batch-stats]\n");
             return 2;
         }
         if (mode != "m3" && mode != "m4") {
@@ -685,10 +689,25 @@ int main(int argc, char ** argv) {
                 "--parallel and --max-batch-rows must be 1..16; --prefill-chunk and --ctx must be positive");
         }
         cfg.enable_mtp = (mode == "m4");
+        if (cfg.speculative_slots < 1 || cfg.speculative_slots > cfg.parallel ||
+            (cfg.speculative_slots > 1 && (!cfg.enable_mtp || depth < 1))) {
+            throw std::invalid_argument(
+                "--speculative-slots must be 1..parallel; multiple predictors require M4 and positive depth");
+        }
 
         std::fprintf(stderr, "Loading model %s (mode=%s, ctx=%d)...\n", cfg.model_path.c_str(), mode.c_str(),
                      cfg.capacity);
-        Engine       engine(cfg);
+        Engine engine(cfg);
+        if (cfg.parallel > 1) {
+            const auto       m   = engine.batch_memory();
+            constexpr double mib = 1 << 20;
+            std::fprintf(stderr,
+                         "Batch memory at startup (MiB): weights=%.1f histories=%.1f (%.1f/slot) other=%.1f "
+                         "deferred=%.1f reserve=%.1f\n",
+                         m.weights / mib, m.histories / mib, m.histories / mib / cfg.parallel,
+                         (m.resident - m.weights - m.histories) / mib, m.deferred / mib,
+                         cfg.memory_reserve_bytes / mib);
+        }
         Generator    scheduler(engine, cfg.enable_mtp ? depth : 0);
         const auto & tokenizer = engine.tokenizer();
 
@@ -710,10 +729,11 @@ int main(int argc, char ** argv) {
         }
 
         std::fprintf(stderr,
-                     "Ready (%.2f GiB GPU allocated, toks tier=%u, parallel=%d, rows=%d, chunk=%d). "
+                     "Ready (%.2f GiB GPU allocated, toks tier=%u, parallel=%d, rows=%d, chunk=%d, predictors=%d). "
                      "Listening on http://%s:%d\n",
                      double(engine.gpu_allocated_bytes()) / double(1ull << 30), tokenizer.info().tier, cfg.parallel,
-                     cfg.max_batch_rows, cfg.prefill_chunk, host.c_str(), port);
+                     cfg.max_batch_rows, cfg.prefill_chunk, cfg.enable_mtp ? cfg.speculative_slots : 0, host.c_str(),
+                     port);
 
         // Bound even clients that haven't sent headers. Each worker owns its fd
         // until generation and response delivery have both finished.

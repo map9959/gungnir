@@ -108,13 +108,15 @@ struct Engine::Impl {
     float *          d_mtp_hidden     = nullptr;  // [4, 2048]
     float *          d_mtp_logits     = nullptr;  // [4, vocab]
     int *            d_mtp_argmax     = nullptr;  // [4]
-    float *          d_trunk_hidden   = nullptr;  // [4, 2048]
+    float *          d_trunk_hidden   = nullptr;  // [speculative_slots, 4, 2048]
     int *            d_trunk_argmax   = nullptr;  // [4]
     M4Verification * d_verify         = nullptr;
     int *            d_batch          = nullptr;
     int              consumed[16]{};
-    M4Verification   previous{};
-    bool             can_speculate = false;
+    M4Verification   previous[16]{};
+    bool             can_speculate[16]{};
+    int              speculative_slots = 1;
+    BatchMemory      memory{};
 
     void * alloc_bytes(size_t bytes, bool zero = false) {
         if (cfg.memory_cap_bytes > 0 && allocated_bytes + bytes > cfg.memory_cap_bytes) {
@@ -190,6 +192,10 @@ struct Engine::Impl {
                 "parallel and max-batch-rows must be 1..16, prefill-chunk 1..262144; batch-cooperative needs parallel "
                 "> 1");
         }
+        if (cfg.speculative_slots < 1) {
+            throw std::invalid_argument("speculative-slots must be positive");
+        }
+        speculative_slots = std::min(cfg.speculative_slots, cfg.parallel);
         if (cfg.capacity < 256 || cfg.capacity % 256 != 0 || cfg.capacity > 262144) {
             throw std::invalid_argument("capacity must be a multiple of 256 in [256, 262144]");
         }
@@ -240,6 +246,7 @@ struct Engine::Impl {
         // Single canonical GPU weight bank: upload full GGUF tensor payload once in 256 MiB chunks.
         const uint64_t span      = gguf.payload_span_bytes();
         device_weights           = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
+        memory.weights           = span;
         const uint8_t *    src   = gguf.mapped_data() + gguf.tensor_data_offset();
         constexpr uint64_t chunk = uint64_t(256) << 20;
         for (uint64_t off = 0; off < span; off += chunk) {
@@ -282,9 +289,10 @@ struct Engine::Impl {
             }
         }
 
+        memory.histories = allocated_bytes - memory.weights;
         // Initialize M3 megakernel + standalone prefiller.
-        mk           = mk_create(cfg.capacity);
-        int       pb = cfg.prefill_block_rows;
+        mk               = mk_create(cfg.capacity);
+        int       pb     = cfg.prefill_block_rows;
         const int block_limit =
             cfg.parallel > 1 ? std::min(cfg.capacity, std::max(128, cfg.prefill_chunk)) : cfg.capacity;
         while (pb > block_limit && pb > 64) {
@@ -297,7 +305,7 @@ struct Engine::Impl {
 
         const bool want_mtp = cfg.enable_mtp && gguf.has_tensor("blk.40.nextn.eh_proj.weight");
         if (want_mtp || cfg.parallel > 1) {
-            trunk = mk4_create(cfg.capacity);
+            trunk = mk4_create_slots(cfg.capacity, want_mtp ? speculative_slots : 1);
         }
 
         auto set_layer_all = [&](int idx, bool is_attn) {
@@ -326,6 +334,7 @@ struct Engine::Impl {
             Matrix rm        = repack::repack_q8_matrix(m, target_type, dst, out_bytes);
             owned.push_back({ dst, out_bytes });
             allocated_bytes += out_bytes;
+            memory.weights += out_bytes;
             return rm;
         };
 
@@ -422,7 +431,7 @@ struct Engine::Impl {
     }
 
     void init_mtp() {
-        predictor           = mtp_create(cfg.capacity);
+        predictor           = mtp_create_slots(cfg.capacity, speculative_slots);
         const std::string p = "blk.40.";
         mtp_set_matrix(predictor, MTPEH, mat(p + "nextn.eh_proj.weight", { 4096, 2048 }));
         mtp_set_matrix(predictor, MTPQ, mat(p + "attn_q.weight", { 2048, 8192 }));
@@ -461,14 +470,14 @@ struct Engine::Impl {
         }
 
         d_hidden_history = alloc<float>(size_t(cfg.capacity) * dim);
-        d_prompt_tokens  = alloc<int>(cfg.capacity);
+        d_prompt_tokens  = alloc<int>(cfg.capacity * (speculative_slots > 1 ? 2 : 1));
         d_catchup_tokens = alloc<int>(4);
         d_mtp_hidden     = alloc<float>(4 * dim);
         d_mtp_logits     = alloc<float>(size_t(4) * vocab);
         d_mtp_argmax     = alloc<int>(4);
-        d_trunk_hidden   = alloc<float>(4 * dim);
+        d_trunk_hidden   = alloc<float>(speculative_slots * 4 * dim);
         d_trunk_argmax   = alloc<int>(4);
-        d_verify         = alloc<M4Verification>(1, true);
+        d_verify         = alloc<M4Verification>(speculative_slots, true);
         mtp_ready        = true;
     }
 
@@ -479,9 +488,11 @@ struct Engine::Impl {
         }
         prefill_reset(prefiller, 0);
         if (trunk) {
+            mk4_select_slot(trunk, 0);
             mk4_reset(trunk, 0);
         }
         if (predictor) {
+            mtp_select_slot(predictor, 0);
             mtp_reset(predictor, 0);
         }
     }
@@ -520,13 +531,43 @@ struct Engine::Impl {
         return scratch_hidden_;
     }
 
-    M4Verification verify_cycle(int position, int rows, const M4Verification & prev, int eos_id) {
-        int * inputs = d_verify->inputs;
-        if (rows > 1) {
+    // Additional slots stream prompt pairs through one scratch slab. The final
+    // hidden row precedes the first token of the next chunk (or the seed).
+    void prefill_predictor(int slot, const int * tokens, int count, int position, float * hidden) {
+        mtp_select_slot(predictor, slot);
+        float * tail   = d_trunk_hidden + slot * 4 * dim;
+        int *   prompt = d_prompt_tokens + cfg.capacity;
+        if (!position) {
+            mtp_reset(predictor, 1);
+        } else {
+            hip_check(hipMemcpyAsync(hidden - dim, tail, dim * sizeof(float), hipMemcpyDeviceToDevice),
+                      "prompt boundary");
+        }
+        const int skip = position == 0 ? 1 : 0;
+        if (count > skip) {
+            hip_check(hipMemcpy(prompt, tokens + skip, (count - skip) * sizeof(int), hipMemcpyHostToDevice),
+                      "prompt chunk");
+            mtp_prefill_kv_cache(predictor, prompt, position + skip, hidden + (skip - 1) * dim, count - skip);
+        }
+        hip_check(hipMemcpyAsync(tail, hidden + size_t(count - 1) * dim, dim * sizeof(float), hipMemcpyDeviceToDevice),
+                  "prompt tail");
+    }
+
+    M4Verification verify_cycle(int position, int rows, const M4Verification & prev, int eos_id, int slot = 0) {
+        auto *  verify       = d_verify + slot;
+        float * trunk_hidden = d_trunk_hidden + slot * 4 * dim;
+        int *   inputs       = verify->inputs;
+        // In batch mode depth zero can be followed by another draft. Append
+        // only KV for that cycle so the next rewind includes its anchor.
+        if (rows > 1 || cfg.parallel > 1) {
             float * hidden = d_mtp_hidden;
             if (!prev.rows) {
-                mtp_step_device(predictor, inputs, position, d_hidden_history + size_t(position - 1) * dim, hidden,
-                                d_mtp_logits, d_mtp_argmax);
+                const float * seed = slot ? trunk_hidden : d_hidden_history + size_t(position - 1) * dim;
+                if (rows == 1) {
+                    mtp_prefill_kv_cache(predictor, inputs, position, seed, 1);
+                } else {
+                    mtp_step_device(predictor, inputs, position, seed, hidden, d_mtp_logits, d_mtp_argmax);
+                }
             } else {
                 const int a = prev.replay_rows;
                 mtp_rewind(predictor, prev.position + 1);
@@ -536,10 +577,14 @@ struct Engine::Impl {
                         "mtp catchup");
                 }
                 hip_check(
-                    hipMemcpyAsync(d_catchup_tokens + a, &d_verify->next_anchor, sizeof(int), hipMemcpyDeviceToDevice),
+                    hipMemcpyAsync(d_catchup_tokens + a, &verify->next_anchor, sizeof(int), hipMemcpyDeviceToDevice),
                     "catchup anchor");
-                mtp_batch_device(predictor, d_catchup_tokens, prev.position + 1, d_trunk_hidden, a + 1, d_mtp_hidden,
-                                 d_mtp_logits, d_mtp_argmax, MTPHeadLast);
+                if (rows == 1) {
+                    mtp_prefill_kv_cache(predictor, d_catchup_tokens, prev.position + 1, trunk_hidden, a + 1);
+                } else {
+                    mtp_batch_device(predictor, d_catchup_tokens, prev.position + 1, trunk_hidden, a + 1, d_mtp_hidden,
+                                     d_mtp_logits, d_mtp_argmax, MTPHeadLast);
+                }
                 hidden += size_t(a) * dim;
             }
             for (int rank = 1; rank < rows; ++rank) {
@@ -552,18 +597,18 @@ struct Engine::Impl {
             }
         }
         if (prev.rows) {
-            hip_check(hipMemcpyAsync(inputs, &d_verify->next_anchor, sizeof(int), hipMemcpyDeviceToDevice),
+            hip_check(hipMemcpyAsync(inputs, &verify->next_anchor, sizeof(int), hipMemcpyDeviceToDevice),
                       "next anchor");
         }
-        mk4_verify(trunk, inputs, rows, position, prev.replay_rows, nullptr, d_trunk_argmax, d_trunk_hidden);
+        mk4_verify(trunk, inputs, rows, position, prev.replay_rows, nullptr, d_trunk_argmax, trunk_hidden);
         const int meta[5] = { rows, position, cfg.capacity, vocab, eos_id };
-        hip_check(hipMemcpyAsync(&d_verify->rows, meta, sizeof(meta), hipMemcpyHostToDevice), "verify meta");
+        hip_check(hipMemcpyAsync(&verify->rows, meta, sizeof(meta), hipMemcpyHostToDevice), "verify meta");
         hip_check(
-            hipMemcpyAsync(d_verify->target_top, d_trunk_argmax, size_t(rows) * sizeof(int), hipMemcpyDeviceToDevice),
+            hipMemcpyAsync(verify->target_top, d_trunk_argmax, size_t(rows) * sizeof(int), hipMemcpyDeviceToDevice),
             "verify targets");
-        m4_verify_greedy(d_verify);
+        m4_verify_greedy(verify);
         M4Verification cur{};
-        hip_check(hipMemcpy(&cur, d_verify, sizeof(cur), hipMemcpyDeviceToHost), "verify readback");
+        hip_check(hipMemcpy(&cur, verify, sizeof(cur), hipMemcpyDeviceToHost), "verify readback");
         if (cur.error) {
             throw std::runtime_error("M4 GPU verification error: " + std::to_string(cur.error));
         }
@@ -585,9 +630,15 @@ Engine::Engine(const EngineConfig & cfg) : impl_(std::make_unique<Impl>()) {
         hip_check(hipMemGetInfo(&after, &total), "batch memory check");
         const size_t resident = std::max(gpu_allocated_bytes(), before > after ? before - after : size_t(0));
         const size_t extra    = impl_->predictor ? size_t(std::min(cfg.capacity, 2048)) * 20480 : 0;
+        if (impl_->qwen4) {
+            impl_->memory = impl_->qwen4->batch_memory();
+        }
+        impl_->memory.resident = resident;
+        impl_->memory.deferred = extra;
         if ((cfg.memory_cap_bytes && resident + extra > cfg.memory_cap_bytes) ||
             after < cfg.memory_reserve_bytes + extra) {
-            throw std::runtime_error("insufficient memory for batch workspaces; reduce --parallel or --ctx");
+            throw std::runtime_error("batch workspaces require " + std::to_string(resident + extra) +
+                                     " bytes before reserve; reduce --parallel or --ctx");
         }
     }
 }
@@ -622,6 +673,10 @@ size_t Engine::gpu_allocated_bytes() const {
     return impl_->qwen4 ? impl_->qwen4->gpu_allocated_bytes() : impl_->allocated_bytes;
 }
 
+BatchMemory Engine::batch_memory() const {
+    return impl_->memory;
+}
+
 void Engine::reset() {
     if (impl_->qwen4) {
         impl_->qwen4->reset();
@@ -635,11 +690,9 @@ void Engine::batch_reset(int slot) {
     if (e.cfg.parallel < 2 || slot < 0 || slot >= e.cfg.parallel) {
         throw std::invalid_argument("invalid batch slot");
     }
-    e.consumed[slot] = 0;
-    if (!slot) {
-        e.previous      = {};
-        e.can_speculate = false;
-    }
+    e.consumed[slot]      = 0;
+    e.previous[slot]      = {};
+    e.can_speculate[slot] = false;
     if (e.qwen4) {
         return e.qwen4->batch_reset(slot);
     }
@@ -659,11 +712,15 @@ int32_t Engine::batch_prefill(int slot, const int32_t * tokens, int count, int p
     if (e.qwen4) {
         seed = e.qwen4->batch_prefill(slot, tokens, count, position, last);
     } else {
-        const bool retain = e.mtp_ready && !slot;
-        float *    hidden = retain ? e.d_hidden_history + size_t(position) * e.dim : e.alloc_scratch_hidden(count);
+        const bool retain   = e.mtp_ready && slot < e.speculative_slots;
+        const bool boundary = retain && slot && position;
+        float *    hidden   = retain && !slot ? e.d_hidden_history + size_t(position) * e.dim :
+                                                e.alloc_scratch_hidden(count + boundary) + (boundary ? e.dim : 0);
         prefill_select_slot(e.prefiller, slot, position);
         prefill_run(e.prefiller, tokens, count, position, hidden, last ? e.d_logits : nullptr, nullptr);
-        if (retain) {
+        if (retain && slot) {
+            e.prefill_predictor(slot, tokens, count, position, hidden);
+        } else if (retain) {
             hip_check(
                 hipMemcpy(e.d_prompt_tokens + position, tokens, size_t(count) * sizeof(int), hipMemcpyHostToDevice),
                 "retain prompt");
@@ -674,9 +731,7 @@ int32_t Engine::batch_prefill(int slot, const int32_t * tokens, int count, int p
         }
     }
     e.consumed[slot] += count;
-    if (!slot) {
-        e.can_speculate = last && has_mtp();
-    }
+    e.can_speculate[slot] = last && has_mtp() && slot < e.speculative_slots;
     return seed;
 }
 
@@ -700,16 +755,13 @@ void Engine::batch_decode(const int * slots,
             positions[i] >= e.cfg.capacity || tokens[i] < 0 || tokens[i] >= vocab_size()) {
             throw std::invalid_argument("invalid batch row");
         }
+        if (e.previous[s].replay_rows) {
+            throw std::logic_error("pending speculative replay needs one final verification");
+        }
         seen |= 1u << s;
         descriptor[i]      = tokens[i];
         descriptor[16 + i] = s;
         descriptor[32 + i] = positions[i];
-    }
-    if (seen & 1) {
-        if (e.previous.replay_rows) {
-            throw std::logic_error("pending speculative replay needs one final verification");
-        }
-        e.can_speculate = false;
     }
     if (e.qwen4) {
         e.qwen4->batch_decode(slots, tokens, positions, count, out, logits);
@@ -738,35 +790,42 @@ void Engine::batch_decode(const int * slots,
     }
     for (int i = 0; i < count; ++i) {
         ++e.consumed[slots[i]];
+        e.can_speculate[slots[i]] = false;
     }
 }
 
-int Engine::batch_speculate(int token, int position, int rows, int * out) {
+int Engine::batch_speculate(int slot, int token, int position, int rows, int * out) {
     auto & e = *impl_;
-    if (!e.can_speculate || !out || token < 0 || token >= vocab_size() || position != e.consumed[0] || position < 2 ||
-        rows < 1 || rows > 4 || rows > e.cfg.capacity - position) {
+    if (e.cfg.parallel < 2 || slot < 0 || slot >= e.speculative_slots || !e.can_speculate[slot] || !out || token < 0 ||
+        token >= vocab_size() || position != e.consumed[slot] || position < 1 || rows < 1 || rows > 4 ||
+        rows > e.cfg.capacity - position) {
         throw std::invalid_argument("invalid speculative span");
     }
     if (e.qwen4) {
-        const int emitted = e.qwen4->batch_speculate(token, position, rows, out);
-        e.consumed[0] += emitted;
+        const int emitted = e.qwen4->batch_speculate(slot, token, position, rows, out);
+        e.consumed[slot] += emitted;
         return emitted;
     }
-    if (!e.previous.rows) {
-        mtp_reset(e.predictor, 1);
-        mtp_prefill_kv_cache(e.predictor, e.d_prompt_tokens + 1, 1, e.d_hidden_history, position - 1);
-        mk4_reset(e.trunk, position);
-        hip_check(hipMemcpy(e.d_verify->inputs, &token, sizeof(int), hipMemcpyHostToDevice), "batch anchor");
-    } else if (token != e.previous.next_anchor) {
+    auto & prev = e.previous[slot];
+    if (prev.rows && token != prev.next_anchor) {
         throw std::logic_error("unexpected batch anchor");
     }
-    e.previous = e.verify_cycle(position, rows, e.previous, e.tok.eos_id());
-    std::copy_n(e.previous.emitted, e.previous.emitted_count, out);
-    e.consumed[0] = e.previous.next_position;
-    if (rows == 1) {
-        e.can_speculate = false;
+    mtp_select_slot(e.predictor, slot);
+    mk4_select_slot(e.trunk, slot);
+    if (!prev.rows) {
+        if (!slot) {
+            mtp_reset(e.predictor, 1);
+            if (position > 1) {
+                mtp_prefill_kv_cache(e.predictor, e.d_prompt_tokens + 1, 1, e.d_hidden_history, position - 1);
+            }
+        }
+        mk4_reset(e.trunk, position);
+        hip_check(hipMemcpy(e.d_verify[slot].inputs, &token, sizeof(int), hipMemcpyHostToDevice), "batch anchor");
     }
-    return e.previous.emitted_count;
+    prev = e.verify_cycle(position, rows, prev, e.tok.eos_id(), slot);
+    std::copy_n(prev.emitted, prev.emitted_count, out);
+    e.consumed[slot] = prev.next_position;
+    return prev.emitted_count;
 }
 
 std::vector<float> Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {

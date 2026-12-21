@@ -32,6 +32,9 @@ enum MTPVectorRole {
 };
 class MTPHandle;
 MTPHandle * mtp_create(int capacity);
+MTPHandle * mtp_create_slots(int capacity, int slots);
+// Serial use: select an independent KV history, sharing workspace and stats storage.
+void        mtp_select_slot(MTPHandle *, int slot);
 void        mtp_set_matrix(MTPHandle *, int role, Matrix);
 void        mtp_set_vector(MTPHandle *, int role, const float *);
 void        mtp_finalize(MTPHandle *, Matrix embedding, Matrix head, const float * fallback_head_norm);

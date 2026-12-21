@@ -662,18 +662,19 @@ void shape(Matrix & m, int cols, int rows, int experts, int type) {
 }  // namespace trunk
 
 struct GraphKey {
-    int         rows      = 0;
-    const int * tokens    = nullptr;
-    float *     logits    = nullptr;
-    int *       argmax    = nullptr;
-    float *     hidden    = nullptr;
-    bool        kv_q8     = false;
-    const int * slots     = nullptr;
-    const int * positions = nullptr;
+    int         rows        = 0;
+    const int * tokens      = nullptr;
+    float *     logits      = nullptr;
+    int *       argmax      = nullptr;
+    float *     hidden      = nullptr;
+    bool        kv_q8       = false;
+    const int * slots       = nullptr;
+    const int * positions   = nullptr;
+    int         verify_slot = 0;
 
     bool operator==(const GraphKey & o) const {
         return rows == o.rows && tokens == o.tokens && logits == o.logits && argmax == o.argmax && hidden == o.hidden &&
-               kv_q8 == o.kv_q8 && slots == o.slots && positions == o.positions;
+               kv_q8 == o.kv_q8 && slots == o.slots && positions == o.positions && verify_slot == o.verify_slot;
     }
 };
 
@@ -684,7 +685,14 @@ struct GraphEntry {
 
 class MK4Handle {
   public:
-    int                     capacity, gpu = 0, origin = 0, lastbase = -1, previous = 0, bank = 0;
+    int capacity, gpu = 0, slot = 0, verify_slots = 1;
+
+    struct Cursor {
+        int origin = 0, lastbase = -1, previous = 0, bank = 0;
+    } cursors[16];
+
+    Cursor & cursor() { return cursors[slot]; }
+
     int                     coop_blocks = 0;
     bool                    ready = false, persistent = false, graph_mode = false, kv_q8 = false;
     MK4Stats                stats;
@@ -746,10 +754,16 @@ void editable(MK4Handle * h, int l) {
 }  // namespace trunk
 
 MK4Handle * mk4_create(int capacity) {
+    return mk4_create_slots(capacity, 1);
+}
+
+MK4Handle * mk4_create_slots(int capacity, int verify_slots) {
     using namespace trunk;
     require(capacity >= 256 && capacity % 256 == 0 && capacity <= 262144, "invalid M4 capacity");
-    auto h      = std::make_unique<MK4Handle>();
-    h->capacity = capacity;
+    require(verify_slots >= 1 && verify_slots <= 16, "invalid M4 slot count");
+    auto h          = std::make_unique<MK4Handle>();
+    h->capacity     = capacity;
+    h->verify_slots = verify_slots;
     check(hipGetDevice(&h->gpu));
     h->b         = h->alloc<Buffers>(1);
     h->workspace = h->alloc<float>(
@@ -761,7 +775,7 @@ MK4Handle * mk4_create(int capacity) {
     for (int i = 0; i < 40; ++i) {
         if (i % 4 != 3) {
             for (int j = 0; j < 2; ++j) {
-                h->layer[i].replay.journal[j] = h->alloc<float>(m4::replay_journal_floats);
+                h->layer[i].replay.journal[j] = h->alloc<float>(m4::replay_journal_floats * verify_slots);
             }
         }
     }
@@ -910,6 +924,14 @@ void mk4_set_kv_q8(MK4Handle * h, bool enabled) {
     }
 }
 
+void mk4_select_slot(MK4Handle * h, int slot) {
+    trunk::require(h && slot >= 0 && slot < h->verify_slots, "invalid M4 verification slot");
+    if (slot != h->slot) {
+        h->slot  = slot;
+        h->stats = {};
+    }
+}
+
 void mk4_reset(MK4Handle * h, int first) {
     using namespace trunk;
     if (h) {
@@ -920,14 +942,12 @@ void mk4_reset(MK4Handle * h, int first) {
     for (auto & l : h->layer) {
         for (auto p : l.replay.journal) {
             if (p) {
-                check(hipMemsetAsync(p, 0, m4::replay_journal_floats * sizeof(float)));
+                check(hipMemsetAsync(p + h->slot * m4::replay_journal_floats, 0,
+                                     m4::replay_journal_floats * sizeof(float)));
             }
         }
     }
-    h->origin   = first;
-    h->lastbase = -1;
-    h->previous = 0;
-    h->bank     = 0;
+    h->cursor() = { first };
 }
 
 static void run_trunk(MK4Handle * h,
@@ -941,25 +961,29 @@ static void run_trunk(MK4Handle * h,
                       const int * slots,
                       const int * positions) {
     using namespace trunk;
-    float * out_logits = logits ? logits : (argmax ? h->logits : nullptr);
+    float * out_logits  = logits ? logits : (argmax ? h->logits : nullptr);
+    int     verify_slot = slots ? 0 : h->slot;
+    auto    cache       = [&](void * ptr) {
+        return static_cast<unsigned char *>(ptr) + size_t(verify_slot) * h->capacity * 2 * (h->kv_q8 ? 272 : 512);
+    };
 
     if (h->persistent && h->coop_blocks >= 2) {
-        int    prev_rows = slots ? 0 : h->previous;
-        int    old_bank  = slots ? 0 : h->bank;
-        void * args[]    = { &h->d_desc, &tokens,     &rows,   &base,   &prev_rows, &accepted,
-                             &old_bank,  &out_logits, &argmax, &hidden, &slots,     &positions };
+        int    prev_rows = slots ? 0 : h->cursor().previous;
+        int    old_bank  = slots ? 0 : h->cursor().bank;
+        void * args[]    = { &h->d_desc,  &tokens, &rows,   &base,  &prev_rows, &accepted,   &old_bank,
+                             &out_logits, &argmax, &hidden, &slots, &positions, &verify_slot };
         check(hipLaunchCooperativeKernel(reinterpret_cast<const void *>(m4_mk::mk4_persistent_megakernel),
                                          dim3(h->coop_blocks), dim3(m4_mk::NT), args, 0, nullptr));
         return;
     }
 
-    if (h->graph_mode || slots) {
+    if (h->graph_mode || slots || h->verify_slots > 1 || h->persistent) {
         auto b = h->b;
         if (!slots) {
-            const CycleState cs{ base, rows, h->previous, accepted, h->bank };
+            const CycleState cs{ base, rows, h->cursor().previous, accepted, h->cursor().bank };
             check(hipMemcpyAsync(&b->cycle_state, &cs, sizeof(cs), hipMemcpyHostToDevice, nullptr));
         }
-        const GraphKey key{ rows, tokens, out_logits, argmax, hidden, h->kv_q8, slots, positions };
+        const GraphKey key{ rows, tokens, out_logits, argmax, hidden, h->kv_q8, slots, positions, verify_slot };
         hipGraphExec_t exec = nullptr;
         if (h->graph_mode) {
             for (const auto & e : h->graphs) {
@@ -1024,8 +1048,8 @@ static void run_trunk(MK4Handle * h,
                         batch_attention_reduce<<<dim3(16, rows), 256, 0, s>>>(b, h->workspace);
                     } else {
                         m4::attention_batch_splitkv_dev(b->qkv, b->key, b->value, v(QueryNorm), v(KeyNorm), rows,
-                                                        &b->cycle_state.base, h->capacity, l.v[KeyCache],
-                                                        l.v[ValueCache], nullptr, b->quant, b->scale, b->sum,
+                                                        &b->cycle_state.base, h->capacity, cache(l.v[KeyCache]),
+                                                        cache(l.v[ValueCache]), nullptr, b->quant, b->scale, b->sum,
                                                         h->workspace, b->attention_normalized, h->kv_q8, 1.e-6f, s);
                     }
                 } else {
@@ -1040,10 +1064,11 @@ static void run_trunk(MK4Handle * h,
                             l.replay, nullptr, b->conv, b->alpha, b->beta, v(Dt), v(Decay), v(SsmNorm), b->z, b->quant,
                             b->scale, b->sum, slots);
                     } else {
+                        const auto replay = l.replay.for_slot(verify_slot);
                         replay_conv_norm_2k<false>
-                            <<<64, 128, 0, s>>>(l.replay, &b->cycle_state, b->qkv, v(ConvWeight), b->conv, nullptr);
+                            <<<64, 128, 0, s>>>(replay, &b->cycle_state, b->qkv, v(ConvWeight), b->conv, nullptr);
                         replay_recur_gatednorm_quant_2k<false>
-                            <<<32, 512, 0, s>>>(l.replay, &b->cycle_state, b->conv, b->alpha, b->beta, v(Dt), v(Decay),
+                            <<<32, 512, 0, s>>>(replay, &b->cycle_state, b->conv, b->alpha, b->beta, v(Dt), v(Decay),
                                                 v(SsmNorm), b->z, b->quant, b->scale, b->sum, nullptr);
                     }
                 }
@@ -1133,7 +1158,7 @@ static void run_trunk(MK4Handle * h,
             project(l.m[GateZ], b->z);
             m4::project_f32(l.m[Alpha], b->norm, b->alpha, &b->control);
             m4::project_f32(l.m[Beta], b->norm, b->beta, &b->control);
-            m4::ReplayCycle cycle{ rows, h->previous, accepted, h->bank };
+            m4::ReplayCycle cycle{ rows, h->cursor().previous, accepted, h->cursor().bank };
             m4::ReplayInput gates{ nullptr, b->alpha, b->beta, v(Dt), v(Decay), m4::ReplayGates::logits };
             m4::replay_raw_hip(l.replay, cycle, b->qkv, v(ConvWeight), gates, b->conv, b->raw);
             gatednorm_rows<<<rows * 32, 256>>>(b->raw, v(SsmNorm), b->z, b->mixed);
@@ -1206,19 +1231,21 @@ void mk4_verify(MK4Handle * h,
     }
     valid(h);
     require(h->ready && tokens && rows >= 1 && rows <= 4 && base >= 0 && base <= h->capacity - rows && accepted >= 0 &&
-                accepted <= h->previous,
+                accepted <= h->cursor().previous,
             "invalid M4 verify");
-    require(base == (h->lastbase < 0 ? h->origin : h->lastbase + accepted + 1), "noncontiguous M4 replay position");
+    auto & cursor = h->cursor();
+    require(base == (cursor.lastbase < 0 ? cursor.origin : cursor.lastbase + accepted + 1),
+            "noncontiguous M4 replay position");
     run_trunk(h, tokens, rows, base, accepted, logits, argmax, hidden, nullptr, nullptr);
     h->stats.valid             = 1;
     h->stats.ready_rows        = rows;
-    h->stats.previous_rows     = h->previous;
+    h->stats.previous_rows     = cursor.previous;
     h->stats.prior_replay_rows = accepted;
     h->stats.base_position     = base;
     h->stats.head_projected    = logits || argmax;
-    h->lastbase                = base;
-    h->previous                = rows - 1;
-    h->bank ^= 1;
+    cursor.lastbase            = base;
+    cursor.previous            = rows - 1;
+    cursor.bank ^= 1;
 }
 
 void mk4_sync(MK4Handle * h) {
@@ -1366,17 +1393,18 @@ int g_m4_trunk_replay_view(gungnir::MK4Handle * h, int layer, gungnir::MK4Replay
         valid(h);
         require(out && h->ready && layer >= 0 && layer < 40, "invalid M4 replay view");
         require(!h->layer[layer].attention, "M4 replay view requires a GDN layer");
-        require(h->lastbase < 0 || h->stats.valid, "no successful M4 replay view available");
+        const auto & cursor = h->cursor();
+        require(cursor.lastbase < 0 || h->stats.valid, "no successful M4 replay view available");
         gungnir::mk4_sync(h);
-        const auto & replay = h->layer[layer].replay;
-        out->state          = replay.state;
-        out->convhistory    = replay.convhistory;
-        out->journal[0]     = replay.journal[0];
-        out->journal[1]     = replay.journal[1];
-        out->bank           = h->bank;
-        out->previous_rows  = h->previous;
-        out->base_position  = h->lastbase;
-        out->origin         = h->origin;
+        const auto replay  = h->layer[layer].replay.for_slot(h->slot);
+        out->state         = replay.state;
+        out->convhistory   = replay.convhistory;
+        out->journal[0]    = replay.journal[0];
+        out->journal[1]    = replay.journal[1];
+        out->bank          = cursor.bank;
+        out->previous_rows = cursor.previous;
+        out->base_position = cursor.lastbase;
+        out->origin        = cursor.origin;
     });
 }
 

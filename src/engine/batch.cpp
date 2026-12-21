@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -17,6 +18,8 @@ struct Request {
     std::vector<int32_t>    prompt;
     int                     limit, cursor = 0, pending = -1;
     bool                    speculative = false;
+    bool                    stats       = false;
+    int                     draft_depth = 0;
     std::atomic<bool>       cancelled{ false };
     std::mutex              mu;
     std::condition_variable cv;
@@ -38,20 +41,32 @@ struct Request {
         if (result.prefill_ms > 0) {
             result.prefill_tps = 1000.0 * result.prompt_tokens / result.prefill_ms;
         }
+        if (stats) {
+            std::fprintf(stderr,
+                         "batch prompt=%d output=%zu queue_ms=%.3f prefill_ms=%.3f ttft_ms=%.3f total_ms=%.3f "
+                         "decode_tps=%.2f peak_rows=%d drafted=%d accepted=%d cancelled=%d error=%d\n",
+                         result.prompt_tokens, result.tokens.size(), result.queue_ms, result.prefill_ms, result.ttft_ms,
+                         result.total_ms, result.decode_tps, result.peak_batch_rows, result.spec_drafted,
+                         result.spec_accepted, int(cancelled.load()), int(bool(error)));
+        }
         done = true;
         cv.notify_one();
     }
 
-    bool paused() {
+    int available() {
         std::lock_guard lock(mu);
-        if (result.tokens.size() - consumed < 32) {
-            return false;
+        int             remaining = 32 - int(result.tokens.size() - consumed);
+        if (remaining > 0) {
+            return remaining;
         }
         if (Clock::now() - last_progress > 10s) {
-            cancelled = true;
+            cancelled   = true;
+            throw_stall = true;
         }
-        return true;
+        return 0;
     }
+
+    bool throw_stall = false;
 };
 
 using Job = std::shared_ptr<Request>;
@@ -115,7 +130,8 @@ struct BatchScheduler::Impl {
                 int live = 0;
                 for (auto & j : active) {
                     if (j && j->cancelled) {
-                        j->finish();
+                        j->finish(j->throw_stall ? std::make_exception_ptr(std::runtime_error("consumer stalled")) :
+                                                   nullptr);
                         j.reset();
                     }
                     live += bool(j);
@@ -140,6 +156,7 @@ struct BatchScheduler::Impl {
                         }
                         j = std::move(waiting.front());
                         waiting.pop_front();
+                        j->result.queue_ms = j->elapsed();
                         ++live;
                     }
                 }
@@ -148,27 +165,56 @@ struct BatchScheduler::Impl {
                 bool         advanced = false;
                 const auto & cfg      = engine.config();
                 int          slots[16], inputs[16], positions[16], out[16];
-                int          rows = 0;
-                for (size_t k = 0; k < active.size() && rows < cfg.max_batch_rows; ++k) {
+                int          ready[16], room[16];
+                int          count = 0;
+                for (size_t k = 0; k < active.size() && count < cfg.max_batch_rows; ++k) {
                     const int s = (next_decode + k) % active.size();
                     auto &    j = active[s];
-                    if (!j || j->pending < 0 || j->paused()) {
+                    if (!j || j->pending < 0 || !(room[s] = j->available())) {
                         continue;
                     }
+                    ready[count++] = s;
+                }
+                // Reserve one row per decoder first. A rotating first slot
+                // gets first choice of any leftover draft rows.
+                int rows = 0, spare = cfg.max_batch_rows - count;
+                int speculative = 0;
+                for (int i = 0; i < count; ++i) {
+                    speculative += active[ready[i]]->speculative;
+                }
+                if (count) {
+                    next_decode =
+                        (ready[count < cfg.max_batch_rows && speculative ? 0 : count - 1] + 1) % active.size();
+                }
+                for (int i = 0; i < count; ++i) {
+                    const int s = ready[i];
+                    auto &    j = active[s];
                     if (j->speculative) {
-                        // Finish any deferred journal replay with a one-row
-                        // verification before switching the slot to shared AR.
-                        const int budget    = live == 1 ? std::min(depth + 1, cfg.max_batch_rows) : 1;
-                        const int requested = std::min(budget, j->limit - int(j->result.tokens.size()));
-                        const int n         = engine.batch_speculate(j->pending, j->cursor, requested, out);
+                        // One final verification commits deferred replay on
+                        // transition to shared autoregressive decode.
+                        const bool keep      = live <= cfg.speculative_slots && live < cfg.max_batch_rows;
+                        const int  share     = keep ? (spare + speculative - 1) / speculative : 0;
+                        const int  requested = std::min(
+                            { 1 + std::min(share, j->draft_depth), room[s], j->limit - int(j->result.tokens.size()) });
+                        spare -= requested - 1;
+                        --speculative;
+                        const int n = engine.batch_speculate(s, j->pending, j->cursor, requested, out);
                         if (n < 1 || n > requested) {
                             throw std::runtime_error("invalid speculative result count");
                         }
                         ++j->result.spec_cycles;
+                        j->result.peak_batch_rows = std::max(j->result.peak_batch_rows, requested);
                         j->result.spec_drafted += requested - 1;
                         j->result.spec_accepted += n - 1;
                         j->cursor += n;
-                        j->speculative = live == 1;
+                        j->speculative = keep;
+                        if (live > 1 && requested > 1) {
+                            if (n == requested) {
+                                j->draft_depth = std::min(depth, j->draft_depth + 1);
+                            } else {
+                                j->draft_depth = std::max(1, j->draft_depth - 1);
+                            }
+                        }
                         for (int i = 0; i < n && j; ++i) {
                             publish(j, out[i]);
                         }
@@ -182,12 +228,12 @@ struct BatchScheduler::Impl {
                 if (rows) {
                     engine.batch_decode(slots, inputs, positions, rows, out, nullptr, live == 1 && !depth);
                     for (int i = 0; i < rows; ++i) {
-                        auto & j = active[slots[i]];
+                        auto & j                  = active[slots[i]];
+                        j->result.peak_batch_rows = std::max(j->result.peak_batch_rows, rows);
                         ++j->cursor;
                         publish(j, out[i]);
                     }
-                    next_decode = (slots[rows - 1] + 1) % active.size();
-                    advanced    = true;
+                    advanced = true;
                 }
                 // Amortize decode rounds during bursts of short prompts. Bound
                 // the total token budget and never split a second prompt just
@@ -215,7 +261,9 @@ struct BatchScheduler::Impl {
                     j->result.prefill_ms += j->elapsed() - before;
                     j->cursor += n;
                     if (n == remaining) {
-                        j->speculative = depth > 0 && cfg.max_batch_rows > 1 && s == 0 && live == 1 && j->cursor >= 2;
+                        j->speculative = depth > 0 && live < cfg.max_batch_rows && s < cfg.speculative_slots &&
+                                         live <= cfg.speculative_slots && j->cursor >= 2;
+                        j->draft_depth = depth;
                         publish(j, token);
                     }
                     next_prefill = (s + 1) % active.size();
@@ -258,6 +306,7 @@ GenerationResult BatchScheduler::generate(const std::vector<int32_t> &  prompt,
         throw std::invalid_argument("invalid batch request length");
     }
     auto j                  = std::make_shared<Request>();
+    j->stats                = impl_->engine.config().batch_stats;
     j->result.prompt_tokens = int(prompt.size());
     if (!limit) {
         return j->result;

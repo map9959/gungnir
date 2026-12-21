@@ -1,8 +1,10 @@
+#include "batch.hpp"
 #include "engine.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -182,10 +184,10 @@ void run(Engine & engine) {
                 prefill_chunk(engine, r);
             }
         }
-        for (int n : { 16, 15, 8, 5, 4 }) {
+        for (int n : { 16, 15, 8, 5, 4, 7, 4 }) {
             std::vector<Request *> rows;
             for (int i = 0; i < n; ++i) {
-                rows.push_back(&copies[n == 4 ? 2 * i + 1 : i]);
+                rows.push_back(&copies[n == 4 || n == 7 ? 2 * i + 1 : i]);
             }
             decode(rows);
         }
@@ -214,7 +216,7 @@ void transition(Engine & engine) {
             int out[4];
             int n = 1;
             if (depth) {
-                n = engine.batch_speculate(token, pos, rows, out);
+                n = engine.batch_speculate(anchor.slot, token, pos, rows, out);
             } else {
                 engine.batch_decode(&anchor.slot, &token, &pos, 1, out, nullptr, true);
             }
@@ -253,6 +255,197 @@ void transition(Engine & engine) {
     }
 }
 
+struct SpecStream {
+    Request                       request;
+    std::vector<int>              rows;
+    std::vector<std::vector<int>> expected;
+    size_t                        cycle = 0;
+    int                           token = -1;
+
+    SpecStream(const char * name, int slot, int length, std::initializer_list<int> schedule) :
+        request(name, slot, length, 2),
+        rows(schedule) {}
+};
+
+void mixed_mtp(Engine & engine, bool extended) {
+    SpecStream a("code", 0, 0, { 2, 4, 1, 4, 1 }), b("random", 2, 29, { 4, 3, 1 }), c("reuse", 2, 67, { 3, 2, 4, 1 });
+    SpecStream d("delayed", 1, extended ? 2050 : 13, { 3, 4, 1 });
+    a.request.prompt =
+        engine.tokenizer().encode("def fibonacci(n):\n    if n <= 1:\n        return n\n    return", true);
+    const int vocab    = engine.vocab_size();
+    int       rejected = 0;
+    Metrics   metrics;
+
+    auto start = [&](SpecStream & s, bool record) {
+        auto & r = s.request;
+        r.cursor = r.step = 0;
+        s.cycle           = 0;
+        while (r.cursor < int(r.prompt.size())) {
+            prefill_chunk(engine, r, record);
+        }
+        s.token = r.greedy[0];
+    };
+    auto verify = [&](SpecStream & s, bool record = false) {
+        auto &     r      = s.request;
+        const int  rows   = s.rows.at(s.cycle);
+        int        out[4] = { -1, -1, -1, -1 };
+        const int  n      = engine.batch_speculate(record ? 0 : r.slot, s.token, r.cursor, rows, out);
+        const auto label  = r.name + " MTP cycle " + std::to_string(s.cycle);
+        if (n < 1 || n > rows || !std::all_of(out, out + n, [&](int t) { return t >= 0 && t < vocab; })) {
+            throw std::runtime_error(label + ": invalid verified output");
+        }
+        if (record) {
+            s.expected.emplace_back(out, out + n);
+        } else {
+            const auto & ref = s.expected.at(s.cycle);
+            if (!std::equal(out, out + n, ref.begin(), ref.end())) {
+                throw std::runtime_error(label + ": verification length or greedy tokens differ from isolation");
+            }
+            if (n < rows && out[n - 1] != engine.tokenizer().eos_id()) {
+                ++rejected;
+            }
+        }
+        s.token = out[n - 1];
+        r.cursor += n;
+        ++s.cycle;
+    };
+
+    // Record the same verification widths in slot zero, then two ordinary AR steps.
+    for (auto * s : { &a, &b, &c, &d }) {
+        start(*s, true);
+        while (s->cycle < s->rows.size()) {
+            verify(*s, true);
+        }
+        auto & r = s->request;
+        r.logits.resize(size_t(r.steps) * vocab, unwritten);
+        const int slot = 0;
+        for (int i = 0; i < r.steps; ++i) {
+            float * row = r.logits.data() + size_t(i) * vocab;
+            engine.batch_decode(&slot, &s->token, &r.cursor, 1, &r.greedy[i + 1], row);
+            check_token(r, i + 1, r.greedy[i + 1], vocab);
+            if (!std::all_of(row, row + vocab, [](float x) { return std::isfinite(x); })) {
+                throw std::runtime_error(r.name + ": nonfinite isolated AR logits");
+            }
+            s->token = r.greedy[i + 1];
+            ++r.cursor;
+        }
+    }
+
+    auto ar = [&](std::initializer_list<SpecStream *> streams) {
+        std::vector<int>   slots, tokens, positions, out(streams.size(), -1);
+        std::vector<float> logits(streams.size() * vocab, unwritten);
+        for (auto * s : streams) {
+            if (s->cycle != s->rows.size() || s->request.step >= s->request.steps) {
+                throw std::logic_error("invalid AR transition for " + s->request.name);
+            }
+            slots.push_back(s->request.slot);
+            positions.push_back(s->request.cursor);
+            tokens.push_back(s->token);
+        }
+        engine.batch_decode(slots.data(), tokens.data(), positions.data(), int(streams.size()), out.data(),
+                            logits.data());
+        size_t i = 0;
+        for (auto * s : streams) {
+            auto & r = s->request;
+            check_token(r, r.step + 1, out[i], vocab);
+            metrics.compare(r, logits.data() + i * vocab, vocab);
+            s->token = out[i++];
+            ++r.step;
+            ++r.cursor;
+        }
+    };
+
+    start(a, false);
+    start(b, false);
+    verify(a);
+    start(d, false);
+    verify(b);
+    verify(d);
+    verify(a);
+    verify(b);
+    verify(b);
+    ar({ &b });
+    verify(a);
+    ar({ &b });
+    start(c, false);  // Retire B and reuse its slot while A still has pending verification state.
+    verify(c);
+    verify(d);
+    verify(a);
+    verify(c);
+    verify(a);
+    verify(c);
+    verify(d);
+    verify(c);
+    ar({ &c, &a, &d });
+    ar({ &d, &c, &a });
+    if (!rejected) {
+        throw std::runtime_error("mixed MTP schedule did not exercise rejection");
+    }
+    std::printf("PASS: mixed MTP slots, %d rejected spans, AR max KLD %.9g\n", rejected, metrics.worst_kl);
+}
+
+void stalled_client(Engine & engine) {
+    using namespace std::chrono_literals;
+    const std::string lesson =
+        "Write a detailed 500 word science lesson for children about rain with five examples and a quiz.";
+    const auto              prompt = engine.tokenizer().encode(gungnir::Tokenizer::format_chat({
+                                                      { "user", lesson }
+    }),
+                                                               true);
+    gungnir::BatchScheduler scheduler(engine, engine.has_mtp() ? 3 : 0);
+    std::promise<void>      first, release;
+    auto                    entered = first.get_future(), resume = release.get_future();
+    auto                    slow = std::async(std::launch::async, [&] {
+        int  calls  = 0;
+        auto result = scheduler.generate(prompt, 96, [&](int) {
+            if (++calls == 1) {
+                first.set_value();
+                if (resume.wait_for(8s) != std::future_status::ready) {
+                    throw std::runtime_error("stalled client blocked peers");
+                }
+            }
+            return true;
+        });
+        if (calls != 96 || result.tokens.size() != 96) {
+            throw std::runtime_error("lost stalled output");
+        }
+        return result;
+    });
+    if (entered.wait_for(8s) != std::future_status::ready) {
+        throw std::runtime_error("no first token");
+    }
+    int  calls   = 0;
+    auto partial = scheduler.generate(prompt, 64, [&](int) { return ++calls < 3; });
+    if (partial.tokens.size() != 3) {
+        throw std::runtime_error("cancelled output mismatch");
+    }
+    auto other = scheduler.generate(prompt, 48);
+    release.set_value();
+    auto completed = slow.get();
+    if (other.tokens.size() != 48 || (engine.has_mtp() && (!completed.spec_drafted || !other.spec_drafted))) {
+        throw std::runtime_error("missing peer output or concurrent drafts");
+    }
+    try {
+        scheduler.generate(prompt, engine.capacity());
+        throw std::runtime_error("oversized request accepted");
+    } catch (const std::invalid_argument &) {
+    }
+    // Cancel before any publication. The next request must not inherit a
+    // partially prefilled slot or pending replay from the stopped request.
+    int  probes = 0;
+    auto interrupted =
+        scheduler.generate(std::vector<int32_t>(engine.capacity() - 1, 100), 1, {}, [&] { return ++probes > 1; });
+    if (!interrupted.tokens.empty()) {
+        throw std::runtime_error("published after prefill cancellation");
+    }
+    auto fresh = scheduler.generate(prompt, 1);
+    if (fresh.tokens.size() != 1 || fresh.tokens[0] != completed.tokens.front()) {
+        throw std::runtime_error("reused slot seed mismatch after cancellation");
+    }
+    std::printf("PASS: stalled reader, cancellation, reuse, drafts %d/%d\n", completed.spec_drafted,
+                other.spec_drafted);
+}
+
 void long_context(Engine & engine) {
     Request a("long", 0, 2050, 4), b("short", 1, 59, 4);
     isolate(engine, a);
@@ -283,7 +476,7 @@ int main(int argc, char ** argv) try {
     if (argc < 2 || std::string(argv[1]) == "--help") {
         std::fprintf(stderr,
                      "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--wide] "
-                     "[--mtp] [--long]\n",
+                     "[--mtp] [--long] [--scheduler]\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
     }
@@ -294,9 +487,12 @@ int main(int argc, char ** argv) try {
     cfg.parallel           = 3;
     cfg.prefill_chunk      = 32;
     bool extended          = false;
+    bool stress            = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--cooperative") {
+        if (arg == "--scheduler") {
+            stress = true;
+        } else if (arg == "--cooperative") {
             cfg.batch_cooperative = true;
         } else if (arg == "--kv-q8") {
             cfg.kv_q8 = true;
@@ -306,6 +502,7 @@ int main(int argc, char ** argv) try {
             cfg.parallel = 16;
         } else if (arg == "--mtp") {
             cfg.enable_mtp        = true;
+            cfg.speculative_slots = 3;
             cfg.draft_vocab_limit = 65536;
         } else if (arg == "--long") {
             extended          = true;
@@ -316,6 +513,10 @@ int main(int argc, char ** argv) try {
         }
     }
     Engine engine(cfg);
+    if (stress) {
+        stalled_client(engine);
+        return 0;
+    }
     if (extended) {
         long_context(engine);
     } else {
@@ -323,6 +524,9 @@ int main(int argc, char ** argv) try {
     }
     if (!extended || cfg.enable_mtp) {
         transition(engine);
+    }
+    if (cfg.enable_mtp) {
+        mixed_mtp(engine, extended);
     }
     return 0;
 } catch (const std::exception & e) {

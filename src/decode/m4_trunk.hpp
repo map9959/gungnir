@@ -36,6 +36,9 @@ struct MK4ReplayView {
 };
 
 MK4Handle * mk4_create(int capacity);
+MK4Handle * mk4_create_slots(int capacity, int verify_slots);
+// Select a serial verification history. Independent batch rows always use their own slot array.
+void        mk4_select_slot(MK4Handle *, int slot);
 void        mk4_set_layer(MK4Handle *, int layer, bool attention);
 void        mk4_set_matrix(MK4Handle *, int layer, int role, Matrix);
 void        mk4_set_vector(MK4Handle *, int layer, int role, void *);

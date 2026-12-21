@@ -387,7 +387,8 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                                                                    int * __restrict__ out_argmax,
                                                                    float * __restrict__ out_hidden,
                                                                    const int * __restrict__ slots     = nullptr,
-                                                                   const int * __restrict__ positions = nullptr) {
+                                                                   const int * __restrict__ positions = nullptr,
+                                                                   int verify_slot                    = 0) {
     __shared__ union {
         float scratch[64];
 
@@ -444,7 +445,7 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
         return slots ? positions[r] : base + r;
     };
     auto kv_offset = [&](int r) -> size_t {
-        return slots ? size_t(slots[r]) * d->capacity * 2 * (d->kv_q8 ? 272 : 512) : 0;
+        return size_t(slots ? slots[r] : verify_slot) * d->capacity * 2 * (d->kv_q8 ? 272 : 512);
     };
 
     // 2. 40-Layer Persistent Trunk Loop (ZERO host launches!).
@@ -768,7 +769,7 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                     m4::replay_conv(slot_view(r), m4::ReplayCycle{}, d->qkv + offset, v(ConvWeight), d->conv + offset);
                 }
             } else {
-                m4::replay_conv(l.replay, cycle, d->qkv, v(ConvWeight), d->conv);
+                m4::replay_conv(l.replay.for_slot(verify_slot), cycle, d->qkv, v(ConvWeight), d->conv);
             }
             grid.sync();
             m4::replay_normalize(cycle, d->conv, 1.e-6f, smem.scratch);
@@ -783,8 +784,9 @@ __global__ __launch_bounds__(NT, 1) void mk4_persistent_megakernel(const DeviceD
                     m4::replay_recur(slot_view(r), m4::ReplayCycle{}, row, d->raw + r * m4::replay_values);
                 }
             } else {
-                m4::replay_save(l.replay, cycle, gates);
-                m4::replay_recur(l.replay, cycle, gates, d->raw);
+                const auto replay = l.replay.for_slot(verify_slot);
+                m4::replay_save(replay, cycle, gates);
+                m4::replay_recur(replay, cycle, gates, d->raw);
             }
             grid.sync();
 

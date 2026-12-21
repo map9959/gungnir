@@ -25,6 +25,7 @@ double seconds(Time end, Time start) {
 }
 
 struct Options {
+    int         clients = 0, stall_ms = 0;
     std::string url   = "http://127.0.0.1:18476/v1/chat/completions";
     std::string label = "local";
     int         reps  = 1;
@@ -81,6 +82,8 @@ int count(std::string_view s) {
 }
 
 struct Stream {
+    int          stall_ms = 0;
+    bool         length   = false;
     Time         start{}, first{}, last{}, end{};
     Samples      gaps;
     std::string  pending;
@@ -115,6 +118,12 @@ struct Stream {
             done = true;
             return;
         }
+        auto reason = value(line, "\"finish_reason\"");
+        if (reason.starts_with("\"length\"")) {
+            length = true;
+        } else if (!reason.empty() && !reason.starts_with("null")) {
+            invalid = true;
+        }
         if (auto usage = value(line, "\"usage\""); usage.starts_with('{')) {
             prompt = count(value(usage, "\"prompt_tokens\""));
             tokens = count(value(usage, "\"completion_tokens\""));
@@ -126,6 +135,9 @@ struct Stream {
         if (first == Time{}) {
             first = arrival;
             release_joiners();
+            if (stall_ms) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
+            }
         } else {
             gaps.push_back(seconds(arrival, last));
         }
@@ -160,7 +172,7 @@ struct Stream {
         if (cancel) {
             return aborted && rc == CURLE_WRITE_ERROR;
         }
-        return rc == CURLE_OK && done && prompt > 0 && tokens == expected;
+        return rc == CURLE_OK && done && length && prompt > 0 && tokens == expected;
     }
 };
 
@@ -248,7 +260,8 @@ bool batch(const Options & opts, int rep, int n, Stats & stats) {
     std::vector<Stream> streams(requests.size());
     std::latch          first_content(1), vacancy(1);
     if (agents) {
-        streams[0].joined = &first_content;
+        streams[0].joined   = &first_content;
+        streams[0].stall_ms = opts.stall_ms;
     }
     Time                      start;
     const size_t              clients = agents ? requests.size() : size_t(n);
@@ -330,6 +343,9 @@ bool benchmark(const Options & opts) {
             }
         } else {
             for (int n : { 1, 2, 4, 8, 16 }) {
+                if (opts.clients && n != opts.clients) {
+                    continue;
+                }
                 if (!batch(opts, rep, n, stats[n])) {
                     return false;
                 }
@@ -352,9 +368,10 @@ int main(int argc, char ** argv) {
     Options opts;
     auto    usage = [] {
         std::cerr
-            << "Usage: gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] [--raw] [--turns N | --agents "
+            << "Usage: gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] [--raw] [--clients 1|2|4|8|16] [--turns "
+                  "N | --agents "
                   "[--disconnect] "
-                  "[--require-overlap] [--tool-tokens N]]\n"
+                  "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
                   "--turns repeats each client's request without a barrier. --tool-tokens approximates tool context.\n"
                   "Default: local 1, http://127.0.0.1:18476/v1/chat/completions. --raw writes legacy rows to stdout.\n"
                   "TTFT and gaps use nonempty content events. Agent TPS excludes aborted output.\n";
@@ -368,6 +385,18 @@ int main(int argc, char ** argv) {
             return 0;
         } else if (arg == "--url" && i + 1 < argc) {
             opts.url = argv[++i];
+        } else if ((arg == "--clients" || arg == "--stall-ms") && i + 1 < argc) {
+            const bool       stall = arg == "--stall-ms";
+            int &            num   = stall ? opts.stall_ms : opts.clients;
+            std::string_view v(argv[++i]);
+            auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), num);
+            if (ec != std::errc{} || ptr != v.data() + v.size() || num < 1 ||
+                (stall ? num > 60000 : (num > 16 || (num & (num - 1))))) {
+                return usage();
+            }
+            if (stall) {
+                opts.agents = true;
+            }
         } else if ((arg == "--turns" || arg == "--tool-tokens") && i + 1 < argc) {
             const bool       tool = arg == "--tool-tokens";
             int &            num  = tool ? opts.tool_tokens : opts.turns;
@@ -399,7 +428,7 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    if (opts.agents && (opts.raw || opts.turns != 1)) {
+    if (opts.agents && (opts.raw || opts.turns != 1 || opts.clients)) {
         return usage();
     }
     if (curl_global_init(CURL_GLOBAL_ALL) != CURLE_OK) {

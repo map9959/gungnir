@@ -18,6 +18,7 @@ namespace gungnir::qwen4 {
 // Constants & Helpers
 // ============================================================================
 inline constexpr int kDim        = 2048;
+inline constexpr int kMaxARRows  = 16;
 inline constexpr int kHC         = 4;
 inline constexpr int kHCDim      = kDim * kHC;        // 8192
 inline constexpr int kHCLowRank  = 256;
@@ -770,14 +771,18 @@ __global__ __launch_bounds__(256) void qwen4_shared_gu_silu_quant_kernel(Matrix 
 }
 
 // ============================================================================
-// 3. BF16 Matrix-Vector Projection (T=1..4, used for PLE key/value & QSA indexer Q/K)
+// 3. BF16 Matrix-Vector Projection (four tokens per grid.y tile for PLE and QSA)
 // ============================================================================
 // Coalesced uint4 BF16 loads (8 BF16s per lane x 32 lanes = 256 cols/iter!).
-// Grid: (rows + 3) / 4, Block: 128 (4 waves/CTA).
+// Grid: ((rows + 3) / 4, (n_tokens + 3) / 4), Block: 128 (4 waves/CTA).
 __global__ __launch_bounds__(128) void bf16_matvec_kernel(Matrix w,
                                                           const float * __restrict__ x,
                                                           float * __restrict__ y,
                                                           int n_tokens) {
+    const int first = int(blockIdx.y) * 4;
+    x += first * w.cols;
+    y += first * w.rows;
+    n_tokens -= first;
     const int row  = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
     const int lane = int(threadIdx.x) & 31;
     if (row >= w.rows) {
@@ -1006,7 +1011,7 @@ __global__ __launch_bounds__(256) void ple_dilated_conv_add_kernel(const float *
 // A second grid dimension addresses independent histories. In this specialization
 // each CTA sees exactly one token and never writes a speculative snapshot.
 struct GDNHistories {
-    float * rows[4];
+    float * rows[kMaxARRows];
 };
 
 template <typename History>
