@@ -151,6 +151,7 @@ tokens with prompt top-64 KLD and maximum absolute difference both zero.
 | Prompt + output | A median [min, max] tok/s | B median [min, max] tok/s | A → B accepted/drafted |
 |---|---:|---:|---:|
 | 23 + 128 | 67.66 [67.38, 68.05] | 68.49 [68.31, 68.83] | 70/121 → 69/122 |
+| 2,048 + 40 | 95.41 [82.19, 102.63] | 73.78 [72.78, 74.00] | 29/29 → 24/36 |
 
 ### Printing-press essay
 
@@ -176,3 +177,23 @@ keep the 65K policy unchanged. Only single-request Qwen 4 Q6_K drafting
 with `--draft-vocab 16384` selects the contextual path. Full vocabulary,
 other budgets, batched speculation, MQ4 heads and Qwen 3.6 retain their
 existing selection policies.
+
+### Repetitive input and budget sensitivity
+
+On `--prompt-tokens 2048 --max-tokens 40`, the context candidate matched
+40/40 oracle tokens with zero prompt top-64 KLD and maximum absolute
+difference. The repeating prompt strongly favors 65K: perfect acceptance
+required only 10 verification cycles, versus 15 with contextual 16K. The
+22.7% decode loss versus 65K rules out switching that policy to a smaller
+shortlist. Shortening the draft alone does not ensure faster generation.
+
+For the 23+128 case, a separate original 16K prefix control reached 54.44
+[54.11, 54.76] tok/s, 49/127 accepted, 78 cycles. This was one warmup and
+two timed repetitions outside the original ABBA pair.
+
+At fixed 16K budget, a separate warm ABBA on the same 2,048+40 workload
+(one warmup and two timed repetitions per process) improved from 67.40
+[66.82, 67.76] to 73.54 [73.41, 74.08] tok/s (+9.1%). Acceptance rose
+from 22/38 to 24/36 and cycles fell from 17 to 15. Context thus improves
+both tested same-budget ABBA workloads while the larger prefix remains the
+faster option on the repeated input.
