@@ -132,7 +132,9 @@ Run each row on a fresh server under `scripts/run_gpu.sh --bench`, with the
 server and client in the same locked shell. For example, set `MODEL` to the
 first GGUF shard and run the following once per `row`. The example selects
 lossy MQ4 with speculative M4. Record the weight layout and server revision
-with the rates.
+with the rates. This example pins one predictor: at four simultaneous
+requests the scheduler switches to shared AR. For the four-predictor
+comparison, use `--speculative-slots 4` with `row=c4`.
 
 ```bash
 row=2k  # short, 2k, 32k, or c4
@@ -145,7 +147,7 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
     c4) ctx=1024 parallel=4 ;;
   esac
   ./build/gungnir-serve --model "$2" --port 18476 --ctx "$ctx" --parallel "$parallel" \
-    --mode m4 --depth 3 --draft-vocab 65536 --repack mq4 &
+    --mode m4 --depth 3 --speculative-slots 1 --draft-vocab 65536 --repack mq4 &
   pid=$!
   cleanup() { kill "$pid" 2>/dev/null || :; wait "$pid" || :; }
   trap cleanup EXIT
