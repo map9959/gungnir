@@ -142,3 +142,28 @@ tokens with prompt top-64 KLD and maximum absolute difference both zero.
 | Prompt + output | A median [min, max] tok/s | B median [min, max] tok/s | A → B accepted/drafted |
 |---|---:|---:|---:|
 | 23 + 128 | 67.66 [67.38, 68.05] | 68.49 [68.31, 68.83] | 70/121 → 69/122 |
+
+### Printing-press essay
+
+For `Write a detailed 300-word essay about the history of the printing press.`
+(29 prompt tokens, `--stop-eos --max-tokens 300`), all variants reached 300
+output tokens. Both 16K variants matched the original 65K prefix oracle on
+300/300 greedy tokens with zero prompt top-64 KLD and maximum absolute
+difference. The final build also passed `qwen4-kernels` and `repack`.
+
+Each comparison used its own prefix → contextual → contextual → prefix run,
+with one warmup and one timed generation per process under the benchmark lock.
+The baseline was `7e9c8c1` and the candidate was `70ec654`.
+
+| Prefix budget | Prefix median [min, max] tok/s | Contextual 16K median [min, max] tok/s | Change |
+|---|---:|---:|---:|
+| 16,384 | 60.570 [59.833, 61.307] | 65.496 [65.146, 65.845] | +8.1% |
+| 65,536 | 64.745 [64.693, 64.796] | 65.392 [65.006, 65.777] | +1.0% |
+
+At the same budget, context raised acceptance from 143/310 to 157/303 and
+cut verification cycles from 156 to 142. The 65K prefix accepted 159/301 in
+140 cycles. The larger prefix comparison is a small win on a single essay;
+keep the 65K policy unchanged. Only single-request Qwen 4 Q6_K drafting
+with `--draft-vocab 16384` selects the contextual path. Full vocabulary,
+other budgets, batched speculation, MQ4 heads and Qwen 3.6 retain their
+existing selection policies.
