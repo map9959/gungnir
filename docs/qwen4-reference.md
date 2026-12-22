@@ -1,7 +1,7 @@
 # Qwen 4 external target validation
 
-The reference comes from an independent implementation of `qwen4exp`. No
-model outputs ship with this test. The CPU suite uses synthetic rows to test
+The reference comes from an independent implementation of `qwen4exp`.
+Three compact external oracles are in `tests/fixtures/`. The CPU suite uses synthetic rows to test
 the file format, prefix replay, KLD and GNOR export. A passing CPU suite
 does **not** establish model parity.
 
@@ -55,7 +55,10 @@ Choose the KLD limit before testing (`1e-3` is an example). Each step
 recomputes the full reference prefix via `eval_last_logits`, even after a
 greedy mismatch. This measures prefill on fixed inputs and can be slow.
 Each row must match argmax and satisfy full-vocabulary KL(external || Gungnir)
-in nats. Maximum absolute logit error is diagnostic. A separate native M3
+in nats. Maximum absolute logit error is diagnostic. On a mismatch each
+`*_gap` measures how far that runtime's winner outranks the other runtime's
+winner in its own logits. `forced_matches` counts individual correct choices
+across all rows, including those after divergence. A separate native M3
 generation must match **all** greedy IDs with EOS ignored. This checks
 incremental token selection; incremental logits are not collected. Exit
 codes: 0 pass, 1 numerical/token mismatch, 2 input or runtime error.
@@ -79,3 +82,71 @@ mkdir -p build-cpu
 c++ -std=c++17 -O2 -Wall -Wextra tests/cpu/qwen4_reference_test.cpp -o build-cpu/reference-test
 build-cpu/reference-test
 ```
+
+## Phase 9.0 run: Qwen4-35B-A3B-UD-Q4_K_XL
+
+Both runtimes used `unsloth/Qwen4-35B-A3B-GGUF` snapshot
+`252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c` with the embedded tokenizer.
+SHA-256 in shard order:
+
+1. `df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6`
+2. `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`
+
+The external driver used an installed standalone llama.cpp CPU build
+(checkout `3d945ca5dfb54a7ba332aece425646ee7706e50d`, `libllama.so` SHA-256
+`ea36ce47ace501a2558f91c07f078814d1db1f751f4b250cff550e6630cdacf1`).
+No external runtime is linked into Gungnir. On Ryzen AI Max+ 395 the driver
+used 12 threads, F16 K/V, context and batch 4096, microbatch 512 and zero
+offloaded layers. For each fresh context it tokenized raw UTF-8 with
+`add_special=false`, `parse_special=false`, decoded the prompt once, then
+decoded one greedy token per step, reading `llama_get_logits_ith(ctx, -1)`
+after each decode. The native gfx1151 checks used M3 with F16 KV and no repack.
+
+The GNOR fixtures contain the exact input IDs, greedy suffix and prompt
+top 64. Replay them with the existing benchmark; each invocation returns
+1 on a numerical or greedy mismatch. For example:
+
+```sh
+scripts/run_gpu.sh -- build/gungnir-bench --mode m3 --repack none --model "$MODEL" \
+    --check-oracle tests/fixtures/qwen4-prose.gnor --max-kld 1e-3
+```
+
+Inputs, with `\n` denoting LF:
+
+* `qwen4-prose.gnor`: `The capital of France is` (5 tokens).
+* `qwen4-code.gnor`: `#include <iostream>\n\nint main() {\n    std::cout <<` (15 tokens).
+* `qwen4-long.gnor`: 112 repetitions of `The quick brown fox jumps over the lazy dog while computing matrix multiplications on RDNA3.5.\n` (2464 tokens).
+
+Dense FP32 trace SHA-256 values in the same order (dense files excluded):
+
+```text
+df7bb865844d1f1eff7ef0526ea4753a7fdb909e77f45b4cb0a53ba090f7b2a2
+3f2776143a471dd95ca469cef69562e7a08a8ca176e83de02caf19190a05d8a7
+1e08bbd7db73c5565d0b58bdd63da7aedfbbb4542144873c18f569e4ae7268b9
+```
+
+### Results
+
+The gate was fixed at 0.001 nats per row and exact greedy agreement.
+The engine sources in `14db334` matched the baseline. The dense checker
+and the baseline benchmark used separate builds.
+
+| Case | Forced matches | M3 prefix (both builds) | Full KL mean / max | Rows over limit | Max absolute error | Baseline prompt top-64 KL |
+|---|---:|---:|---:|---:|---:|---:|
+| Prose | 60/64 | 34/64 | 0.025785 / 0.154227 | 50/64 | 3.0313 | 0.036812 |
+| Code | 64/64 | 64/64 | 0.001881 / 0.025445 | 18/64 | 5.4874 | 0.000516 |
+| Long | 4/4 | 4/4 | 0.000598 / 0.002388 | 1/4 | 4.0871 | 0.002366 |
+
+**All three dense checks failed.** Only code passed the compact baseline
+check: it had exact greedy agreement and low prompt KL, but later rows
+exceeded the limit. The repetitive long case covers just four predictions
+beyond the sparse attention threshold. This run does not validate M4,
+repacking, batching or broader long-context behavior.
+
+Prose already differed at prompt prefill (full KLD 0.0375209, same winner
+11751). The first forced disagreement was step 8: ID 53347 led 6924 by
+0.1212 in the reference; Gungnir preferred 6924 by 0.3777. Free-running
+M3 matched the first 34 tokens. Prefilling every prefix and continuing
+from cached state can yield different choices even before the first
+free-running mismatch. These results do not isolate a particular kernel
+or determine which arithmetic path is more accurate.
