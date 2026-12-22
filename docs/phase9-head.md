@@ -97,3 +97,31 @@ versus 27.5 MB for the 16,384-row Q6_K subset. The optimistic exact target
 bound retained 48,611 of 13,905,920 scores (0.35%) across the 56 captured
 verification queries. These are single committed rows; speculative siblings
 could increase the union substantially.
+
+## Sketch and fallback replay
+
+A second pass seeded the incumbent by rescoring the single MQ4 winner with
+Q6_K. It missed the target winner 4/56 times before screening. The C++ probe
+used this padded upper estimate for each row:
+
+```
+dot(s,x) + 1.001 * norm2(x) * (norm2(w-s) + 0.001 * (norm2(w) + norm2(s))) + 1e-20
+```
+
+Recompute all original scores meeting or exceeding the incumbent by this
+estimate, retaining ties and nonfinite bounds. Above 8,192 survivors, fall
+back to the full original projection. The replay used cached original scores
+to simulate recomputation, checking bounds against every score. It found
+zero violations, 56,181 survivors, a maximum of 29,268, one full fallback,
+and 275,233 rescore rows including fallback (1.98%, excluding seed work).
+Final IDs matched **56/56**. Separately, original rescoring of the eight
+highest sketch draft scores matched **122/122**.
+
+These are empirical margins. They do not certify every possible input or
+HIP reduction. No target screening is enabled: a production implementation
+needs the numerical certificate above, a measured multi-query union including
+rejected rows, and a separate graph path for callers needing full logits.
+The context shortlist also consumes an entire previous distribution. Combining
+it with target screening would require preserving those scores or separately
+validating sketch-based bucket selection. The original target remains the
+fallback for every request.
