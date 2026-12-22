@@ -570,6 +570,7 @@ struct Qwen4Engine::Impl {
     std::vector<uint64_t>  ple_head_vocabs;
     std::vector<Qwen4Slot> slots;
     uint8_t *              ple_pinned[2]{};
+    hipEvent_t             ple_uploaded[2]{};
     int                    ple_pinned_bank = 0;
 
     // GPU allocations
@@ -1037,6 +1038,7 @@ struct Qwen4Engine::Impl {
             const size_t pin_bytes = ub * size_t(ple_n_heads) * row_sz;
             for (int b = 0; b < 2; ++b) {
                 hip_check(hipHostMalloc(&ple_pinned[b], pin_bytes), "ple pinned alloc");
+                hip_check(hipEventCreateWithFlags(&ple_uploaded[b], hipEventDisableTiming), "ple upload event");
             }
         }
 
@@ -1304,6 +1306,9 @@ struct Qwen4Engine::Impl {
             (void) hipStreamDestroy(stream);
         }
         for (int b = 0; b < 2; ++b) {
+            if (ple_uploaded[b]) {
+                (void) hipEventDestroy(ple_uploaded[b]);
+            }
             if (ple_pinned[b]) {
                 (void) hipHostFree(ple_pinned[b]);
             }
@@ -1362,6 +1367,19 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    uint8_t * acquire_ple_bank() {
+        // Several prefill chunks can be queued before the final logits sync.
+        // Wait only for the previous DMA from this bank, not its consumers.
+        hip_check(hipEventSynchronize(ple_uploaded[ple_pinned_bank]), "ple bank reuse");
+        return ple_pinned[ple_pinned_bank];
+    }
+
+    void upload_ple_bank(void * dst, size_t bytes) {
+        hip_check(hipMemcpyAsync(dst, ple_pinned[ple_pinned_bank], bytes, hipMemcpyHostToDevice, stream), "ple h2d");
+        hip_check(hipEventRecord(ple_uploaded[ple_pinned_bank], stream), "ple bank uploaded");
+        ple_pinned_bank ^= 1;
+    }
+
     // Host-side PLE n-gram hash + madvise + IQ4_NL gather for `n_tokens` tokens starting at `base_pos`.
     // Assumes `token_history` already holds tokens [0 .. base_pos + n_tokens - 1].
     void gather_ple_upload(int base_pos, int n_tokens, bool also_bf16, int slot, const DecodeTile * tile = nullptr) {
@@ -1417,8 +1435,7 @@ struct Qwen4Engine::Impl {
         }
 
         // Copy raw compact IQ4_NL (or F32) rows into double-buffered pinned host memory, DMA async, and dequant on GPU.
-        uint8_t * pin       = ple_pinned[ple_pinned_bank];
-        ple_pinned_bank     = (ple_pinned_bank + 1) & 1;
+        uint8_t * pin       = acquire_ple_bank();
         auto copy_raw_range = [&](size_t k0, size_t k1) {
             for (size_t k = k0; k < k1; ++k) {
                 std::memcpy(pin + k * row_sz, ple_table_host + size_t(idxs[k]) * row_sz, row_sz);
@@ -1444,11 +1461,11 @@ struct Qwen4Engine::Impl {
         if (ple_table_type == GGML_TYPE_IQ4_NL) {
             // Alias d_qkv_gate (free before layer 0) for compact raw IQ4_NL upload -> zero extra GPU VRAM!
             auto * d_raw = reinterpret_cast<uint8_t *>(d_qkv_gate);
-            hip_check(hipMemcpyAsync(d_raw, pin, n_rows * row_sz, hipMemcpyHostToDevice, stream), "ple raw h2d");
+            upload_ple_bank(d_raw, n_rows * row_sz);
             qwen4_ple_dequant_iq4nl_kernel<<<int(n_rows), 32, 0, stream>>>(
                 d_raw, d_ple_emb, also_bf16 ? d_ple_emb16 : nullptr, ple_head_dim, int(n_rows));
         } else {
-            hip_check(hipMemcpyAsync(d_ple_emb, pin, n_rows * row_sz, hipMemcpyHostToDevice, stream), "ple f32 h2d");
+            upload_ple_bank(d_ple_emb, n_rows * row_sz);
             if (also_bf16) {
                 const int count4 = (n_tokens * kDim) / 4;
                 prefill_fast::f32_to_bf16_vec_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(d_ple_emb, d_ple_emb16,
@@ -1511,19 +1528,17 @@ struct Qwen4Engine::Impl {
                 }
             }
         }
-        uint8_t * pin   = ple_pinned[ple_pinned_bank];
-        ple_pinned_bank = (ple_pinned_bank + 1) & 1;
+        uint8_t * pin = acquire_ple_bank();
         for (size_t k = 0; k < n_rows; ++k) {
             std::memcpy(pin + k * row_sz, ple_table_host + size_t(idxs[k]) * row_sz, row_sz);
         }
         if (ple_table_type == GGML_TYPE_IQ4_NL) {
             auto * d_raw = reinterpret_cast<uint8_t *>(d_qkv_gate);
-            hip_check(hipMemcpyAsync(d_raw, pin, n_rows * row_sz, hipMemcpyHostToDevice, stream), "ple multi raw h2d");
+            upload_ple_bank(d_raw, n_rows * row_sz);
             qwen4_ple_dequant_iq4nl_kernel<<<int(n_rows), 32, 0, stream>>>(d_raw, d_ple_emb, d_ple_emb16, ple_head_dim,
                                                                            int(n_rows));
         } else {
-            hip_check(hipMemcpyAsync(d_ple_emb, pin, n_rows * row_sz, hipMemcpyHostToDevice, stream),
-                      "ple multi f32 h2d");
+            upload_ple_bank(d_ple_emb, n_rows * row_sz);
             const int count4 = (total_tokens * kDim) / 4;
             prefill_fast::f32_to_bf16_vec_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(d_ple_emb, d_ple_emb16,
                                                                                            count4);
