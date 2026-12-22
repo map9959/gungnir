@@ -16,16 +16,17 @@ measure concurrent HTTP requests.
 
 ### `Qwen3.6-35B-A3B-UD-Q4_K_XL` — Single-Stream Comparison
 
-| Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan (`4e0d91775`) | Gungnir (`--repack none`, lossless) | Gungnir (`--repack mq4`) |
+Standalone `gungnir-bench` runs (one warmup, three timed reps) compared against
+upstream `llama.cpp` ROCm and `strix-llama.cpp` Vulkan (`4e0d91775`).
+
+| Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
 | :--- | ---: | ---: | ---: | ---: |
-| **`pp512` prefill** | ~1,380 tok/s | 1,731 tok/s | **2,232 tok/s** | **2,315 tok/s** |
-| **`pp2048` prefill** | ~1,650 tok/s | 2,194 tok/s | **3,090 tok/s** | **3,032 tok/s** |
-| **`pp4096` prefill** | ~1,600 tok/s | 2,121 tok/s | **2,919 tok/s** | **2,917 tok/s** |
-| **`pp8192` prefill** | ~1,580 tok/s | 1,943 tok/s | **2,619 tok/s** | **2,629 tok/s** |
-| **Short AR decode (`m3`)** | ~55 tok/s | 64.2 tok/s | 63.4 tok/s | **80.5 tok/s** (+25% vs Vulkan) |
-| **M4 speculative (`depth=3`, `dv=65536`, prose/code)** | — | — | **87.5–105.2 tok/s** | **94.9–125.1 tok/s** |
-| **M4 speculative (`pp512` / `pp2048` / `pp8192`)** | — | 62.3 / 59.6 tok/s (AR) | **127.2 / 123.9 / 113.5 tok/s** | **145.1 / 142.0 / 130.2 tok/s** (`--kv-q8`) |
-| **8K prompt + 64 output wall time** | — | 5.29 s | 3.68 s | **3.65 s** |
+| Prefill (tok/s) — 512 / 2,048 / 4,096 / 8,192 | ~1,380 / ~1,650 / ~1,600 / ~1,580 | 1,731 / 2,194 / 2,121 / 1,943 | **2,232 / 3,090 / 2,919 / 2,619** | **2,315 / 3,032 / 2,917 / 2,629** |
+| AR first text (ms) — 512 / 2,048 / 4,096 / 8,192 | — | — | 229 / **663 / 1,403** / 3,128 | **221** / 675 / 1,404 / **3,116** |
+| AR decode (tok/s) — short | ~55 | 64.2 | 63.4 | **80.5** |
+| MTP decode (tok/s) — prose / code | — | — | **87.5–105.2** | **94.9–125.1** |
+| MTP decode (tok/s) — 512 / 2,048 / 8,192 (`gungnir-bench`) | — | 62.3 / 59.6 / — (AR) | **127.2 / 123.9 / 113.5** | **145.1 / 142.0 / 130.2** (`--kv-q8`) |
+| MTP total time (s) — 8,192 + 64 out | — | 5.29 (AR) | 3.68 | **3.65** |
 
 - `--repack rq8` provides 100% lossless (`0.00e+00` max error vs `Q8_0`) repacked dense weights (`105.2 tok/s` on 1,024-token Python coding tasks vs `103.5 tok/s` un-repacked).
 - `--repack mq4` shrinks active dense+head decode bandwidth from `2.75 → 1.79 GB/tok` (`KLD = 5.20e-3` vs exact FP32 oracle), sustaining **`115.7 tok/s`** across a 14,806-token uncapped coding run (`86.1%` MTP acceptance).
@@ -33,17 +34,20 @@ measure concurrent HTTP requests.
 
 ### `Qwen4-35B-A3B-UD-Q4_K_XL` (`qwen4exp`) — Single-Stream Comparison
 
-All three servers used the same two-shard GGUF, ChatML prompt, greedy sampling,
-and 64 streamed output tokens. Each cell lists medians for **512 / 2,048 / 4,096**
-input tokens, with one warmup and three timed requests per length.
+HTTP single-stream runs used the same two-shard GGUF, ChatML prompt, greedy
+sampling, and 64 streamed output tokens across all three servers (one warmup,
+three timed requests per length). Standalone `gungnir-bench` rows report
+`pp512 / pp2048 / pp4096` prefill and high-acceptance MTP decode on the same GGUF.
 
-| Single stream | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
+| Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
 | :--- | ---: | ---: | ---: | ---: |
-| AR first text (ms) | 428 / 1,624 / 3,195 | 306 / 1,087 / 2,080 | **280 / 975 / 2,047** | **280 / 983 / 2,070** |
-| AR decode (tok/s) | 46.3 / 45.7 / 44.8 | 53.9 / 51.2 / 51.8 | 50.6 / 48.4 / 48.3 | **62.0 / 58.9 / 58.7** |
-| MTP decode (tok/s) | 62.1 / 61.2 / 50.0 | 67.6 / 47.6 / 52.7 | **67.8** / 59.0 / **60.1** | **69.8** / 59.5 / **61.6** |
-| AR total time (s) | 1.788 / 3.002 / 4.605 | 1.475 / 2.319 / 3.295 | 1.526 / **2.277** / 3.358 | **1.322 / 2.053 / 3.144** |
-| MTP total time (s) | 1.466 / 2.642 / 4.416 | 1.304 / 2.509 / 3.489 | **1.231 / 2.068 / 3.129** | **1.193 / 2.055 / 3.140** |
+| Prefill (tok/s) — 512 / 2,048 / 4,096 (`gungnir-bench`) | — | — | **1,851 / 2,162 / 2,005** | 1,836 / 2,132 / 1,974 |
+| AR first text (ms) — 512 / 2,048 / 4,096 | 428 / 1,624 / 3,195 | 306 / 1,087 / 2,080 | **280 / 975 / 2,047** | **280 / 983 / 2,070** |
+| AR decode (tok/s) — 512 / 2,048 / 4,096 | 46.3 / 45.7 / 44.8 | 53.9 / 51.2 / 51.8 | 50.6 / 48.4 / 48.3 | **62.0 / 58.9 / 58.7** |
+| MTP decode (tok/s) — 512 / 2,048 / 4,096 (HTTP prose) | 62.1 / 61.2 / 50.0 | 67.6 / 47.6 / 52.7 | **67.8** / 59.0 / **60.1** | **69.8** / 59.5 / **61.6** |
+| MTP decode (tok/s) — 512 / 2,048 (`gungnir-bench`) | — | — | **107.8 / 102.4** | **122.4 / 116.0** |
+| AR total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.788 / 3.002 / 4.605 | 1.475 / 2.319 / 3.295 | 1.526 / **2.277** / 3.358 | **1.322 / 2.053 / 3.144** |
+| MTP total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.466 / 2.642 / 4.416 | 1.304 / 2.509 / 3.489 | **1.231 / 2.068 / 3.129** | **1.193 / 2.055 / 3.140** |
 
 Decode rate is 63 tokens divided by elapsed time from first text to HTTP
 completion; total time includes prefill. MTP uses adaptive draft depth up to
@@ -52,12 +56,6 @@ MTP KV/indexer cache during prompt prefill (and keeps `blk.40` lossless under
 `--repack mq4`), keeps the PLE n-gram table mapped in host RAM with pinned GPU
 `IQ4_NL` dequantization, and runs graphed Split-KV sparse attention (QSA) above
 2,051 tokens.
-
-In standalone `gungnir-bench` runs (`512 / 2,048 / 4,096`), Qwen 4 prefill
-reaches **1,851 / 2,162 / 2,005 tok/s** with original weights (**1,836 / 2,132
-/ 1,974 tok/s** with MQ4), and high-acceptance MTP decode (`pp512 / pp2048`)
-reaches **107.8 / 102.4 tok/s** with original weights (**122.4 / 116.0 tok/s**
-with MQ4).
 
 The Qwen 4 single-stream and both continuous-batching comparisons use upstream
 `llama.cpp` [`8fc9d4a`](https://github.com/ggml-org/llama.cpp/commit/8fc9d4a)
