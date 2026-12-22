@@ -577,6 +577,32 @@ struct Qwen4Engine::Impl {
     hipEvent_t             ple_uploaded[2]{};
     int                    ple_pinned_bank = 0;
 
+    // Keep compact IQ4_NL rows across long prefills. Each set evicts in
+    // insertion order; tags are exact table offsets plus one (zero = empty).
+    struct PleSet {
+        uint32_t tags[32]{};
+        uint8_t  data[32][72];
+        unsigned next = 0;
+
+        const uint8_t * find(uint32_t id) const {
+            for (unsigned i = 0; i < 32; ++i) {
+                if (tags[i] == id + 1) {
+                    return data[i];
+                }
+            }
+            return nullptr;
+        }
+
+        void insert(uint32_t id, const uint8_t * row) {
+            if (!find(id)) {
+                tags[next] = id + 1;
+                std::memcpy(data[next], row, sizeof(data[next]));
+                next = (next + 1) % 32;
+            }
+        }
+    };
+    std::vector<PleSet> ple_cache;
+
     // GPU allocations
     std::vector<std::pair<void *, size_t>> owned;
     size_t                                 allocated_bytes = 0;
@@ -1454,6 +1480,74 @@ struct Qwen4Engine::Impl {
         ple_pinned_bank ^= 1;
     }
 
+    void stage_ple_rows(const std::vector<int32_t> & idxs, size_t row_sz) {
+        const size_t n_rows = idxs.size();
+        const bool   cache  = cfg.capacity >= 16384 && n_rows >= 2048 && ple_table_type == GGML_TYPE_IQ4_NL &&
+                           row_sz == sizeof(PleSet::data[0]);
+        std::vector<uint32_t> misses;
+        uint8_t *             pin = nullptr;
+        if (cache) {
+            if (ple_cache.empty()) {
+                ple_cache.resize(16384);
+            }
+            pin = acquire_ple_bank();
+            misses.reserve(n_rows);
+            for (size_t i = 0; i < n_rows; ++i) {
+                const uint32_t id = idxs[i];
+                if (const auto * row = ple_cache[id % ple_cache.size()].find(id)) {
+                    std::memcpy(pin + i * row_sz, row, row_sz);
+                } else {
+                    misses.push_back(static_cast<uint32_t>(i));
+                }
+            }
+        }
+        const size_t count = cache ? misses.size() : n_rows;
+        auto         index = [&](size_t i) {
+            return cache ? size_t(misses[i]) : i;
+        };
+        if (n_rows >= 512) {
+            const long page = ::sysconf(_SC_PAGESIZE);
+            if (page > 0) {
+                const uintptr_t mask = ~(uintptr_t(page) - 1);
+                uintptr_t       prev = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    const uintptr_t addr =
+                        reinterpret_cast<uintptr_t>(ple_table_host + size_t(idxs[index(i)]) * row_sz);
+                    const uintptr_t first = addr & mask;
+                    if (first != prev || ((addr + row_sz - 1) & mask) != first) {
+                        (void) ::madvise(reinterpret_cast<void *>(first), addr + row_sz - first, MADV_WILLNEED);
+                        prev = first;
+                    }
+                }
+            }
+        }
+        if (!pin) {
+            pin = acquire_ple_bank();
+        }
+        auto copy = [&](size_t first, size_t last) {
+            for (size_t i = first; i < last; ++i) {
+                const size_t k = index(i);
+                std::memcpy(pin + k * row_sz, ple_table_host + size_t(idxs[k]) * row_sz, row_sz);
+            }
+        };
+        const size_t             nt = count < 2048 ? 1 : std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+        std::vector<std::thread> workers;
+        workers.reserve(nt - 1);
+        for (size_t w = 1; w < nt; ++w) {
+            workers.emplace_back(copy, count * w / nt, count * (w + 1) / nt);
+        }
+        copy(0, count / nt);
+        for (auto & worker : workers) {
+            worker.join();
+        }
+        // Publish only after all copies finish. Duplicate misses within this
+        // chunk occupy one entry and never race with reads or other inserts.
+        for (uint32_t k : misses) {
+            const uint32_t id = idxs[k];
+            ple_cache[id % ple_cache.size()].insert(id, pin + size_t(k) * row_sz);
+        }
+    }
+
     // Host-side PLE n-gram hash + madvise + IQ4_NL gather for `n_tokens` tokens starting at `base_pos`.
     // Assumes `token_history` already holds tokens [0 .. base_pos + n_tokens - 1].
     void gather_ple_upload(int base_pos, int n_tokens, bool also_bf16, int slot, const DecodeTile * tile = nullptr) {
@@ -1490,48 +1584,7 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        // Queue parallel kernel page-cache prefetch only for large prefill batches (avoid decode syscall overhead).
-        if (n_rows >= 512) {
-            const long page = ::sysconf(_SC_PAGESIZE);
-            if (page > 0) {
-                const uintptr_t base_addr = reinterpret_cast<uintptr_t>(ple_table_host);
-                const uintptr_t mask      = ~(uintptr_t(page) - 1);
-                uintptr_t       prev_pg   = 0;
-                for (int32_t r : idxs) {
-                    const uintptr_t a0 = (base_addr + size_t(r) * row_sz) & mask;
-                    const uintptr_t a1 = base_addr + size_t(r) * row_sz + row_sz;
-                    if (a0 != prev_pg) {
-                        (void) ::madvise(reinterpret_cast<void *>(a0), a1 - a0, MADV_WILLNEED);
-                        prev_pg = a0;
-                    }
-                }
-            }
-        }
-
-        // Copy raw compact IQ4_NL (or F32) rows into double-buffered pinned host memory, DMA async, and dequant on GPU.
-        uint8_t * pin       = acquire_ple_bank();
-        auto copy_raw_range = [&](size_t k0, size_t k1) {
-            for (size_t k = k0; k < k1; ++k) {
-                std::memcpy(pin + k * row_sz, ple_table_host + size_t(idxs[k]) * row_sz, row_sz);
-            }
-        };
-        if (n_rows >= 2048) {
-            const int                nt  = std::min<int>(8, std::max<int>(1, int(std::thread::hardware_concurrency())));
-            const size_t             blk = (n_rows + nt - 1) / nt;
-            std::vector<std::thread> th;
-            th.reserve(nt - 1);
-            for (int w = 1; w < nt; ++w) {
-                const size_t a = std::min(n_rows, size_t(w) * blk), b = std::min(n_rows, a + blk);
-                th.emplace_back([&, a, b] { copy_raw_range(a, b); });
-            }
-            copy_raw_range(0, std::min(n_rows, blk));
-            for (auto & x : th) {
-                x.join();
-            }
-        } else {
-            copy_raw_range(0, n_rows);
-        }
-
+        stage_ple_rows(idxs, row_sz);
         if (ple_table_type == GGML_TYPE_IQ4_NL) {
             // Alias d_qkv_gate (free before layer 0) for compact raw IQ4_NL upload -> zero extra GPU VRAM!
             auto * d_raw = reinterpret_cast<uint8_t *>(d_qkv_gate);
@@ -1586,26 +1639,7 @@ struct Qwen4Engine::Impl {
                 }
             }
         }
-        if (n_rows >= 512) {
-            const long page = ::sysconf(_SC_PAGESIZE);
-            if (page > 0) {
-                const uintptr_t base_addr = reinterpret_cast<uintptr_t>(ple_table_host);
-                const uintptr_t mask      = ~(uintptr_t(page) - 1);
-                uintptr_t       prev_pg   = 0;
-                for (int32_t r : idxs) {
-                    const uintptr_t a0 = (base_addr + size_t(r) * row_sz) & mask;
-                    const uintptr_t a1 = base_addr + size_t(r) * row_sz + row_sz;
-                    if (a0 != prev_pg) {
-                        (void) ::madvise(reinterpret_cast<void *>(a0), a1 - a0, MADV_WILLNEED);
-                        prev_pg = a0;
-                    }
-                }
-            }
-        }
-        uint8_t * pin = acquire_ple_bank();
-        for (size_t k = 0; k < n_rows; ++k) {
-            std::memcpy(pin + k * row_sz, ple_table_host + size_t(idxs[k]) * row_sz, row_sz);
-        }
+        stage_ple_rows(idxs, row_sz);
         if (ple_table_type == GGML_TYPE_IQ4_NL) {
             auto * d_raw = reinterpret_cast<uint8_t *>(d_qkv_gate);
             upload_ple_bank(d_raw, n_rows * row_sz);
