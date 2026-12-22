@@ -106,6 +106,12 @@ did not resolve that difference and lowered observed prose throughput
 by 5.91%. We retained per-stream normalization. GNOR's KLD describes
 the prompt prediction only; check the greedy prefix separately.
 
+The [split-KV correction](phase9-kv-parity.md) in `5250f55` gives each
+query the same reduction boundaries it would use alone. The isolated fix
+restored 300/300 M3 tokens for both 256 and 65,536 draft rows. The corrected
+65,536-row continuation took 151 cycles instead of 140 and ran 6.06% slower.
+Treat earlier prose rates as historical measurements of a different output.
+
 At `f0e81a4`, `gungnir-batch-test "$MODEL" --mtp --wide` and the separate
 `--mtp --scheduler` check passed on both original-weight models. With
 identical prefill chunks, maximum AR KLD versus isolated execution was
