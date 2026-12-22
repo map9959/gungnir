@@ -19,7 +19,7 @@ struct EngineConfig {
     int         prefill_attn_mode    = 1;       // 0 = exact, 1 = flash
     int         prefill_gdn_mode     = 1;       // 0 = step, 1 = ordered batch
     bool        enable_mtp           = false;   // Load blk.40 + M4 trunk/predictor if present
-    int         draft_vocab_limit    = 0;       // 0 = full 248K head, >0 = lossless shortlist (e.g. 65536)
+    int         draft_vocab_limit    = 0;       // 0 = full head; affects drafting only, never target verification
     bool        kv_q8                = false;   // Opt-in Q8_0 KV cache (272 B/tok/head vs 512 B FP16)
     std::string repack_mode          = "none";  // "none" | "rq8" (lossless) | "mq4-dense" | "mq4" (4-bit dense+head)
     size_t      memory_cap_bytes     = size_t(32) << 30;
