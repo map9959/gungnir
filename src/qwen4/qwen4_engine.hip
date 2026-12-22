@@ -5,6 +5,7 @@
 #include "m4_router.hpp"
 #include "prefill_gdn.hpp"
 #include "prefill_wmma.hpp"
+#include "qwen4_depth.hpp"
 #include "qwen4_engine.hpp"
 #include "qwen4_kernels.hpp"
 #include "repack.hpp"
@@ -3067,29 +3068,31 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     }
     bool cancelled = on_token && !on_token(token);
 
-    int    pos       = res.prompt_tokens;
-    auto & seq       = impl_->slots[0];
-    int    cur_depth = std::min(draft_depth, 2);
+    int        pos = res.prompt_tokens;
+    auto &     seq = impl_->slots[0];
+    DraftDepth policy(draft_depth);
 
     if (!res.stopped_eog && !cancelled) {
         while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
             const int rem = std::min(max_tokens - int(res.tokens.size()), impl_->cfg.capacity - pos);
             const int depth =
-                std::min({ cur_depth, std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
+                std::min({ policy.depth(), std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
+            const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
+            const bool warm   = (sparse ? impl_->qsa_graph_exec : impl_->graph_exec)[depth] != nullptr;
+            const auto start  = Clock::now();
 
             // 1. Draft `depth` tokens in a chained GPU graph pass (single end-of-chain sync).
-            const bool trace = impl_->cfg.spec_stats && depth >= 0 && depth < 4;
-            const auto draft_start = trace ? Clock::now() : Clock::time_point{};
-            int32_t batch[4] = { token, 0, 0, 0 };
+            const bool trace    = impl_->cfg.spec_stats && depth >= 0 && depth < 4;
+            int32_t    batch[4] = { token, 0, 0, 0 };
             if (depth > 0) {
                 impl_->run_mtp_chain(seq, token, seq.mtp_pos, depth, impl_->cfg.draft_vocab_limit, batch + 1,
                                      logit_row);
             }
 
             // 2. Verify all `rows` tokens in one trunk pass (snapshots t=0,1,2 in-kernel).
-            const auto verify_start = trace ? Clock::now() : Clock::time_point{};
-            const int    rows    = 1 + depth;
-            const size_t hist_sz = seq.token_history.size();
+            const auto   verify_start = trace ? Clock::now() : Clock::time_point{};
+            const int    rows         = 1 + depth;
+            const size_t hist_sz      = seq.token_history.size();
             for (int r = 0; r < rows; ++r) {
                 seq.token_history.push_back(batch[r]);
             }
@@ -3116,24 +3119,23 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             } else if (depth > 0) {
                 impl_->save_mtp_hidden(seq, depth - 1);
                 impl_->run_mtp_kv_fill(seq, batch[depth], seq.mtp_pos + depth);
+            } else if (rem > 1) {
+                // AR pause: pair this token with the previous trunk hidden
+                // before save_mtp_hidden overwrites it. Keep blk.40 ready to probe.
+                impl_->run_mtp_kv_fill(seq, token, seq.mtp_pos);
             }
 
             res.spec_cycles += 1;
             res.spec_drafted += depth;
             res.spec_accepted += accepted;
-            if (depth == cur_depth && draft_depth > 1) {
-                if (accepted == cur_depth) {
-                    cur_depth = std::min(draft_depth, cur_depth + 1);
-                } else if (accepted == 0) {
-                    cur_depth = std::max(1, cur_depth - 1);
-                } else if (cur_depth == 3 && accepted == 1) {
-                    cur_depth = 2;
-                }
-            }
             pos += (accepted + 1);
             seq.mtp_pos += (accepted + 1);
             seq.mtp_state.pooled_blks = std::min(seq.mtp_state.pooled_blks, seq.mtp_pos / kQSARatio);
             impl_->save_mtp_hidden(seq, accepted);
+            const auto finish = Clock::now();
+            if (depth == policy.depth()) {
+                policy.observe(accepted, warm ? elapsed_ms(start, finish) : 0.0);
+            }
             if (trace) {
                 // Wall time between existing synchronization points. Deferred GPU work
                 // from commit can be charged to the next draft; never fence for stats.
@@ -3145,9 +3147,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                     const int limit = impl_->cfg.draft_vocab_limit;
                     s.above_prefix += limit > 0 && next_tok >= limit;
                 }
-                s.draft_ms += elapsed_ms(draft_start, verify_start);
+                s.draft_ms += elapsed_ms(start, verify_start);
                 s.verify_ms += elapsed_ms(verify_start, commit_start);
-                s.commit_ms += elapsed_ms(commit_start, Clock::now());
+                s.commit_ms += elapsed_ms(commit_start, finish);
             }
 
             // Publish accepted drafts + bonus verified token

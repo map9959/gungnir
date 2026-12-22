@@ -285,6 +285,10 @@ target_link_libraries(gungnir-dflash-test PRIVATE gungnir_mtp gungnir_m2)
 gungnir_add_gpu_test(qwen4-kernels gungnir-qwen4-kernels-test tests/gpu/qwen4/qwen4_kernels_test.hip)
 target_link_libraries(gungnir-qwen4-kernels-test PRIVATE gungnir_qwen4 gungnir_m4 gungnir_m2)
 
+add_executable(gungnir-qwen4-depth-test tests/cpu/qwen4_depth_test.cpp)
+target_include_directories(gungnir-qwen4-depth-test PRIVATE src/qwen4)
+add_test(NAME qwen4-depth COMMAND gungnir-qwen4-depth-test)
+
 add_executable(gungnir-gguf-toks-test tests/gpu/e2e/gguf_toks_test.cpp)
 target_link_libraries(gungnir-gguf-toks-test PRIVATE gungnir_gguf)
 target_compile_options(gungnir-gguf-toks-test PRIVATE ${GUNGNIR_FLAGS})
