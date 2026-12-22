@@ -80,6 +80,15 @@ With lossy MQ4, the same 33,389-token request completed 128 tokens in
 Both 32K decode figures are single samples. Neither first-text time is
 a `pf32k` measurement: that workload uses a separate prompt and warm-up.
 
+The stride-fixed MQ4 prefill controls used the same prompt counts as the
+original-weight table. Each has one timed request after warm-up. The 32K
+row uses the successful retry after an initial timeout.
+
+| MQ4 | 1K | 2K | 8K | 16K | 32K |
+|---|---:|---:|---:|---:|---:|
+| TTFT (s) | 0.601 | 1.203 | 4.790 | 10.771 | 31.800 |
+| Prefill tok/s | 1,877.40 | 1,832.37 | 1,708.10 | 1,542.56 | 1,050.60 |
+
 At 8K the two timed first-text latencies were 4.659 and 4.657 seconds.
 The baseline 16K warm-up completed in 12.51 seconds, but the first timed
 request timed out. A fresh 16K run with the longer client timeout gave
