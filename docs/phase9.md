@@ -34,6 +34,11 @@ are initial measurements on `7e9c8c1` except for 32K, which requires the
 larger KV stride in `7de3cd5`. [Loom's published rates](https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/blob/main/info.json)
 use 123 W; Gungnir ran at 100 W. All rates are tokens per second.
 
+These historical measurements predate the [pinned upload fix](phase9-prefill-batching.md#five-chunk-test).
+Any request with more than two queued prefill chunks could reuse a host
+buffer prematurely. Treat those rates as observations of the old system;
+they cannot establish a speedup on identical output.
+
 | Workload | Prompt tokens | Timed samples | Gungnir original | Loom original |
 | --- | ---: | ---: | ---: | ---: |
 | Short decode | 29 | 1 | 53.88 | 93.5 |
