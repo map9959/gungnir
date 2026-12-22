@@ -77,3 +77,18 @@ agreement with M3 after the policy switched to AR. Neither the contextual
 16,384 nor the 65,536 run paused; both matched the old M4 reference for
 all 300 tokens. These runs generated different suffixes, so they cannot
 measure the throughput effect of the pause policy on identical text.
+
+## Corrected verification
+
+With `5250f55` and the experimental sparse replay patch, M4 matched all
+300 M3 essay tokens at each of `--draft-vocab 256`, `16384` and `65536`
+with both FP16 and Q8 KV. The Q8 runs used a separate `--mode m3 --kv-q8`
+reference. All six prompt top-64 KLD and maximum logit differences were
+zero. These checks compare each cache format with its own reference.
+
+The same build passed 34/34 CTests and the six frozen 512/2048/4096
+Qwen4 and Qwen3.6 checks (384/384 tokens, zero prompt KLD). The long
+MQ4/FP16 mixed test passed all four transition depths with zero KLD,
+including rollback of a pooled block. Its separate contiguous-versus-
+chunked long prefix matched 6/10. [Sparse replay](phase9-qsa.md) was
+subsequently dropped after the performance comparison.
