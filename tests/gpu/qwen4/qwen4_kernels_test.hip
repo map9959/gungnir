@@ -473,6 +473,203 @@ void test_qsa_topk_selection() {
     (void) hipFree(d_cnt);
 }
 
+void test_mtp_prefill_and_snapshot() {
+    constexpr int M   = 3;
+    constexpr int eps = 1;
+    (void) eps;
+    std::vector<float> h_emb(M * kDim), h_prev(kHCDim), h_trunk(M * kHCDim), h_enorm(kDim), h_hnorm(kHCDim);
+    for (size_t i = 0; i < h_emb.size(); ++i) {
+        h_emb[i] = det(int(i) + 11);
+    }
+    for (size_t i = 0; i < h_prev.size(); ++i) {
+        h_prev[i] = det(int(i) + 101);
+    }
+    for (size_t i = 0; i < h_trunk.size(); ++i) {
+        h_trunk[i] = det(int(i) + 307);
+    }
+    for (int i = 0; i < kDim; ++i) {
+        h_enorm[i] = 0.5f + 0.25f * det(i + 503);
+    }
+    for (int i = 0; i < kHCDim; ++i) {
+        h_hnorm[i] = 0.5f + 0.25f * det(i + 709);
+    }
+    float *    d_emb = nullptr, *d_prev = nullptr, *d_trunk = nullptr, *d_en = nullptr, *d_hn = nullptr;
+    uint16_t * d_out = nullptr;
+    check_hip(hipMalloc(&d_emb, h_emb.size() * 4), "mtp emb");
+    check_hip(hipMalloc(&d_prev, h_prev.size() * 4), "mtp prev");
+    check_hip(hipMalloc(&d_trunk, h_trunk.size() * 4), "mtp trunk");
+    check_hip(hipMalloc(&d_en, h_enorm.size() * 4), "mtp en");
+    check_hip(hipMalloc(&d_hn, h_hnorm.size() * 4), "mtp hn");
+    check_hip(hipMalloc(&d_out, size_t(M) * kHC * 4096 * sizeof(uint16_t)), "mtp out");
+    check_hip(hipMemcpy(d_emb, h_emb.data(), h_emb.size() * 4, hipMemcpyHostToDevice), "emb h2d");
+    check_hip(hipMemcpy(d_prev, h_prev.data(), h_prev.size() * 4, hipMemcpyHostToDevice), "prev h2d");
+    check_hip(hipMemcpy(d_trunk, h_trunk.data(), h_trunk.size() * 4, hipMemcpyHostToDevice), "trunk h2d");
+    check_hip(hipMemcpy(d_en, h_enorm.data(), h_enorm.size() * 4, hipMemcpyHostToDevice), "en h2d");
+    check_hip(hipMemcpy(d_hn, h_hnorm.data(), h_hnorm.size() * 4, hipMemcpyHostToDevice), "hn h2d");
+
+    std::vector<uint16_t> got(size_t(M) * kHC * 4096);
+    for (bool use_prev : { false, true }) {
+        qwen4_mtp_eh_prep_prefill_kernel<<<dim3(kHC, M), 256>>>(d_emb, d_prev, d_trunk, d_en, d_hn, d_out, M, use_prev,
+                                                                1.e-6f);
+        check_hip(hipMemcpy(got.data(), d_out, got.size() * 2, hipMemcpyDeviceToHost), "mtp eh d2h");
+        for (int m = 0; m < M; ++m) {
+            const float * ep = h_emb.data() + size_t(m) * kDim;
+            double        se = 0.0;
+            for (int i = 0; i < kDim; ++i) {
+                se += double(ep[i]) * ep[i];
+            }
+            const float inv_e = 1.0f / std::sqrt(float(se / kDim) + 1.e-6f);
+            for (int s = 0; s < kHC; ++s) {
+                const float * hp = (use_prev && m == 0) ?
+                                       (h_prev.data() + size_t(s) * kDim) :
+                                       (h_trunk.data() + size_t(m - (use_prev ? 1 : 0)) * kHCDim + size_t(s) * kDim);
+                double        sh = 0.0;
+                for (int i = 0; i < kDim; ++i) {
+                    sh += double(hp[i]) * hp[i];
+                }
+                const float  inv_h = 1.0f / std::sqrt(float(sh / kDim) + 1.e-6f);
+                const auto * row   = got.data() + (size_t(m) * kHC + s) * 4096;
+                for (int i = 0; i < kDim; ++i) {
+                    uint32_t eb = uint32_t(row[i]) << 16, hb = uint32_t(row[2048 + i]) << 16;
+                    float    ef = 0.f, hf = 0.f;
+                    std::memcpy(&ef, &eb, 4);
+                    std::memcpy(&hf, &hb, 4);
+                    const float ref_e = ep[i] * inv_e * h_enorm[i];
+                    const float ref_h = hp[i] * inv_h * h_hnorm[size_t(s) * kDim + i];
+                    if (std::fabs(ef - ref_e) > 0.03f || std::fabs(hf - ref_h) > 0.03f) {
+                        throw std::runtime_error("qwen4_mtp_eh_prep_prefill mismatch");
+                    }
+                }
+            }
+        }
+    }
+    check_hip(hipFree(d_emb), "free emb");
+    check_hip(hipFree(d_prev), "free prev");
+    check_hip(hipFree(d_trunk), "free trunk");
+    check_hip(hipFree(d_en), "free en");
+    check_hip(hipFree(d_hn), "free hn");
+    check_hip(hipFree(d_out), "free out");
+
+    // Verify qwen4_kv_store_only_kernel matches qwen4_attn_prep_kv_kernel for both FP16 and Q8_0.
+    constexpr int      T = 2, cap = 32, base = 7;
+    std::vector<float> qg(T * 8192, 0.f), kr(T * 512), vr(T * 512), qn(256, 1.f), kn(256);
+    for (size_t i = 0; i < kr.size(); ++i) {
+        kr[i] = det(int(i) + 19);
+        vr[i] = det(int(i) + 97);
+    }
+    for (int i = 0; i < 256; ++i) {
+        kn[i] = 0.7f + 0.2f * det(i + 211);
+    }
+    float *d_qg = nullptr, *d_kr = nullptr, *d_vr = nullptr, *d_qn = nullptr, *d_kn = nullptr, *d_qo = nullptr,
+          *d_go         = nullptr;
+    int *        d_pos  = nullptr;
+    void *       kc_ref = nullptr, *vc_ref = nullptr, *kc_got = nullptr, *vc_got = nullptr;
+    const size_t kv_sz = size_t(2) * cap * 512;
+    check_hip(hipMalloc(&d_qg, qg.size() * 4), "qg");
+    check_hip(hipMalloc(&d_kr, kr.size() * 4), "kr");
+    check_hip(hipMalloc(&d_vr, vr.size() * 4), "vr");
+    check_hip(hipMalloc(&d_qn, qn.size() * 4), "qn");
+    check_hip(hipMalloc(&d_kn, kn.size() * 4), "kn");
+    check_hip(hipMalloc(&d_qo, T * 4096 * 4), "qo");
+    check_hip(hipMalloc(&d_go, T * 4096 * 4), "go");
+    check_hip(hipMalloc(&d_pos, sizeof(int)), "pos");
+    check_hip(hipMalloc(&kc_ref, kv_sz), "kc_ref");
+    check_hip(hipMalloc(&vc_ref, kv_sz), "vc_ref");
+    check_hip(hipMalloc(&kc_got, kv_sz), "kc_got");
+    check_hip(hipMalloc(&vc_got, kv_sz), "vc_got");
+    check_hip(hipMemcpy(d_qg, qg.data(), qg.size() * 4, hipMemcpyHostToDevice), "qg h2d");
+    check_hip(hipMemcpy(d_kr, kr.data(), kr.size() * 4, hipMemcpyHostToDevice), "kr h2d");
+    check_hip(hipMemcpy(d_vr, vr.data(), vr.size() * 4, hipMemcpyHostToDevice), "vr h2d");
+    check_hip(hipMemcpy(d_qn, qn.data(), qn.size() * 4, hipMemcpyHostToDevice), "qn h2d");
+    check_hip(hipMemcpy(d_kn, kn.data(), kn.size() * 4, hipMemcpyHostToDevice), "kn h2d");
+    check_hip(hipMemcpy(d_pos, &base, sizeof(int), hipMemcpyHostToDevice), "pos h2d");
+    std::vector<uint8_t> h_ref(kv_sz), h_got(kv_sz);
+    for (bool kv_q8 : { false, true }) {
+        check_hip(hipMemset(kc_ref, 0, kv_sz), "zero kc_ref");
+        check_hip(hipMemset(vc_ref, 0, kv_sz), "zero vc_ref");
+        check_hip(hipMemset(kc_got, 0, kv_sz), "zero kc_got");
+        check_hip(hipMemset(vc_got, 0, kv_sz), "zero vc_got");
+        qwen4_attn_prep_kv_kernel<<<dim3(18, T), 256>>>(d_qg, d_kr, d_vr, d_qn, d_kn, d_qo, d_go, kc_ref, vc_ref, base,
+                                                        cap, T, kv_q8, 10000000.0f, 1.e-6f);
+        qwen4_kv_store_only_kernel<true>
+            <<<dim3(2, T), 256>>>(d_kr, d_vr, d_kn, kc_got, vc_got, 0, d_pos, cap, T, kv_q8, 10000000.0f, 1.e-6f);
+        check_hip(hipMemcpy(h_ref.data(), kc_ref, kv_sz, hipMemcpyDeviceToHost), "kc_ref d2h");
+        check_hip(hipMemcpy(h_got.data(), kc_got, kv_sz, hipMemcpyDeviceToHost), "kc_got d2h");
+        if (h_ref != h_got) {
+            throw std::runtime_error("qwen4_kv_store_only K mismatch");
+        }
+        check_hip(hipMemcpy(h_ref.data(), vc_ref, kv_sz, hipMemcpyDeviceToHost), "vc_ref d2h");
+        check_hip(hipMemcpy(h_got.data(), vc_got, kv_sz, hipMemcpyDeviceToHost), "vc_got d2h");
+        if (h_ref != h_got) {
+            throw std::runtime_error("qwen4_kv_store_only V mismatch");
+        }
+    }
+    check_hip(hipFree(d_qg), "free qg");
+    check_hip(hipFree(d_kr), "free kr");
+    check_hip(hipFree(d_vr), "free vr");
+    check_hip(hipFree(d_qn), "free qn");
+    check_hip(hipFree(d_kn), "free kn");
+    check_hip(hipFree(d_qo), "free qo");
+    check_hip(hipFree(d_go), "free go");
+    check_hip(hipFree(d_pos), "free pos");
+    check_hip(hipFree(kc_ref), "free kc_ref");
+    check_hip(hipFree(vc_ref), "free vc_ref");
+    check_hip(hipFree(kc_got), "free kc_got");
+    check_hip(hipFree(vc_got), "free vc_got");
+
+    // Verify qwen4_restore_snapshot_kernel restores GDN, conv, and PLE slots accurately.
+    float *          d_g = nullptr, *d_gb = nullptr, *d_c = nullptr, *d_cb = nullptr, *d_p = nullptr, *d_pb = nullptr;
+    constexpr size_t g_sz = 32 * 128 * 128, c_sz = 8192 * 3, p_sz = 9 * kHCDim;
+    check_hip(hipMalloc(&d_g, g_sz * 4), "g");
+    check_hip(hipMalloc(&d_gb, 3 * g_sz * 4), "gb");
+    check_hip(hipMalloc(&d_c, c_sz * 4), "c");
+    check_hip(hipMalloc(&d_cb, 3 * c_sz * 4), "cb");
+    check_hip(hipMalloc(&d_p, p_sz * 4), "p");
+    check_hip(hipMalloc(&d_pb, 3 * p_sz * 4), "pb");
+    std::vector<float> h_gb(3 * g_sz), h_cb(3 * c_sz), h_pb(3 * p_sz), h_out(g_sz);
+    for (size_t i = 0; i < h_gb.size(); ++i) {
+        h_gb[i] = float((i * 17) % 1024);
+    }
+    for (size_t i = 0; i < h_cb.size(); ++i) {
+        h_cb[i] = float((i * 13) % 512);
+    }
+    for (size_t i = 0; i < h_pb.size(); ++i) {
+        h_pb[i] = float((i * 11) % 256);
+    }
+    check_hip(hipMemcpy(d_gb, h_gb.data(), h_gb.size() * 4, hipMemcpyHostToDevice), "gb h2d");
+    check_hip(hipMemcpy(d_cb, h_cb.data(), h_cb.size() * 4, hipMemcpyHostToDevice), "cb h2d");
+    check_hip(hipMemcpy(d_pb, h_pb.data(), h_pb.size() * 4, hipMemcpyHostToDevice), "pb h2d");
+    SnapshotTable tab{};
+    tab.gdn[0]      = d_g;
+    tab.gdn_bak[0]  = d_gb;
+    tab.conv[0]     = d_c;
+    tab.conv_bak[0] = d_cb;
+    tab.ple         = d_p;
+    tab.ple_bak     = d_pb;
+    tab.n_gdn       = 1;
+    qwen4_restore_snapshot_kernel<<<dim3(64, 2), 256>>>(tab, 2);
+    check_hip(hipMemcpy(h_out.data(), d_g, g_sz * 4, hipMemcpyDeviceToHost), "g d2h");
+    if (!std::equal(h_out.begin(), h_out.end(), h_gb.begin() + 2 * g_sz)) {
+        throw std::runtime_error("restore_snapshot GDN mismatch");
+    }
+    h_out.resize(c_sz);
+    check_hip(hipMemcpy(h_out.data(), d_c, c_sz * 4, hipMemcpyDeviceToHost), "c d2h");
+    if (!std::equal(h_out.begin(), h_out.end(), h_cb.begin() + 2 * c_sz)) {
+        throw std::runtime_error("restore_snapshot conv mismatch");
+    }
+    h_out.resize(p_sz);
+    check_hip(hipMemcpy(h_out.data(), d_p, p_sz * 4, hipMemcpyDeviceToHost), "p d2h");
+    if (!std::equal(h_out.begin(), h_out.end(), h_pb.begin() + 2 * p_sz)) {
+        throw std::runtime_error("restore_snapshot ple mismatch");
+    }
+    check_hip(hipFree(d_g), "free g");
+    check_hip(hipFree(d_gb), "free gb");
+    check_hip(hipFree(d_c), "free c");
+    check_hip(hipFree(d_cb), "free cb");
+    check_hip(hipFree(d_p), "free p");
+    check_hip(hipFree(d_pb), "free pb");
+}
+
 }  // namespace
 
 int main() {
@@ -482,6 +679,7 @@ int main() {
     test_gdn_layout();
     test_router();
     test_qsa_topk_selection();
+    test_mtp_prefill_and_snapshot();
     std::printf("qwen4-kernels-test: PASS\n");
     return 0;
 }

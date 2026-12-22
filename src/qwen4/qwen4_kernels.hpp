@@ -1981,6 +1981,184 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage2_kernel(const float * 
     }
 }
 
+// Store K (RMSNorm + IMRoPE) and V into per-layer KV cache (FP16 or Q8_0), skipping Q/gate.
+// Used for blk.40 MTP prompt prefill and graphed full-acceptance KV catch-up.
+// Grid: dim3(2, T), Block: 256 threads.
+template <bool DevPos>
+__global__ __launch_bounds__(256) void qwen4_kv_store_only_kernel(const float * __restrict__ k_raw,
+                                                                  const float * __restrict__ v_raw,
+                                                                  const float * __restrict__ k_norm,
+                                                                  void * __restrict__ kc,
+                                                                  void * __restrict__ vc,
+                                                                  int base_pos_arg,
+                                                                  const int * __restrict__ d_base_pos,
+                                                                  int   capacity,
+                                                                  int   n_tokens,
+                                                                  bool  kv_q8,
+                                                                  float freq_base,
+                                                                  float eps) {
+    __shared__ float sm[8], vec[256];
+    const int        kvh = int(blockIdx.x);
+    const int        t   = int(blockIdx.y);
+    if (t >= n_tokens) {
+        return;
+    }
+    const int     d        = int(threadIdx.x);
+    const int     wave     = d >> 5;
+    const int     lane     = d & 31;
+    const int     base_pos = DevPos ? *d_base_pos : base_pos_arg;
+    const int     pos      = base_pos + t;
+    const float * kp       = k_raw + (size_t(t) * 2 + kvh) * 256;
+    const float * vp       = v_raw + (size_t(t) * 2 + kvh) * 256;
+    const float   kv       = kp[d];
+    float         ss       = q4_wave_sum(kv * kv);
+    if (lane == 0) {
+        sm[wave] = ss;
+    }
+    __syncthreads();
+    const float inv = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7]) / 256.0f + eps);
+    vec[d]          = (kv * inv) * k_norm[d];
+    __syncthreads();
+    float kout = vec[d];
+    if (d < 64) {
+        const int   pair  = (d < 32) ? d : (d - 32);
+        const float theta = float(pos) * powf(freq_base, -float(2 * pair) / 64.0f);
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float x0 = vec[pair], x1 = vec[pair + 32];
+        kout = (d < 32) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+    }
+    const float vout = vp[d];
+    if (kv_q8) {
+        unsigned char * kdst = static_cast<unsigned char *>(kc) + (size_t(kvh) * capacity + pos) * 272 + wave * 34;
+        unsigned char * vdst = static_cast<unsigned char *>(vc) + (size_t(kvh) * capacity + pos) * 272 + wave * 34;
+        const float     kmx  = q4_wave_max(fabsf(kout));
+        const float     kd   = kmx / 127.0f;
+        kdst[2 + lane]       = static_cast<unsigned char>((kmx == 0.0f) ? 0 : int8_t(roundf(kout / kd)));
+        if (lane == 0) {
+            const uint16_t hb = __half_as_ushort(__float2half_rn(kd));
+            kdst[0]           = static_cast<unsigned char>(hb & 0xFFu);
+            kdst[1]           = static_cast<unsigned char>(hb >> 8);
+        }
+        const float vmx = q4_wave_max(fabsf(vout));
+        const float vd  = vmx / 127.0f;
+        vdst[2 + lane]  = static_cast<unsigned char>((vmx == 0.0f) ? 0 : int8_t(roundf(vout / vd)));
+        if (lane == 0) {
+            const uint16_t hb = __half_as_ushort(__float2half_rn(vd));
+            vdst[0]           = static_cast<unsigned char>(hb & 0xFFu);
+            vdst[1]           = static_cast<unsigned char>(hb >> 8);
+        }
+    } else {
+        static_cast<__half *>(kc)[(size_t(kvh) * capacity + pos) * 256 + d] = __float2half_rn(kout);
+        static_cast<__half *>(vc)[(size_t(kvh) * capacity + pos) * 256 + d] = __float2half_rn(vout);
+    }
+}
+
+struct SnapshotTable {
+    float * conv[30];
+    float * conv_bak[30];
+    float * gdn[30];
+    float * gdn_bak[30];
+    float * ple;
+    float * ple_bak;
+    int     n_gdn;
+};
+
+// Restore all 30 GDN states, conv histories, and optional PLE conv history in one vectorized launch.
+// Grid: dim3(64, n_gdn + (ple ? 1 : 0)), Block: 256.
+__global__ __launch_bounds__(256) void qwen4_restore_snapshot_kernel(SnapshotTable tab, int row) {
+    const int layer = int(blockIdx.y);
+    const int tid   = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int step  = int(gridDim.x) * 256;
+    if (layer < tab.n_gdn) {
+        constexpr int kGdnVec  = (32 * 128 * 128) / 4;
+        constexpr int kConvVec = (8192 * 3) / 4;
+        auto *        g_dst    = reinterpret_cast<float4 *>(tab.gdn[layer]);
+        const auto *  g_src    = reinterpret_cast<const float4 *>(tab.gdn_bak[layer] + size_t(row) * 32 * 128 * 128);
+        for (int i = tid; i < kGdnVec; i += step) {
+            g_dst[i] = g_src[i];
+        }
+        auto *       c_dst = reinterpret_cast<float4 *>(tab.conv[layer]);
+        const auto * c_src = reinterpret_cast<const float4 *>(tab.conv_bak[layer] + size_t(row) * 8192 * 3);
+        for (int i = tid; i < kConvVec; i += step) {
+            c_dst[i] = c_src[i];
+        }
+    } else if (tab.ple && tab.ple_bak) {
+        constexpr int kPleVec = (9 * kHCDim) / 4;
+        auto *        p_dst   = reinterpret_cast<float4 *>(tab.ple);
+        const auto *  p_src   = reinterpret_cast<const float4 *>(tab.ple_bak + size_t(row) * 9 * kHCDim);
+        for (int i = tid; i < kPleVec; i += step) {
+            p_dst[i] = p_src[i];
+        }
+    }
+}
+
+// Prefill MTP input prep: RMSNorm(emb[m], enorm) + grouped RMSNorm(h[m], hnorm[s]) -> BF16 [M*4, 4096].
+// When use_prev is true (base_pos > 0), m==0 reads prev_h and m>0 reads trunk_h[m-1].
+// When use_prev is false (base_pos == 0), m reads trunk_h[m] (paired with tokens[m+1]).
+// Grid: dim3(kHC, M), Block: 256.
+__global__ __launch_bounds__(256) void qwen4_mtp_eh_prep_prefill_kernel(const float * __restrict__ emb,
+                                                                        const float * __restrict__ prev_h,
+                                                                        const float * __restrict__ trunk_h,
+                                                                        const float * __restrict__ enorm,
+                                                                        const float * __restrict__ hnorm,
+                                                                        uint16_t * __restrict__ eh_bf16,
+                                                                        int   m_count,
+                                                                        bool  use_prev,
+                                                                        float eps) {
+    __shared__ float se[8], sh[8];
+    const int        s = int(blockIdx.x);
+    const int        m = int(blockIdx.y);
+    if (m >= m_count) {
+        return;
+    }
+    const int     tid  = int(threadIdx.x);
+    const int     wave = tid >> 5;
+    const int     lane = tid & 31;
+    const float * ep   = emb + size_t(m) * kDim;
+    const float * hp   = (use_prev && m == 0) ? (prev_h + size_t(s) * kDim) :
+                                                (trunk_h + size_t(m - (use_prev ? 1 : 0)) * kHCDim + size_t(s) * kDim);
+
+    float ev[8], hv[8];
+    float sse = 0.0f, ssh = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = (wave * 8 + i) * 32 + lane;
+        ev[i]         = ep[idx];
+        hv[i]         = hp[idx];
+        sse           = fmaf(ev[i], ev[i], sse);
+        ssh           = fmaf(hv[i], hv[i], ssh);
+    }
+    sse = q4_wave_sum(sse);
+    ssh = q4_wave_sum(ssh);
+    if (lane == 0) {
+        se[wave] = sse;
+        sh[wave] = ssh;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        float te = (lane < 8) ? se[lane] : 0.0f;
+        float th = (lane < 8) ? sh[lane] : 0.0f;
+        te       = q4_wave_sum(te);
+        th       = q4_wave_sum(th);
+        if (lane == 0) {
+            se[0] = rsqrtf(te / float(kDim) + eps);
+            sh[0] = rsqrtf(th / float(kDim) + eps);
+        }
+    }
+    __syncthreads();
+    const float   inv_e = se[0], inv_h = sh[0];
+    const float * hnw = hnorm + size_t(s) * kDim;
+    uint16_t *    dst = eh_bf16 + (size_t(m) * kHC + s) * 4096;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int   idx = (wave * 8 + i) * 32 + lane;
+        const float e   = (ev[i] * inv_e) * enorm[idx];
+        const float h   = (hv[i] * inv_h) * hnw[idx];
+        dst[idx]        = prefill_fast::f32_to_bf16_rne(e);
+        dst[2048 + idx] = prefill_fast::f32_to_bf16_rne(h);
+    }
+}
+
 // ============================================================================
 // 8. Qwen 4 MTP (blk.40) Input Preparation Kernel
 // ============================================================================
