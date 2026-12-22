@@ -49,18 +49,22 @@ From a configured checkout with `MODEL` set to the first Qwen 4 GGUF shard:
 scripts/run_build.sh -- cmake --build build --target gungnir-qwen4-reference gungnir-bench qwen4-reference-test
 ctest --test-dir build -R '^qwen4-reference$' --output-on-failure
 scripts/run_gpu.sh -- build/gungnir-qwen4-reference check case.ids case.f32 "$MODEL" 1e-3
+scripts/run_gpu.sh -- build/gungnir-qwen4-reference check-cached case.ids case.f32 "$MODEL" 1e-3
 ```
 
-Choose the KLD limit before testing (`1e-3` is an example). Each step
+Choose the KLD limit before testing (`1e-3` is an example). Each `check` step
 recomputes the full reference prefix via `eval_last_logits`, even after a
 greedy mismatch. This measures prefill on fixed inputs and can be slow.
+`check-cached` compares the same initial logits, verifies the batch prefill
+seed, then feeds one external token at a time through `batch_decode` with
+one active slot. It compares the incremental logits at each forced prefix.
 Each row must match argmax and satisfy full-vocabulary KL(external || Gungnir)
 in nats. Maximum absolute logit error is diagnostic. On a mismatch each
 `*_gap` measures how far that runtime's winner outranks the other runtime's
 winner in its own logits. `forced_matches` counts individual correct choices
 across all rows, including those after divergence. A separate native M3
 generation must match **all** greedy IDs with EOS ignored. This checks
-incremental token selection; incremental logits are not collected. Exit
+free-running token selection separately from the forced comparisons. Exit
 codes: 0 pass, 1 numerical/token mismatch, 2 input or runtime error.
 
 For M4 regression checks, export a GNOR v1 file at zero-based step 0 or
