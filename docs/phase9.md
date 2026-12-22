@@ -81,6 +81,13 @@ with zero prompt top-64 KLD. Draft acceptance was 100% on these repetitive
 inputs. This tests regression against the engine itself; see the independent
 reference procedure below for external comparisons.
 
+The longer printing-press essay exposes a difference that these prompts
+miss. With the same 65,536-row draft budget, baseline M4 first disagreed
+with M3 at output 61. [Full-width MTP normalization](phase9-norm.md)
+did not resolve that difference and lowered observed prose throughput
+by 5.91%. We retained per-stream normalization. GNOR's KLD describes
+the prompt prediction only; check the greedy prefix separately.
+
 At `f0e81a4`, `gungnir-batch-test "$MODEL" --mtp --wide` and the separate
 `--mtp --scheduler` check passed on both original-weight models. With
 identical prefill chunks, maximum AR KLD versus isolated execution was
