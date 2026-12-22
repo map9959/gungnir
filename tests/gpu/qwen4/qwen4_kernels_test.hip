@@ -670,6 +670,306 @@ void test_mtp_prefill_and_snapshot() {
     check_hip(hipFree(d_pb), "free pb");
 }
 
+void test_gdn_512_and_qsa_splitkv() {
+    // 1. Verify 512-thread 0-spill GDN recurrence (T=2 with snapshot backup) against CPU FP32 reference.
+    constexpr int      T = 2, H = 32, D = 128;
+    std::vector<float> h_conv(T * 8192), h_qg(T * 12288), h_ba(T * 64), h_dt(H), h_da(H), h_nw(D);
+    std::vector<float> h_state(size_t(H) * D * D);
+    for (size_t i = 0; i < h_conv.size(); ++i) {
+        h_conv[i] = 0.25f * det(int(i) + 3);
+    }
+    for (size_t i = 0; i < h_qg.size(); ++i) {
+        h_qg[i] = 0.5f * det(int(i) + 17);
+    }
+    for (size_t i = 0; i < h_ba.size(); ++i) {
+        h_ba[i] = 0.5f * det(int(i) + 29);
+    }
+    for (int i = 0; i < H; ++i) {
+        h_dt[i] = 0.1f * det(i + 41);
+        h_da[i] = -0.2f - 0.1f * std::fabs(det(i + 53));
+    }
+    for (int i = 0; i < D; ++i) {
+        h_nw[i] = 0.8f + 0.2f * det(i + 67);
+    }
+    for (size_t i = 0; i < h_state.size(); ++i) {
+        h_state[i] = 0.05f * det(int(i) + 83);
+    }
+    std::vector<float> ref_state = h_state;
+    std::vector<float> ref_snap(size_t(H) * D * D), ref_out(T * 4096);
+    for (int h = 0; h < H; ++h) {
+        const int kh = h & 15;
+        for (int t = 0; t < T; ++t) {
+            const float b    = 1.0f / (1.0f + std::exp(-h_ba[t * 64 + h]));
+            const float a_in = h_ba[t * 64 + 32 + h] + h_dt[h];
+            const float sp   = a_in > 20.0f ? a_in : std::log(1.0f + std::exp(a_in));
+            const float g    = std::exp(sp * h_da[h]);
+            float       sq_v[D];
+            double      ss = 0.0;
+            for (int v = 0; v < D; ++v) {
+                float * sr = ref_state.data() + (size_t(h) * D + v) * D;
+                float   sk = 0.0f;
+                for (int k = 0; k < D; ++k) {
+                    sr[k] *= g;
+                    sk += sr[k] * h_conv[t * 8192 + 2048 + kh * D + k];
+                }
+                const float delta = b * (h_conv[t * 8192 + 4096 + h * D + v] - sk);
+                float       sq    = 0.0f;
+                for (int k = 0; k < D; ++k) {
+                    sr[k] += delta * h_conv[t * 8192 + 2048 + kh * D + k];
+                    sq += sr[k] * h_conv[t * 8192 + kh * D + k];
+                }
+                sq_v[v] = sq;
+                ss += double(sq) * sq;
+                if (t == 0) {
+                    std::memcpy(ref_snap.data() + (size_t(h) * D + v) * D, sr, D * sizeof(float));
+                }
+            }
+            const float inv = 1.0f / std::sqrt(float(ss / D) + 1.e-6f);
+            for (int v = 0; v < D; ++v) {
+                const float zv                = h_qg[t * 12288 + 8192 + h * D + v];
+                ref_out[t * 4096 + h * D + v] = ((sq_v[v] * inv) * h_nw[v]) * (1.0f / (1.0f + std::exp(-zv)));
+            }
+        }
+    }
+    float *  d_conv = nullptr, *d_qg = nullptr, *d_ba = nullptr, *d_dt = nullptr, *d_da = nullptr, *d_nw = nullptr;
+    float *  d_st = nullptr, *d_snap = nullptr, *d_od = nullptr;
+    int8_t * d_oq8 = nullptr;
+    check_hip(hipMalloc(&d_conv, h_conv.size() * 4), "conv");
+    check_hip(hipMalloc(&d_qg, h_qg.size() * 4), "qg");
+    check_hip(hipMalloc(&d_ba, h_ba.size() * 4), "ba");
+    check_hip(hipMalloc(&d_dt, h_dt.size() * 4), "dt");
+    check_hip(hipMalloc(&d_da, h_da.size() * 4), "da");
+    check_hip(hipMalloc(&d_nw, h_nw.size() * 4), "nw");
+    check_hip(hipMalloc(&d_st, h_state.size() * 4), "st");
+    check_hip(hipMalloc(&d_snap, 3 * h_state.size() * 4), "snap");
+    check_hip(hipMalloc(&d_oq8, T * 4096), "oq8");
+    check_hip(hipMalloc(&d_od, T * 128 * 4), "od");
+    check_hip(hipMemcpy(d_conv, h_conv.data(), h_conv.size() * 4, hipMemcpyHostToDevice), "conv h2d");
+    check_hip(hipMemcpy(d_qg, h_qg.data(), h_qg.size() * 4, hipMemcpyHostToDevice), "qg h2d");
+    check_hip(hipMemcpy(d_ba, h_ba.data(), h_ba.size() * 4, hipMemcpyHostToDevice), "ba h2d");
+    check_hip(hipMemcpy(d_dt, h_dt.data(), h_dt.size() * 4, hipMemcpyHostToDevice), "dt h2d");
+    check_hip(hipMemcpy(d_da, h_da.data(), h_da.size() * 4, hipMemcpyHostToDevice), "da h2d");
+    check_hip(hipMemcpy(d_nw, h_nw.data(), h_nw.size() * 4, hipMemcpyHostToDevice), "nw h2d");
+    check_hip(hipMemcpy(d_st, h_state.data(), h_state.size() * 4, hipMemcpyHostToDevice), "st h2d");
+    qwen4_gdn_recur_sigmoid_quant_kernel<<<32, 512>>>(d_conv, d_qg, d_ba, d_dt, d_da, d_nw, d_st, d_snap, d_oq8, d_od,
+                                                      T, true, 1.e-6f);
+    std::vector<float>  got_st(h_state.size()), got_snap(h_state.size()), got_od(T * 128), got_out(T * 4096);
+    std::vector<int8_t> got_oq8(T * 4096);
+    check_hip(hipMemcpy(got_st.data(), d_st, got_st.size() * 4, hipMemcpyDeviceToHost), "st d2h");
+    check_hip(hipMemcpy(got_snap.data(), d_snap, got_snap.size() * 4, hipMemcpyDeviceToHost), "snap d2h");
+    check_hip(hipMemcpy(got_oq8.data(), d_oq8, got_oq8.size(), hipMemcpyDeviceToHost), "oq8 d2h");
+    check_hip(hipMemcpy(got_od.data(), d_od, got_od.size() * 4, hipMemcpyDeviceToHost), "od d2h");
+    for (int i = 0; i < T * 4096; ++i) {
+        got_out[i] = float(got_oq8[i]) * got_od[i / 32];
+    }
+    float        me_st = 0.f, me_sn = 0.f, me_o = 0.f;
+    const double snr_st = snr_db(ref_state, got_st, me_st);
+    const double snr_sn = snr_db(ref_snap, got_snap, me_sn);
+    const double snr_o  = snr_db(ref_out, got_out, me_o);
+    std::printf("gdn_512: state SNR=%.1f dB (max=%.2e), snap SNR=%.1f dB, q8 out SNR=%.1f dB\n", snr_st, me_st, snr_sn,
+                snr_o);
+    if (snr_st < 100.0 || snr_sn < 100.0 || snr_o < 40.0) {
+        throw std::runtime_error("gdn_512 accuracy mismatch");
+    }
+    check_hip(hipFree(d_conv), "free conv");
+    check_hip(hipFree(d_qg), "free qg");
+    check_hip(hipFree(d_ba), "free ba");
+    check_hip(hipFree(d_dt), "free dt");
+    check_hip(hipFree(d_da), "free da");
+    check_hip(hipFree(d_nw), "free nw");
+    check_hip(hipFree(d_st), "free st");
+    check_hip(hipFree(d_snap), "free snap");
+    check_hip(hipFree(d_oq8), "free oq8");
+    check_hip(hipFree(d_od), "free od");
+
+    // 2. Verify Split-KV QSA sparse decode matches qsa_sparse_gqa_kernel + qwen4_attn_gate_quant_kernel.
+    constexpr int        cap = 2200, sel_n = 2051, splits = 20;
+    std::vector<float>   h_q(4096), h_qgate(8192), h_gate(4096);
+    std::vector<__half>  h_kc(size_t(2) * cap * 256), h_vc(size_t(2) * cap * 256);
+    std::vector<int32_t> h_sel(kQSATopK + kQSARatio);
+    for (int h = 0; h < 16; ++h) {
+        for (int d = 0; d < 256; ++d) {
+            const float qv                 = det(h * 256 + d + 5);
+            const float gv                 = det(h * 256 + d + 5000);
+            h_q[h * 256 + d]               = qv;
+            h_gate[h * 256 + d]            = gv;
+            h_qgate[(2 * h) * 256 + d]     = qv;
+            h_qgate[(2 * h + 1) * 256 + d] = gv;
+        }
+    }
+    for (size_t i = 0; i < h_kc.size(); ++i) {
+        h_kc[i] = __float2half_rn(0.5f * det(int(i % 4099) + 13));
+        h_vc[i] = __float2half_rn(0.5f * det(int(i % 4093) + 71));
+    }
+    for (int i = 0; i < sel_n; ++i) {
+        h_sel[i] = (i * 13) % cap;
+    }
+    float *  d_q = nullptr, *d_qgate = nullptr, *d_gate = nullptr, *d_ao = nullptr, *d_part = nullptr;
+    float *  d_d1 = nullptr, *d_d2 = nullptr;
+    int8_t * d_q8_1 = nullptr, *d_q8_2 = nullptr;
+    __half * d_kc = nullptr, *d_vc = nullptr;
+    int32_t *d_sel = nullptr, *d_cnt = nullptr;
+    check_hip(hipMalloc(&d_q, 4096 * 4), "q");
+    check_hip(hipMalloc(&d_qgate, 8192 * 4), "qgate");
+    check_hip(hipMalloc(&d_gate, 4096 * 4), "gate");
+    check_hip(hipMalloc(&d_ao, 4096 * 4), "ao");
+    check_hip(hipMalloc(&d_part, splits * 16 * 258 * 4), "part");
+    check_hip(hipMalloc(&d_q8_1, 4096), "q8_1");
+    check_hip(hipMalloc(&d_d1, 128 * 4), "d1");
+    check_hip(hipMalloc(&d_q8_2, 4096), "q8_2");
+    check_hip(hipMalloc(&d_d2, 128 * 4), "d2");
+    check_hip(hipMalloc(&d_kc, h_kc.size() * 2), "kc");
+    check_hip(hipMalloc(&d_vc, h_vc.size() * 2), "vc");
+    check_hip(hipMalloc(&d_sel, h_sel.size() * 4), "sel");
+    check_hip(hipMalloc(&d_cnt, 4), "cnt");
+    check_hip(hipMemcpy(d_q, h_q.data(), 4096 * 4, hipMemcpyHostToDevice), "q h2d");
+    check_hip(hipMemcpy(d_qgate, h_qgate.data(), 8192 * 4, hipMemcpyHostToDevice), "qg h2d");
+    check_hip(hipMemcpy(d_gate, h_gate.data(), 4096 * 4, hipMemcpyHostToDevice), "g h2d");
+    check_hip(hipMemcpy(d_kc, h_kc.data(), h_kc.size() * 2, hipMemcpyHostToDevice), "kc h2d");
+    check_hip(hipMemcpy(d_vc, h_vc.data(), h_vc.size() * 2, hipMemcpyHostToDevice), "vc h2d");
+    check_hip(hipMemcpy(d_sel, h_sel.data(), h_sel.size() * 4, hipMemcpyHostToDevice), "sel h2d");
+    check_hip(hipMemcpy(d_cnt, &sel_n, 4, hipMemcpyHostToDevice), "cnt h2d");
+
+    qsa_sparse_gqa_kernel<<<dim3(2, 1), 256>>>(d_q, d_kc, d_vc, d_sel, d_cnt, d_ao, cap, 1, false);
+    qwen4_attn_gate_quant_kernel<<<dim3(16, 1), 256>>>(d_ao, d_gate, d_q8_1, d_d1, nullptr, 1);
+    qsa_sparse_splitkv_pass1_dev<<<dim3(splits, 2, 1), 256>>>(d_q, d_kc, d_vc, d_sel, d_cnt, d_part, cap, 1, splits,
+                                                              false);
+    qsa_sparse_splitkv_reduce_quant<<<dim3(16, 1), 256>>>(d_part, d_qgate, d_q8_2, d_d2, 1, splits);
+    std::vector<int8_t> q1(4096), q2(4096);
+    std::vector<float>  s1(128), s2(128), f1(4096), f2(4096);
+    check_hip(hipMemcpy(q1.data(), d_q8_1, 4096, hipMemcpyDeviceToHost), "q1");
+    check_hip(hipMemcpy(s1.data(), d_d1, 128 * 4, hipMemcpyDeviceToHost), "s1");
+    check_hip(hipMemcpy(q2.data(), d_q8_2, 4096, hipMemcpyDeviceToHost), "q2");
+    check_hip(hipMemcpy(s2.data(), d_d2, 128 * 4, hipMemcpyDeviceToHost), "s2");
+    for (int i = 0; i < 4096; ++i) {
+        f1[i] = float(q1[i]) * s1[i / 32];
+        f2[i] = float(q2[i]) * s2[i / 32];
+    }
+    float        me_qsa = 0.f;
+    const double snr_q  = snr_db(f1, f2, me_qsa);
+    std::printf("qsa_splitkv: SNR=%.1f dB (max=%.2e)\n", snr_q, me_qsa);
+    if (snr_q < 60.0) {
+        throw std::runtime_error("qsa_splitkv mismatch");
+    }
+    // 3. Verify WMMA QSA sparse prefill matches scalar qsa_sparse_gqa + gate -> BF16.
+    uint16_t *d_bf1 = nullptr, *d_bf2 = nullptr;
+    check_hip(hipMalloc(&d_bf1, 4096 * 2), "bf1");
+    check_hip(hipMalloc(&d_bf2, 4096 * 2), "bf2");
+    qwen4_attn_gate_quant_kernel<<<dim3(16, 1), 256>>>(d_ao, d_gate, nullptr, nullptr, d_bf1, 1);
+    qsa_sparse_gqa_wmma_prefill<false><<<dim3(2, 1), 128>>>(d_q, d_qgate, d_kc, d_vc, d_sel, d_cnt, d_bf2, cap, 1);
+    std::vector<uint16_t> b1(4096), b2(4096);
+    check_hip(hipMemcpy(b1.data(), d_bf1, 4096 * 2, hipMemcpyDeviceToHost), "b1");
+    check_hip(hipMemcpy(b2.data(), d_bf2, 4096 * 2, hipMemcpyDeviceToHost), "b2");
+    for (int i = 0; i < 4096; ++i) {
+        uint32_t u1 = uint32_t(b1[i]) << 16, u2 = uint32_t(b2[i]) << 16;
+        std::memcpy(&f1[i], &u1, 4);
+        std::memcpy(&f2[i], &u2, 4);
+    }
+    float        me_wmma = 0.f;
+    const double snr_w   = snr_db(f1, f2, me_wmma);
+    std::printf("qsa_wmma_prefill: SNR=%.1f dB (max=%.2e)\n", snr_w, me_wmma);
+    if (snr_w < 45.0) {
+        throw std::runtime_error("qsa_wmma_prefill mismatch");
+    }
+    // 4. Verify block-grouped WMMA QSA prefill (T=19, partial group + partial causal tail blocks!).
+    constexpr int      TG = 19, g_base = 2050, g_cap = 2100, g_blks = (g_base + TG + 3) / 4, g_groups = (TG + 15) / 16;
+    std::vector<float> gq(TG * 4096), gqg(TG * 8192), gg(TG * 4096);
+    std::vector<int32_t> gsel(TG * (kQSATopK + kQSARatio)), gcnt(TG);
+    for (int t = 0; t < TG; ++t) {
+        for (int h = 0; h < 16; ++h) {
+            for (int d = 0; d < 256; ++d) {
+                const float qv                        = det((t * 16 + h) * 256 + d + 11);
+                const float gv                        = det((t * 16 + h) * 256 + d + 9001);
+                gq[(t * 16 + h) * 256 + d]            = qv;
+                gg[(t * 16 + h) * 256 + d]            = gv;
+                gqg[t * 8192 + (2 * h) * 256 + d]     = qv;
+                gqg[t * 8192 + (2 * h + 1) * 256 + d] = gv;
+            }
+        }
+        const int pos      = g_base + t;
+        const int complete = (pos + 1) / 4;
+        const int tail     = (pos + 1) - complete * 4;
+        int       out_n    = 0;
+        const int start_b  = (t % 3) * 5;
+        for (int b = 0; b < 512; ++b) {
+            const int blk = (start_b + b) % complete;
+            for (int j = 0; j < 4; ++j) {
+                gsel[size_t(t) * (kQSATopK + kQSARatio) + out_n++] = blk * 4 + j;
+            }
+        }
+        for (int j = 0; j < tail; ++j) {
+            gsel[size_t(t) * (kQSATopK + kQSARatio) + out_n++] = complete * 4 + j;
+        }
+        gcnt[t] = out_n;
+    }
+    float *    dg_q = nullptr, *dg_qg = nullptr, *dg_g = nullptr, *dg_ao = nullptr;
+    int32_t *  dg_sel = nullptr, *dg_cnt = nullptr, *dg_ub = nullptr, *dg_uc = nullptr;
+    uint32_t * dg_um = nullptr;
+    uint16_t * dg_b1 = nullptr, *dg_b2 = nullptr;
+    check_hip(hipMalloc(&dg_q, gq.size() * 4), "gq");
+    check_hip(hipMalloc(&dg_qg, gqg.size() * 4), "gqg");
+    check_hip(hipMalloc(&dg_g, gg.size() * 4), "gg");
+    check_hip(hipMalloc(&dg_ao, gq.size() * 4), "gao");
+    check_hip(hipMalloc(&dg_sel, gsel.size() * 4), "gsel");
+    check_hip(hipMalloc(&dg_cnt, gcnt.size() * 4), "gcnt");
+    check_hip(hipMalloc(&dg_ub, g_groups * g_blks * 4), "gub");
+    check_hip(hipMalloc(&dg_um, g_groups * g_blks * 4), "gum");
+    check_hip(hipMalloc(&dg_uc, g_groups * 4), "guc");
+    check_hip(hipMalloc(&dg_b1, TG * 4096 * 2), "gb1");
+    check_hip(hipMalloc(&dg_b2, TG * 4096 * 2), "gb2");
+    check_hip(hipMemcpy(dg_q, gq.data(), gq.size() * 4, hipMemcpyHostToDevice), "gq h2d");
+    check_hip(hipMemcpy(dg_qg, gqg.data(), gqg.size() * 4, hipMemcpyHostToDevice), "gqg h2d");
+    check_hip(hipMemcpy(dg_g, gg.data(), gg.size() * 4, hipMemcpyHostToDevice), "gg h2d");
+    check_hip(hipMemcpy(dg_sel, gsel.data(), gsel.size() * 4, hipMemcpyHostToDevice), "gsel h2d");
+    check_hip(hipMemcpy(dg_cnt, gcnt.data(), gcnt.size() * 4, hipMemcpyHostToDevice), "gcnt h2d");
+    qsa_sparse_gqa_kernel<<<dim3(2, TG), 256>>>(dg_q, d_kc, d_vc, dg_sel, dg_cnt, dg_ao, cap, TG, false);
+    qwen4_attn_gate_quant_kernel<<<dim3(16, TG), 256>>>(dg_ao, dg_g, nullptr, nullptr, dg_b1, TG);
+    qsa_group_union_kernel<<<g_groups, 256>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
+    qsa_sparse_grouped_wmma_prefill<false>
+        <<<dim3(8, g_groups), 128>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base, cap, TG, g_blks);
+    std::vector<uint16_t> gb1(TG * 4096), gb2(TG * 4096);
+    std::vector<float>    gf1(TG * 4096), gf2(TG * 4096);
+    check_hip(hipMemcpy(gb1.data(), dg_b1, gb1.size() * 2, hipMemcpyDeviceToHost), "gb1");
+    check_hip(hipMemcpy(gb2.data(), dg_b2, gb2.size() * 2, hipMemcpyDeviceToHost), "gb2");
+    for (size_t i = 0; i < gb1.size(); ++i) {
+        uint32_t u1 = uint32_t(gb1[i]) << 16, u2 = uint32_t(gb2[i]) << 16;
+        std::memcpy(&gf1[i], &u1, 4);
+        std::memcpy(&gf2[i], &u2, 4);
+    }
+    float        me_grp = 0.f;
+    const double snr_g  = snr_db(gf1, gf2, me_grp);
+    std::printf("qsa_grouped_wmma_prefill (T=%d): SNR=%.1f dB (max=%.2e)\n", TG, snr_g, me_grp);
+    if (snr_g < 45.0) {
+        throw std::runtime_error("qsa_grouped_wmma_prefill mismatch");
+    }
+    check_hip(hipFree(dg_q), "free gq");
+    check_hip(hipFree(dg_qg), "free gqg");
+    check_hip(hipFree(dg_g), "free gg");
+    check_hip(hipFree(dg_ao), "free gao");
+    check_hip(hipFree(dg_sel), "free gsel");
+    check_hip(hipFree(dg_cnt), "free gcnt");
+    check_hip(hipFree(dg_ub), "free gub");
+    check_hip(hipFree(dg_um), "free gum");
+    check_hip(hipFree(dg_uc), "free guc");
+    check_hip(hipFree(dg_b1), "free gb1");
+    check_hip(hipFree(dg_b2), "free gb2");
+    check_hip(hipFree(d_bf1), "free bf1");
+    check_hip(hipFree(d_bf2), "free bf2");
+    check_hip(hipFree(d_q), "free q");
+    check_hip(hipFree(d_qgate), "free qg");
+    check_hip(hipFree(d_gate), "free g");
+    check_hip(hipFree(d_ao), "free ao");
+    check_hip(hipFree(d_part), "free part");
+    check_hip(hipFree(d_q8_1), "free q8_1");
+    check_hip(hipFree(d_d1), "free d1");
+    check_hip(hipFree(d_q8_2), "free q8_2");
+    check_hip(hipFree(d_d2), "free d2");
+    check_hip(hipFree(d_kc), "free kc");
+    check_hip(hipFree(d_vc), "free vc");
+    check_hip(hipFree(d_sel), "free sel");
+    check_hip(hipFree(d_cnt), "free cnt");
+}
+
 }  // namespace
 
 int main() {
@@ -680,6 +980,7 @@ int main() {
     test_router();
     test_qsa_topk_selection();
     test_mtp_prefill_and_snapshot();
+    test_gdn_512_and_qsa_splitkv();
     std::printf("qwen4-kernels-test: PASS\n");
     return 0;
 }

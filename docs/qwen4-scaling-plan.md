@@ -54,21 +54,26 @@
 
 ## 3. Execution Phases
 
-### Phase 1 — Qwen 4 MTP Prompt Prefill, Correctness, & Chained Graph Drafting
+### Phase 1 — Qwen 4 MTP Prompt Prefill, Correctness, & Chained Graph Drafting (`GUNG-252`, Complete)
 - **Files:** `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_kernels.hpp`, `tests/gpu/qwen4/qwen4_kernels_test.hip`
-- Prefill `blk.40` KV cache from shifted trunk hidden states `(h_{p-1}, token_p)` during `prefill_chunk` whenever MTP is enabled (both single-stream and speculative batch slots).
-- Fix `generate_mtp()` full-acceptance `kv_only` fill and QSA `pooled_blks` rollback clamp; unify draft/verify logic with `batch_speculate()`.
-- Eliminate per-draft-token host sync by capturing chained device-driven draft execution (and graphed `kv_only`), plus batched GPU snapshot restore.
-- **Gate:** `ctest`, `gungnir-batch-test --wide --mtp --long`, 64/64 greedy parity vs `main`, measurable MTP acceptance and decode speed gain across `512 / 2,048 / 4,096`.
+- Prefilled `blk.40` KV + QSA indexer cache from shifted trunk hidden states `(h_{p-1}, token_p)` during `prefill_chunk` with zero extra GPU VRAM.
+- Fixed `generate_mtp()` full-acceptance KV catch-up (graphed KV-only fill skipping Q/attention/Wo/FFN/head) and QSA `pooled_blks` rollback clamp; unified with `batch_speculate()`.
+- Chained MTP draft steps in a single device-driven HIP Graph (`1` sync/cycle instead of `3`) and replaced 61 snapshot `hipMemcpyAsync` calls with one batched `float4` restore kernel.
+- **Measured:** `gungnir-bench` `pp512` MTP jumped `55.8 → 98.9` (native) / `65.2 → 118.4` (MQ4); `pp2048` jumped `40.4 → 72.2` (native) / `50.2 → 83.0` (MQ4); `M4` vs `M3` lossless oracle matched `64/64` greedy tokens with `KLD = 0`.
 
-### Phase 2 — Qwen 4 Long-Context QSA Split-KV, Graphed QSA, & 0-Spill Cooperative GDN
+### Phase 2 — Qwen 4 Long-Context QSA Split-KV, Graphed QSA, & 0-Spill Cooperative GDN (`GUNG-253`, Complete)
 - **Files:** `src/qwen4/qwen4_kernels.hpp`, `src/qwen4/qwen4_engine.hip`, `tests/gpu/qwen4/qwen4_kernels_test.hip`
-- Port Qwen 3.6's 0-spill 512-thread cooperative GDN kernel (`sigmoid(z)` gate, coalesced `[h, k, v]`) for both single-stream (`T=1..4` with in-kernel snapshot) and wide batch decode (`T=1..16`).
-- Replace 2-CTA `qsa_sparse_gqa_kernel` decode with a Split-KV sparse attention pass (`16–20 × 2` CTAs) + fused reduce/gate/Q8_1 quantize.
-- Device-parameterize QSA kernels (`d_attn_base`, `d_pooled_blks`) so HIP Graphs stay enabled above `2,051` tokens for both trunk and `blk.40`.
-- Replace 31-pass bit-radix `qsa_select_topk_kernel` with fast multi-bit LDS radix selection (preserving deterministic tie-breaking).
-- Accelerate `> 2,051` QSA prefill using block-grouped WMMA sparse attention.
-- **Target:** Qwen 4 AR flat across `512 / 2,048 / 4,096` (`≥ 50` native, `≥ 60` MQ4); MTP `≥ 65–70` native, `≥ 75–85` MQ4; `4,096` TTFT `≤ 2,100 ms`.
+- Replaced Qwen 4's register-spilling GDN kernel with a 0-spill 512-thread `float4`-coalesced cooperative kernel (`57` VGPRs, `0 B` scratch, `0` spills) separating pure-read burst → register compute → pure-write burst natively on `[h, v, k]` (removing `transpose_gdn_state` ping-pong; 16-row GDN `6.40 ms/step` vs `6.69 ms` baseline).
+- Replaced 2-CTA `qsa_sparse_gqa_kernel` decode with Split-KV sparse attention (`20×2` CTAs + fused `sigmoid(gate)` + Q8_1 quantize) and 4-pass 8-bit LDS radix `qsa_select_topk` (`17` VGPRs, `0` spills, bit-exact tie-breaking).
+- Device-parameterized QSA kernels (`d_attn_base`) to keep HIP Graphs active above `2,051` tokens for both trunk (`T=1..4`) and `blk.40` (`depth=1..3`), and fixed `run_prefill_all`/`eval_last_logits` for prompts with `n % prefill_ub` in `2..4`.
+- Added block-grouped RDNA3.5 FP16 WMMA QSA prefill (`qsa_group_union_kernel` + `qsa_sparse_grouped_wmma_prefill`, 16 query tokens × 2 Q heads sharing 1 KV head, exact per-query causal+selection mask), cutting 4K QSA prefill attention from `545.8 ms` to `143.7 ms` (`3.8×`).
+- **Measured (single-stream `512 / 2,048 / 4,096`):**
+  - AR first text: `301 / 1,115 / 2,317 ms` (`-412 ms` at 4K vs `main`).
+  - AR decode: native `42.8 / 40.6 / 40.5` (`+40% / +43%` at 2K/4K), MQ4 `59.9 / 55.8 / 55.6` (`+56% / +61%`).
+  - MTP decode: native `66.0 / 50.5 / 54.1` (`+39% / +12% / +29%`), MQ4 `62.1 / 56.9 / 60.4` (`+11% / +28% / +37%`).
+  - MTP total wall time: native `1.266 / 2.374 / 3.520 s` (beating upstream ROCm at all three lengths and Strix at 512/2048); MQ4 `1.324 / 2.233 / 3.388 s` (beating both at all three lengths).
+  - 16-client Qwen 4 M4 MQ4 ABBA: `157.8–159.5` vs `155.4–158.2` baseline (`TTFT p95 1.461 s`).
+  - **Profiler note for Phase 4:** Native `T=1` AR decode spends `39.4%` (`10.0 ms/tok`) in `wmma_q8_kernel`'s `T!=4` scalar fallback (`~145 GB/s`, `72` VGPRs, `uint16_t` loads in `Fragment<8>`). Optimizing `Q8_0` loads/occupancy in Phase 4 will lift both single-stream native AR (`42.8 → ~48+ tok/s`) and 16-row native batching.
 
 ### Phase 3 — Multi-Sequence Batched Prefill
 - **Files:** `src/engine/batch.cpp`, `src/engine/engine.hip`, `src/engine/engine.hpp`, `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_engine.hpp`
