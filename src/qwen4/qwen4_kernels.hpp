@@ -1349,6 +1349,159 @@ __global__ void group_experts(const int * ids, int rows, ExpertGroups * groups) 
     }
 }
 
+// GPU IQ4_NL dequant for PLE embeddings: [n_rows, head_dim] from raw packed IQ4_NL bytes (7x smaller H2D DMA!).
+// Grid: n_rows, Block: 32 (1 wave handles 1 head_dim row; works for head_dim = 128 or 256).
+__global__ __launch_bounds__(32) void qwen4_ple_dequant_iq4nl_kernel(const uint8_t * __restrict__ raw,
+                                                                     float * __restrict__ out_f32,
+                                                                     uint16_t * __restrict__ out_bf16,
+                                                                     int head_dim,
+                                                                     int n_rows) {
+    const int row = int(blockIdx.x);
+    if (row >= n_rows) {
+        return;
+    }
+    const int       lane    = int(threadIdx.x);
+    const int       nblocks = head_dim >> 5;
+    const uint8_t * src     = raw + size_t(row) * size_t(nblocks) * 18;
+    float *         dst_f   = out_f32 + size_t(row) * head_dim;
+    uint16_t *      dst_b   = out_bf16 ? (out_bf16 + size_t(row) * head_dim) : nullptr;
+    for (int b = 0; b < nblocks; ++b) {
+        const uint8_t * p   = src + size_t(b) * 18;
+        const float     d   = q4_half_at(p);
+        const uint8_t   q   = p[2 + (lane & 15)];
+        const int       q4  = (lane < 16) ? int(q & 0x0Fu) : int(q >> 4);
+        const float     v   = d * float(kIQ4NLDev[q4]);
+        const int       idx = b * 32 + lane;
+        dst_f[idx]          = v;
+        if (dst_b) {
+            dst_b[idx] = prefill_fast::f32_to_bf16_rne(v);
+        }
+    }
+}
+
+// Fast float4 fused Router [256, 2048] + Shared Router [1, 2048] projection (257 CTAs x 128 threads).
+// Eliminates low-occupancy f32_kernel (93 GB/s) and separate qwen4_shared_router_kernel launch!
+// Grid: dim3(257, tiles), Block: 128 (4 waves).
+__global__ __launch_bounds__(128) void qwen4_router_shared_f32_kernel(Matrix w_router,
+                                                                      const float * __restrict__ w_shared,
+                                                                      const float * __restrict__ x,
+                                                                      float * __restrict__ out_router,
+                                                                      float * __restrict__ out_shared,
+                                                                      int n_tokens) {
+    __shared__ float sm[4][4];
+    const int        first = 4 * int(blockIdx.y);
+    n_tokens               = min(4, n_tokens - first);
+    x += size_t(first) * kDim;
+    out_router += size_t(first) * 256;
+    out_shared += first;
+
+    const int    row  = int(blockIdx.x);
+    const int    tid  = int(threadIdx.x);
+    const int    wave = tid >> 5;
+    const int    lane = tid & 31;
+    const auto * wp4  = reinterpret_cast<const float4 *>(
+        row < 256 ? (static_cast<const float *>(w_router.data) + size_t(row) * kDim) : w_shared);
+
+    float acc[4] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int    c4 = tid + i * 128;  // 4 * 128 = 512 float4s = 2048 floats!
+        const float4 wv = wp4[c4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < n_tokens) {
+                const float4 xv = reinterpret_cast<const float4 *>(x + size_t(t) * kDim)[c4];
+                acc[t]          = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[t]))));
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t < n_tokens) {
+            const float ws = q4_wave_sum(acc[t]);
+            if (lane == 0) {
+                sm[t][wave] = ws;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < n_tokens) {
+        const float tot = (sm[tid][0] + sm[tid][1]) + (sm[tid][2] + sm[tid][3]);
+        if (row < 256) {
+            out_router[size_t(tid) * 256 + row] = tot;
+        } else {
+            out_shared[tid] = tot;
+        }
+    }
+}
+
+// Fast Q6_K GEMV for T=1..4 dense/lm_head projections: 0 LDS, 32-bit memcpy loads, sudot4.
+// Grid: (w.rows + 3) / 4, Block: 128 (4 waves = 4 output rows/CTA).
+template <int T>
+__global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
+                                                             const int8_t * __restrict__ x_q8,
+                                                             const float * __restrict__ x_d,
+                                                             float * __restrict__ out) {
+    const int wave = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int row  = int(blockIdx.x) * 4 + wave;
+    if (row >= w.rows) {
+        return;
+    }
+    const int             n_blocks = w.cols >> 8;
+    const int             groups   = w.cols >> 5;
+    const unsigned char * row_ptr  = static_cast<const unsigned char *>(w.data) + size_t(row) * n_blocks * 210;
+
+    float acc[T] = {};
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        const unsigned char * p  = row_ptr + size_t(blk) * 210;
+        uint32_t              ql = 0u, qh = 0u, scales = 0u;
+        uint16_t              dh16 = 0u;
+        std::memcpy(&ql, p + size_t(lane) * 4, 4);
+        if (lane < 16) {
+            std::memcpy(&qh, p + 128 + size_t(lane) * 4, 4);
+        }
+        if (lane < 4) {
+            std::memcpy(&scales, p + 192 + size_t(lane) * 4, 4);
+        }
+        if (lane == 0) {
+            std::memcpy(&dh16, p + 208, 2);
+        }
+        const float d     = __half2float(__ushort_as_half(uint16_t(__shfl(int(dh16), 0, 32))));
+        float       sd[T] = {};
+#pragma unroll
+        for (int plane = 0; plane < 2; ++plane) {
+            const int      g     = 4 * (lane / 16) + (lane % 16) / 8 + 2 * plane;
+            const int      idx   = 2 * g + (lane % 8) / 4;
+            const int      sc    = int(int8_t(__shfl(int(scales), idx / 4, 32) >> ((idx % 4) * 8)));
+            const int      pl4   = g % 4;
+            const unsigned lo    = unsigned(__shfl(int(ql), (g / 4) * 16 + (pl4 % 2) * 8 + (lane % 8), 32));
+            const unsigned hi    = unsigned(__shfl(int(qh), (g / 4) * 8 + (lane % 8), 32));
+            const unsigned v     = ((lo >> (4 * (pl4 / 2))) & 0x0f0f0f0fu) | (((hi >> (2 * pl4)) & 0x03030303u) << 4);
+            const unsigned pack  = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+            const int      start = 4 * (lane % 8);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const size_t   group = size_t(t) * groups + blk * 8 + g;
+                const unsigned xv    = *reinterpret_cast<const unsigned *>(x_q8 + group * 32 + start);
+                const int      dot   = __builtin_amdgcn_sudot4(true, pack, true, xv, 0, false);
+                sd[t] += x_d[group] * float(dot * sc);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            acc[t] += d * sd[t];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = q4_wave_sum(acc[t]);
+        if (lane == 0) {
+            out[size_t(t) * w.rows + row] = sum;
+        }
+    }
+}
+
 // Fast Q8_0 GEMV for T=1..3 decode: 0 LDS, ~24 VGPRs, 64-bit global_load_dwordx2 + sdot4.
 // Grid: (w.rows + 3) / 4, Block: 128 (4 waves = 4 output rows/CTA).
 template <int T>

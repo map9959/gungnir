@@ -87,6 +87,18 @@
   - MTP decode: native `55.3–66.1 / 54.9 / 52.5`, wall `1.280–1.465 / 2.203 / 3.398 s` (beats both upstream ROCm and Strix at 2K & 4K!); MQ4 `63.4 / 53.9 / 59.2`, wall `1.315 / 2.227 / 3.265 s` (beats both at all three lengths!).
   - 16-client Qwen 4 bonus win: native M3 `130.9 → 136.1 tok/s`, M4 MQ4 `159.0 → 166.8 tok/s` (`+7.8 tok/s`, matching Qwen 3.6 M4 MQ4).
 
+### Phase 2D / P8.7 — Adaptive MTP Depth, Fast `Q6_K` `lm_head`, Pinned/GPU PLE, & Fused `float4` Router (`GUNG-258`, Complete)
+- **Files:** `src/qwen4/qwen4_kernels.hpp`, `src/qwen4/qwen4_engine.hip`, `tests/gpu/qwen4/qwen4_kernels_test.hip`
+- Added adaptive MTP draft depth (`cur_depth ∈ [1..draft_depth]`) in `generate_mtp` keeping single-launch chained HIP Graphs (`draft_chain[cur_depth - 1]`).
+- Added dedicated `qwen4_q6k_gemv_kernel<1..4>` (`39` VGPRs, `0 B` LDS, 32-bit `memcpy` loads + `sudot4`) for `Q6_K` `lm_head` (`T=1..4` and `blk.40` drafting).
+- Replaced pageable CPU PLE `IQ4_NL` dequant + per-step decode `madvise` syscalls with double-buffered `hipHostMalloc` pinned staging (`7×` smaller H2D DMA aliased onto `d_qkv_gate`, zero extra GPU VRAM) + GPU `qwen4_ple_dequant_iq4nl_kernel` (`9` VGPRs).
+- Replaced `f32_kernel` + `qwen4_shared_router_kernel` with fused `float4` `qwen4_router_shared_f32_kernel` (`257` CTAs, `24` VGPRs).
+- **Measured (`512 / 2,048 / 4,096` single-stream, 64 output):**
+  - `gungnir-bench` high-acceptance MTP: native `107.8 / 102.4 tok/s` (`pp512 / pp2048`), MQ4 `122.4 / 116.0 tok/s`.
+  - README prose MTP native: `64.1 / 58.2 / 58.8 tok/s` (wall `1.312 / 2.141 / 3.279 s` — beats both upstream ROCm and Strix at 2K & 4K, beats upstream ROCm at 512!).
+  - README prose MTP MQ4: `61.7 / 58.9 / 68.5 tok/s` (wall `1.347 / 2.123 / 3.129 s` — `360 ms` faster than Strix and `1.29 s` faster than upstream ROCm at 4K!).
+  - Warm 16-client Qwen 4: native M3 `139.7 tok/s`, M4 MQ4 `170.1 tok/s` (`+11.1 tok/s` vs `main`).
+
 ### Phase 3 — Multi-Sequence Batched Prefill
 - **Files:** `src/engine/batch.cpp`, `src/engine/engine.hip`, `src/engine/engine.hpp`, `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_engine.hpp`
 - Add `batch_prefill_multi(...)` concatenating multiple waiting short prompts (up to `prefill_chunk` / `512` tokens) into one shared dense/MoE prefill pass while keeping GDN and attention per-sequence.

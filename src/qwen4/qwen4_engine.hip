@@ -500,7 +500,8 @@ struct Qwen4Engine::Impl {
     std::vector<uint64_t>  ple_head_offsets;
     std::vector<uint64_t>  ple_head_vocabs;
     std::vector<Qwen4Slot> slots;
-    std::vector<float>     ple_host_buf;
+    uint8_t *              ple_pinned[2]{};
+    int                    ple_pinned_bank = 0;
 
     // GPU allocations
     std::vector<std::pair<void *, size_t>> owned;
@@ -955,6 +956,12 @@ struct Qwen4Engine::Impl {
             d_ple_val    = alloc<float>(ub * kDim);
             d_ple_gated  = alloc<float>(ub * kHCDim);
             d_ple_normed = alloc<float>(ub * kHCDim);
+            const size_t row_sz =
+                (ple_table_type == GGML_TYPE_IQ4_NL) ? size_t(ple_head_dim / 32) * 18 : size_t(ple_head_dim) * 4;
+            const size_t pin_bytes = ub * size_t(ple_n_heads) * row_sz;
+            for (int b = 0; b < 2; ++b) {
+                hip_check(hipHostMalloc(&ple_pinned[b], pin_bytes), "ple pinned alloc");
+            }
         }
 
         d_qkv_gate  = alloc<float>(ub * 12288);
@@ -1062,6 +1069,11 @@ struct Qwen4Engine::Impl {
             (void) hipStreamSynchronize(stream);
             (void) hipStreamDestroy(stream);
         }
+        for (int b = 0; b < 2; ++b) {
+            if (ple_pinned[b]) {
+                (void) hipHostFree(ple_pinned[b]);
+            }
+        }
         for (auto & [p, _] : owned) {
             if (p) {
                 (void) hipFree(p);
@@ -1152,8 +1164,8 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        // Queue parallel kernel page-cache prefetch for batches
-        if (n_rows >= 32) {
+        // Queue parallel kernel page-cache prefetch only for large prefill batches (avoid decode syscall overhead).
+        if (n_rows >= 512) {
             const long page = ::sysconf(_SC_PAGESIZE);
             if (page > 0) {
                 const uintptr_t base_addr = reinterpret_cast<uintptr_t>(ple_table_host);
@@ -1170,42 +1182,44 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        ple_host_buf.resize(n_rows * size_t(ple_head_dim));
-        auto dequant_range = [&](size_t k0, size_t k1) {
+        // Copy raw compact IQ4_NL (or F32) rows into double-buffered pinned host memory, DMA async, and dequant on GPU.
+        uint8_t * pin       = ple_pinned[ple_pinned_bank];
+        ple_pinned_bank     = (ple_pinned_bank + 1) & 1;
+        auto copy_raw_range = [&](size_t k0, size_t k1) {
             for (size_t k = k0; k < k1; ++k) {
-                const uint8_t * sp = ple_table_host + size_t(idxs[k]) * row_sz;
-                float *         dp = ple_host_buf.data() + k * size_t(ple_head_dim);
-                if (ple_table_type == GGML_TYPE_IQ4_NL) {
-                    dequant_iq4nl_row_host(sp, dp, ple_head_dim);
-                } else {
-                    std::memcpy(dp, sp, size_t(ple_head_dim) * sizeof(float));
-                }
+                std::memcpy(pin + k * row_sz, ple_table_host + size_t(idxs[k]) * row_sz, row_sz);
             }
         };
-        if (n_rows >= 1024) {
-            const int                nt = std::min<int>(16, std::max<int>(1, int(std::thread::hardware_concurrency())));
+        if (n_rows >= 2048) {
+            const int                nt  = std::min<int>(8, std::max<int>(1, int(std::thread::hardware_concurrency())));
             const size_t             blk = (n_rows + nt - 1) / nt;
             std::vector<std::thread> th;
             th.reserve(nt - 1);
             for (int w = 1; w < nt; ++w) {
                 const size_t a = std::min(n_rows, size_t(w) * blk), b = std::min(n_rows, a + blk);
-                th.emplace_back([&, a, b] { dequant_range(a, b); });
+                th.emplace_back([&, a, b] { copy_raw_range(a, b); });
             }
-            dequant_range(0, std::min(n_rows, blk));
+            copy_raw_range(0, std::min(n_rows, blk));
             for (auto & x : th) {
                 x.join();
             }
         } else {
-            dequant_range(0, n_rows);
+            copy_raw_range(0, n_rows);
         }
 
-        hip_check(hipMemcpyAsync(d_ple_emb, ple_host_buf.data(), ple_host_buf.size() * sizeof(float),
-                                 hipMemcpyHostToDevice, stream),
-                  "ple emb h2d");
-        if (also_bf16) {
-            const int count4 = (n_tokens * kDim) / 4;
-            prefill_fast::f32_to_bf16_vec_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(d_ple_emb, d_ple_emb16,
-                                                                                           count4);
+        if (ple_table_type == GGML_TYPE_IQ4_NL) {
+            // Alias d_qkv_gate (free before layer 0) for compact raw IQ4_NL upload -> zero extra GPU VRAM!
+            auto * d_raw = reinterpret_cast<uint8_t *>(d_qkv_gate);
+            hip_check(hipMemcpyAsync(d_raw, pin, n_rows * row_sz, hipMemcpyHostToDevice, stream), "ple raw h2d");
+            qwen4_ple_dequant_iq4nl_kernel<<<int(n_rows), 32, 0, stream>>>(
+                d_raw, d_ple_emb, also_bf16 ? d_ple_emb16 : nullptr, ple_head_dim, int(n_rows));
+        } else {
+            hip_check(hipMemcpyAsync(d_ple_emb, pin, n_rows * row_sz, hipMemcpyHostToDevice, stream), "ple f32 h2d");
+            if (also_bf16) {
+                const int count4 = (n_tokens * kDim) / 4;
+                prefill_fast::f32_to_bf16_vec_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(d_ple_emb, d_ple_emb16,
+                                                                                               count4);
+            }
         }
     }
 
@@ -1252,6 +1266,19 @@ struct Qwen4Engine::Impl {
     // tile sizes and solo verification: a rounding change can alter the next Q8
     // quantization and expert selection. Leave single-request MTP unchanged.
     void project_dense(Matrix w, const int8_t * q, const float * scale, float * out, int rows) {
+        if (w.type == 14 && rows >= 1 && rows <= 4) {
+            const int blocks = (w.rows + 3) / 4;
+            if (rows == 1) {
+                qwen4_q6k_gemv_kernel<1><<<blocks, 128, 0, stream>>>(w, q, scale, out);
+            } else if (rows == 2) {
+                qwen4_q6k_gemv_kernel<2><<<blocks, 128, 0, stream>>>(w, q, scale, out);
+            } else if (rows == 3) {
+                qwen4_q6k_gemv_kernel<3><<<blocks, 128, 0, stream>>>(w, q, scale, out);
+            } else {
+                qwen4_q6k_gemv_kernel<4><<<blocks, 128, 0, stream>>>(w, q, scale, out);
+            }
+            return;
+        }
         if (w.type == 8 && rows >= 1 && rows <= 4) {
             const int blocks = (w.rows + 3) / 4;
             if (rows == 1) {
@@ -1677,12 +1704,8 @@ struct Qwen4Engine::Impl {
         };
         const bool fused_gu = !grouped && lw.exp_gate.type == lw.exp_up.type && k_ok(lw.exp_gate);
         const bool fused_t1 = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
-        if (grouped) {
-            router_projection<<<dim3(256, tiles), 256, 0, stream>>>(lw.router, mixed, d_router, n_tokens);
-        } else {
-            m4::project_f32(lw.router, mixed, d_router, ctrl, nullptr, stream);
-        }
-        qwen4_shared_router_kernel<<<n_tokens, 256, 0, stream>>>(mixed, lw.shared_router, d_sh_router, n_tokens);
+        qwen4_router_shared_f32_kernel<<<dim3(257, tiles), 128, 0, stream>>>(lw.router, lw.shared_router, mixed,
+                                                                             d_router, d_sh_router, n_tokens);
         if (!grouped) {
             qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
             if (!fused_t1) {
@@ -1853,7 +1876,7 @@ struct Qwen4Engine::Impl {
             ctrl.tokens = 1;
             hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl=1");
             run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, 1);
-            m4::project(head, d_mixed_q8, d_mixed_d, d_logits, d_ctrl, nullptr, false, nullptr, stream);
+            project_dense(head, d_mixed_q8, d_mixed_d, d_logits, 1);
             qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, vocab);
             qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
         }
@@ -2074,7 +2097,7 @@ struct Qwen4Engine::Impl {
             hip_check(hipMemcpyAsync(seq.mtp_h, d_res_hc, kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
                       "mtp h_out");
             run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, false, 1);
-            m4::project(hmat, d_mixed_q8, d_mixed_d, d_logits, d_ctrl1, nullptr, false, nullptr, stream);
+            project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, 1);
             qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows);
             qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_tokens + d + 1, 128);
         };
@@ -2437,14 +2460,15 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     }
     bool cancelled = on_token && !on_token(token);
 
-    int    pos = res.prompt_tokens;
-    auto & seq = impl_->slots[0];
+    int    pos       = res.prompt_tokens;
+    auto & seq       = impl_->slots[0];
+    int    cur_depth = std::min(draft_depth, 2);
 
     if (!res.stopped_eog && !cancelled) {
         while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
             const int rem = std::min(max_tokens - int(res.tokens.size()), impl_->cfg.capacity - pos);
             const int depth =
-                std::min({ draft_depth, std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
+                std::min({ cur_depth, std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
 
             // 1. Draft `depth` tokens in a chained GPU graph pass (single end-of-chain sync).
             int32_t batch[4] = { token, 0, 0, 0 };
@@ -2484,6 +2508,15 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             res.spec_cycles += 1;
             res.spec_drafted += depth;
             res.spec_accepted += accepted;
+            if (depth == cur_depth && draft_depth > 1) {
+                if (accepted == cur_depth) {
+                    cur_depth = std::min(draft_depth, cur_depth + 1);
+                } else if (accepted == 0) {
+                    cur_depth = std::max(1, cur_depth - 1);
+                } else if (cur_depth == 3 && accepted == 1) {
+                    cur_depth = 2;
+                }
+            }
             pos += (accepted + 1);
             seq.mtp_pos += (accepted + 1);
             seq.mtp_state.pooled_blks = std::min(seq.mtp_state.pooled_blks, seq.mtp_pos / kQSARatio);

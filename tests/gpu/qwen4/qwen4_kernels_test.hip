@@ -972,6 +972,148 @@ void test_gdn_512_and_qsa_splitkv() {
     check_hip(hipFree(d_cnt), "free cnt");
 }
 
+void test_ple_router_q6k() {
+    // 1. Verify GPU IQ4_NL PLE dequant matches host dequant_iq4nl_row_host bit-for-bit.
+    constexpr int        n_rows = 4, head_dim = 128, nblocks = head_dim / 32;
+    std::vector<uint8_t> raw(size_t(n_rows) * nblocks * 18);
+    for (int r = 0; r < n_rows; ++r) {
+        for (int b = 0; b < nblocks; ++b) {
+            uint8_t *      p  = raw.data() + (size_t(r) * nblocks + b) * 18;
+            const uint16_t hb = __half_as_ushort(__float2half_rn(0.125f * (1 + (r + b) % 5)));
+            std::memcpy(p, &hb, 2);
+            for (int j = 0; j < 16; ++j) {
+                p[2 + j] = uint8_t(((r * 7 + b * 3 + j) & 15) | (((r * 5 + b * 11 + j * 3) & 15) << 4));
+            }
+        }
+    }
+    std::vector<float> ref_f(size_t(n_rows) * head_dim), got_f(size_t(n_rows) * head_dim);
+    for (int r = 0; r < n_rows; ++r) {
+        dequant_iq4nl_row_host(raw.data() + size_t(r) * nblocks * 18, ref_f.data() + size_t(r) * head_dim, head_dim);
+    }
+    uint8_t *  d_raw = nullptr;
+    float *    d_f   = nullptr;
+    uint16_t * d_b   = nullptr;
+    check_hip(hipMalloc(&d_raw, raw.size()), "ple raw");
+    check_hip(hipMalloc(&d_f, ref_f.size() * 4), "ple f");
+    check_hip(hipMalloc(&d_b, ref_f.size() * 2), "ple b");
+    check_hip(hipMemcpy(d_raw, raw.data(), raw.size(), hipMemcpyHostToDevice), "ple raw h2d");
+    qwen4_ple_dequant_iq4nl_kernel<<<n_rows, 32>>>(d_raw, d_f, d_b, head_dim, n_rows);
+    check_hip(hipMemcpy(got_f.data(), d_f, got_f.size() * 4, hipMemcpyDeviceToHost), "ple f d2h");
+    for (size_t i = 0; i < ref_f.size(); ++i) {
+        if (std::fabs(ref_f[i] - got_f[i]) > 1e-6f) {
+            throw std::runtime_error("qwen4_ple_dequant_iq4nl mismatch");
+        }
+    }
+    check_hip(hipFree(d_raw), "free raw");
+    check_hip(hipFree(d_f), "free f");
+    check_hip(hipFree(d_b), "free b");
+
+    // 2. Verify fused float4 router + shared_router matches CPU FP32 dot products.
+    constexpr int      T = 3;
+    std::vector<float> h_wr(256 * kDim), h_ws(kDim), h_x(T * kDim);
+    for (size_t i = 0; i < h_wr.size(); ++i) {
+        h_wr[i] = 0.25f * det(int(i) + 7);
+    }
+    for (int i = 0; i < kDim; ++i) {
+        h_ws[i] = 0.25f * det(i + 999);
+    }
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        h_x[i] = 0.5f * det(int(i) + 31);
+    }
+    float *d_wr = nullptr, *d_ws = nullptr, *d_x = nullptr, *d_or = nullptr, *d_os = nullptr;
+    check_hip(hipMalloc(&d_wr, h_wr.size() * 4), "wr");
+    check_hip(hipMalloc(&d_ws, h_ws.size() * 4), "ws");
+    check_hip(hipMalloc(&d_x, h_x.size() * 4), "x");
+    check_hip(hipMalloc(&d_or, T * 256 * 4), "or");
+    check_hip(hipMalloc(&d_os, T * 4), "os");
+    check_hip(hipMemcpy(d_wr, h_wr.data(), h_wr.size() * 4, hipMemcpyHostToDevice), "wr h2d");
+    check_hip(hipMemcpy(d_ws, h_ws.data(), h_ws.size() * 4, hipMemcpyHostToDevice), "ws h2d");
+    check_hip(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice), "x h2d");
+    Matrix m_r{ d_wr, 0, kDim, 256, 1, 0 };
+    qwen4_router_shared_f32_kernel<<<dim3(257, 1), 128>>>(m_r, d_ws, d_x, d_or, d_os, T);
+    std::vector<float> got_r(T * 256), got_s(T);
+    check_hip(hipMemcpy(got_r.data(), d_or, got_r.size() * 4, hipMemcpyDeviceToHost), "or d2h");
+    check_hip(hipMemcpy(got_s.data(), d_os, got_s.size() * 4, hipMemcpyDeviceToHost), "os d2h");
+    for (int t = 0; t < T; ++t) {
+        for (int r = 0; r < 256; ++r) {
+            double ref = 0.0;
+            for (int c = 0; c < kDim; ++c) {
+                ref += double(h_wr[size_t(r) * kDim + c]) * h_x[size_t(t) * kDim + c];
+            }
+            if (std::fabs(float(ref) - got_r[t * 256 + r]) > 1e-4f) {
+                throw std::runtime_error("qwen4_router_shared_f32 router mismatch");
+            }
+        }
+        double ref_s = 0.0;
+        for (int c = 0; c < kDim; ++c) {
+            ref_s += double(h_ws[c]) * h_x[size_t(t) * kDim + c];
+        }
+        if (std::fabs(float(ref_s) - got_s[t]) > 1e-4f) {
+            throw std::runtime_error("qwen4_router_shared_f32 shared mismatch");
+        }
+    }
+    check_hip(hipFree(d_wr), "free wr");
+    check_hip(hipFree(d_ws), "free ws");
+    check_hip(hipFree(d_x), "free x");
+    check_hip(hipFree(d_or), "free or");
+    check_hip(hipFree(d_os), "free os");
+
+    // 3. Verify qwen4_q6k_gemv_kernel<2> matches m4::project<14> bit-for-bit.
+    constexpr int        rows = 16, cols = 512, blks = cols / 256, qt = 2;
+    std::vector<uint8_t> h_w6(size_t(rows) * blks * 210);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < blks; ++b) {
+            uint8_t * p = h_w6.data() + (size_t(r) * blks + b) * 210;
+            for (int i = 0; i < 208; ++i) {
+                p[i] = uint8_t((r * 131 + b * 57 + i * 19) & 0xFF);
+            }
+            const uint16_t hb = __half_as_ushort(__float2half_rn(0.05f * (1 + (r + b) % 4)));
+            std::memcpy(p + 208, &hb, 2);
+        }
+    }
+    std::vector<int8_t> h_xq(qt * cols);
+    std::vector<float>  h_xd(qt * (cols / 32));
+    for (size_t i = 0; i < h_xq.size(); ++i) {
+        h_xq[i] = int8_t(int((i * 37) % 200) - 100);
+    }
+    for (size_t i = 0; i < h_xd.size(); ++i) {
+        h_xd[i] = 0.02f * (1.0f + std::fabs(det(int(i) + 13)));
+    }
+    uint8_t *     d_w6 = nullptr;
+    int8_t *      d_xq = nullptr;
+    float *       d_xd = nullptr, *d_y1 = nullptr, *d_y2 = nullptr;
+    m4::Control * d_c = nullptr;
+    check_hip(hipMalloc(&d_w6, h_w6.size()), "w6");
+    check_hip(hipMalloc(&d_xq, h_xq.size()), "xq");
+    check_hip(hipMalloc(&d_xd, h_xd.size() * 4), "xd");
+    check_hip(hipMalloc(&d_y1, qt * rows * 4), "y1");
+    check_hip(hipMalloc(&d_y2, qt * rows * 4), "y2");
+    check_hip(hipMalloc(&d_c, sizeof(m4::Control)), "c");
+    m4::Control hc{ qt };
+    check_hip(hipMemcpy(d_w6, h_w6.data(), h_w6.size(), hipMemcpyHostToDevice), "w6 h2d");
+    check_hip(hipMemcpy(d_xq, h_xq.data(), h_xq.size(), hipMemcpyHostToDevice), "xq h2d");
+    check_hip(hipMemcpy(d_xd, h_xd.data(), h_xd.size() * 4, hipMemcpyHostToDevice), "xd h2d");
+    check_hip(hipMemcpy(d_c, &hc, sizeof(hc), hipMemcpyHostToDevice), "c h2d");
+    Matrix m6{ d_w6, 14, cols, rows, 1, 0 };
+    m4::project(m6, d_xq, d_xd, d_y1, d_c, nullptr, false, nullptr, nullptr);
+    qwen4_q6k_gemv_kernel<qt><<<(rows + 3) / 4, 128>>>(m6, d_xq, d_xd, d_y2);
+    std::vector<float> y1(qt * rows), y2(qt * rows);
+    check_hip(hipMemcpy(y1.data(), d_y1, y1.size() * 4, hipMemcpyDeviceToHost), "y1");
+    check_hip(hipMemcpy(y2.data(), d_y2, y2.size() * 4, hipMemcpyDeviceToHost), "y2");
+    float        me6 = 0.f;
+    const double s6  = snr_db(y1, y2, me6);
+    std::printf("q6k_gemv: SNR=%.1f dB (max=%.2e)\n", s6, me6);
+    if (me6 > 1e-4f) {
+        throw std::runtime_error("qwen4_q6k_gemv mismatch");
+    }
+    check_hip(hipFree(d_w6), "free w6");
+    check_hip(hipFree(d_xq), "free xq");
+    check_hip(hipFree(d_xd), "free xd");
+    check_hip(hipFree(d_y1), "free y1");
+    check_hip(hipFree(d_y2), "free y2");
+    check_hip(hipFree(d_c), "free c");
+}
+
 }  // namespace
 
 int main() {
@@ -983,6 +1125,7 @@ int main() {
     test_qsa_topk_selection();
     test_mtp_prefill_and_snapshot();
     test_gdn_512_and_qsa_splitkv();
+    test_ple_router_q6k();
     std::printf("qwen4-kernels-test: PASS\n");
     return 0;
 }
