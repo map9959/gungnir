@@ -2630,6 +2630,22 @@ struct Qwen4Engine::Impl {
         if (rows == count) {
             return;
         }
+        // A solo draft graph selects QSA for the entire chain when it
+        // straddles the boundary. Match that choice on the transition cycle.
+        constexpr int first_sparse = kQSATopK + kQSARatio - 1;
+        for (int i = 0; i < count; ++i) {
+            const auto & sp    = spans[i];
+            const int    start = sp.seq->mtp_pos;
+            if (start < first_sparse && start + sp.rows - 1 > first_sparse) {
+                for (int j = 0; j < count; ++j) {
+                    const auto & chain = spans[j];
+                    auto *       seed  = tokens + chain.row_offset;
+                    run_mtp_chain(*chain.seq, *seed, chain.seq->mtp_pos, chain.rows - 1, cfg.draft_vocab_limit,
+                                  seed + 1);
+                }
+                return;
+            }
+        }
         hip_check(hipMemcpyAsync(d_tokens, tokens, rows * sizeof(int32_t), hipMemcpyHostToDevice, stream),
                   "draft seeds");
         Matrix hmat = head;

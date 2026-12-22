@@ -141,3 +141,18 @@ second delayed speculative cycle. The FP16 control passed both schedules
 with zero subsequent AR KLD. These tests used the experimental replay build;
 the seed comparison occurs before mixed speculative execution. The 2,050
 input tokens require nine 256-row chunks and reuse both host buffers.
+
+### Draft transition
+
+The original-weight Q8 control returned one token starting with ID 62
+where isolated execution returned two starting with the same ID. A solo
+draft graph selects QSA for the entire chain when its final step crosses
+the threshold. Packed drafting previously chose attention per step.
+For a cycle containing a crossing chain, run the existing solo draft graphs
+before packed target verification. Other cycles keep shared drafting.
+
+On the experimental replay build with upload events, both schedules passed
+with original and MQ4 weights, each with FP16 and Q8 KV. All four long
+and short prefixes matched 10/10, transition depths 0–3 gave zero KLD,
+and the rotating schedule rolled back 4/3/1/1 pooled blocks respectively
+(original FP16/Q8, MQ4 FP16/Q8) with zero subsequent AR KLD.
