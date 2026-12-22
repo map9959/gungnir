@@ -67,6 +67,12 @@ On the separate printing-press essay, the [split-KV fix](docs/phase9-kv-parity.m
 restored agreement with M3 from 60 to 300 tokens. The corrected continuation
 required more verification cycles and decoded 6.1% slower at 65,536 draft rows.
 
+**External accuracy limitation:** the baseline failed the [independent CPU
+reference](docs/qwen4-reference.md) full-vocabulary KL limit of 0.001 on
+prose, code and long input. Greedy prefixes matched 34/64, 64/64 and 4/4
+respectively. Matching Gungnir's own M3 reference establishes internal
+consistency only.
+
 ### Continuous Batching Performance
 
 Gungnir leads upstream `llama.cpp` ROCm and `strix-llama.cpp` Vulkan across
