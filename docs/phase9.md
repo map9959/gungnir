@@ -21,6 +21,7 @@ use 123 W; Gungnir ran at 100 W. All rates are tokens per second.
 | 1K prefill | 1,128 | 2 | 1,928 | 3,173 |
 | 2K prefill | 2,205 | 2 | 1,832 | 3,582 |
 | 8K prefill | 8,181 | 2 | 1,756 | 4,067 |
+| 32K prefill | 33,409 | 2 | 1,375 | 4,218 |
 
 The short and 32K requests completed 300 and 128 tokens respectively. The
 four 2K prompts each completed 256 tokens at 43.77, 52.10, 51.89 and 72.86
@@ -37,6 +38,12 @@ At 8K the two timed first-text latencies were 4.659 and 4.657 seconds.
 The baseline 16K warm-up completed in 12.51 seconds, but the first timed
 request timed out. At 32K the unmodified baseline returned HTTP 500.
 Neither failed workload contributes a rate to the table.
+
+With the stride fix, the 32K prefill warm-up took 24.31 s. The timed
+requests took 23.89 and 24.71 s (1,398.51 and 1,352.28 tok/s). Server
+`/proc/PID/io` showed 3.61 GiB of storage reads across the three requests
+after readiness. That total cannot identify which request or file caused
+the reads. An earlier run timed out before first text at 90 seconds.
 
 The original-weight C4 run used `7de3cd5`, `--parallel 4 --speculative-slots 1`,
 five full warm-ups and three timed passes (103.19, 95.17 and 104.10 tok/s).
