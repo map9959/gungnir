@@ -59,7 +59,12 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
-**Phase 9 still trails Loom.** In the [matched HTTP panel](docs/phase9.md#release-http-comparison),
+The [Phase 10 comparison](docs/phase10.md) uses [Loom on this same machine](docs/phase10-loom.md).
+Loom needed smaller presets to fit. The two servers use the same HTTP
+client and source GGUF shards, with different templates and draft policies.
+Earlier MQ4 timings predate the [four-row verification fix](docs/phase10-mq4.md).
+
+In the [Phase 9 HTTP panel](docs/phase9.md#release-http-comparison),
 original-weight Gungnir at 100 W reached 51.49 tok/s on 2K decode and
 118.02 tok/s on four-stream overlap. Loom publishes 93.8 and 211.2 tok/s
 at 123 W. Original-weight 8K prefill reached 2,051 versus 4,067 tok/s.
@@ -78,7 +83,8 @@ On the separate printing-press essay, the [split-KV fix](docs/phase9-kv-parity.m
 restored agreement with M3 from 60 to 300 tokens. The corrected continuation
 required more verification cycles and decoded 6.1% slower at 65,536 draft rows.
 
-**External accuracy limitation:** the baseline failed the [independent CPU
+**External accuracy limitation:** [Phase 10](docs/phase10.md#integrated-correctness-gung-294)
+still fails the [independent CPU
 reference](docs/qwen4-reference.md) full-vocabulary KL limit of 0.001 on
 prose, code and long input. Greedy prefixes matched 34/64, 64/64 and 4/4
 respectively. Matching Gungnir's own M3 reference establishes internal
@@ -87,6 +93,8 @@ consistency only.
 For predictable structured output, `gungnir-bench --mode m4 --depth 7
 --dflash2 "$DRAFT" --draft-vocab 65536 --model "$MODEL"` enables the
 [experimental single-stream DFlash2 drafter](docs/phase9-dflash2.md).
+`gungnir-serve` accepts the same flags with `--parallel 1` for
+[single-stream hybrid HTTP](docs/phase10.md#single-stream-hybrid-http-comparison).
 The initial MQ4 trials improved counting and regular JSON by 52% and 44%,
 but slowed binary search and multiplication tables by 7–8%. Use `--repack mq4`
 to reproduce those trials. With original weights and [synchronized timing](docs/phase9-hybrid-int.md#repeat-with-final-cache-synchronization),

@@ -6,6 +6,70 @@ and 2 GiB reserve. Report the original target first and MQ4 separately.
 Validate changes with matched outputs and interleaved measurements against
 the same build without the candidate. Report failed and inconclusive trials.
 
+## Decisions
+
+The gains below are separate warm trials. They cannot be added together.
+The original-weight target still evaluates the full vocabulary.
+
+| GUNG | Investigation | Integration decision |
+|---|---|---|
+| 282 | [PLE residency](phase10-residency.md) | Keep bounded host cache. Median repeated-document 32K TTFT fell from 31.38 to 19.29 s. Cold storage remains a risk. |
+| 283 | [Independent numerical comparison](phase10-parity.md) | Unresolved. Layer 0 precision changes routing. Even forced CPU router scores left prompt KL above 0.001. |
+| 284 | [Dense prefill](phase10-dense.md) | Keep packed HC activations and 96×96 Q8 WMMA. Prefill gained 3.2–9.1%. |
+| 285 | [Routed prefill](phase10-moe.md) | Reject grouped 32/64/96-row tiles. Gate/up losses canceled down savings. |
+| 286 | [Expert reuse](phase10-verify.md) | Keep packed routing and 16-row down projection stripes. Decode gained 4.3–7.6%. |
+| 287 | [Decode fusion](phase10-megakernel.md) | Keep 1–4 row Q8 HC fusion. Decode gained 3.2–4.6%. Cross-layer persistence remains unproven. |
+| 288 | [DFlash2](phase10-dflash.md) | Keep position counters and optional HTTP support. Reject execution changes after a 0.54% counting gain and flat prose. |
+| 289 | [Hybrid selection](phase10-speculation.md) | Keep the existing policy. Early exits hurt Python; the conservative variant only helped after EOS. |
+| 290 | [Vocabulary head](phase10-head.md) | Keep direct Q6_K loads and batched argmax. Decode gained 1.9–4.5%. |
+| 291 | [Sparse attention](phase10-qsa.md) | Keep 16-query groups. Reject staging gains below 1% with ordering bias. |
+| 292 | [Continuous batching](phase10-batching.md) | Reject packed GDN. C4 gained 0.8% with overlapping ranges. |
+| 293 | [Workspace](phase10-memory.md) | Share prefill scratch with decode and rollback. Saved 0.459–0.705 GiB in the single-slot trials. |
+| 294 | [MQ4 correctness](phase10-mq4.md) | Match solo integer dot grouping before scaling. Corrected MQ4 output cost 6.42% on reasoning and 4.13% on code. |
+| 295 | [Local Loom](phase10-loom.md) | Use the same machine and client. Stock settings exceeded the budget. Report modified presets, template and cache differences. |
+
+## Integrated correctness (GUNG-294)
+
+Release `412fdec` passed 36/36 CTests. The following 28 comparisons
+matched 3,888/3,888 generated tokens against each configuration's frozen
+Gungnir reference, with zero top-64 KL and maximum absolute logit difference
+at the prompt. The count includes repeated prompts under different modes.
+MQ4 references use the same lossy weights on both sides.
+
+| Inputs | Configuration | Tokens |
+|---|---|---:|
+| 512, 2K, 4K synthetic | Qwen4 and Qwen3.6 MTP | 384 |
+| 8K and 16K real documents | Qwen4 MTP vs serialized references | 64 |
+| Printing press essay | MTP with 256, 16,384 and 65,536 draft rows; hybrid | 1,200 |
+| Binary search, train reasoning, JSON | Original and MQ4, each with MTP and hybrid | 1,536 |
+| Counting, prose, tool request, 2K boundary | Hybrid | 704 |
+
+Both models passed matched-schedule isolated and mixed checks. Qwen4
+passed four predictors with 16 verification rows. Qwen3.6 transition KL
+peaked at 0.0001341. `--mtp --long` covered original and MQ4 × FP16
+and Q8 KV, with nine pooled block rollbacks and zero subsequent AR KL.
+The separate [different chunk boundary diagnostic](phase9-batch.md)
+still matched 0/9 on Qwen4 A and 4/5 on Qwen3.6 B.
+
+**Independent parity still fails.** The [external cached replay](qwen4-reference.md#cached-forced-replay)
+reproduced the Phase 9 discrepancies on all three inputs. The threshold
+remains full-vocabulary KL ≤ 0.001 at every step.
+
+| Input | Forced matches | Free greedy prefix | Steps over limit | Max KL |
+|---|---:|---:|---:|---:|
+| Prose | 60/64 | 34/64 | 51 | 0.165742 |
+| Code | 64/64 | 64/64 | 20 | 0.017095 |
+| Long | 4/4 | 4/4 | 1 | 0.002388 |
+
+Release binary SHA-256 values:
+
+```text
+c160f6e2c2e11d0eabb57ea5083588eef52b1870579052d1d9592c46a5e52488  gungnir-serve
+a78452ca25e6e5f35832d174f808d5bcab0967d6ce7a113167721d482191e3ba  gungnir-bench
+adfbbde837823c066cfbdcacb0777cbc49d191568de405803290e83eb4dfc412  gungnir-concurrent
+066f62a8fdf52fa0276e30ab2b4cb45609471ec3ffc25c712b6fd8db9da388ac  libgungnir_qwen4.so
+```
+
 ## Public comparison (GUNG-281)
 
 The [published package](https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/blob/da3648458a5fd85b7e354a98f38bb69aec30bc90/model.json)
