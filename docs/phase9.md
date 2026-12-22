@@ -52,3 +52,26 @@ with profiler registration enabled. Choose counters supported by the installed
 SDK and collect incompatible sets in separate passes. Counter collection
 can serialize dispatches; time the unprofiled binaries separately in warm
 old/new/new/old order with `--bench`.
+
+### Baseline kernel trace
+
+With `--mode m4 --depth 3 --draft-vocab 65536 --prompt-tokens 2048
+--max-tokens 24 --reps 1 --warmup 0`, split the trace at the first
+`qwen4_argmax_stage2_kernel`. The 1,462 dispatches through that event
+accounted for 1,346 ms of kernel time. The subsequent six verification
+cycles accepted 17/17 drafts and accounted for 232 ms of kernel time.
+These are profiled durations from one synthetic run, unsuitable for
+estimating production throughput.
+
+| Prefill kernel group | Kernel ms | Share |
+| --- | ---: | ---: |
+| Q8 dense BF16 WMMA 128×128, epilogue 0 | 767.5 | 57.0% |
+| Routed gate/up and down WMMA | 233.4 | 17.3% |
+| HC combine/norm and pre-gate | 116.0 | 8.6% |
+| GDN scan and gate | 58.3 | 4.3% |
+| Flash attention | 41.9 | 3.1% |
+
+The dense kernel used 224 VGPRs, 40 KiB LDS and zero scratch. At 64 KiB
+LDS per CU, only one such workgroup fits. The `4096 × 16 × 1` global
+grid alone accounted for 442.8 ms over 40 calls. Prioritize this shape
+alongside the routed expert experiments and validate with unprofiled ABBA.
