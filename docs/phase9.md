@@ -164,6 +164,18 @@ does not establish prose throughput or sparse rollback correctness.
 
 ## Regression baseline
 
+The [science lesson](continuous-batching.md) control on `bd04ea5` used
+`--single`, three timed repetitions per prompt, 64 output tokens, one slot
+and 4,608 context. Values are median TTFT in ms / decode tok/s. These
+precede the split-KV and pinned upload fixes and are historical controls.
+
+| Layout and mode | 33 | 512 | 2,048 | 4,096 |
+|---|---:|---:|---:|---:|
+| Original M3 | 79 / 50.88 | 275 / 50.53 | 914 / 48.44 | 1,847 / 48.24 |
+| Original M4 | 80 / 52.09 | 291 / 67.41 | 936 / 58.68 | 1,883 / 59.92 |
+| MQ4 M3 | 78 / 62.65 | 282 / 61.80 | 987 / 58.73 | 2,020 / 58.52 |
+| MQ4 M4 | 80 / 66.40 | 296 / 69.83 | 998 / 59.49 | 2,042 / 61.62 |
+
 On `bd04ea5` (before the split-KV correction), original-weight Qwen3.6 M4
 with 16 slots, four predictors, 512 context per slot and 65,536 draft rows
 completed the README burst panel. Four repetitions at 1/2/4/8/16 clients
