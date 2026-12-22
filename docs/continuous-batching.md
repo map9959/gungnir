@@ -104,8 +104,8 @@ overlapped. `--agents` and `--turns N` with N > 1 omit the steady metrics.
 `gungnir-concurrent --loom ROW DIR` uses the client-side decode methodology
 from [Loom's benchmark scripts](https://github.com/loom-fun/loom-skills/tree/01179f6ca99a7b92938f24f30899664217b25833/skills/loom-benchmark/scripts).
 It measures greedy streamed chat with `chat_template_kwargs.enable_thinking=false`.
-These are decode rows only; the client skips the separate prefill sweeps and
-draft-acceptance counters. It leaves all prompt text outside the source tree.
+The client also supports uncached document prefill. It leaves prompt files
+outside the source tree. Measure draft acceptance separately in `gungnir-bench`.
 
 Prepare `DIR` once from the pinned public files, or use local copies of the
 same files. The extraction below reads the two scripts as text. The ten lines
@@ -116,6 +116,10 @@ and heading, the C4 essay, and its warm-up greeting.
 data=$(mktemp -d)
 base=https://raw.githubusercontent.com/loom-fun/loom-skills/01179f6ca99a7b92938f24f30899664217b25833/skills/loom-benchmark
 curl -fsSL "$base/data/doc_{2000,32000}.txt" -o "$data/doc_#1.txt"
+# DOC_PREFIX byte lengths from the pinned bench_common.py
+head -c 4688 "$data/doc_2000.txt" > "$data/doc_1000.txt"
+head -c 36510 "$data/doc_32000.txt" > "$data/doc_8000.txt"
+head -c 73839 "$data/doc_32000.txt" > "$data/doc_16000.txt"
 curl -fsSL "$base/scripts/{prompt_set,c4_steady}.py" -o "$data/#1.py"
 {
   sed -n '/^ESSAY = /p; /^DECODE_2K = /,/^$/p' "$data/prompt_set.py" | grep -o '"[^"]*"' | tr -d '"'
@@ -135,7 +139,9 @@ row=2k  # short, 2k, 32k, or c4
 scripts/run_gpu.sh --bench -- bash -eu -c '
   ctx=4096 parallel=1
   case "$1" in
-    32k) ctx=33792 ;;
+    32k|pf32k) ctx=33792 ;;
+    pf8k) ctx=9216 ;;
+    pf16k) ctx=17408 ;;
     c4) ctx=1024 parallel=4 ;;
   esac
   ./build/gungnir-serve --model "$2" --port 18476 --ctx "$ctx" --parallel "$parallel" \
@@ -148,6 +154,11 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
 ' bash "$row" "$MODEL" "$data"
 ```
 
+- `pf1k`, `pf2k`, `pf8k`, `pf16k`, and `pf32k` request four output tokens
+  after a fresh nonce and document. Rep 0 is an untimed warm-up excluded
+  from the median. The rate is actual prompt tokens divided by client-side
+  first-text latency. Cached samples and missing prompt counts fail the run.
+  Use `--repack none` for the original-weight comparison.
 - `short` requests 300 tokens. `2k` takes the median of four distinct
   256-token requests, including three sections cut by Unicode character count
   and paragraph boundary. `32k` requests 128 tokens and reports HTTP 400 as

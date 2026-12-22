@@ -58,6 +58,15 @@ int main() {
     }) && attempts == 2);
     s.cached = 6;
     check(!decode("test", 300, 0, [&](auto, int) { return s; }));
+    check(prefill_size("pf2k") == 2000 && prefill_size("pf32k") == 32000 && !prefill_size("2k"));
+    try {
+        s.prefill_rate();
+        return 1;
+    } catch (const std::runtime_error &) {
+    }
+    s.cached = 0;
+    s.start  = t;
+    check(s.prefill_rate() == 10.);
 
     Stream split;
     split.loom = true;

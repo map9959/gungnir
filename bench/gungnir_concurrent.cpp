@@ -227,6 +227,13 @@ struct Stream : concurrent::Trace {
                    (tokens - 1) / seconds(end, arrivals.front()) :
                    0;
     }
+
+    double prefill_rate() const {
+        if (!usage_seen || prompt <= 0 || cached > 0 || arrivals.empty() || arrivals.front() <= start) {
+            throw std::runtime_error("prefill requires uncached prompt usage and a positive first-text latency");
+        }
+        return prompt / seconds(arrivals.front(), start);
+    }
 };
 
 template <class Wait> void run(const Options & opts, const Request & request, Stream & s, Wait wait) {
@@ -538,9 +545,36 @@ struct PromptSet {
     }
 };
 
+int prefill_size(std::string_view row) {
+    for (int k : { 1, 2, 8, 16, 32 }) {
+        if (row == "pf" + std::to_string(k) + "k") {
+            return k * 1000;
+        }
+    }
+    return 0;
+}
+
 bool loom_benchmark(const Options & opts) {
-    PromptSet p(opts.data);
     std::cout << std::fixed << std::setprecision(6);
+    if (const int n = prefill_size(opts.loom)) {
+        const auto doc = document(opts.data + "/doc_" + std::to_string(n) + ".txt");
+        Samples    rates;
+        for (int i = 0; i <= opts.reps; ++i) {
+            const auto nonce = std::chrono::system_clock::now().time_since_epoch().count();
+            auto       text  = "[" + std::to_string(nonce) + " " + std::to_string(n) + " " + std::to_string(i) +
+                        "] Summarize this documentation in one sentence.\n\n" + doc;
+            const auto s    = fetch(opts, text, 4);
+            const auto rate = s.prefill_rate();
+            std::cout << "rep=" << i << " prompt=" << s.prompt << " ttft_s=" << seconds(s.arrivals.front(), s.start)
+                      << " prefill_tps=" << rate << std::endl;
+            if (i) {
+                rates.push_back(rate);
+            }
+        }
+        std::cout << opts.label << " row=" << opts.loom << " median_prefill_tps=" << median(rates) << '\n';
+        return true;
+    }
+    PromptSet p(opts.data);
     if (opts.loom == "c4") {
         fetch(opts, p.greeting, 8);
         double prev = 0;
@@ -632,7 +666,8 @@ int main(int argc, char ** argv) {
                   "N | --agents "
                   "[--disconnect] "
                   "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
-                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom short|2k|32k|c4 DIR [--warmups "
+                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom short|2k|32k|c4|pf{1,2,8,16,32}k "
+                  "DIR [--warmups "
                   "N]\n"
                   "--turns repeats each client's request without a barrier. --tool-tokens approximates tool context.\n"
                   "Default: local 1, http://127.0.0.1:18476/v1/chat/completions. --raw writes legacy rows to stdout.\n"
@@ -648,7 +683,8 @@ int main(int argc, char ** argv) {
         } else if (arg == "--loom" && i + 2 < argc) {
             opts.loom = argv[++i];
             opts.data = argv[++i];
-            if (opts.loom != "short" && opts.loom != "2k" && opts.loom != "32k" && opts.loom != "c4") {
+            if (!prefill_size(opts.loom) && opts.loom != "short" && opts.loom != "2k" && opts.loom != "32k" &&
+                opts.loom != "c4") {
                 return usage();
             }
         } else if (arg == "--warmups" && i + 1 < argc) {
