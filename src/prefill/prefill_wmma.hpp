@@ -333,15 +333,15 @@ __device__ __forceinline__ void load_w_tile_64x64_bf16(const unsigned char * __r
 //   1 = residual add y[m, n] += acc
 //   2 = gated residual add y[m, n] += acc * sigmoid(gate[m])
 // ============================================================================
-template <int Type, int Epilogue>
+template <int Type, int Epilogue, bool Prefetch = false>
 __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                                                                const uint16_t * __restrict__ x_bf16,
                                                                float * __restrict__ y,
                                                                const float * __restrict__ gate,
                                                                int tokens) {
-    // Double-buffered LDS (40 KiB total < 64 KiB/CU): 1 barrier per K=32 step and full VMEM+dequant / WMMA overlap!
-    __shared__ uint16_t w_s[2][128][40];
-    __shared__ uint16_t x_s[2][128][40];
+    // Q8 register prefetch needs only one LDS stage (20 KiB).
+    __shared__ uint16_t w_s[Prefetch ? 1 : 2][128][40];
+    __shared__ uint16_t x_s[Prefetch ? 1 : 2][128][40];
 
     // 2D MALL/L2-aware block swizzle:
     //   - For K>=4096 (X=32MB at M=4096), tile M in chunks of MH=16 (<=16MB X fits in 32MiB MALL) and W=4 (~2.2MB W in L2).
@@ -410,19 +410,53 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
         }
     };
 
-    int buf = 0;
-    load_stage(0, 0);
-    __syncthreads();
-
-    for (int k0 = 32; k0 < w.cols; k0 += 32) {
-        const int next = buf ^ 1;
-        load_stage(k0, next);
-        __builtin_amdgcn_sched_barrier(0);
-        compute_stage(buf);
+    if constexpr (Prefetch) {
+        static_assert(Type == 8);
+        // Clamp inactive rows so VMEM can issue without divergent branches.
+        // The epilogue discards all outputs that depend on those rows.
+        const auto * wp = w_base + size_t(min(n0 + r128, w.rows - 1)) * (w.cols >> 5) * 34;
+        const auto * xp = x_bf16 + size_t(min(tok, tokens - 1)) * w.cols + half * 16;
+        auto *       xd = reinterpret_cast<uint4 *>(&x_s[0][r128][half * 16]);
+        auto *       wd = reinterpret_cast<uint32_t *>(&w_s[0][r128][half * 16]);
+        for (int k = 0; k < w.cols; k += 32) {
+            const auto * p = wp + (k >> 5) * 34;
+            uint32_t     q[4];
+            std::memcpy(q, p + 2 + half * 16, 16);
+            uint16_t scale;
+            std::memcpy(&scale, p, 2);
+            const auto * xs = reinterpret_cast<const uint4 *>(xp + k);
+            const uint4  x0 = xs[0], x1 = xs[1];
+            __builtin_amdgcn_sched_barrier(0);
+            if (k != 0) {
+                compute_stage(0);
+                __syncthreads();
+            }
+            xd[0]         = x0;
+            xd[1]         = x1;
+            const float d = __half2float(__ushort_as_half(scale));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t v = q[i];
+                wd[2 * i]        = pack_bf16x2_rne(d * float(int8_t(v)), d * float(int8_t(v >> 8)));
+                wd[2 * i + 1]    = pack_bf16x2_rne(d * float(int8_t(v >> 16)), d * float(int8_t(v >> 24)));
+            }
+            __syncthreads();
+        }
+        compute_stage(0);
+    } else {
+        int buf = 0;
+        load_stage(0, 0);
         __syncthreads();
-        buf = next;
+        for (int k0 = 32; k0 < w.cols; k0 += 32) {
+            const int next = buf ^ 1;
+            load_stage(k0, next);
+            __builtin_amdgcn_sched_barrier(0);
+            compute_stage(buf);
+            __syncthreads();
+            buf = next;
+        }
+        compute_stage(buf);
     }
-    compute_stage(buf);
 
     const int n_lane = lane & 15;
     const int m_half = lane >> 4;
