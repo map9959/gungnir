@@ -190,6 +190,25 @@ struct BatchScheduler::Impl {
                 bool        spec_keep[16]{};
                 int         n_spec    = 0;
                 const int   multi_cap = speculative >= 4 ? 1 : (speculative >= 2 ? 2 : depth);
+                const int   snapshots = engine.batch_memory().snapshot_rows;
+                const bool  shared    = snapshots && speculative > 1;
+                // Water-fill in rotating order. A blocked or finishing request
+                // yields its unused share before the next depth is considered.
+                int         drafts[16]{};
+                if (shared && live <= cfg.speculative_slots && live < cfg.max_batch_rows) {
+                    int budget = std::min(spare, snapshots);
+                    for (int d = 1; d <= multi_cap && budget; ++d) {
+                        for (int i = 0; i < count && budget; ++i) {
+                            const int    s = ready[i];
+                            const auto & j = active[s];
+                            if (j->speculative && d <= j->draft_depth && d < room[s] &&
+                                d < j->limit - int(j->result.tokens.size())) {
+                                ++drafts[s];
+                                --budget;
+                            }
+                        }
+                    }
+                }
                 for (int i = 0; i < count; ++i) {
                     const int s = ready[i];
                     auto &    j = active[s];
@@ -197,7 +216,9 @@ struct BatchScheduler::Impl {
                         // One final verification commits deferred replay on
                         // transition to shared autoregressive decode.
                         const bool keep      = live <= cfg.speculative_slots && live < cfg.max_batch_rows;
-                        const int  share     = keep ? std::min(multi_cap, (spare + speculative - 1) / speculative) : 0;
+                        const int  share     = shared ? drafts[s] :
+                                               keep   ? std::min(multi_cap, (spare + speculative - 1) / speculative) :
+                                                        0;
                         const int  requested = std::min(
                             { 1 + std::min(share, j->draft_depth), room[s], j->limit - int(j->result.tokens.size()) });
                         spare -= requested - 1;

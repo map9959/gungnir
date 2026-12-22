@@ -470,8 +470,8 @@ struct Qwen4LayerState {
     bool     is_attn       = false;
     float *  conv_hist     = nullptr;  // [8192, 3]
     float *  gdn_state     = nullptr;  // [32, 128, 128]
-    float *  conv_hist_bak = nullptr;  // 3-slot [3, 8192, 3] zero-replay MTP rollback snapshots!
-    float *  gdn_state_bak = nullptr;  // 3-slot [3, 32, 128, 128] zero-replay MTP rollback snapshots!
+    float *  conv_hist_bak = nullptr;  // [max_snaps, 8192, 3]
+    float *  gdn_state_bak = nullptr;  // [max_snaps, 32, 128, 128]
     void *   kc            = nullptr;
     void *   vc            = nullptr;
     __half * idx_k_cache   = nullptr;  // [capacity, 128]
@@ -904,18 +904,7 @@ struct Qwen4Engine::Impl {
                     states[i].conv_hist = alloc<float>(size_t(8192) * 3, true);
                     states[i].gdn_state = alloc<float>(size_t(32) * 128 * 128, true);
                     memory.histories += allocated_bytes - before;
-                    if (!cfg.enable_mtp) {
-                        continue;
-                    }
-                    max_snaps = (cfg.speculative_slots > 1) ? 4 : 3;
-                    if (&seq == &slots.front()) {
-                        states[i].conv_hist_bak = alloc<float>(size_t(max_snaps) * 8192 * 3, true);
-                        states[i].gdn_state_bak = alloc<float>(size_t(max_snaps) * 32 * 128 * 128, true);
-                    } else {
-                        // Verification and rollback complete synchronously before another slot starts.
-                        states[i].conv_hist_bak = slots.front().states[i].conv_hist_bak;
-                        states[i].gdn_state_bak = slots.front().states[i].gdn_state_bak;
-                    }
+
                 } else {
                     const size_t kv_bytes = cfg.kv_q8 ? (size_t(2) * cfg.capacity * 272) :
                                                         (size_t(2) * cfg.capacity * 256 * sizeof(__half));
@@ -933,9 +922,6 @@ struct Qwen4Engine::Impl {
             for (auto & seq : slots) {
                 seq.ple_conv_hist = alloc<float>(size_t(9) * kHCDim, true);
                 memory.histories += size_t(9) * kHCDim * sizeof(float);
-            }
-            if (cfg.enable_mtp) {
-                ple_conv_hist_bak = alloc<float>(size_t(max_snaps) * 9 * kHCDim, true);
             }
         }
 
@@ -971,25 +957,27 @@ struct Qwen4Engine::Impl {
         }
 
         // Allocate shared workspaces
-        const size_t ub  = static_cast<size_t>(prefill_ub);
-        const size_t dec = std::max(4, std::min(cfg.parallel, cfg.max_batch_rows));
-        d_tokens         = alloc<int32_t>(ub);
-        d_res_hc         = alloc<float>(ub * kHCDim);
-        d_xn             = alloc<float>(ub * kHCDim);
-        d_xn_q8          = alloc<int8_t>(dec * kHCDim);
-        d_xn_d           = alloc<float>(dec * 256);
-        d_xn_bf16        = alloc<uint16_t>(ub * kHCDim);
-        d_lo_inj         = alloc<float>(ub * kHCDownRows);
-        d_lo_q8          = alloc<int8_t>(dec * kHCLowRank);
-        d_lo_d           = alloc<float>(dec * 8);
-        d_lo_bf16        = alloc<uint16_t>(ub * kHCLowRank);
-        d_inject         = alloc<float>(ub * kHC);
-        d_hc_gate        = alloc<float>(ub * kHCDim);
-        d_mixed          = alloc<float>(ub * kDim);
-        d_mixed_q8       = alloc<int8_t>(dec * kDim);
-        d_mixed_d        = alloc<float>(dec * 64);
-        d_mixed_bf16     = alloc<uint16_t>(ub * kDim);
-        d_block_out      = alloc<float>(ub * kDim);
+        const size_t ub         = static_cast<size_t>(prefill_ub);
+        // Verification packs several rows per predictor, even with only two clients.
+        const int    predictors = has_mtp_block ? std::min(cfg.parallel, cfg.speculative_slots) : 0;
+        const size_t dec        = std::max(4, std::min(std::max(cfg.parallel, 4 * predictors), cfg.max_batch_rows));
+        d_tokens                = alloc<int32_t>(ub);
+        d_res_hc                = alloc<float>(ub * kHCDim);
+        d_xn                    = alloc<float>(ub * kHCDim);
+        d_xn_q8                 = alloc<int8_t>(dec * kHCDim);
+        d_xn_d                  = alloc<float>(dec * 256);
+        d_xn_bf16               = alloc<uint16_t>(ub * kHCDim);
+        d_lo_inj                = alloc<float>(ub * kHCDownRows);
+        d_lo_q8                 = alloc<int8_t>(dec * kHCLowRank);
+        d_lo_d                  = alloc<float>(dec * 8);
+        d_lo_bf16               = alloc<uint16_t>(ub * kHCLowRank);
+        d_inject                = alloc<float>(ub * kHC);
+        d_hc_gate               = alloc<float>(ub * kHCDim);
+        d_mixed                 = alloc<float>(ub * kDim);
+        d_mixed_q8              = alloc<int8_t>(dec * kDim);
+        d_mixed_d               = alloc<float>(dec * 64);
+        d_mixed_bf16            = alloc<uint16_t>(ub * kDim);
+        d_block_out             = alloc<float>(ub * kDim);
 
         if (has_ple) {
             d_ple_emb    = alloc<float>(ub * kDim);
@@ -1074,6 +1062,41 @@ struct Qwen4Engine::Impl {
         d_amx_val    = alloc<float>(256);
         d_amx_idx    = alloc<int32_t>(256);
         d_argmax     = alloc<int32_t>(dec);
+        if (has_mtp_block) {
+            allocate_snapshots(predictors);
+        }
+    }
+
+    // Size the shared pool after weights, histories and scratch. Each four-row
+    // span needs at most three snapshots. Keep solo depth three available.
+    void allocate_snapshots(int predictors) {
+        constexpr size_t conv = 8192 * 3, gdn = 32 * 128 * 128, ple = 9 * kHCDim;
+        const size_t     bytes = (30 * (conv + gdn) + (has_ple ? ple : 0)) * sizeof(float);
+        max_snaps              = std::max(3, std::min(3 * predictors, 3 * cfg.max_batch_rows / 4));
+        if (max_snaps > 3) {
+            size_t free = 0, total = 0;
+            hip_check(hipMemGetInfo(&free, &total), "snapshot budget");
+            size_t room = free - std::min(free, cfg.memory_reserve_bytes);
+            if (cfg.memory_cap_bytes) {
+                room = std::min(room, cfg.memory_cap_bytes - allocated_bytes);
+            }
+            max_snaps = std::max(3, int(std::min(size_t(max_snaps), room / bytes)));
+        }
+        memory.snapshot_rows = max_snaps;
+        for (int i = 0; i < n_layers; ++i) {
+            if (layers[i].is_attn) {
+                continue;
+            }
+            auto * c = alloc<float>(max_snaps * conv);
+            auto * g = alloc<float>(max_snaps * gdn);
+            for (auto & seq : slots) {
+                seq.states[i].conv_hist_bak = c;
+                seq.states[i].gdn_state_bak = g;
+            }
+        }
+        if (has_ple) {
+            ple_conv_hist_bak = alloc<float>(max_snaps * ple);
+        }
     }
 
     ~Impl() {
@@ -1146,7 +1169,7 @@ struct Qwen4Engine::Impl {
         hip_check(hipStreamSynchronize(stream), "reset sync");
     }
 
-    // Restore the selected sequence's post-token GDN/PLE snapshot (row 0, 1 or 2) in one vectorized launch.
+    // Restore the selected sequence's post-token GDN/PLE snapshot from its pool offset in one vectorized launch.
     void restore_snapshot(Qwen4Slot & seq, int row) {
         SnapshotTable tab{};
         auto &        states = seq.states;
@@ -1476,8 +1499,12 @@ struct Qwen4Engine::Impl {
                        const DecodeTile *        tile        = nullptr,
                        int                       layer       = 0,
                        const int *               dev_pos_ptr = nullptr) {
-        const int * d_pos  = dev_pos_ptr ? dev_pos_ptr : d_attn_base;
-        bool        sparse = false;
+        const int * d_pos     = dev_pos_ptr ? dev_pos_ptr : d_attn_base;
+        bool        sparse    = false;
+        auto        row_state = [&](int r) -> Qwen4LayerState & {
+            auto & seq = *tile->sequences[r];
+            return &lw == &mtp_layer ? seq.mtp_state : seq.states[layer];
+        };
         // 1. Always project and store raw indexer K into cache so sparse selection is ready past 2051 tokens.
         if (is_prefill) {
             dispatch_dense_bf16(lw.idx_k_proj, d_mixed_bf16, d_idx_k, nullptr, n_tokens, 0, stream);
@@ -1487,7 +1514,7 @@ struct Qwen4Engine::Impl {
             if (tile) {
                 IndexCaches idx{};
                 for (int r = 0; r < n_tokens; ++r) {
-                    idx.rows[r] = tile->sequences[r]->states[layer].idx_k_cache;
+                    idx.rows[r] = row_state(r).idx_k_cache;
                     sparse |= tile->positions[r] + 1 > kQSATopK + kQSARatio - 1;
                 }
                 store_index_rows<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, idx, d_pos);
@@ -1514,7 +1541,7 @@ struct Qwen4Engine::Impl {
         if (tile && !sparse && n_tokens > 1) {
             m4::AttentionCaches caches{};
             for (int r = 0; r < n_tokens; ++r) {
-                auto & state    = tile->sequences[r]->states[layer];
+                auto & state    = row_state(r);
                 caches.key[r]   = state.kc;
                 caches.value[r] = state.vc;
             }
@@ -1525,7 +1552,7 @@ struct Qwen4Engine::Impl {
         } else if (tile) {
             // Mixed sparse/dense rows reuse top-k and attention scratch in stream order.
             for (int r = 0; r < n_tokens; ++r) {
-                auto &     state   = tile->sequences[r]->states[layer];
+                auto &     state   = row_state(r);
                 const bool row_qsa = (tile->positions[r] + 1 > kQSATopK + kQSARatio - 1);
                 if (row_qsa) {
                     ensure_qsa_pooled(state, lw, tile->positions[r]);
@@ -2344,6 +2371,81 @@ struct Qwen4Engine::Impl {
         hip_check(hipStreamSynchronize(stream), "mtp chain sync");
     }
 
+    // Keep tokens in verification order on device. At each depth compact only
+    // the still-active predictors into the shared projection scratch. PLE needs
+    // the finished token spans on the host before trunk verification.
+    void draft_spans(const SpecSpan * spans, int count, int32_t * tokens, int rows) {
+        if (rows == count) {
+            return;
+        }
+        hip_check(hipMemcpyAsync(d_tokens, tokens, rows * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                  "draft seeds");
+        Matrix hmat = head;
+        if (cfg.draft_vocab_limit > 0 && cfg.draft_vocab_limit < vocab) {
+            hmat = slice_rows(head, 0, cfg.draft_vocab_limit);
+        }
+        int         positions[3][kMaxARRows]{};
+        m4::Control controls[3]{};
+        for (int d = 0; d < 3; ++d) {
+            DecodeTile tile{};
+            tile.positions = positions[d];
+            int offsets[kMaxARRows]{};
+            int n = 0;
+            for (int i = 0; i < count; ++i) {
+                const auto & sp = spans[i];
+                if (sp.rows <= d + 1) {
+                    continue;
+                }
+                tile.sequences[n] = sp.seq;
+                positions[d][n]   = sp.seq->mtp_pos + d;
+                offsets[n++]      = sp.row_offset + d;
+            }
+            if (!n) {
+                break;
+            }
+            controls[d].tokens = (n - 1) % 4 + 1;
+            hip_check(hipMemcpyAsync(d_ctrl, controls + d, sizeof(m4::Control), hipMemcpyHostToDevice, stream),
+                      "draft ctrl");
+            hip_check(hipMemcpyAsync(d_attn_base, positions[d], n * sizeof(int), hipMemcpyHostToDevice, stream),
+                      "draft positions");
+            for (int r = 0; r < n; ++r) {
+                embed_init_kernel<false>
+                    <<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + offsets[r], d_mtp_emb, 1);
+                qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, tile.sequences[r]->mtp_h, mtp_enorm,
+                                                                  mtp_hnorm, d_mtp_eh_q8, d_mtp_eh_d, rms_eps);
+                m4::project(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, d_res_hc + r * kHCDim, d_ctrl4, nullptr, false,
+                            nullptr, stream);
+            }
+            run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true, false,
+                              n);
+            run_attention(mtp_layer, tile.sequences[0]->mtp_state, 0, n, false, &tile);
+            hc_combine_norm_quant_kernel<<<dim3(kHC, n), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, mtp_layer.hc_ffn_norm, d_xn, d_xn_q8, d_xn_d, nullptr, n, rms_eps);
+            run_hc_mix_decode(mtp_layer.hc_ffn_norm, mtp_layer.hc_ffn_down_inject, mtp_layer.hc_ffn_up, true, true, n);
+            run_ffn_decode(mtp_layer, n);
+            hc_combine_norm_quant_kernel<<<dim3(kHC, n), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, nullptr, nullptr, nullptr, nullptr, nullptr, n, rms_eps);
+            // The last draft hidden state is replaced by verified trunk output.
+            if (d < 2) {
+                for (int r = 0; r < n; ++r) {
+                    hip_check(hipMemcpyAsync(tile.sequences[r]->mtp_h, d_res_hc + r * kHCDim, kHCDim * sizeof(float),
+                                             hipMemcpyDeviceToDevice, stream),
+                              "draft hidden");
+                }
+            }
+            run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, false, n);
+            project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, n);
+            for (int r = 0; r < n; ++r) {
+                qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits + size_t(r) * hmat.rows, d_amx_val,
+                                                                    d_amx_idx, hmat.rows);
+                qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_tokens + offsets[r] + 1, 128);
+            }
+        }
+        hip_check(hipMemcpyAsync(tokens, d_tokens, rows * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
+                  "draft tokens");
+        hip_check(hipStreamSynchronize(stream), "shared draft sync");
+    }
+
     int32_t run_prefill_all(const std::vector<int32_t> & prompt, bool fill_mtp = false, int * last_row_out = nullptr) {
         reset();
         const int n = int(prompt.size());
@@ -2726,8 +2828,10 @@ int Qwen4Engine::batch_speculate(int slot, int token, int position, int rows, in
     }
     // Full acceptance leaves the final verified input unseen by blk.40. Fill
     // its KV from the preceding trunk hidden state before advancing the cursor.
-    if (committed == rows && depth > 0) {
-        e.save_mtp_hidden(seq, depth - 1);
+    if (committed == rows) {
+        if (depth) {
+            e.save_mtp_hidden(seq, depth - 1);
+        }
         e.run_mtp_kv_fill(seq, batch[depth], seq.mtp_pos + depth);
     }
     seq.mtp_pos += committed;
@@ -2741,15 +2845,27 @@ int Qwen4Engine::batch_speculate(int slot, int token, int position, int rows, in
 
 void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts) {
     auto & e = *impl_;
-    if (!reqs || !out_tokens || !out_counts || count < 1) {
+    if (!reqs || !out_tokens || !out_counts || count < 1 || count > e.cfg.parallel) {
         throw std::invalid_argument("invalid Qwen4 multi-slot speculative request");
     }
-    int total_rows = 0, total_snaps = 0;
+    int      total_rows = 0;
+    int      source[kMaxARRows]{};
+    // Canonical order gives scheduler rotations one graph. Three bits per
+    // physical slot encode absence or width 1..4 without losing early spans.
+    uint64_t graph_key = 1ull << 60;
     for (int i = 0; i < count; ++i) {
-        total_rows += reqs[i].rows;
-        total_snaps += std::max(0, reqs[i].rows - 1);
+        const auto & r = reqs[i];
+        e.check_span(r.slot, &r.token, 1, r.position);
+        const auto & seq = e.slots[r.slot];
+        if (!seq.mtp_h || r.token != seq.mtp_token || r.rows < 1 || r.rows > 4 ||
+            r.rows > e.cfg.capacity - r.position || source[r.slot]) {
+            throw std::invalid_argument("invalid Qwen4 multi-slot speculative span");
+        }
+        total_rows += r.rows;
+        source[r.slot] = i + 1;
+        graph_key |= uint64_t(r.rows) << (3 * r.slot);
     }
-    if (count == 1 || total_rows > kMaxARRows || total_snaps > e.max_snaps) {
+    if (count == 1 || total_rows > e.cfg.max_batch_rows || total_rows - count > e.max_snaps) {
         for (int i = 0; i < count; ++i) {
             out_counts[i] =
                 batch_speculate(reqs[i].slot, reqs[i].token, reqs[i].position, reqs[i].rows, out_tokens + i * 4);
@@ -2765,43 +2881,45 @@ void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int
     tile.spec_spans   = spans;
     tile.n_spec_spans = count;
 
-    bool     dense     = true;
-    int      row_off   = 0;
-    int      snap_off  = 0;
-    uint64_t graph_key = (1ull << 60) | uint64_t(count);
+    bool dense    = true;
+    int  row_off  = 0;
+    int  snap_off = 0;
+    int  indices[kMaxARRows]{};
+    int  slot = 0;
     for (int i = 0; i < count; ++i) {
-        const auto & r = reqs[i];
-        e.check_span(r.slot, &r.token, 1, r.position);
-        auto & seq = e.slots[r.slot];
-        if (!seq.mtp_h || r.token != seq.mtp_token || r.rows < 1 || r.rows > 4 ||
-            r.rows > e.cfg.capacity - r.position) {
-            throw std::invalid_argument("invalid Qwen4 multi-slot speculative span");
+        while (!source[slot]) {
+            ++slot;
         }
-        int       batch[4] = { r.token };
-        const int depth    = r.rows - 1;
-        if (depth > 0) {
-            e.run_mtp_chain(seq, r.token, seq.mtp_pos, depth, e.cfg.draft_vocab_limit, batch + 1);
-        }
-        seq.token_history.insert(seq.token_history.end(), batch, batch + r.rows);
-        spans[i] = { &seq, row_off, r.rows, snap_off };
+        indices[i]           = source[slot++] - 1;
+        const auto & r       = reqs[indices[i]];
+        auto &       seq     = e.slots[r.slot];
+        const int    depth   = r.rows - 1;
+        flat_tokens[row_off] = r.token;
+        spans[i]             = { &seq, row_off, r.rows, snap_off };
         for (int k = 0; k < r.rows; ++k) {
-            flat_tokens[row_off + k]    = batch[k];
             flat_pos[row_off + k]       = r.position + k;
             tile.sequences[row_off + k] = &seq;
             dense &= (r.position + k) < kQSATopK + kQSARatio - 1;
         }
-        graph_key = (graph_key << 8) ^ (uint64_t(r.slot) << 3) ^ uint64_t(r.rows);
         row_off += r.rows;
         snap_off += depth;
     }
 
+    e.draft_spans(spans, count, flat_tokens, total_rows);
+    for (int i = 0; i < count; ++i) {
+        const auto & sp      = spans[i];
+        auto &       history = sp.seq->token_history;
+        auto *       begin   = flat_tokens + sp.row_offset;
+        history.insert(history.end(), begin, begin + sp.rows);
+    }
     TileGraph * cache = dense ? e.graph_for(graph_key) : nullptr;
     e.decode_batch(flat_tokens, 0, total_rows, true, true, reqs[0].slot, &tile, cache);
     int verified[kMaxARRows]{};
     e.read_tokens(verified, total_rows);
 
     for (int i = 0; i < count; ++i) {
-        const auto & r         = reqs[i];
+        const int    idx       = indices[i];
+        const auto & r         = reqs[idx];
         const auto & sp        = spans[i];
         auto &       seq       = *sp.seq;
         const int    depth     = r.rows - 1;
@@ -2817,16 +2935,18 @@ void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int
                 state.pooled_blks = std::min(state.pooled_blks, (r.position + committed) / kQSARatio);
             }
         }
-        if (committed == r.rows && depth > 0) {
-            e.save_mtp_hidden(seq, sp.row_offset + depth - 1);
+        if (committed == r.rows) {
+            if (depth) {
+                e.save_mtp_hidden(seq, sp.row_offset + depth - 1);
+            }
             e.run_mtp_kv_fill(seq, flat_tokens[sp.row_offset + depth], seq.mtp_pos + depth);
         }
         seq.mtp_pos += committed;
         seq.mtp_state.pooled_blks = std::min(seq.mtp_state.pooled_blks, seq.mtp_pos / kQSARatio);
         e.save_mtp_hidden(seq, sp.row_offset + committed - 1);
-        std::copy_n(verified + sp.row_offset, committed, out_tokens + i * 4);
-        out_counts[i] = committed;
-        seq.mtp_token = out_tokens[i * 4 + committed - 1];
+        std::copy_n(verified + sp.row_offset, committed, out_tokens + idx * 4);
+        out_counts[idx] = committed;
+        seq.mtp_token   = out_tokens[idx * 4 + committed - 1];
     }
     hip_check(hipStreamSynchronize(e.stream), "commit Qwen4 multi speculative verification");
 }

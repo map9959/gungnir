@@ -34,10 +34,11 @@ struct EngineConfig {
 };
 
 struct BatchMemory {
-    size_t weights   = 0;  // GGUF device payload and repacks
-    size_t histories = 0;  // all resident trunk histories
-    size_t resident  = 0;  // includes workspaces and predictor storage
-    size_t deferred  = 0;
+    size_t weights       = 0;  // GGUF device payload and repacks
+    size_t histories     = 0;  // all resident trunk histories
+    size_t resident      = 0;  // includes workspaces and predictor storage
+    size_t deferred      = 0;
+    int    snapshot_rows = 0;  // Shared Qwen4 rollback capacity, zero for engines without a pool.
 };
 
 struct SpecCycleStats {

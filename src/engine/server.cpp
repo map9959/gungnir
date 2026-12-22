@@ -708,10 +708,10 @@ int main(int argc, char ** argv) {
             constexpr double mib = 1 << 20;
             std::fprintf(stderr,
                          "Batch memory at startup (MiB): weights=%.1f histories=%.1f (%.1f/slot) other=%.1f "
-                         "deferred=%.1f reserve=%.1f\n",
+                         "deferred=%.1f reserve=%.1f snapshot_rows=%d\n",
                          m.weights / mib, m.histories / mib, m.histories / mib / cfg.parallel,
-                         (m.resident - m.weights - m.histories) / mib, m.deferred / mib,
-                         cfg.memory_reserve_bytes / mib);
+                         (m.resident - m.weights - m.histories) / mib, m.deferred / mib, cfg.memory_reserve_bytes / mib,
+                         m.snapshot_rows);
         }
         Generator    scheduler(engine, cfg.enable_mtp ? depth : 0);
         const auto & tokenizer = engine.tokenizer();

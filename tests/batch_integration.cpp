@@ -287,12 +287,10 @@ void mixed_mtp(Engine & engine, bool extended) {
         }
         s.token = r.greedy[0];
     };
-    auto verify = [&](SpecStream & s, bool record = false) {
-        auto &     r      = s.request;
-        const int  rows   = s.rows.at(s.cycle);
-        int        out[4] = { -1, -1, -1, -1 };
-        const int  n      = engine.batch_speculate(record ? 0 : r.slot, s.token, r.cursor, rows, out);
-        const auto label  = r.name + " MTP cycle " + std::to_string(s.cycle);
+    auto check = [&](SpecStream & s, bool record, int n, const int * out) {
+        auto &     r     = s.request;
+        const int  rows  = s.rows.at(s.cycle);
+        const auto label = r.name + " MTP cycle " + std::to_string(s.cycle);
         if (n < 1 || n > rows || !std::all_of(out, out + n, [&](int t) { return t >= 0 && t < vocab; })) {
             throw std::runtime_error(label + ": invalid verified output");
         }
@@ -316,7 +314,9 @@ void mixed_mtp(Engine & engine, bool extended) {
     for (auto * s : { &a, &b, &c, &d }) {
         start(*s, true);
         while (s->cycle < s->rows.size()) {
-            verify(*s, true);
+            int out[4]{};
+            int n = engine.batch_speculate(0, s->token, s->request.cursor, s->rows.at(s->cycle), out);
+            check(*s, true, n, out);
         }
         auto & r = s->request;
         r.logits.resize(size_t(r.steps) * vocab, unwritten);
@@ -357,29 +357,58 @@ void mixed_mtp(Engine & engine, bool extended) {
         }
     };
 
+    auto verify = [&](std::initializer_list<SpecStream *> streams) {
+        std::vector<gungnir::SpecRequest> reqs;
+        for (auto * s : streams) {
+            reqs.push_back({ s->request.slot, s->token, s->request.cursor, s->rows.at(s->cycle) });
+        }
+        int counts[16]{}, out[64]{};
+        if (engine.batch_memory().snapshot_rows) {
+            engine.batch_speculate_multi(reqs.data(), int(reqs.size()), out, counts);
+        } else {
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                const auto & r = reqs[i];
+                counts[i]      = engine.batch_speculate(r.slot, r.token, r.position, r.rows, out + 4 * i);
+            }
+        }
+        int i = 0;
+        for (auto * s : streams) {
+            check(*s, false, counts[i], out + 4 * i);
+            ++i;
+        }
+    };
     start(a, false);
     start(b, false);
-    verify(a);
+    verify({ &a });
     start(d, false);
-    verify(b);
-    verify(d);
-    verify(a);
-    verify(b);
-    verify(b);
+    verify({ &b, &d, &a });  // Eight snapshots; slot order differs from physical order.
+    verify({ &a, &b });      // A skips drafting, then resumes later.
+    verify({ &b });
     ar({ &b });
-    verify(a);
     ar({ &b });
     start(c, false);  // Retire B and reuse its slot while A still has pending verification state.
-    verify(c);
-    verify(d);
-    verify(a);
-    verify(c);
-    verify(a);
-    verify(c);
-    verify(d);
-    verify(c);
+    verify({ &c, &d, &a });
+    verify({ &c, &a });
+    verify({ &c, &d });
+    verify({ &c });
     ar({ &c, &a, &d });
     ar({ &d, &c, &a });
+    if (engine.config().speculative_slots >= 8 && engine.batch_memory().snapshot_rows) {
+        // Replay the same 16-row graph in a different request order. All
+        // eight slots must restore or commit independently across the tile boundary.
+        std::vector<SpecStream> copies(8, a);
+        for (int i = 0; i < 8; ++i) {
+            copies[i].request.slot = i;
+            start(copies[i], false);
+        }
+        auto & v = copies;
+        verify({ &v[7], &v[2], &v[0], &v[4], &v[1], &v[3], &v[6], &v[5] });
+        for (auto & s : copies) {
+            start(s, false);
+        }
+        verify({ &v[1], &v[3], &v[6], &v[5], &v[7], &v[2], &v[0], &v[4] });
+        std::puts("PASS: eight predictors, 16 verification rows");
+    }
     if (!rejected) {
         throw std::runtime_error("mixed MTP schedule did not exercise rejection");
     }
@@ -513,6 +542,9 @@ int main(int argc, char ** argv) try {
         } else {
             throw std::invalid_argument("unknown or incomplete option: " + arg);
         }
+    }
+    if (cfg.parallel == 16 && cfg.enable_mtp) {
+        cfg.speculative_slots = 8;
     }
     Engine engine(cfg);
     if (stress) {
