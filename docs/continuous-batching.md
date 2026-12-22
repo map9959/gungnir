@@ -79,7 +79,49 @@ exercising backpressure even when TCP buffers would absorb all output.
 `--agents --tool-tokens 8192` simulates a large incoming tool response using
 repeated text. Allow context for the prompt plus its output (e.g. `--ctx 8448`).
 
-## Baseline and goals
+## Reproducing the README comparison
+
+The [README tables](../README.md#continuous-batching-performance) use Gungnir
+`6e41909`, upstream ROCm `8fc9d4a` and Strix Vulkan `0d74e79`. All three
+used the same Unsloth `UD-Q4_K_XL` files per model: Qwen 3.6 35B-A3B **MTP**
+and Qwen 4 35B-A3B (two shards). The original-weight runs use autoregressive
+decode. The extra Gungnir M4 row uses lossy MQ4 and one speculative slot.
+
+Run each server separately. For Gungnir, use `--parallel 16 --ctx 512`
+with `--mode m3 --repack none` or `--mode m4 --repack mq4 --draft-vocab 65536`.
+For both `llama-server` builds use `-ngl 99 -np 16 -c 8192 -cb --no-cache-prompt
+-cram 0 --fit off -fa on -a qwen --chat-template-file matched.jinja`. The
+template below matches `Tokenizer::format_chat` with thinking disabled.
+Qwen 4's default template added 11 tokens to the 33-token requests.
+
+```jinja
+{%- for message in messages -%}
+{{- '<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' -}}
+{%- endif -%}
+```
+
+Use port 18476 and `gungnir-concurrent local 4`, then `gungnir-concurrent
+local 1 --clients 16 --turns 3`. Each invocation starts with a two-client
+warmup. The burst panel visits 1, 2, 4, 8 and 16 clients in order four
+times. First-text percentiles at 16 clients pool all 64 measured requests.
+These short bursts include admission and prefill, so they do not measure
+steady-state kernel throughput.
+
+For the Qwen 4 single-stream table, use one slot, context 4,608 and the same
+streaming client logic with a single request at a time. Start from the
+33-token `rain` prompt in `bench/gungnir_concurrent.cpp`. For length `N`,
+prepend `(N - 33) / 7` copies (integer division) of `Use concrete observations
+and simple language. ` followed by `(N - 33) % 7` copies of `Clear `.
+Confirm the input count in the usage response. Run lengths 33, 512, 2,048
+and 4,096 in order, discarding the first of four requests at each length.
+For MTP, add `--spec-type draft-mtp --spec-draft-n-max 3` to `llama-server`
+or use Gungnir `--mode m4 --depth 3 --draft-vocab 65536`. Generation is greedy;
+different kernels and weight precision can change the output and MTP acceptance.
+
+## Historical baseline and goals
 
 Before Phase 7, `src/engine/server.cpp` accepted a connection, ran generation to completion and
 wrote the response before accepting another. `Engine::generate_m3/m4` own the
@@ -144,8 +186,8 @@ Additional burst results (aggregate output tok/s):
 
 Qwen 3.6 M3 uses its existing single-token megakernel when slot zero is
 alone. The Qwen 4 row above is the original four-row implementation.
-The installed Strix build could not load Qwen 4. Both
-models passed staggered HTTP arrivals, replacement and disconnect checks.
+The newer Strix comparison above covers both models. Both models passed
+staggered HTTP arrivals, replacement and disconnect checks.
 
 ### Qwen 4 scaling beyond four clients
 
