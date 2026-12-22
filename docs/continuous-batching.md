@@ -89,6 +89,18 @@ exercising backpressure even when TCP buffers would absorb all output.
 `--agents --tool-tokens 8192` simulates a large incoming tool response using
 repeated text. Allow context for the prompt plus its output (e.g. `--ctx 8448`).
 
+### Single-stream README workload
+
+Run `./build/gungnir-concurrent local 3 --single` against a fresh server
+with `--parallel 1 --ctx 4608`. Use `--mode m3` for AR or `--mode m4
+--depth 3 --draft-vocab 65536` for MTP. Repeat with `--repack none` and
+`--repack mq4`. The client asks for a science lesson about rain at 33,
+512, 2,048 and 4,096 prompt tokens. At each length it discards one warm-up
+and reports medians for first text, decode (63 tokens divided by the time
+from first text to HTTP completion), and total latency. The 33-token row
+warms the short decode path. A prompt count mismatch, a reported cache hit
+or fewer than 64 output tokens invalidates the run.
+
 ### Burst and steady decode throughput
 
 Run `gungnir-concurrent local 5 --clients 4` for five measured four-stream

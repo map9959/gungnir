@@ -37,6 +37,7 @@ struct Options {
     int         reps  = 1;
     int         turns = 1, tool_tokens = 0;
     bool        agents = false, disconnect = false, raw = false, require_overlap = false;
+    bool        single = false;
 };
 
 std::string escape(std::string_view text) {
@@ -66,6 +67,7 @@ struct Request {
     int         context = 0;
     bool        cancel  = false;
     std::string text{};
+    int         padding = 0;
 
     std::string body() const {
         if (!text.empty()) {
@@ -76,6 +78,9 @@ struct Request {
         std::string prompt;
         for (int i = 0; i < context; ++i) {
             prompt += "Use concrete observations and simple language. ";
+        }
+        for (int i = 0; i < padding; ++i) {
+            prompt += "Clear ";
         }
         prompt += "Write a detailed 500 word science lesson for children about ";
         prompt += topics[topic];
@@ -627,7 +632,37 @@ bool loom_benchmark(const Options & opts) {
     return true;
 }
 
+// The original single-stream panel uses a 33-token ChatML request, with
+// seven tokens per context sentence and one per additional "Clear ".
+bool single_benchmark(const Options & opts) {
+    for (int target : { 33, 512, 2048, 4096 }) {
+        Request request{ 0, 64, (target - 33) / 7 };
+        request.padding = (target - 33) % 7;
+        Samples first, rates, total;
+        for (int rep = 0; rep <= opts.reps; ++rep) {
+            Stream s;
+            run(opts, request, s, [] { return Clock::now(); });
+            if (!s.valid(request.tokens) || s.prompt != target || s.cached > 0 || s.decode_rate() <= 0) {
+                std::cerr << "Invalid single-stream response: HTTP=" << s.status << " expected=" << target
+                          << " prompt=" << s.prompt << " cached=" << s.cached << " output=" << s.tokens << '\n';
+                return false;
+            }
+            if (rep) {
+                first.push_back(1000 * seconds(s.arrivals.front(), s.start));
+                rates.push_back(s.decode_rate());
+                total.push_back(seconds(s.end, s.start));
+            }
+        }
+        std::cout << opts.label << " prompt=" << target << " ttft_ms=" << median(first)
+                  << " decode_tps=" << median(rates) << " total_s=" << median(total) << std::endl;
+    }
+    return true;
+}
+
 bool benchmark(const Options & opts) {
+    if (opts.single) {
+        return single_benchmark(opts);
+    }
     if (!opts.loom.empty()) {
         return loom_benchmark(opts);
     }
@@ -673,6 +708,7 @@ int main(int argc, char ** argv) {
                   "N | --agents "
                   "[--disconnect] "
                   "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
+                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --single\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom short|2k|32k|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
                   "N]\n"
@@ -687,6 +723,8 @@ int main(int argc, char ** argv) {
         if (arg == "--help") {
             usage();
             return 0;
+        } else if (arg == "--single") {
+            opts.single = true;
         } else if (arg == "--loom" && i + 2 < argc) {
             opts.loom = argv[++i];
             opts.data = argv[++i];
@@ -745,7 +783,8 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    if ((!opts.loom.empty() && (opts.agents || opts.raw || opts.clients || opts.turns != 1)) ||
+    if ((opts.single && !opts.loom.empty()) ||
+        ((opts.single || !opts.loom.empty()) && (opts.agents || opts.raw || opts.clients || opts.turns != 1)) ||
         (opts.warmups != 6 && opts.loom != "c4") || (opts.agents && (opts.raw || opts.turns != 1 || opts.clients))) {
         return usage();
     }

@@ -24,6 +24,10 @@ int main() {
     auto body = Request{ 0, 300, 0, false, "a\"\\\nπ" }.body();
     check(body.find(R"("enable_thinking":false)") != body.npos);
     check(body.find(R"(a\"\\\u000aπ)") != body.npos);
+    Request lesson{ 0, 64, 1 };
+    lesson.padding = 2;
+    check(lesson.body().find("Use concrete observations and simple language. Clear Clear Write a detailed 500 word "
+                             "science lesson for children about rain with five examples and a quiz.") != body.npos);
 
     Stream s;
     s.loom   = true;
