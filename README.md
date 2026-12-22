@@ -39,11 +39,11 @@ input tokens, with one warmup and three timed requests per length.
 
 | Single stream | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
 | :--- | ---: | ---: | ---: | ---: |
-| AR first text (ms) | 428 / 1,624 / 3,195 | 306 / 1,087 / 2,080 | **314 / 1,033 / 2,166** | **313 / 1,039 / 2,178** |
-| AR decode (tok/s) | 46.3 / 45.7 / 44.8 | 53.9 / 51.2 / 51.8 | 49.8 / 47.8 / 47.6 | **60.6 / 57.7 / 57.5** |
-| MTP decode (tok/s) | 62.1 / 61.2 / 50.0 | 67.6 / 47.6 / 52.7 | **63.9 / 58.0 / 58.6** | **60.7 / 58.0 / 67.6** |
-| AR total time (s) | 1.788 / 3.002 / 4.605 | 1.475 / 2.319 / 3.295 | 1.578 / 2.352 / 3.489 | **1.353 / 2.132 / 3.275** |
-| MTP total time (s) | 1.466 / 2.642 / 4.416 | 1.304 / 2.509 / 3.489 | **1.311 / 2.139 / 3.273** | **1.359 / 2.137 / 3.164** |
+| AR first text (ms) | 428 / 1,624 / 3,195 | 306 / 1,087 / 2,080 | **280 / 975 / 2,047** | **280 / 983 / 2,070** |
+| AR decode (tok/s) | 46.3 / 45.7 / 44.8 | 53.9 / 51.2 / 51.8 | 50.6 / 48.4 / 48.3 | **62.0 / 58.9 / 58.7** |
+| MTP decode (tok/s) | 62.1 / 61.2 / 50.0 | 67.6 / 47.6 / 52.7 | **67.8** / 59.0 / **60.1** | **69.8** / 59.5 / **61.6** |
+| AR total time (s) | 1.788 / 3.002 / 4.605 | 1.475 / 2.319 / 3.295 | 1.526 / **2.277** / 3.358 | **1.322 / 2.053 / 3.144** |
+| MTP total time (s) | 1.466 / 2.642 / 4.416 | 1.304 / 2.509 / 3.489 | **1.231 / 2.068 / 3.129** | **1.193 / 2.055 / 3.140** |
 
 Decode rate is 63 tokens divided by elapsed time from first text to HTTP
 completion. Total time includes prefill. MTP uses adaptive draft depth up to

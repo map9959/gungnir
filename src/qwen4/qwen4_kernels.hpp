@@ -451,6 +451,44 @@ __global__ __launch_bounds__(256) void hc_pre_gated_kernel(const float * __restr
     }
 }
 
+// Prefill fused HC pre-gate collapse reading BF16 xn_bf16 (2x less memory traffic, zero FP32 mixed write!):
+//   mixed_bf16[t, d] = bf16(0.25f * sum_{s=0..3} f32(xn_bf16[t, s*2048 + d]) * sigmoid(gate[t, s*2048 + d]))
+// Grid: dim3(kDim / 1024, n_tokens) = dim3(2, n_tokens), Block: 256 threads (each thread handles 4 contiguous dims).
+__global__ __launch_bounds__(256) void hc_pre_gated_bf16_kernel(const uint16_t * __restrict__ xn_bf16,
+                                                                const float * __restrict__ gate,
+                                                                uint16_t * __restrict__ mixed_bf16,
+                                                                int n_tokens) {
+    const int d4 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int d  = d4 * 4;
+    const int t  = int(blockIdx.y);
+    if (d >= kDim || t >= n_tokens) {
+        return;
+    }
+    const size_t base4 = (size_t(t) * kHCDim) / 4 + d4;
+    const auto * xn2   = reinterpret_cast<const uint2 *>(xn_bf16);
+    const auto * gt4   = reinterpret_cast<const float4 *>(gate);
+    float        a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kHC; ++s) {
+        const size_t p4 = base4 + size_t(s) * (kDim / 4);
+        const uint2  xu = xn2[p4];
+        const float4 gv = gt4[p4];
+        const float  x0 = __uint_as_float((xu.x & 0xFFFFu) << 16);
+        const float  x1 = __uint_as_float(xu.x & 0xFFFF0000u);
+        const float  x2 = __uint_as_float((xu.y & 0xFFFFu) << 16);
+        const float  x3 = __uint_as_float(xu.y & 0xFFFF0000u);
+        a0              = fmaf(x0, 1.0f / (1.0f + expf(-gv.x)), a0);
+        a1              = fmaf(x1, 1.0f / (1.0f + expf(-gv.y)), a1);
+        a2              = fmaf(x2, 1.0f / (1.0f + expf(-gv.z)), a2);
+        a3              = fmaf(x3, 1.0f / (1.0f + expf(-gv.w)), a3);
+    }
+    const uint32_t b01 = uint32_t(prefill_fast::f32_to_bf16_rne(0.25f * a0)) |
+                         (uint32_t(prefill_fast::f32_to_bf16_rne(0.25f * a1)) << 16);
+    const uint32_t b23 = uint32_t(prefill_fast::f32_to_bf16_rne(0.25f * a2)) |
+                         (uint32_t(prefill_fast::f32_to_bf16_rne(0.25f * a3)) << 16);
+    reinterpret_cast<uint2 *>(mixed_bf16)[size_t(t) * (kDim / 4) + d4] = make_uint2(b01, b23);
+}
+
 // Ultra-fast DECODE fused hc_up (256 -> 8192) + sigmoid(gate)*xn + mean_4 -> mixed [T, 2048]!
 // Ultra-fast DECODE fused hc_up (256 -> 8192) + sigmoid(gate)*xn + mean_4 -> mixed + Q8_1 (mixed_q8, mixed_d)!
 // Eliminates both the 8192-float gate DRAM round-trip AND the separate qwen4_quant_f32_kernel launch!
@@ -848,6 +886,109 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
     __syncthreads();
     if (wave == 0 && lane < n_tokens) {
         out[size_t(lane) * w.rows + row] = sm[0][lane] + sm[1][lane] + sm[2][lane] + sm[3][lane];
+    }
+}
+
+// High-occupancy T=1 SharedGate + SharedUp + SiLU*Mul (128 CTAs x 128 threads = 1 row/wave, 0 LDS, ~22 VGPRs!).
+// Eliminates the 60% CU under-utilization of 16-CTA qwen4_shared_gu_silu_quant_kernel at T=1.
+template <int Type>
+__global__ __launch_bounds__(128) void qwen4_shared_gu_silu_t1_kernel(Matrix wg,
+                                                                      Matrix wu,
+                                                                      const int8_t * __restrict__ x_q8,
+                                                                      const float * __restrict__ x_d,
+                                                                      float * __restrict__ out) {
+    const int wave = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int row  = int(blockIdx.x) * 4 + wave;
+    if (row >= 512) {
+        return;
+    }
+    const int g   = lane >> 2;
+    const int sub = lane & 3;
+    float     ga = 0.0f, ua = 0.0f;
+    if constexpr (Type == 100) {
+        const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * 8 * 144;
+        const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * 8 * 144;
+#pragma unroll 2
+        for (int sb = 0; sb < 8; ++sb) {
+            const unsigned char * gp  = gr + size_t(sb) * 144;
+            const unsigned char * up  = ur + size_t(sb) * 144;
+            const unsigned        ghd = (lane < 4) ? reinterpret_cast<const unsigned *>(gp)[lane] : 0u;
+            const unsigned        uhd = (lane < 4) ? reinterpret_cast<const unsigned *>(up)[lane] : 0u;
+            const unsigned        gs2 = __shfl(ghd, g >> 1, 32);
+            const unsigned        us2 = __shfl(uhd, g >> 1, 32);
+            const float    dg  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (gs2 >> 16) : (gs2 & 0xFFFFu))));
+            const float    du  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (us2 >> 16) : (us2 & 0xFFFFu))));
+            const unsigned gw  = reinterpret_cast<const unsigned *>(gp + 16)[lane];
+            const unsigned uw  = reinterpret_cast<const unsigned *>(up + 16)[lane];
+            const unsigned glo = (((gw & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned ghi = ((((gw >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned ulo = (((uw & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned uhi = ((((uw >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const int      blk = sb * 8 + g;
+            const unsigned xlo = q4_packed_at(x_q8 + blk * 32 + 4 * sub);
+            const unsigned xhi = q4_packed_at(x_q8 + blk * 32 + 16 + 4 * sub);
+            int            dgv = __builtin_amdgcn_sudot4(true, glo, true, xlo, 0, false);
+            dgv                = __builtin_amdgcn_sudot4(true, ghi, true, xhi, dgv, false);
+            int duv            = __builtin_amdgcn_sudot4(true, ulo, true, xlo, 0, false);
+            duv                = __builtin_amdgcn_sudot4(true, uhi, true, xhi, duv, false);
+            const float dx     = x_d[blk];
+            ga += (dg * dx) * float(dgv);
+            ua += (du * dx) * float(duv);
+        }
+    } else if constexpr (Type == 101) {
+        const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * 8 * 272;
+        const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * 8 * 272;
+#pragma unroll 2
+        for (int sb = 0; sb < 8; ++sb) {
+            const unsigned char * gp  = gr + size_t(sb) * 272;
+            const unsigned char * up  = ur + size_t(sb) * 272;
+            const unsigned        ghd = (lane < 4) ? reinterpret_cast<const unsigned *>(gp)[lane] : 0u;
+            const unsigned        uhd = (lane < 4) ? reinterpret_cast<const unsigned *>(up)[lane] : 0u;
+            const unsigned        gs2 = __shfl(ghd, g >> 1, 32);
+            const unsigned        us2 = __shfl(uhd, g >> 1, 32);
+            const float    dg  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (gs2 >> 16) : (gs2 & 0xFFFFu))));
+            const float    du  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (us2 >> 16) : (us2 & 0xFFFFu))));
+            const uint2    gq  = reinterpret_cast<const uint2 *>(gp + 16)[lane];
+            const uint2    uq  = reinterpret_cast<const uint2 *>(up + 16)[lane];
+            const int      blk = sb * 8 + g;
+            const unsigned xv0 = q4_packed_at(x_q8 + blk * 32 + 8 * sub);
+            const unsigned xv1 = q4_packed_at(x_q8 + blk * 32 + 8 * sub + 4);
+            int            dgv = __builtin_amdgcn_sudot4(true, gq.x, true, xv0, 0, false);
+            dgv                = __builtin_amdgcn_sudot4(true, gq.y, true, xv1, dgv, false);
+            int duv            = __builtin_amdgcn_sudot4(true, uq.x, true, xv0, 0, false);
+            duv                = __builtin_amdgcn_sudot4(true, uq.y, true, xv1, duv, false);
+            const float dx     = x_d[blk];
+            ga += (dg * dx) * float(dgv);
+            ua += (du * dx) * float(duv);
+        }
+    } else {
+        const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * 64 * 34;
+        const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * 64 * 34;
+#pragma unroll 2
+        for (int blk = g; blk < 64; blk += 8) {
+            const unsigned char * gp = gr + size_t(blk) * 34;
+            const unsigned char * up = ur + size_t(blk) * 34;
+            const float           dg = q4_half_at(gp);
+            const float           du = q4_half_at(up);
+            uint64_t              gw, uw;
+            std::memcpy(&gw, gp + 2 + 8 * sub, 8);
+            std::memcpy(&uw, up + 2 + 8 * sub, 8);
+            const unsigned xv0 = q4_packed_at(x_q8 + blk * 32 + 8 * sub);
+            const unsigned xv1 = q4_packed_at(x_q8 + blk * 32 + 8 * sub + 4);
+            int            dgv = __builtin_amdgcn_sudot4(true, unsigned(gw), true, xv0, 0, false);
+            dgv                = __builtin_amdgcn_sudot4(true, unsigned(gw >> 32), true, xv1, dgv, false);
+            int duv            = __builtin_amdgcn_sudot4(true, unsigned(uw), true, xv0, 0, false);
+            duv                = __builtin_amdgcn_sudot4(true, unsigned(uw >> 32), true, xv1, duv, false);
+            const float dx     = x_d[blk];
+            ga += (dg * dx) * float(dgv);
+            ua += (du * dx) * float(duv);
+        }
+    }
+    const float gv = q4_wave_sum(ga);
+    const float uv = q4_wave_sum(ua);
+    if (lane == 0) {
+        out[row] = (gv / (1.0f + expf(-gv))) * uv;
     }
 }
 
@@ -1870,6 +2011,73 @@ __device__ __forceinline__ void q4_kquant_dot_reg(Matrix         w,
     }
 }
 
+// Interleaved T=1 Gate+Up K-quant dot: loads x_q8/x_d ONCE per superblock and overlaps gate+up VMEM!
+template <int Type>
+__device__ __forceinline__ void q4_kquant_pair_dot_t1(Matrix         wg,
+                                                      Matrix         wu,
+                                                      const int8_t * x,
+                                                      const float *  scale,
+                                                      int            expert_id,
+                                                      int            row,
+                                                      float &        g_out,
+                                                      float &        u_out) {
+    using F            = m4::device::Format<Type>;
+    const int    lane  = int(threadIdx.x) & 31;
+    const int    sub   = lane % F::lanes;
+    const size_t pitch = size_t(wg.cols / F::block) * F::bytes;
+    const auto * pg =
+        static_cast<const unsigned char *>(wg.data) + size_t(expert_id) * wg.expert_stride + size_t(row) * pitch;
+    const auto * pu =
+        static_cast<const unsigned char *>(wu.data) + size_t(expert_id) * wu.expert_stride + size_t(row) * pitch;
+    float ga = 0.0f, ua = 0.0f;
+    for (int block = lane / F::lanes; block < wg.cols / F::block; block += 32 / F::lanes) {
+        const m4::device::Fragment<Type> fg(pg + size_t(block) * F::bytes, sub);
+        const m4::device::Fragment<Type> fu(pu + size_t(block) * F::bytes, sub);
+        const float                      dg  = fg.scale(Type == 14 ? 208 : 0);
+        const float                      du  = fu.scale(Type == 14 ? 208 : 0);
+        const float                      dmg = (Type == 12 || Type == 13) ? fg.scale(2) : 0.0f;
+        const float                      dmu = (Type == 12 || Type == 13) ? fu.scale(2) : 0.0f;
+        float                            sdg = 0.0f, smg = 0.0f, sdu = 0.0f, smu = 0.0f;
+#pragma unroll
+        for (int plane = 0; plane < 2; ++plane) {
+            const int    g     = Type == 14 ? 4 * (sub / 16) + (sub % 16) / 8 + 2 * plane : 2 * (sub / 4) + plane;
+            const size_t group = size_t(block) * (F::block / 32) + g;
+            const float  dx    = scale[group];
+            int          dotg = 0, dotu = 0, sumx = 0;
+#pragma unroll
+            for (int j = 0; j < (Type == 14 ? 1 : 2); ++j) {
+                const int      start = Type == 14 ? 4 * (sub % 8) : 4 * (sub % 4) + 16 * j;
+                const unsigned xv    = *reinterpret_cast<const unsigned *>(x + group * 32 + start);
+                const unsigned pkg   = (Type == 14) ? fg.packed(g, sub) : fg.packed(g, j);
+                const unsigned pku   = (Type == 14) ? fu.packed(g, sub) : fu.packed(g, j);
+                dotg                 = __builtin_amdgcn_sudot4(Type == 14, pkg, true, xv, dotg, false);
+                dotu                 = __builtin_amdgcn_sudot4(Type == 14, pku, true, xv, dotu, false);
+                if constexpr (Type == 12 || Type == 13) {
+                    sumx = __builtin_amdgcn_sudot4(false, 0x01010101, true, xv, sumx, false);
+                }
+            }
+            if constexpr (Type == 14) {
+                sdg += dx * float(dotg * fg.sc(g, sub));
+                sdu += dx * float(dotu * fu.sc(g, sub));
+            } else {
+                sdg += dx * float(dotg * fg.sc(g));
+                smg += dx * float(sumx * fg.mn(g));
+                sdu += dx * float(dotu * fu.sc(g));
+                smu += dx * float(sumx * fu.mn(g));
+            }
+        }
+        if constexpr (Type == 14) {
+            ga += dg * sdg;
+            ua += du * sdu;
+        } else {
+            ga += dg * sdg - dmg * smg;
+            ua += du * sdu - dmu * smu;
+        }
+    }
+    g_out = q4_wave_sum(ga);
+    u_out = q4_wave_sum(ua);
+}
+
 // Fused Routed MoE Gate + Up + SiLU*mul + Q8_1 Quantize (eliminates d_eg, d_eu DRAM & silu launch!).
 // Mode 0: T=1 solo (reads top_ids[0..7], no compact); Mode 1: T=2..4 ExpertUnion; Mode 2: T=5..16 ExpertGroups.
 // Grid: dim3(16, max_entries), Block: 256 (8 waves x 4 rows = 32 rows = 1 exact Q8_1 group!).
@@ -1941,10 +2149,10 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
         const int row  = r0 + r_in;
         float     g_acc[C], u_acc[C];
         if constexpr (Mode == 0) {
-            q4_kquant_dot_reg<Type, 1, false>(w_gate, x_q8, x_d, 1, expert_id, 1u, slots, false, row, g_acc);
-            q4_kquant_dot_reg<Type, 1, false>(w_up, x_q8, x_d, 1, expert_id, 1u, slots, false, row, u_acc);
+            float gv, uv;
+            q4_kquant_pair_dot_t1<Type>(w_gate, w_up, x_q8, x_d, expert_id, row, gv, uv);
             if (lane == 0) {
-                sm_val[0][r_in] = (g_acc[0] / (1.0f + expf(-g_acc[0]))) * u_acc[0];
+                sm_val[0][r_in] = (gv / (1.0f + expf(-gv))) * uv;
             }
         } else {
             const int pop = __popc(mask);

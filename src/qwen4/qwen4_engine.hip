@@ -283,19 +283,21 @@ Matrix slice_rows(Matrix m, int row_start, int sub_rows) {
 
 // Split merged qkv_gate [T, 12288] -> qkv [T, 8192] and z [T, 4096], and beta_alpha [T, 64] -> beta [T, 32] & alpha [T, 32]
 // for prefill_gdn_ordered (which expects contiguous qkv, z, alpha, beta arrays).
+// float4-vectorized split of fused QKV+Gate [T, 12288] -> qkv [T, 8192] + z [T, 4096].
 __global__ __launch_bounds__(256) void split_qkv_z_prefill_kernel(const float * __restrict__ qkv_gate,
                                                                   float * __restrict__ qkv_out,
                                                                   float * __restrict__ z_out,
                                                                   int n_tokens) {
-    const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
-    const int t = int(blockIdx.y);
-    if (t >= n_tokens) {
+    const int c4 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int t  = int(blockIdx.y);
+    if (t >= n_tokens || c4 >= 3072) {
         return;
     }
-    if (c < 8192) {
-        qkv_out[size_t(t) * 8192 + c] = qkv_gate[size_t(t) * 12288 + c];
-    } else if (c < 12288) {
-        z_out[size_t(t) * 4096 + (c - 8192)] = qkv_gate[size_t(t) * 12288 + c];
+    const float4 v = reinterpret_cast<const float4 *>(qkv_gate + size_t(t) * 12288)[c4];
+    if (c4 < 2048) {
+        reinterpret_cast<float4 *>(qkv_out + size_t(t) * 8192)[c4] = v;
+    } else {
+        reinterpret_cast<float4 *>(z_out + size_t(t) * 4096)[c4 - 2048] = v;
     }
 }
 
@@ -803,19 +805,20 @@ struct Qwen4Engine::Impl {
                                       (cfg.repack_mode == "mq4-dense" || cfg.repack_mode == "mq4") ? repack::TypeMQ4 :
                                                                                                      0;
         const int repack_head_type  = (cfg.repack_mode == "mq4") ? repack::TypeMQ4 : 0;
-        auto      maybe_repack      = [&](Matrix m, bool allow_kquant = false) -> Matrix {
-            if (!repack_dense_type || m.experts != 1 || (m.cols % 256) != 0) {
+        auto      maybe_repack      = [&](Matrix m, bool is_mtp = false) -> Matrix {
+            // Keep the single blk.40 MTP predictor layer lossless (no lossy MQ4) to preserve draft acceptance!
+            const int target =
+                is_mtp ? (repack_dense_type == repack::TypeRQ8 ? repack::TypeRQ8 : 0) : repack_dense_type;
+            if (!target || m.experts != 1 || (m.cols % 256) != 0) {
                 return m;
             }
-            const bool ok = (repack_dense_type == repack::TypeRQ8) ?
-                                          (m.type == 8) :
-                                          (m.type == 8 || (allow_kquant && (m.type == 13 || m.type == 14)));
+            const bool ok = (target == repack::TypeRQ8) ? (m.type == 8) : (m.type == 8);
             if (!ok) {
                 return m;
             }
             void * dst       = nullptr;
             size_t out_bytes = 0;
-            Matrix rm        = repack::repack_matrix(m, repack_dense_type, dst, out_bytes, stream);
+            Matrix rm        = repack::repack_matrix(m, target, dst, out_bytes, stream);
             owned.push_back({ dst, out_bytes });
             allocated_bytes += out_bytes;
             memory.weights += out_bytes;
@@ -1658,21 +1661,24 @@ struct Qwen4Engine::Impl {
         hip_check(hipGetLastError(), "run_attention_qsa");
     }
 
-    // Run HC mix for PREFILL (T > 4): grouped norm -> down_inject -> silu -> up -> pre_gated -> d_mixed + d_mixed_bf16.
+    // Run HC mix for PREFILL (T > 4): grouped norm (if not fused) -> down_inject -> silu -> up -> BF16 pre_gated.
     void run_hc_mix_prefill(const float * w_norm,
                             Matrix        w_down,
                             Matrix        w_up,
                             bool          has_inject,
                             int           n_tokens,
-                            const float * src_res_hc = nullptr) {
-        hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
-            src_res_hc ? src_res_hc : d_res_hc, w_norm, d_xn, nullptr, nullptr, d_xn_bf16, n_tokens, rms_eps);
+                            const float * src_res_hc     = nullptr,
+                            bool          already_normed = false) {
+        if (!already_normed) {
+            hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
+                src_res_hc ? src_res_hc : d_res_hc, w_norm, nullptr, nullptr, nullptr, d_xn_bf16, n_tokens, rms_eps);
+        }
         dispatch_dense_bf16(w_down, d_xn_bf16, d_lo_inj, nullptr, n_tokens, 0, stream);
         hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16,
                                                           has_inject ? d_inject : nullptr, w_down.rows, n_tokens);
         dispatch_dense_bf16(w_up, d_lo_bf16, d_hc_gate, nullptr, n_tokens, 0, stream);
-        hc_pre_gated_kernel<<<dim3(kDim / 1024, n_tokens), 256, 0, stream>>>(d_xn, d_hc_gate, d_mixed, d_mixed_bf16,
-                                                                             n_tokens);
+        hc_pre_gated_bf16_kernel<<<dim3(kDim / 1024, n_tokens), 256, 0, stream>>>(d_xn_bf16, d_hc_gate, d_mixed_bf16,
+                                                                                  n_tokens);
     }
 
     // HC split-K and fused collapse both use four-token accumulators.
@@ -1857,7 +1863,10 @@ struct Qwen4Engine::Impl {
         };
         const bool fused_gu = !grouped && lw.exp_gate.type == lw.exp_up.type && k_ok(lw.exp_gate);
         const bool fused_t1 = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
-        if (n_tokens > 4 && n_tokens <= 16) {
+        if (n_tokens == 1) {
+            qwen4_router_shared_f32_kernel<1>
+                <<<dim3(257, 1), 128, 0, stream>>>(lw.router, lw.shared_router, mixed, d_router, d_sh_router, 1);
+        } else if (n_tokens > 4 && n_tokens <= 16) {
             qwen4_router_shared_f32_kernel<16>
                 <<<dim3(257, 1), 128, 0, stream>>>(lw.router, lw.shared_router, mixed, d_router, d_sh_router, n_tokens);
         } else {
@@ -1871,9 +1880,20 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        // Shared expert gate + up + silu + Q8_1: for T<=4 use single fused launch; for T>4 use single-read wide WMMA!
-        if (n_tokens <= 4 && lw.sh_gate.type == lw.sh_up.type &&
+        // Shared expert gate + up + silu + Q8_1:
+        // T=1 uses 128-CTA full-CU-saturation kernel; T=2..4 uses fused 16-CTA; T>4 uses single-read wide WMMA!
+        if (n_tokens == 1 && lw.sh_gate.type == lw.sh_up.type &&
             (lw.sh_gate.type == 8 || lw.sh_gate.type == 100 || lw.sh_gate.type == 101)) {
+            if (lw.sh_gate.type == 100) {
+                qwen4_shared_gu_silu_t1_kernel<100><<<128, 128, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sg);
+            } else if (lw.sh_gate.type == 101) {
+                qwen4_shared_gu_silu_t1_kernel<101><<<128, 128, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sg);
+            } else {
+                qwen4_shared_gu_silu_t1_kernel<8><<<128, 128, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sg);
+            }
+            qwen4_quant_f32_kernel<<<2, 256, 0, stream>>>(d_sg, d_sa_q8, d_sa_d, 16);
+        } else if (n_tokens <= 4 && lw.sh_gate.type == lw.sh_up.type &&
+                   (lw.sh_gate.type == 8 || lw.sh_gate.type == 100 || lw.sh_gate.type == 101)) {
             if (lw.sh_gate.type == 100) {
                 qwen4_shared_gu_silu_quant_kernel<100>
                     <<<dim3(16, tiles), 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
@@ -1989,12 +2009,14 @@ struct Qwen4Engine::Impl {
             if (lw.has_ple) {
                 run_ple(lw, n_tokens, true, true, slot);
             }
-            run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, n_tokens);
+            const bool already_normed = (i > 0 && !lw.has_ple);
+            run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, n_tokens, nullptr,
+                               already_normed);
             if (!lw.is_attn) {
                 dispatch_dense_bf16(lw.qkv_gate, d_mixed_bf16, d_qkv_gate, nullptr, n_tokens, 0, stream);
                 dispatch_dense_bf16(lw.beta_alpha, d_mixed_bf16, d_ba, nullptr, n_tokens, 0, stream);
-                split_qkv_z_prefill_kernel<<<dim3(12288 / 256, n_tokens), 256, 0, stream>>>(d_qkv_gate, d_qkv_split,
-                                                                                            d_z_split, n_tokens);
+                split_qkv_z_prefill_kernel<<<dim3(12288 / 1024, n_tokens), 256, 0, stream>>>(d_qkv_gate, d_qkv_split,
+                                                                                             d_z_split, n_tokens);
                 split_ba_prefill_kernel<<<n_tokens, 64, 0, stream>>>(d_ba, d_beta_s, d_alpha_s, n_tokens);
                 prefill_gdn_ordered(gc, d_qkv_split, d_z_split, d_alpha_s, d_beta_s, lw.conv_w, lw.dt_bias, lw.decay_a,
                                     lw.ssm_norm, states[i].conv_hist, states[i].gdn_state, nullptr, d_gdn_work,
@@ -2004,19 +2026,22 @@ struct Qwen4Engine::Impl {
             } else {
                 run_attention(lw, states[i], base_pos, n_tokens, true);
             }
-            // Combine attn output into res_hc + immediately compute FFN grouped norm!
+            // Combine attn output into res_hc + immediately compute FFN grouped norm (BF16 only)!
             hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, d_xn, nullptr, nullptr, d_xn_bf16, n_tokens, rms_eps);
+                d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, nullptr, nullptr, nullptr, d_xn_bf16, n_tokens,
+                rms_eps);
             dispatch_dense_bf16(lw.hc_ffn_down_inject, d_xn_bf16, d_lo_inj, nullptr, n_tokens, 0, stream);
             hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16, d_inject,
                                                               kHCDownRows, n_tokens);
             dispatch_dense_bf16(lw.hc_ffn_up, d_lo_bf16, d_hc_gate, nullptr, n_tokens, 0, stream);
-            hc_pre_gated_kernel<<<dim3(kDim / 1024, n_tokens), 256, 0, stream>>>(d_xn, d_hc_gate, d_mixed, d_mixed_bf16,
-                                                                                 n_tokens);
+            hc_pre_gated_bf16_kernel<<<dim3(kDim / 1024, n_tokens), 256, 0, stream>>>(d_xn_bf16, d_hc_gate,
+                                                                                      d_mixed_bf16, n_tokens);
 
             run_ffn_prefill(lw, n_tokens);
+            const bool fuse_next = (i + 1 < n_layers) && !layers[i + 1].has_ple;
             hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, nullptr, nullptr, nullptr, nullptr, nullptr, n_tokens, rms_eps);
+                d_res_hc, d_block_out, d_inject, fuse_next ? layers[i + 1].hc_attn_norm : nullptr, nullptr, nullptr,
+                nullptr, fuse_next ? d_xn_bf16 : nullptr, n_tokens, rms_eps);
         }
 
         if (want_logits) {
@@ -2503,12 +2528,14 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
                     nullptr, e.d_res_hc + off, spans[k].count, true);
             }
         }
-        e.run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, total);
+        const bool already_normed = (i > 0 && !lw.has_ple);
+        e.run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, total, nullptr,
+                             already_normed);
         if (!lw.is_attn) {
             dispatch_dense_bf16(lw.qkv_gate, e.d_mixed_bf16, e.d_qkv_gate, nullptr, total, 0, e.stream);
             dispatch_dense_bf16(lw.beta_alpha, e.d_mixed_bf16, e.d_ba, nullptr, total, 0, e.stream);
-            split_qkv_z_prefill_kernel<<<dim3(12288 / 256, total), 256, 0, e.stream>>>(e.d_qkv_gate, e.d_qkv_split,
-                                                                                       e.d_z_split, total);
+            split_qkv_z_prefill_kernel<<<dim3(12288 / 1024, total), 256, 0, e.stream>>>(e.d_qkv_gate, e.d_qkv_split,
+                                                                                        e.d_z_split, total);
             split_ba_prefill_kernel<<<total, 64, 0, e.stream>>>(e.d_ba, e.d_beta_s, e.d_alpha_s, total);
             for (int k = 0; k < n_spans; ++k) {
                 const size_t off = size_t(offsets[k]);
@@ -2535,17 +2562,19 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
             dispatch_dense_bf16(lw.wo, e.d_out4k_bf16, e.d_block_out, nullptr, total, 0, e.stream);
         }
         hc_combine_norm_quant_kernel<<<dim3(kHC, total), 256, 0, e.stream>>>(e.d_res_hc, e.d_block_out, e.d_inject,
-                                                                             lw.hc_ffn_norm, e.d_xn, nullptr, nullptr,
+                                                                             lw.hc_ffn_norm, nullptr, nullptr, nullptr,
                                                                              e.d_xn_bf16, total, e.rms_eps);
         dispatch_dense_bf16(lw.hc_ffn_down_inject, e.d_xn_bf16, e.d_lo_inj, nullptr, total, 0, e.stream);
         hc_down_post_kernel<<<total, 256, 0, e.stream>>>(e.d_lo_inj, nullptr, nullptr, e.d_lo_bf16, e.d_inject,
                                                          kHCDownRows, total);
         dispatch_dense_bf16(lw.hc_ffn_up, e.d_lo_bf16, e.d_hc_gate, nullptr, total, 0, e.stream);
-        hc_pre_gated_kernel<<<dim3(kDim / 1024, total), 256, 0, e.stream>>>(e.d_xn, e.d_hc_gate, e.d_mixed,
-                                                                            e.d_mixed_bf16, total);
+        hc_pre_gated_bf16_kernel<<<dim3(kDim / 1024, total), 256, 0, e.stream>>>(e.d_xn_bf16, e.d_hc_gate,
+                                                                                 e.d_mixed_bf16, total);
         e.run_ffn_prefill(lw, total);
+        const bool fuse_next = (i + 1 < e.n_layers) && !e.layers[i + 1].has_ple;
         hc_combine_norm_quant_kernel<<<dim3(kHC, total), 256, 0, e.stream>>>(
-            e.d_res_hc, e.d_block_out, e.d_inject, nullptr, nullptr, nullptr, nullptr, nullptr, total, e.rms_eps);
+            e.d_res_hc, e.d_block_out, e.d_inject, fuse_next ? e.layers[i + 1].hc_attn_norm : nullptr, nullptr, nullptr,
+            nullptr, fuse_next ? e.d_xn_bf16 : nullptr, total, e.rms_eps);
     }
 
     int              n_fin = 0;

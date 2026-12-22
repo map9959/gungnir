@@ -1160,6 +1160,70 @@ void test_ple_router_q6k() {
         check_hip(hipFree(dy_ref), "free yrw");
         check_hip(hipFree(dy_wmma), "free yww");
     }
+    // 5. Verify shared_gu_silu_t1<8> matches shared_gu_silu_quant<8>.
+    {
+        std::vector<uint8_t> hwg(size_t(512) * 64 * 34), hwu(size_t(512) * 64 * 34);
+        for (int r = 0; r < 512; ++r) {
+            for (int g = 0; g < 64; ++g) {
+                uint8_t * pg = hwg.data() + (size_t(r) * 64 + g) * 34;
+                uint8_t * pu = hwu.data() + (size_t(r) * 64 + g) * 34;
+                uint16_t  h1 = __half_as_ushort(__float2half_rn(0.01f * (1 + (r + g) % 4)));
+                uint16_t  h2 = __half_as_ushort(__float2half_rn(0.01f * (1 + (r + 2 * g) % 4)));
+                std::memcpy(pg, &h1, 2);
+                std::memcpy(pu, &h2, 2);
+                for (int b = 2; b < 34; ++b) {
+                    pg[b] = uint8_t((r * 17 + g * 31 + b * 7) & 0xFF);
+                    pu[b] = uint8_t((r * 23 + g * 13 + b * 11) & 0xFF);
+                }
+            }
+        }
+        std::vector<int8_t> hxq(kDim);
+        std::vector<float>  hxd(64);
+        for (int i = 0; i < kDim; ++i) {
+            hxq[i] = int8_t((i * 41) % 200 - 100);
+        }
+        for (int i = 0; i < 64; ++i) {
+            hxd[i] = 0.02f * (1 + i % 5);
+        }
+        uint8_t *dwg = nullptr, *dwu = nullptr;
+        int8_t * dxq = nullptr, *doq1 = nullptr;
+        float *  dxd = nullptr, *dod1 = nullptr, *dout2 = nullptr;
+        check_hip(hipMalloc(&dwg, hwg.size()), "sg");
+        check_hip(hipMalloc(&dwu, hwu.size()), "su");
+        check_hip(hipMalloc(&dxq, hxq.size()), "sxq");
+        check_hip(hipMalloc(&dxd, hxd.size() * 4), "sxd");
+        check_hip(hipMalloc(&doq1, 512), "soq1");
+        check_hip(hipMalloc(&dod1, 16 * 4), "sod1");
+        check_hip(hipMalloc(&dout2, 512 * 4), "sout2");
+        check_hip(hipMemcpy(dwg, hwg.data(), hwg.size(), hipMemcpyHostToDevice), "sg h2d");
+        check_hip(hipMemcpy(dwu, hwu.data(), hwu.size(), hipMemcpyHostToDevice), "su h2d");
+        check_hip(hipMemcpy(dxq, hxq.data(), hxq.size(), hipMemcpyHostToDevice), "sxq h2d");
+        check_hip(hipMemcpy(dxd, hxd.data(), hxd.size() * 4, hipMemcpyHostToDevice), "sxd h2d");
+        Matrix mg{ dwg, 8, kDim, 512, 1, 0 }, mu{ dwu, 8, kDim, 512, 1, 0 };
+        qwen4_shared_gu_silu_quant_kernel<8><<<dim3(16, 1), 256>>>(mg, mu, dxq, dxd, doq1, dod1, 1);
+        qwen4_shared_gu_silu_t1_kernel<8><<<128, 128>>>(mg, mu, dxq, dxd, dout2);
+        std::vector<int8_t> oq1(512);
+        std::vector<float>  od1(16), out2(512), rec1(512);
+        check_hip(hipMemcpy(oq1.data(), doq1, 512, hipMemcpyDeviceToHost), "oq1");
+        check_hip(hipMemcpy(od1.data(), dod1, 16 * 4, hipMemcpyDeviceToHost), "od1");
+        check_hip(hipMemcpy(out2.data(), dout2, 512 * 4, hipMemcpyDeviceToHost), "out2");
+        for (int i = 0; i < 512; ++i) {
+            rec1[i] = float(oq1[i]) * od1[i / 32];
+        }
+        float        mes = 0.f;
+        const double ss  = snr_db(out2, rec1, mes);
+        std::printf("shared_gu_t1 vs q8: SNR=%.1f dB (max=%.2e)\n", ss, mes);
+        if (ss < 35.0) {
+            throw std::runtime_error("shared_gu_silu_t1 mismatch");
+        }
+        check_hip(hipFree(dwg), "f");
+        check_hip(hipFree(dwu), "f");
+        check_hip(hipFree(dxq), "f");
+        check_hip(hipFree(dxd), "f");
+        check_hip(hipFree(doq1), "f");
+        check_hip(hipFree(dod1), "f");
+        check_hip(hipFree(dout2), "f");
+    }
     check_hip(hipFree(d_w6), "free w6");
     check_hip(hipFree(d_xq), "free xq");
     check_hip(hipFree(d_xd), "free xd");
