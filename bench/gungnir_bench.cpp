@@ -178,9 +178,13 @@ void save_oracle(const std::string & path, const Oracle & o) {
         f.write(reinterpret_cast<const char *>(&kv.first), 4);
         f.write(reinterpret_cast<const char *>(&kv.second), 4);
     }
+    f.close();
+    if (!f) {
+        throw std::runtime_error("cannot finish writing oracle: " + path);
+    }
 }
 
-Oracle load_oracle(const std::string & path) {
+Oracle load_oracle(const std::string & path, int capacity, int vocab) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         throw std::runtime_error("cannot open oracle for read: " + path);
@@ -194,21 +198,44 @@ Oracle load_oracle(const std::string & path) {
     }
     Oracle o;
     f.read(reinterpret_cast<char *>(&np), 4);
+    if (!f || !np || capacity <= 0 || np > uint32_t(capacity)) {
+        throw std::runtime_error("invalid oracle prompt length");
+    }
     o.prompt.resize(np);
     f.read(reinterpret_cast<char *>(o.prompt.data()), np * 4);
     f.read(reinterpret_cast<char *>(&ng), 4);
+    if (!f || !ng || ng > uint32_t(capacity) - np + 1) {
+        throw std::runtime_error("invalid oracle generation length");
+    }
     o.generated.resize(ng);
     f.read(reinterpret_cast<char *>(o.generated.data()), ng * 4);
     f.read(reinterpret_cast<char *>(&nk), 4);
+    const auto valid = [vocab](int32_t id) {
+        return id >= 0 && id < vocab;
+    };
+    if (!f || !nk || nk > 64 || !std::all_of(o.prompt.begin(), o.prompt.end(), valid) ||
+        !std::all_of(o.generated.begin(), o.generated.end(), valid)) {
+        throw std::runtime_error("invalid oracle token data");
+    }
     o.topk.resize(nk);
     for (uint32_t i = 0; i < nk; ++i) {
         f.read(reinterpret_cast<char *>(&o.topk[i].first), 4);
         f.read(reinterpret_cast<char *>(&o.topk[i].second), 4);
+        if (!f || !valid(o.topk[i].first) || !std::isfinite(o.topk[i].second)) {
+            throw std::runtime_error("invalid oracle logit");
+        }
     }
-    if (!f) {
-        throw std::runtime_error("truncated oracle file: " + path);
+    if (f.peek() != std::istream::traits_type::eof() || f.bad()) {
+        throw std::runtime_error("unexpected trailing oracle data: " + path);
     }
     return o;
+}
+
+void check_logits(const std::vector<float> & logits, int vocab) {
+    if (logits.size() != size_t(vocab) ||
+        !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); })) {
+        throw std::runtime_error("incomplete or nonfinite target logits");
+    }
 }
 
 std::vector<std::pair<int32_t, float>> topk_logits(const std::vector<float> & logits, size_t k = 64) {
@@ -302,8 +329,9 @@ int main(int argc, char ** argv) {
         std::vector<int32_t> prompt_ids;
 
         if (!o.check_oracle.empty()) {
-            const Oracle ref          = load_oracle(o.check_oracle);
+            const Oracle ref          = load_oracle(o.check_oracle, cfg.capacity, engine.vocab_size());
             const auto   logits       = engine.eval_last_logits(ref.prompt);
+            check_logits(logits, engine.vocab_size());
             double       max_diff     = 0.0;
             const double kld          = topk_kl_divergence(ref.topk, logits, max_diff);
             const auto   gen          = (o.mode == "m4") ?
@@ -328,6 +356,7 @@ int main(int argc, char ** argv) {
             Oracle ora;
             ora.prompt      = prompt_ids;
             const auto logs = engine.eval_last_logits(prompt_ids);
+            check_logits(logs, engine.vocab_size());
             ora.topk        = topk_logits(logs, 64);
             const auto gen  = (o.mode == "m4") ? engine.generate_m4(prompt_ids, o.max_tokens, o.depth, true) :
                                                  engine.generate_m3(prompt_ids, o.max_tokens, true);
