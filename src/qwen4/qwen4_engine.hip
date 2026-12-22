@@ -23,6 +23,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace gungnir::qwen4 {
@@ -2048,6 +2049,28 @@ struct Qwen4Engine::Impl {
                                                                                   d_xn_d, nullptr, n_tokens, rms_eps);
         }
         dispatch_hc_down_splitk(w_down, d_xn_q8, d_xn_d, d_lo_inj, d_ctrl, d_ctrl4, n_tokens, stream);
+        if (w_up.type == 8 && n_tokens <= 4) {
+            auto launch = [&](auto rows) {
+                hc_post_up_q8_kernel<decltype(rows)::value><<<kDim / 32, 256, 0, stream>>>(
+                    w_up, d_lo_inj, w_down.rows, has_inject ? d_inject : nullptr, d_xn, d_mixed, d_mixed_q8, d_mixed_d);
+            };
+            switch (n_tokens) {
+                case 1:
+                    launch(std::integral_constant<int, 1>{});
+                    break;
+                case 2:
+                    launch(std::integral_constant<int, 2>{});
+                    break;
+                case 3:
+                    launch(std::integral_constant<int, 3>{});
+                    break;
+                case 4:
+                    launch(std::integral_constant<int, 4>{});
+                    break;
+            }
+            hip_check(hipGetLastError(), "hc_post_up_q8");
+            return;
+        }
         hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, d_lo_q8, d_lo_d, nullptr,
                                                           has_inject ? d_inject : nullptr, w_down.rows, n_tokens);
         dispatch_hc_up_collapse_decode(w_up, d_lo_q8, d_lo_d, d_xn, d_mixed, d_mixed_q8, d_mixed_d, n_tokens, stream);

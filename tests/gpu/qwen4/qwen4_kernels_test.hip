@@ -98,7 +98,7 @@ void test_iq4nl_embed_hc() {
 }
 
 void test_hc_fused_mix_combine() {
-    const int          T = 3;
+    const int          T = 4;
     std::vector<float> h_res(size_t(T) * kHCDim), h_wnorm(kHCDim), h_bo(size_t(T) * kDim), h_inj(size_t(T) * kHC);
     for (size_t i = 0; i < h_res.size(); ++i) {
         h_res[i] = det(int(i) * 3 + 1) * 0.5f;
@@ -140,6 +140,7 @@ void test_hc_fused_mix_combine() {
     for (size_t i = 0; i < h_lo_inj.size(); ++i) {
         h_lo_inj[i] = det(int(i) * 17 + 11) * 2.0f;
     }
+    std::fill_n(h_lo_inj.begin(), 32, 0.0f);
 
     // CPU reference for combine -> grouped RMSNorm -> down_post -> up + sigmoid * xn -> mean4
     std::vector<float> ref_res = h_res, ref_xn(size_t(T) * kHCDim), ref_mixed(size_t(T) * kDim);
@@ -214,7 +215,37 @@ void test_hc_fused_mix_combine() {
              { "MQ4",  m_mq4, 24.0 }
     }) {
         if (mat.type == 8) {
-            hc_up_collapse_decode_kernel<8><<<kDim / 32, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, nullptr, nullptr, T);
+            int8_t * q      = nullptr;
+            float *  scales = nullptr;
+            check_hip(hipMalloc(&q, T * kDim), "mixed q8");
+            check_hip(hipMalloc(&scales, T * kDim / 32 * sizeof(float)), "mixed scales");
+            hc_up_collapse_decode_kernel<8><<<kDim / 32, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, q, scales, T);
+            auto read = [](const void * p, size_t bytes) {
+                std::vector<uint8_t> buf(bytes);
+                check_hip(hipMemcpy(buf.data(), p, bytes, hipMemcpyDeviceToHost), "HC output");
+                return buf;
+            };
+            const auto expected     = read(d_mix, T * kDim * sizeof(float));
+            const auto expected_q   = read(q, T * kDim);
+            const auto expected_d   = read(scales, T * kDim / 32 * sizeof(float));
+            const auto expected_inj = read(d_inj_out, T * kHC * sizeof(float));
+            check_hip(hipMemset(d_inj_out, 0, expected_inj.size()), "clear inject");
+            check_hip(hipMemset(q, 0, expected_q.size()), "clear mixed q8");
+            check_hip(hipMemset(scales, 0, expected_d.size()), "clear mixed scales");
+            check_hip(hipMemset(d_mix, 0, expected.size()), "clear mixed");
+            hc_post_up_q8_kernel<T><<<kDim / 32, 256>>>(mat, d_lo_in, kHCDownRows, d_inj_out, d_xn, d_mix, q, scales);
+            std::vector<float> fused(T * kDim), split(T * kDim);
+            std::memcpy(split.data(), expected.data(), expected.size());
+            check_hip(hipMemcpy(fused.data(), d_mix, expected.size(), hipMemcpyDeviceToHost), "fused output");
+            float        max_diff = 0.0f;
+            const double snr      = snr_db(split, fused, max_diff);
+            std::printf("HC fused vs split: %.2f dB, max diff %.9g\n", snr, max_diff);
+            if (!(snr >= 110.0) || max_diff > 1e-6f || read(q, expected_q.size()) != expected_q ||
+                read(scales, expected_d.size()) != expected_d || read(d_inj_out, expected_inj.size()) != expected_inj) {
+                throw std::runtime_error("fused HC post/up mismatch");
+            }
+            (void) hipFree(q);
+            (void) hipFree(scales);
         } else if (mat.type == 101) {
             hc_up_collapse_decode_kernel<101>
                 <<<kDim / 32, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, nullptr, nullptr, T);

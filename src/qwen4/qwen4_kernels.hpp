@@ -502,6 +502,80 @@ __global__ __launch_bounds__(256) void hc_pre_gated_bf16_kernel(const uint16_t *
     reinterpret_cast<uint2 *>(mixed_bf16)[size_t(t) * (kDim / 4) + d4] = make_uint2(b01, b23);
 }
 
+// One CTA owns one 32-column output group. Recompute the small down epilogue
+// locally so that no grid barrier or global low-rank Q8 buffer is needed.
+template <int Rows>
+__global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
+                                                            const float * lo,
+                                                            int           stride,
+                                                            float *       inject,
+                                                            const float * xn,
+                                                            float *       mixed,
+                                                            int8_t *      mixed_q8,
+                                                            float *       mixed_d) {
+#pragma clang fp contract(off)
+    __shared__ int8_t q[Rows][kHCLowRank];
+    __shared__ float  scales[Rows][8];
+    __shared__ float  gates[Rows][kHC][32];
+    const int         tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int         base = blockIdx.x * 32;
+#pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        const float x  = 0.25f * lo[t * stride + tid];
+        const float v  = x / (1.0f + expf(-x));
+        const float mx = q4_wave_max(fabsf(v));
+        const float d  = mx / 127.0f;
+        q[t][tid]      = mx == 0.0f ? 0 : int8_t(roundf(v / d));
+        if (lane == 0) {
+            scales[t][wave] = __half2float(__float2half_rn(d));
+        }
+        if (inject && base == 0 && tid < kHC) {
+            inject[t * kHC + tid] = 0.25f * lo[t * stride + kHCLowRank + tid];
+        }
+    }
+    __syncthreads();
+    const int g = lane / 4, off = 8 * (lane % 4);
+    for (int i = 0; i < 4; ++i) {
+        const int col = wave + 8 * i;
+#pragma unroll
+        for (int s = 0; s < kHC; ++s) {
+            const int      row = s * kDim + base + col;
+            const auto *   p   = static_cast<const unsigned char *>(up.data) + (row * 8 + g) * 34;
+            const float    dw  = q4_half_at(p);
+            const unsigned a = q4_packed_at(p + 2 + off), b = q4_packed_at(p + 6 + off);
+#pragma unroll
+            for (int t = 0; t < Rows; ++t) {
+                const auto * v   = &q[t][g * 32 + off];
+                int          dot = __builtin_amdgcn_sudot4(true, a, true, q4_packed_at(v), 0, false);
+                dot              = __builtin_amdgcn_sudot4(true, b, true, q4_packed_at(v + 4), dot, false);
+                const float gate = q4_wave_sum((dw * scales[t][g]) * float(dot));
+                if (lane == 0) {
+                    gates[t][s][col] = gate;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // Transpose from one dot per wave to one output per lane for coalesced xn reads.
+    if (wave < Rows) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int s = 0; s < kHC; ++s) {
+            const float sig = 1.0f / (1.0f + expf(-gates[wave][s][lane]));
+            sum             = fmaf(xn[wave * kHCDim + s * kDim + base + lane], sig, sum);
+        }
+        const int   idx = wave * kDim + base + lane;
+        const float v   = 0.25f * sum;
+        mixed[idx]      = v;
+        const float mx  = q4_wave_max(fabsf(v));
+        const float d   = mx / 127.0f;
+        mixed_q8[idx]   = mx == 0.0f ? 0 : int8_t(roundf(v / d));
+        if (lane == 0) {
+            mixed_d[idx / 32] = __half2float(__float2half_rn(d));
+        }
+    }
+}
+
 // Ultra-fast DECODE fused hc_up (256 -> 8192) + sigmoid(gate)*xn + mean_4 -> mixed [T, 2048]!
 // Ultra-fast DECODE fused hc_up (256 -> 8192) + sigmoid(gate)*xn + mean_4 -> mixed + Q8_1 (mixed_q8, mixed_d)!
 // Eliminates both the 8192-float gate DRAM round-trip AND the separate qwen4_quant_f32_kernel launch!
