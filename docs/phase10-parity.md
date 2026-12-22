@@ -117,3 +117,32 @@ Both paths produced greedy IDs `11751 13` and both failed on both rows.
 Full-vocabulary KL was `0.03752090529` at the prompt, `0.002726623087`
 on the cached step and `0.003880959218` on the recomputed prefix. The
 CPU reference self-test passed; it checks the trace machinery only.
+The uninstrumented release checker reproduced the cached run's KL and
+maximum absolute errors on both rows.
+
+### Substituting CPU intermediates in prefill
+
+Each row below is a separate temporary experiment. Replace the first
+`d_mixed_bf16` after HC collapse with rounded CPU `hc_mixed`, or overwrite
+`d_router` with CPU `ffn_moe_logits` immediately before native top-k.
+The latter changes both expert membership and mixing weights. For the
+six-token run concatenate prompt and incremental CPU values; at layer 39
+replace only the available final positions. All other operations remain
+native. The columns show full-vocabulary KL in nats.
+
+| Substitution | Prompt | Six-token prefill |
+|---|---:|---:|
+| None | 0.037521 | 0.003881 |
+| Layer 0 GDN input | 0.006642 | 0.002124 |
+| Layer 0 router scores | 0.008151 | 0.001983 |
+| All router scores | 0.002713 | 0.001237 |
+
+Replacing the first HC output alone cut prompt KL by 82%. Replacing all
+router scores cut it by 93%, yet both rows still exceeded 0.001. These
+effects overlap. The experiments establish sensitivity to early arithmetic
+and routing on this prompt; they do not identify a faulty kernel or
+establish parity. No runtime changes, external dependencies, new tolerances
+or oracle replacements were retained. Isolating the remaining error would
+require matching recurrent state and replaying the expert and output
+projections with identical inputs. Longer prompts and sparse attention are
+outside this trace.
