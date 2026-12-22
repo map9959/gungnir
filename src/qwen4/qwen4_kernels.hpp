@@ -1680,13 +1680,39 @@ __global__ __launch_bounds__(128) void qwen4_router_shared_f32_kernel(Matrix w_r
     }
 }
 
+// Retain the highest-scoring token per tail bucket of the previous verified
+// distribution. One wave handles a bucket; the final bucket may be short.
+__global__ void qwen4_draft_ids(const float * logits, int32_t * ids, int prefix, int vocab) {
+    int lane   = threadIdx.x % 32;
+    int bucket = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int begin  = prefix + bucket * 32;
+    if (begin >= vocab) {
+        return;
+    }
+    int   id = begin + lane;
+    float v  = id < vocab ? logits[id] : -INFINITY;
+    for (int m = 16; m; m >>= 1) {
+        float ov = __shfl_xor(v, m, 32);
+        int   oi = __shfl_xor(id, m, 32);
+        if (ov > v || (ov == v && oi < id)) {
+            v  = ov;
+            id = oi;
+        }
+    }
+    if (!lane) {
+        ids[bucket] = id;
+    }
+}
+
 // Fast Q6_K GEMV for T=1..4 dense/lm_head projections: 0 LDS, 32-bit memcpy loads, sudot4.
 // Grid: (w.rows + 3) / 4, Block: 128 (4 waves = 4 output rows/CTA).
-template <int T>
+template <int T, bool Gather = false>
 __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
                                                              const int8_t * __restrict__ x_q8,
                                                              const float * __restrict__ x_d,
-                                                             float * __restrict__ out) {
+                                                             float * __restrict__ out,
+                                                             const int32_t * ids    = nullptr,
+                                                             int             prefix = 0) {
     const int wave = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int row  = int(blockIdx.x) * 4 + wave;
@@ -1695,7 +1721,8 @@ __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
     }
     const int             n_blocks = w.cols >> 8;
     const int             groups   = w.cols >> 5;
-    const unsigned char * row_ptr  = static_cast<const unsigned char *>(w.data) + size_t(row) * n_blocks * 210;
+    const unsigned char * row_ptr  = static_cast<const unsigned char *>(w.data) +
+                                    size_t(Gather && row >= prefix ? ids[row - prefix] : row) * n_blocks * 210;
 
     float acc[T] = {};
     for (int blk = 0; blk < n_blocks; ++blk) {
@@ -3919,7 +3946,9 @@ __global__ __launch_bounds__(256) void qwen4_attn_gate_quant_kernel(const float 
 __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * __restrict__ logits,
                                                                   float * __restrict__ part_val,
                                                                   int32_t * __restrict__ part_idx,
-                                                                  int n) {
+                                                                  int             n,
+                                                                  const int32_t * ids    = nullptr,
+                                                                  int             prefix = 0) {
     __shared__ float   sv[8];
     __shared__ int32_t si[8];
     const int          tid  = int(threadIdx.x);
@@ -3946,7 +3975,7 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * 
     }
     if (lane == 0) {
         sv[wave] = mx;
-        si[wave] = id;
+        si[wave] = ids && id >= prefix ? ids[id - prefix] : id;
     }
     __syncthreads();
     if (wave == 0) {

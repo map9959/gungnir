@@ -125,3 +125,20 @@ The context shortlist also consumes an entire previous distribution. Combining
 it with target screening would require preserving those scores or separately
 validating sketch-based bucket selection. The original target remains the
 fallback for every request.
+
+## Context shortlist GPU trial
+
+A is the original 65,536-ID prefix, B the contextual 16,384-row draft. With
+248,320 vocabulary rows, B retains 8,902 prefix IDs and 7,482 bucket winners.
+The GPU forms the map once before each draft chain, from the last prefill row
+or the verification row at the accepted depth. The gathered projection uses
+the original Q6_K weights; the compact argmax maps back to vocabulary IDs.
+
+`repack` and `qwen4-kernels` passed, including the partial-bucket gather and
+argmax remap test. Against A's frozen 23+128 oracle, B matched 128/128 greedy
+tokens with prompt top-64 KLD and maximum absolute difference both zero.
+`run_gpu.sh --bench`, one warmup and two timed repetitions per process, ABBA:
+
+| Prompt + output | A median [min, max] tok/s | B median [min, max] tok/s | A → B accepted/drafted |
+|---|---:|---:|---:|
+| 23 + 128 | 67.66 [67.38, 68.05] | 68.49 [68.31, 68.83] | 70/121 → 69/122 |

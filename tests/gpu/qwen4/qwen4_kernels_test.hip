@@ -1106,6 +1106,36 @@ void test_ple_router_q6k() {
     if (me6 > 1e-4f) {
         throw std::runtime_error("qwen4_q6k_gemv mismatch");
     }
+    // Reuse the workspace for a partial tail bucket. Its maximum is the last
+    // vocabulary row, so the compact projection must gather a non-prefix ID.
+    {
+        const int prefix  = 5;
+        auto      compact = m6;
+        compact.rows      = prefix + 1;
+        int * ids         = nullptr;
+        check_hip(hipMalloc(&ids, sizeof(int)), "ids");
+        std::vector<float> scores(rows);
+        scores.back() = 5;
+        check_hip(hipMemcpy(d_y2, scores.data(), rows * 4, hipMemcpyHostToDevice), "scores");
+        qwen4_draft_ids<<<1, 256>>>(d_y2, ids, prefix, rows);
+        qwen4_q6k_gemv_kernel<1, true><<<(compact.rows + 3) / 4, 128>>>(compact, d_xq, d_xd, d_y2, ids, prefix);
+        check_hip(hipMemcpy(scores.data(), d_y2, compact.rows * 4, hipMemcpyDeviceToHost), "compact");
+        for (int i = 0; i < compact.rows; ++i) {
+            if (scores[i] != y2[i < prefix ? i : rows - 1]) {
+                throw std::runtime_error("Q6 draft gather mismatch");
+            }
+        }
+        scores[prefix] = 1e20f;
+        check_hip(hipMemcpy(d_y2, scores.data(), compact.rows * 4, hipMemcpyHostToDevice), "scores");
+        qwen4_argmax_stage1_kernel<<<1, 256>>>(d_y2, d_y1, reinterpret_cast<int *>(d_y1 + 1), compact.rows, ids,
+                                               prefix);
+        int token = 0;
+        check_hip(hipMemcpy(&token, d_y1 + 1, sizeof(token), hipMemcpyDeviceToHost), "draft token");
+        if (token != rows - 1) {
+            throw std::runtime_error("Q6 draft token remap mismatch");
+        }
+        check_hip(hipFree(ids), "free ids");
+    }
     // 4. Verify qwen4_q6k_wmma_kernel (T=13, rows=37, cols=2048) matches qwen4_q6k_gemv_kernel<1>.
     {
         constexpr int        wrows = 37, wcols = 2048, wblks = wcols / 256, wt = 13;

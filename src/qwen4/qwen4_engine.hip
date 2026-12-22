@@ -491,6 +491,7 @@ struct Qwen4Slot {
     hipGraphExec_t       draft_chain_qsa[3]{};
     hipGraphExec_t       kv_fill_graph = nullptr;
     int                  draft_limit   = -1;
+    bool                 contextual    = false;
 };
 
 struct SpecSpan {
@@ -651,6 +652,7 @@ struct Qwen4Engine::Impl {
     float *                    d_logits     = nullptr;  // [dec, vocab]
     float *                    d_amx_val    = nullptr;  // [256]
     int32_t *                  d_amx_idx    = nullptr;  // [256]
+    int32_t *                  d_draft_ids  = nullptr;
     int32_t *                  d_argmax     = nullptr;  // [dec]
 
     hipStream_t    stream = nullptr;
@@ -1062,6 +1064,11 @@ struct Qwen4Engine::Impl {
         d_amx_val    = alloc<float>(256);
         d_amx_idx    = alloc<int32_t>(256);
         d_argmax     = alloc<int32_t>(dec);
+        // Only the single-request 16K Q6_K policy uses context buckets.
+        if (has_mtp_block && cfg.parallel == 1 && head.type == 14 && cfg.draft_vocab_limit == 16384 &&
+            cfg.draft_vocab_limit >= (vocab + 31) / 32 && cfg.draft_vocab_limit < vocab) {
+            d_draft_ids = alloc<int32_t>((vocab + 31) / 32);
+        }
         if (has_mtp_block) {
             allocate_snapshots(predictors);
         }
@@ -2291,7 +2298,8 @@ struct Qwen4Engine::Impl {
                        int         start_pos,
                        int         depth,
                        int         head_rows_limit,
-                       int32_t *   out_drafts) {
+                       int32_t *   out_drafts,
+                       int         logit_row = -1) {
         if (depth <= 0) {
             return;
         }
@@ -2307,6 +2315,16 @@ struct Qwen4Engine::Impl {
         Matrix hmat = head;
         if (head_rows_limit > 0 && head_rows_limit < vocab) {
             hmat = slice_rows(head, 0, head_rows_limit);
+        }
+        const bool contextual = logit_row >= 0 && d_draft_ids;
+        int        prefix     = hmat.rows;
+        if (contextual) {
+            // Each bucket saves up to 31 rows. Keep exactly the requested total,
+            // reading the last committed target distribution before drafting overwrites it.
+            const int buckets = (vocab - hmat.rows + 30) / 31;
+            prefix -= buckets;
+            qwen4_draft_ids<<<(buckets + 7) / 8, 256, 0, stream>>>(d_logits + size_t(logit_row) * vocab, d_draft_ids,
+                                                                   prefix, vocab);
         }
         auto emit_step = [&](int d, int host_pos) {
             embed_init_kernel<false><<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + d, d_mtp_emb, 1);
@@ -2326,8 +2344,14 @@ struct Qwen4Engine::Impl {
             hip_check(hipMemcpyAsync(seq.mtp_h, d_res_hc, kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
                       "mtp h_out");
             run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, false, 1);
-            project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, 1);
-            qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows);
+            if (contextual) {
+                qwen4_q6k_gemv_kernel<1, true><<<(hmat.rows + 3) / 4, 128, 0, stream>>>(hmat, d_mixed_q8, d_mixed_d,
+                                                                                        d_logits, d_draft_ids, prefix);
+            } else {
+                project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, 1);
+            }
+            qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows,
+                                                                contextual ? d_draft_ids : nullptr, prefix);
             qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_tokens + d + 1, 128);
         };
 
@@ -2335,7 +2359,8 @@ struct Qwen4Engine::Impl {
         if (is_sparse) {
             ensure_qsa_pooled(seq.mtp_state, mtp_layer, start_pos);
         }
-        if (seq.draft_limit != head_rows_limit) {
+        if (seq.draft_limit != head_rows_limit || seq.contextual != contextual) {
+            seq.contextual = contextual;
             for (auto & g : seq.draft_chain) {
                 if (g) {
                     (void) hipGraphExecDestroy(g);
@@ -3027,12 +3052,13 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     if (max_tokens <= 0) {
         return res;
     }
-    const auto t0      = Clock::now();
-    int32_t    token   = impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true);
-    const auto t_first = Clock::now();
-    res.prefill_ms     = elapsed_ms(t0, t_first);
-    res.ttft_ms        = res.prefill_ms;
-    res.prefill_tps    = (res.prefill_ms > 0.0) ? (1000.0 * res.prompt_tokens / res.prefill_ms) : 0.0;
+    const auto t0        = Clock::now();
+    int        logit_row = 0;
+    int32_t    token     = impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row);
+    const auto t_first   = Clock::now();
+    res.prefill_ms       = elapsed_ms(t0, t_first);
+    res.ttft_ms          = res.prefill_ms;
+    res.prefill_tps      = (res.prefill_ms > 0.0) ? (1000.0 * res.prompt_tokens / res.prefill_ms) : 0.0;
 
     res.tokens.reserve(size_t(max_tokens));
     res.tokens.push_back(token);
@@ -3056,7 +3082,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const auto draft_start = trace ? Clock::now() : Clock::time_point{};
             int32_t batch[4] = { token, 0, 0, 0 };
             if (depth > 0) {
-                impl_->run_mtp_chain(seq, token, seq.mtp_pos, depth, impl_->cfg.draft_vocab_limit, batch + 1);
+                impl_->run_mtp_chain(seq, token, seq.mtp_pos, depth, impl_->cfg.draft_vocab_limit, batch + 1,
+                                     logit_row);
             }
 
             // 2. Verify all `rows` tokens in one trunk pass (snapshots t=0,1,2 in-kernel).
@@ -3077,6 +3104,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 ++accepted;
             }
             const int32_t next_tok = verified[accepted];
+            logit_row              = accepted;
 
             // 4. Batched GPU rollback on rejection, or graphed KV catch-up on full acceptance.
             if (accepted < depth) {

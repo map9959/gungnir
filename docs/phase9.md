@@ -46,6 +46,9 @@ For a fixed-length run without early termination:
   `above_prefix` counts first mismatches where the verified token ID is at
   least the positive `--draft-vocab` limit. For a contiguous prefix, these
   predictions were impossible. A larger shortlist can still mispredict them.
+  For the [contextual 16K Q6_K draft](phase9-head.md#context-shortlist-gpu-trial)
+  this counter measures IDs above the equivalent contiguous prefix. Some of
+  those IDs can be in the draft set, so it cannot measure exclusions there.
 * `draft_ms`, `verify_ms`, and `commit_submit_ms` are **totals** in host
   wall time per bucket. The first two include the existing transfers and waits.
   Commit measures submission only; outstanding device work can appear in
