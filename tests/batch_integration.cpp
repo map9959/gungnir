@@ -393,21 +393,32 @@ void mixed_mtp(Engine & engine, bool extended) {
     verify({ &c });
     ar({ &c, &a, &d });
     ar({ &d, &c, &a });
-    if (engine.config().speculative_slots >= 8 && engine.batch_memory().snapshot_rows) {
-        // Replay the same 16-row graph in a different request order. All
-        // eight slots must restore or commit independently across the tile boundary.
-        std::vector<SpecStream> copies(8, a);
-        for (int i = 0; i < 8; ++i) {
+    const int predictors = engine.config().speculative_slots;
+    if ((predictors == 4 || predictors == 8) && engine.batch_memory().snapshot_rows) {
+        // Four parallel requests used to allocate just four rows of trunk
+        // scratch. Exercise the scheduler's 4x2 spans and the full 4x4 tile.
+        std::vector<SpecStream> copies(predictors, a);
+        for (int i = 0; i < predictors; ++i) {
             copies[i].request.slot = i;
             start(copies[i], false);
         }
         auto & v = copies;
-        verify({ &v[7], &v[2], &v[0], &v[4], &v[1], &v[3], &v[6], &v[5] });
-        for (auto & s : copies) {
-            start(s, false);
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) {
+                for (auto & s : copies) {
+                    start(s, false);
+                }
+            }
+            if (predictors == 4) {
+                verify({ &v[3], &v[2], &v[0], &v[1] });
+                verify({ &v[1], &v[0], &v[3], &v[2] });
+            } else if (!pass) {
+                verify({ &v[7], &v[2], &v[0], &v[4], &v[1], &v[3], &v[6], &v[5] });
+            } else {
+                verify({ &v[1], &v[3], &v[6], &v[5], &v[7], &v[2], &v[0], &v[4] });
+            }
         }
-        verify({ &v[1], &v[3], &v[6], &v[5], &v[7], &v[2], &v[0], &v[4] });
-        std::puts("PASS: eight predictors, 16 verification rows");
+        std::printf("PASS: %d predictors, 16 verification rows\n", predictors);
     }
     if (!rejected) {
         throw std::runtime_error("mixed MTP schedule did not exercise rejection");
@@ -506,7 +517,7 @@ void long_context(Engine & engine) {
 int main(int argc, char ** argv) try {
     if (argc < 2 || std::string(argv[1]) == "--help") {
         std::fprintf(stderr,
-                     "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--wide] "
+                     "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--four|--wide] "
                      "[--mtp] [--long] [--scheduler]\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
@@ -531,9 +542,10 @@ int main(int argc, char ** argv) try {
             cfg.repack_mode = argv[++i];
         } else if (arg == "--wide") {
             cfg.parallel = 16;
+        } else if (arg == "--four") {
+            cfg.parallel = 4;
         } else if (arg == "--mtp") {
             cfg.enable_mtp        = true;
-            cfg.speculative_slots = 3;
             cfg.draft_vocab_limit = 65536;
         } else if (arg == "--long") {
             extended          = true;
@@ -543,8 +555,8 @@ int main(int argc, char ** argv) try {
             throw std::invalid_argument("unknown or incomplete option: " + arg);
         }
     }
-    if (cfg.parallel == 16 && cfg.enable_mtp) {
-        cfg.speculative_slots = 8;
+    if (cfg.enable_mtp) {
+        cfg.speculative_slots = std::min(cfg.parallel, 8);
     }
     Engine engine(cfg);
     if (stress) {

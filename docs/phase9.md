@@ -4,6 +4,36 @@ Baseline: `7e9c8c1`, Qwen4-35B-A3B-UD-Q4_K_XL (two shards), `gfx1151`, 100 W.
 Keep the 32 GiB allocation cap and 2 GiB reserve. Measure original weights
 first. Report lossy MQ4 and Q8 KV separately.
 
+## Matched HTTP workloads
+
+Use the [pinned client inputs and commands](continuous-batching.md#loom-p4-and-c4-decode-workloads)
+with `--repack none`, M4 depth 3 and `--draft-vocab 65536`. The following
+are initial measurements on `7e9c8c1` except for 32K, which requires the
+larger KV stride in `7de3cd5`. [Loom's published rates](https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/blob/main/info.json)
+use 123 W; Gungnir ran at 100 W. All rates are tokens per second.
+
+| Workload | Prompt tokens | Timed samples | Gungnir original | Loom original |
+| --- | ---: | ---: | ---: | ---: |
+| Short decode | 29 | 1 | 53.88 | 93.5 |
+| 2K decode | 2,005–2,215 | 4 | 52.00 | 93.8 |
+| 32K decode | 33,389 | 1 | 48.00 | 89.7 |
+| 1K prefill | 1,128 | 2 | 1,928 | 3,173 |
+| 2K prefill | 2,205 | 2 | 1,832 | 3,582 |
+
+The short and 32K requests completed 300 and 128 tokens respectively. The
+four 2K prompts each completed 256 tokens at 43.77, 52.10, 51.89 and 72.86
+tok/s. The untruncated 32K request took 27.09 s to first text. At the same
+33,792-position capacity the 4K frozen reference matched 64/64 with zero
+top-64 KLD. That reference checks the changed stride at 4K only.
+
+Four concurrent MQ4 requests with `--parallel 4 --speculative-slots 1`
+completed 400 tokens each. One timed run after one warm-up measured
+1,591 overlapping tokens in 14.466 s (109.98 tok/s). On the original
+four-predictor build, the same workload failed during the trunk state copy:
+four slots provided scratch for four rows while verification needed eight.
+Discard incomplete streams. `f0e81a4` sizes scratch for verification as well
+as the number of resident requests.
+
 ## Regression baseline
 
 Original weights, M4 depth 3, 65,536 draft rows, 64 output tokens,
