@@ -36,7 +36,7 @@ over sub-1% micro-tweaks.
 
 - Edit the HIP/C++ kernel directly; do not add new CMake flag permutations or
   Python wrapper layers.
-- Build incrementally with `cmake --build build -j`.
+- Build incrementally with `scripts/run_build.sh -- cmake --build build -j`.
 
 ## 4. Gate correctness before timing
 
@@ -54,7 +54,7 @@ over sub-1% micro-tweaks.
 ## 5. Measure paired ABBA, then keep or revert
 
 - Run warm, interleaved ABBA timings (`gungnir-bench` / `gungnir-m1`) via
-  `scripts/run_gpu.sh`, recording `git rev-parse HEAD`, compiler version, prompt
+  `scripts/run_gpu.sh --bench`, recording `git rev-parse HEAD`, compiler version, prompt
   depth, and median + min/max across repetitions.
 - **Keep** if correctness passes and end-to-end target metric improves without
   unacceptable regressions on long context or adverse shapes.

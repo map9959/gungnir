@@ -100,16 +100,24 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j
 ```
 
-Run all 28 GPU, NPU, and tokenizer tests under exclusive GPU lock + cgroup teardown:
+When multiple agents or worktrees share the machine, wrap builds with
+`scripts/run_build.sh -- cmake --build build -j` to serialize compilations and
+keep them out of active benchmark runs.
+
+Run all 28 GPU, NPU, and tokenizer tests under GPU lock + cgroup teardown
+(`scripts/run_gpu.sh` waits by default if another job is running; inspect with
+`scripts/run_gpu.sh --status`):
 
 ```sh
 scripts/run_gpu.sh -- ctest --test-dir build --output-on-failure
 ```
 
-Benchmark M3 or speculative M4 directly from a Qwen 3.6 or Qwen 4 GGUF:
+Benchmark M3 or speculative M4 directly from a Qwen 3.6 or Qwen 4 GGUF
+(`--bench` also acquires the build lock so no concurrent compile perturbs the
+shared 100W PPT or LPDDR5X bus):
 
 ```sh
-scripts/run_gpu.sh -- ./build/gungnir-bench \
+scripts/run_gpu.sh --bench -- ./build/gungnir-bench \
   --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
   --mode m4 --depth 3 --draft-vocab 65536 --repack mq4 --kv-q8 \
   --max-tokens 128 --warmup 1 --reps 3 --stop-eos --print-text
@@ -157,7 +165,8 @@ See [continuous batching](docs/continuous-batching.md) for validation and limits
 - `src/` — Standalone HIP/C++ kernels and runtime (`common/`, `runtime/`, `gguf/`, `engine/`, `decode/`, `prefill/`, `mtp/`, `quantization/`, `qwen4/`, `npu/`).
 - `tests/` — Standalone C++/HIP operator, kernel, repack, XDNA2 NPU, and tokenizer tests (`ctest`, 28 targets).
 - `bench/` — Microbenchmarks (`gungnir-m1`) and `gungnir-bench` CLI benchmark / oracle verifier.
-- `scripts/run_gpu.sh` — `flock` + `systemd-run --user --scope` GPU wrapper.
+- `scripts/run_gpu.sh` — blocking `flock` + `systemd-run --user --scope` GPU wrapper (`--bench`/`--profile` quiet-machine mode, `--status`).
+- `scripts/run_build.sh` — single-lane `flock` + `systemd-run --user --scope` build wrapper for multi-worktree runs.
 - `docs/PLAN.md` — Standalone v2 roadmap, benchmarks, and hardware invariants.
 
 ## Acknowledgements
