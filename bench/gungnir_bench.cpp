@@ -452,7 +452,15 @@ int main(int argc, char ** argv) {
                                 << ",\"cycles\":" << s.cycles << ",\"accepted\":" << s.accepted
                                 << ",\"rejected_cycles\":" << s.rejected << ",\"above_prefix\":" << s.above_prefix
                                 << ",\"draft_ms\":" << s.draft_ms << ",\"verify_ms\":" << s.verify_ms
-                                << ",\"commit_submit_ms\":" << s.commit_ms << "}";
+                                << ",\"commit_submit_ms\":" << s.commit_ms;
+                    if (s.dflash_cycles) {
+                        diagnostics << ",\"dflash_cycles\":" << s.dflash_cycles << ",\"dflash_accepted_by_position\":[";
+                        for (int i = 0; i < depth; ++i) {
+                            diagnostics << (i ? "," : "") << s.dflash_accepted[i];
+                        }
+                        diagnostics << "]";
+                    }
+                    diagnostics << "}";
                     first = false;
                 }
             }

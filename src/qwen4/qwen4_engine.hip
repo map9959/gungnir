@@ -3469,6 +3469,12 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 // Wall time between existing synchronization points. Deferred GPU work
                 // from commit can be charged to the next draft; never fence for stats.
                 auto & s = res.by_depth[depth];
+                if (block_cycle && depth > 0) {
+                    ++s.dflash_cycles;
+                    for (int i = 0; i < accepted; ++i) {
+                        ++s.dflash_accepted[i];
+                    }
+                }
                 ++s.cycles;
                 s.accepted += accepted;
                 if (accepted < depth) {

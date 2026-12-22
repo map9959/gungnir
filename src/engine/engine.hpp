@@ -43,13 +43,15 @@ struct BatchMemory {
 };
 
 struct SpecCycleStats {
-    int    cycles       = 0;
-    int    accepted     = 0;
-    int    rejected     = 0;
-    int    above_prefix = 0;
-    double draft_ms     = 0;
-    double verify_ms    = 0;
-    double commit_ms    = 0;
+    int    cycles        = 0;
+    int    accepted      = 0;
+    int    rejected      = 0;
+    int    above_prefix  = 0;
+    double draft_ms      = 0;
+    double verify_ms     = 0;
+    double commit_ms     = 0;
+    int    dflash_cycles = 0;
+    int    dflash_accepted[7]{};  // Prefix surviving through each proposal, excluding MTP fallback.
 };
 
 struct GenerationResult {
