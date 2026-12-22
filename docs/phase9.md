@@ -94,6 +94,27 @@ See also the [Q8 register prefetch](phase9-dense.md) and [batching and
 fusion](phase9-prefill.md) trials. Their effects overlap; measure the
 combined build separately.
 
+### Combined prefill and decode
+
+Compare `7e9c8c1` (A) with `bd04ea5` (B) under `--bench`, original weights,
+`--mode m4 --draft-vocab 65536 --prompt-tokens N --max-tokens 64 --warmup 1
+--reps 3`. Each entry is a process median in tok/s. Changes compare means
+of the two medians per build. The frozen M3 checks matched 192/192 tokens
+with zero top-64 KLD and maximum logit difference. GPU allocation fell
+from 24.516 to 24.306 GiB. The build passed 34/34 CTests.
+
+| Input | Prefill A/B/B/A | Change | Decode A/B/B/A |
+| ---: | --- | ---: | --- |
+| 512 | 1805 / 1856 / 1863 / 1809 | +2.9% | 107.20 / 107.05 / 106.91 / 106.80 |
+| 2048 | 2042 / 2206 / 2194 / 2052 | +7.5% | 101.55 / 101.78 / 101.77 / 101.75 |
+| 4096 | 1962 / 2173 / 2172 / 1962 | +10.7% | 101.39 / 101.47 / 101.39 / 101.18 |
+
+Across all six samples per build, prefill ranges for A → B were 1734–1849
+→ 1788–1914, 1836–2132 → 2092–2309 and 1941–1988 → 2171–2211.
+All runs accepted every draft. Decode changed by less than 0.2% on these
+synthetic inputs. This comparison predates the split-KV correction and
+does not establish prose throughput or sparse rollback correctness.
+
 ## Regression baseline
 
 On `bd04ea5` (before the split-KV correction), original-weight Qwen3.6 M4
