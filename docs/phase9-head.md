@@ -16,6 +16,12 @@ reads 110.10 MB and the full 248,320-row verifier reads 417.18 MB for up to
 four queries together. At 220 GB/s, the respective floors are 0.50 and
 1.90 ms. `rocprofv3 --kernel-trace --stats` via `run_gpu.sh --profile`
 completed without emitting trace files, including on a focused 24-output run.
+A subsequent working baseline trace (M4, 2,048 prompt + 24 output) separates
+the prefill projection from the 17 draft launches by grid size. Prefill took
+2.214 ms; 65,536-row drafts took 0.567 ms median (0.551–1.115 ms, 40 VGPRs).
+Full verification took 2.493 ms for three queries (64 VGPRs) and averaged
+2.508 ms for four (5 calls, 2.501–2.515 ms, 72 VGPRs). All had zero LDS
+and scratch. The two argmax stages averaged only 4.97 and 1.64 microseconds.
 
 ## Exact target screening
 
