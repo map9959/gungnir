@@ -5,6 +5,10 @@ Qwen4 engine, using the GGUF loader from `aa6deea`. Keep depth-3 MTP as the
 default. Depth-7 DFlash2 improved warm decode by 44% on regular JSON and 52%
 on counting, but lost about 7–8% on binary search and a multiplication table.
 
+The [original-weight integration trial](phase9-hybrid-int.md) measured
+102.85 → 154.59 tok/s on counting with 0.817 GiB extra GPU allocation.
+That comparison also predates the final stream synchronization in `663f4ce`.
+
 ## Checkpoint and precision
 
 - Target: Qwen4-35B-A3B-UD-Q4_K_XL, both GGUF shards, with in-file `blk.40` MTP.
