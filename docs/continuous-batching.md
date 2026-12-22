@@ -29,9 +29,14 @@ Qwen 3.6 uses HIP Graphs by default. Its wide WMMA path shares dense projections
 across up to 16 rows; expert dispatch uses groups of four to preserve the
 existing routing ABI. `--batch-cooperative` selects the cooperative megakernel
 with up to four independent rows per launch. Qwen 4 shares supported dense and
-head projections across 16 rows, tiles hyper-connections and experts in groups
-of four, and retains four recent graph configurations keyed by slot membership
-or verification span. Sparse attention above 2,051 tokens uses direct launches.
+head projections across 16 rows and runs four-row hyper-connection tiles in
+one grid. Above four rows, Q4_K/Q5_K/Q6_K expert projections group up to four
+assignments to the same expert across the whole batch. Each result returns to
+its original token and rank before summation. Dense attention uses independent
+cache pointers and positions in a shared grid. Qwen 4 retains four recent
+graphs keyed by slot membership or verification span. Independent decode
+uses direct launches until the same dense slot set repeats. Sparse attention
+above 2,051 tokens uses direct launches.
 
 For M4, `--speculative-slots N` reserves independent predictors for the first
 N slots (default 1, maximum `--parallel`). Start with the default. At two
@@ -142,7 +147,37 @@ alone. The Qwen 4 row above is the original four-row implementation.
 The installed Strix build could not load Qwen 4. Both
 models passed staggered HTTP arrivals, replacement and disconnect checks.
 
-### Wider Qwen 4 decode and independent predictors
+### Qwen 4 scaling beyond four clients
+
+Warm old/new/new/old sweep against `e801cf5` on gfx1151 (ROCm clang 22.0.0,
+M4 MQ4, 16 slots, 512 context, one predictor, 33 prompt and 64 output tokens).
+Each server ran one burst per width, in ascending order. Aggregate tok/s:
+
+| Version | 1 | 2 | 4 | 8 | 16 | 16-client range | First text p50 / p95 at 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `e801cf5` | 51.0 | 69.9 | 85.8 | 91.2 | 92.3 | 91.6–93.1 | 921 / 1,860 ms |
+| Optimized | 57.2 | 80.8 | 107.8 | 134.0 | 158.9 | 158.8–158.9 | 785 / 1,512 ms |
+
+The latency columns give the midpoint of the two per-burst percentiles.
+Both optimized bursts missed the 1.5 s p95 target (1,510 and 1,513 ms).
+In a separate three-turn run, 48/48 streams completed at 160.4 tok/s with
+684 / 1,301 ms first text and a maximum inter-delta gap of 319 ms.
+
+Independent decode transposes each slot's recurrent state once for contiguous
+wave access, reversing the transpose before more prefill. Unrolling the state
+update reduced reported per-thread scratch from 528 to 44 bytes. In successive
+16-row integration traces, grouping experts reduced projection dispatches
+from 480 to 120 and GPU time from 44.9 to 28.7 ms per step. Short prefill
+uses one wave per 16×16 tile for narrow projections and bounds expert grids
+by assignment count. These changes retain the existing precision settings.
+
+Both models passed isolated-versus-interleaved checks including full-width
+graph replay with zero maximum KLD and absolute error. Qwen 4 M3 MQ4 matched
+64/64 greedy tokens with zero top-k KLD against the previous build at 256
+prompt tokens and against the prefill control at 33. These controls establish
+regression parity; an independent Qwen 4 oracle remains unavailable.
+
+### Earlier wide Qwen 4 decode and independent predictors
 
 On the same short workload, a warmup followed by one burst at each width
 per server start, in old/new/new/old order, gave these Qwen 4 M4 MQ4 medians:

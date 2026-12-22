@@ -36,6 +36,35 @@ void hip_check(hipError_t e, const char * what) {
     }
 }
 
+// One wave per 16x16 tile gives short, narrow projections enough blocks
+// to distribute across CUs. Preserve the full K reduction in each wave.
+template <int Type> __global__ void narrow_prefill(Matrix w, const uint16_t * x, float * y, int tokens) {
+    using namespace prefill_fast;
+    __shared__ uint16_t weights[16][40];
+    const int           lane = threadIdx.x, col = blockIdx.x * 16, row = blockIdx.y * 16;
+    const int           t = row + (lane & 15);
+    F8                  acc{};
+    for (int k = 0; k < w.cols; k += 32) {
+        load_w_tile_rx32_bf16<Type, 16>(static_cast<const unsigned char *>(w.data), w.cols, w.rows, col, k, weights);
+        __syncthreads();
+#pragma unroll
+        for (int half = 0; half < 32; half += 16) {
+            const B16 a = *reinterpret_cast<const B16 *>(&weights[lane & 15][half]);
+            const B16 b = t < tokens ? *reinterpret_cast<const B16 *>(x + size_t(t) * w.cols + k + half) : B16{};
+            acc         = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b, a, acc);
+        }
+        __syncthreads();
+    }
+    const int n = col + (lane & 15);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int m = row + 2 * i + (lane >> 4);
+        if (m < tokens && n < w.rows) {
+            y[size_t(m) * w.rows + n] = acc[i];
+        }
+    }
+}
+
 template <int Type, int Ep>
 void launch_dense_bf16_impl(Matrix           w,
                             const uint16_t * x_bf16,
@@ -44,6 +73,12 @@ void launch_dense_bf16_impl(Matrix           w,
                             int              tokens,
                             bool             use_128,
                             hipStream_t      stream) {
+    if constexpr (Ep == 0) {
+        if (tokens <= 64 && w.rows <= 2048) {
+            narrow_prefill<Type><<<dim3((w.rows + 15) / 16, (tokens + 15) / 16), 32, 0, stream>>>(w, x_bf16, y, tokens);
+            return;
+        }
+    }
     if (use_128) {
         const dim3 grid((w.rows + 127) / 128, (tokens + 127) / 128);
         prefill_fast::dense_bf16_wmma_128x128<Type, Ep><<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
@@ -110,25 +145,30 @@ void dispatch_dense_bf16(Matrix           w,
     hip_check(hipGetLastError(), "dispatch_dense_bf16");
 }
 
+struct PrefillExperts {
+    const prefill_fast::MoERouting * route;
+    int                              tiles;
+};
+
 template <int T, int BM>
-void launch_moe_gu_impl(Matrix                           eg,
-                        Matrix                           eu,
-                        const uint16_t *                 x_bf16,
-                        uint16_t *                       ea_bf16,
-                        const prefill_fast::MoERouting * route,
-                        hipStream_t                      stream) {
-    const dim3 grid(512 / 64, prefill_fast::MaxMoETiles);
-    prefill_fast::moe_gate_up_silu_bf16_64<T, BM><<<grid, 256, 0, stream>>>(eg, eu, x_bf16, ea_bf16, route);
+void launch_moe_gu_impl(Matrix           eg,
+                        Matrix           eu,
+                        const uint16_t * x_bf16,
+                        uint16_t *       ea_bf16,
+                        PrefillExperts   experts,
+                        hipStream_t      stream) {
+    const dim3 grid(512 / 64, experts.tiles);
+    prefill_fast::moe_gate_up_silu_bf16_64<T, BM><<<grid, 256, 0, stream>>>(eg, eu, x_bf16, ea_bf16, experts.route);
 }
 
 template <int T, int BM>
-void launch_moe_down_impl(Matrix                           ed,
-                          const uint16_t *                 ea_bf16,
-                          uint16_t *                       eo_bf16,
-                          const prefill_fast::MoERouting * route,
-                          hipStream_t                      stream) {
-    const dim3 grid(kDim / 128, prefill_fast::MaxMoETiles);
-    prefill_fast::moe_down_bf16_128_bk64<T, BM><<<grid, 256, 0, stream>>>(ed, ea_bf16, eo_bf16, route);
+void launch_moe_down_impl(Matrix           ed,
+                          const uint16_t * ea_bf16,
+                          uint16_t *       eo_bf16,
+                          PrefillExperts   experts,
+                          hipStream_t      stream) {
+    const dim3 grid(kDim / 128, experts.tiles);
+    prefill_fast::moe_down_bf16_128_bk64<T, BM><<<grid, 256, 0, stream>>>(ed, ea_bf16, eo_bf16, experts.route);
 }
 
 void dispatch_hc_up_collapse_decode(Matrix         w_up,
@@ -138,7 +178,7 @@ void dispatch_hc_up_collapse_decode(Matrix         w_up,
                                     float *        mixed,
                                     int            n_tokens,
                                     hipStream_t    stream) {
-    const dim3 grid(kDim / 8);
+    const dim3 grid(kDim / 8, (n_tokens + 3) / 4);
     switch (w_up.type) {
         case 8:
             hc_up_collapse_decode_kernel<8><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
@@ -166,20 +206,25 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                              const float *       x_d,
                              float *             out,
                              const m4::Control * d_ctrl,
+                             const m4::Control * d_ctrl4,
                              int                 n_tokens,
                              hipStream_t         stream) {
     if (w_down.cols == kHCDim && (w_down.type == 8 || w_down.type == 100 || w_down.type == 101)) {
+        const dim3 grid(w_down.rows, (n_tokens + 3) / 4);
         if (w_down.type == 100) {
-            hc_down_splitk_kernel<100><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+            hc_down_splitk_kernel<100><<<grid, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
         } else if (w_down.type == 101) {
-            hc_down_splitk_kernel<101><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+            hc_down_splitk_kernel<101><<<grid, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
         } else {
-            hc_down_splitk_kernel<8><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+            hc_down_splitk_kernel<8><<<grid, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
         }
         hip_check(hipGetLastError(), "hc_down_splitk");
         return;
     }
-    m4::project(w_down, x_q8, x_d, out, d_ctrl, nullptr, false, nullptr, stream);
+    for (int r = 0; r < n_tokens; r += 4) {
+        m4::project(w_down, x_q8 + r * kHCDim, x_d + r * kHCDim / 32, out + r * w_down.rows,
+                    n_tokens - r >= 4 ? d_ctrl4 : d_ctrl, nullptr, false, nullptr, stream);
+    }
 }
 
 // Slice an output row range [row_start, row_start + sub_rows) from a row-major quantized Matrix (zero copy!).
@@ -299,59 +344,6 @@ __global__ __launch_bounds__(256) void qwen4_quant_f32_kernel(const float * __re
     }
 }
 
-// Device router top-8 softmax + ExpertUnion compaction for T=1..4 tokens!
-__global__ __launch_bounds__(256) void qwen4_route_compact_kernel(const float * __restrict__ router_logits,
-                                                                  int * __restrict__ top_ids,
-                                                                  float * __restrict__ top_w,
-                                                                  m4::ExpertUnion * __restrict__ u,
-                                                                  int n_tokens) {
-    __shared__ float sm[256];
-    const int        t   = int(blockIdx.x);
-    const int        tid = int(threadIdx.x);
-    if (t < n_tokens) {
-        sm[tid] = router_logits[size_t(t) * 256 + tid];
-        __syncthreads();
-        if (tid == 0) {
-            float mx = -INFINITY;
-            for (int i = 0; i < 256; ++i) {
-                mx = fmaxf(mx, sm[i]);
-            }
-            float sum = 0.0f;
-            for (int i = 0; i < 256; ++i) {
-                sm[i] = expf(sm[i] - mx);
-                sum += sm[i];
-            }
-            const float inv = 1.0f / sum;
-            for (int i = 0; i < 256; ++i) {
-                sm[i] *= inv;
-            }
-            int   ids[8];
-            float ws[8];
-            float wsum = 0.0f;
-            for (int k = 0; k < 8; ++k) {
-                int   best_i = 0;
-                float best_v = -1.0f;
-                for (int i = 0; i < 256; ++i) {
-                    if (sm[i] > best_v) {
-                        best_v = sm[i];
-                        best_i = i;
-                    }
-                }
-                ids[k] = best_i;
-                ws[k]  = best_v;
-                wsum += best_v;
-                sm[best_i] = -1.0f;
-            }
-            const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
-            for (int k = 0; k < 8; ++k) {
-                top_ids[t * 8 + k] = ids[k];
-                top_w[t * 8 + k]   = ws[k] * inv_w;
-            }
-        }
-    }
-    (void) u;
-}
-
 // Compute shared router dot [T] from F32 x [T, 2048] and F32 w [2048].
 __global__ __launch_bounds__(256) void qwen4_shared_router_kernel(const float * __restrict__ x,
                                                                   const float * __restrict__ w,
@@ -452,6 +444,7 @@ struct Qwen4LayerState {
 };
 
 struct Qwen4Slot {
+    bool                 transposed = false;
     Qwen4LayerState      states[40]{};
     float *              ple_conv_hist = nullptr;
     std::vector<int32_t> token_history;
@@ -565,7 +558,7 @@ struct Qwen4Engine::Impl {
     float *                    d_attn_gate  = nullptr;  // [ub, 4096]
     float *                    d_attn_out   = nullptr;  // [ub, 4096]
     float *                    d_attn_work  = nullptr;  // flash_attention / splitkv workspace
-    float *                    d_attn_norm  = nullptr;  // [4, 4608] for m4::attention_batch_splitkv_dev
+    float *                    d_attn_norm  = nullptr;  // [dec, 4608]
     size_t                     attn_work_fl = 0;
     int *                      d_attn_base  = nullptr;  // [dec] device base positions
     int8_t *                   d_out4k_q8   = nullptr;  // [dec, 4096]
@@ -589,18 +582,19 @@ struct Qwen4Engine::Impl {
     float *                    d_sg         = nullptr;  // [ub, 512]
     float *                    d_su         = nullptr;  // [ub, 512]
     uint16_t *                 d_sa_bf16    = nullptr;  // [ub, 512]
-    float *                    d_eg         = nullptr;  // [4, 8, 512]
-    float *                    d_eu         = nullptr;  // [4, 8, 512]
-    int8_t *                   d_ea_q8      = nullptr;  // [4, 8, 512]
-    float *                    d_ea_d       = nullptr;  // [4, 8, 16]
-    float *                    d_eo         = nullptr;  // [4, 8, 2048]
-    float *                    d_so         = nullptr;  // [4, 2048]
-    int8_t *                   d_sa_q8      = nullptr;  // [4, 512]
-    float *                    d_sa_d       = nullptr;  // [4, 16]
+    float *                    d_eg         = nullptr;  // [dec, 8, 512]
+    float *                    d_eu         = nullptr;  // [dec, 8, 512]
+    int8_t *                   d_ea_q8      = nullptr;  // [dec, 8, 512]
+    float *                    d_ea_d       = nullptr;  // [dec, 8, 16]
+    float *                    d_eo         = nullptr;  // [dec, 8, 2048]
+    float *                    d_so         = nullptr;  // [dec, 2048]
+    int8_t *                   d_sa_q8      = nullptr;  // [dec, 512]
+    float *                    d_sa_d       = nullptr;  // [dec, 16]
     m4::Control *              d_ctrl       = nullptr;
     m4::Control *              d_ctrl1      = nullptr;
     m4::Control *              d_ctrl4      = nullptr;
     m4::ExpertUnion *          d_union      = nullptr;
+    ExpertGroups *             d_groups     = nullptr;
     // MTP scratch
     float *                    d_mtp_emb    = nullptr;  // [2048]
     int8_t *                   d_mtp_eh_q8  = nullptr;  // [4, 4096]
@@ -614,8 +608,9 @@ struct Qwen4Engine::Impl {
 
     hipStream_t    stream = nullptr;
     TileGraph      tile_graphs[4]{};
-    uint64_t       graph_clock   = 0;
-    hipGraphExec_t graph_exec[4] = {};  // Retained-PM4 HIP graphs for decode n_tokens = 1..4 (n_kv <= 2051)!
+    unsigned       last_dense_mask = 0;
+    uint64_t       graph_clock     = 0;
+    hipGraphExec_t graph_exec[4]   = {};  // Retained-PM4 HIP graphs for decode n_tokens = 1..4 (n_kv <= 2051)!
 
     // Captures bind history addresses. Canonical slot order makes a bit mask
     // sufficient for AR. Disjoint keys identify sequential verification spans.
@@ -967,9 +962,9 @@ struct Qwen4Engine::Impl {
         d_attn_q     = alloc<float>(ub * 4096);
         d_attn_gate  = alloc<float>(ub * 4096);
         d_attn_out   = alloc<float>(ub * 4096);
-        attn_work_fl = std::max(ub * 4608, size_t(4) * 32 * 16 * 260);
+        attn_work_fl = std::max(ub * 4608, dec * 20 * 16 * 258);
         d_attn_work  = alloc<float>(attn_work_fl);
-        d_attn_norm  = alloc<float>(size_t(4) * 4608);
+        d_attn_norm  = alloc<float>(dec * 4608);
         d_attn_base  = alloc<int>(dec);
         d_out4k_q8   = alloc<int8_t>(dec * 4096);
         d_out4k_d    = alloc<float>(dec * 128);
@@ -993,17 +988,18 @@ struct Qwen4Engine::Impl {
         d_su        = alloc<float>(ub * 512);
         d_sa_bf16   = alloc<uint16_t>(ub * 512);
 
-        d_eg    = alloc<float>(4 * 8 * 512);
-        d_eu    = alloc<float>(4 * 8 * 512);
-        d_ea_q8 = alloc<int8_t>(4 * 8 * 512);
-        d_ea_d  = alloc<float>(4 * 8 * 16);
-        d_eo    = alloc<float>(4 * 8 * kDim);
-        d_so    = alloc<float>(4 * kDim);
-        d_sa_q8 = alloc<int8_t>(4 * 512);
-        d_sa_d  = alloc<float>(4 * 16);
-        d_ctrl  = alloc<m4::Control>(1);
-        d_ctrl1 = alloc<m4::Control>(1);
-        d_ctrl4 = alloc<m4::Control>(1);
+        d_groups = alloc<ExpertGroups>(1);
+        d_eg     = alloc<float>(dec * 8 * 512);
+        d_eu     = alloc<float>(dec * 8 * 512);
+        d_ea_q8  = alloc<int8_t>(dec * 8 * 512);
+        d_ea_d   = alloc<float>(dec * 8 * 16);
+        d_eo     = alloc<float>(dec * 8 * kDim);
+        d_so     = alloc<float>(dec * kDim);
+        d_sa_q8  = alloc<int8_t>(dec * 512);
+        d_sa_d   = alloc<float>(dec * 16);
+        d_ctrl   = alloc<m4::Control>(1);
+        d_ctrl1  = alloc<m4::Control>(1);
+        d_ctrl4  = alloc<m4::Control>(1);
         {
             m4::Control c1{}, c4{};
             c1.tokens = 1;
@@ -1054,6 +1050,7 @@ struct Qwen4Engine::Impl {
         auto & seq    = slots.at(slot);
         auto & states = seq.states;
         seq.token_history.clear();
+        seq.transposed            = false;
         seq.mtp_token             = -1;
         seq.mtp_pos               = 0;
         seq.mtp_state.pooled_blks = 0;
@@ -1256,12 +1253,17 @@ struct Qwen4Engine::Impl {
             qsa_store_k_kernel<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, st.idx_k_cache, base_pos, n_tokens);
         } else {
             project_bf16(lw.idx_k_proj, d_mixed, d_idx_k, n_tokens);
-            for (int r = 0; r < (tile ? n_tokens : 1); ++r) {
-                auto &    state = tile ? tile->sequences[r]->states[layer] : st;
-                const int end   = tile ? tile->positions[r] + 1 : base_pos + n_tokens;
-                sparse |= end > kQSATopK + kQSARatio - 1;
-                qsa_store_k_dev_kernel<<<tile ? 1 : n_tokens, kIdxDim, 0, stream>>>(
-                    d_idx_k + r * kIdxDim, state.idx_k_cache, d_attn_base + r, tile ? 1 : n_tokens);
+            if (tile) {
+                IndexCaches idx{};
+                for (int r = 0; r < n_tokens; ++r) {
+                    idx.rows[r] = tile->sequences[r]->states[layer].idx_k_cache;
+                    sparse |= tile->positions[r] + 1 > kQSATopK + kQSARatio - 1;
+                }
+                store_index_rows<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, idx, d_attn_base);
+            } else {
+                sparse = base_pos + n_tokens > kQSATopK + kQSARatio - 1;
+                qsa_store_k_dev_kernel<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, st.idx_k_cache, d_attn_base,
+                                                                         n_tokens);
             }
         }
 
@@ -1279,9 +1281,19 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        // Scratch for split-KV and sparse top-k is reused in stream order. Only
-        // quantized attention outputs survive until the shared output projection.
-        if (tile) {
+        if (tile && !sparse && n_tokens > 1) {
+            m4::AttentionCaches caches{};
+            for (int r = 0; r < n_tokens; ++r) {
+                auto & state    = tile->sequences[r]->states[layer];
+                caches.key[r]   = state.kc;
+                caches.value[r] = state.vc;
+            }
+            m4::attention_batch_splitkv_dev(d_qkv_split, d_attn_k, d_attn_v, lw.q_norm, lw.k_norm, n_tokens,
+                                            d_attn_base, cfg.capacity, nullptr, nullptr, d_attn_out, d_out4k_q8,
+                                            d_out4k_d, d_out4k_sum, d_attn_work, d_attn_norm, cfg.kv_q8, rms_eps,
+                                            stream, &caches);
+        } else if (tile) {
+            // Mixed sparse/dense rows reuse top-k and attention scratch in stream order.
             for (int r = 0; r < n_tokens; ++r) {
                 attention_span(lw, tile->sequences[r]->states[layer], tile->positions[r], 1, false, r);
             }
@@ -1387,18 +1399,11 @@ struct Qwen4Engine::Impl {
             hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(d_res_hc, w_norm, d_xn, d_xn_q8,
                                                                                   d_xn_d, nullptr, n_tokens, rms_eps);
         }
-        for (int r = 0; r < n_tokens; r += 4) {
-            const int n = std::min(4, n_tokens - r);
-            dispatch_hc_down_splitk(w_down, d_xn_q8 + r * kHCDim, d_xn_d + r * kHCDim / 32, d_lo_inj + r * w_down.rows,
-                                    tile_control(n), n, stream);
-        }
+        dispatch_hc_down_splitk(w_down, d_xn_q8, d_xn_d, d_lo_inj, d_ctrl, d_ctrl4, n_tokens, stream);
         hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, d_lo_q8, d_lo_d, nullptr,
                                                           has_inject ? d_inject : nullptr,
                                                           has_inject ? kHCDownRows : kHCLowRank, n_tokens);
-        for (int r = 0; r < n_tokens; r += 4) {
-            dispatch_hc_up_collapse_decode(w_up, d_lo_q8 + r * kHCLowRank, d_lo_d + r * kHCLowRank / 32,
-                                           d_xn + r * kHCDim, d_mixed + r * kDim, std::min(4, n_tokens - r), stream);
-        }
+        dispatch_hc_up_collapse_decode(w_up, d_lo_q8, d_lo_d, d_xn, d_mixed, n_tokens, stream);
         qwen4_quant_f32_kernel<<<(n_tokens * 64 + 7) / 8, 256, 0, stream>>>(d_mixed, d_mixed_q8, d_mixed_d,
                                                                             n_tokens * 64);
     }
@@ -1411,50 +1416,53 @@ struct Qwen4Engine::Impl {
                                                                                        d_sh_router, n_tokens);
         const int bm = (n_tokens >= 1024) ? 64 : 32;
         prefill_fast::moe_build_routing_kernel<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_pf_route, bm);
+        // At most one partial tile per expert, and no more tiles than assignments.
+        const int            pairs = 8 * n_tokens;
+        const PrefillExperts experts{ d_pf_route, std::min(pairs, 256 + pairs / bm) };
 
         // Routed MoE Gate+Up+SiLU -> d_ea_bf16
         if (bm == 64) {
             if (lw.exp_gate.type == 12) {
-                launch_moe_gu_impl<12, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+                launch_moe_gu_impl<12, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
             } else if (lw.exp_gate.type == 13) {
-                launch_moe_gu_impl<13, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+                launch_moe_gu_impl<13, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
             } else if (lw.exp_gate.type == 14) {
-                launch_moe_gu_impl<14, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+                launch_moe_gu_impl<14, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
             } else {
-                launch_moe_gu_impl<8, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+                launch_moe_gu_impl<8, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
             }
         } else {
             if (lw.exp_gate.type == 12) {
-                launch_moe_gu_impl<12, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+                launch_moe_gu_impl<12, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
             } else if (lw.exp_gate.type == 13) {
-                launch_moe_gu_impl<13, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+                launch_moe_gu_impl<13, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
             } else if (lw.exp_gate.type == 14) {
-                launch_moe_gu_impl<14, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+                launch_moe_gu_impl<14, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
             } else {
-                launch_moe_gu_impl<8, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, stream);
+                launch_moe_gu_impl<8, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
             }
         }
 
         // Routed MoE Down -> d_eo_bf16
         if (bm == 64) {
             if (lw.exp_down.type == 13) {
-                launch_moe_down_impl<13, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+                launch_moe_down_impl<13, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
             } else if (lw.exp_down.type == 14) {
-                launch_moe_down_impl<14, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+                launch_moe_down_impl<14, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
             } else if (lw.exp_down.type == 12) {
-                launch_moe_down_impl<12, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+                launch_moe_down_impl<12, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
             } else {
-                launch_moe_down_impl<8, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+                launch_moe_down_impl<8, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
             }
         } else {
             if (lw.exp_down.type == 13) {
-                launch_moe_down_impl<13, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+                launch_moe_down_impl<13, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
             } else if (lw.exp_down.type == 14) {
-                launch_moe_down_impl<14, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+                launch_moe_down_impl<14, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
             } else if (lw.exp_down.type == 12) {
-                launch_moe_down_impl<12, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+                launch_moe_down_impl<12, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
             } else {
-                launch_moe_down_impl<8, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, d_pf_route, stream);
+                launch_moe_down_impl<8, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
             }
         }
 
@@ -1470,35 +1478,74 @@ struct Qwen4Engine::Impl {
                                                                                      n_tokens);
     }
 
-    // Reuse the four-row expert union and all intermediate expert scratch in stream order.
-    void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens) {
-        for (int r = 0; r < n_tokens; r += 4) {
-            run_ffn_tile(lw, r, std::min(4, n_tokens - r));
+    template <bool Down> void project_groups(Matrix w, const int8_t * q, const float * d, float * out) {
+        switch (w.type) {
+            case 12:
+                grouped_projection<12, Down><<<1280, 128, 0, stream>>>(w, q, d, out, d_groups);
+                break;
+            case 13:
+                grouped_projection<13, Down><<<1280, 128, 0, stream>>>(w, q, d, out, d_groups);
+                break;
+            case 14:
+                grouped_projection<14, Down><<<1280, 128, 0, stream>>>(w, q, d, out, d_groups);
+                break;
+            default:
+                throw std::logic_error("unsupported grouped expert type");
         }
     }
 
-    void run_ffn_tile(const Qwen4LayerWeights & lw, int first, int n_tokens) {
+    void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens) {
+        auto supported = [](Matrix w) {
+            return w.type >= 12 && w.type <= 14;
+        };
+        const bool grouped = n_tokens > 4 && supported(lw.exp_gate) && supported(lw.exp_up) && supported(lw.exp_down);
+        if (grouped) {
+            run_ffn_tile(lw, 0, n_tokens, true);
+            qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
+            group_experts<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_groups);
+            project_groups<false>(lw.exp_gate, d_mixed_q8, d_mixed_d, d_eg);
+            project_groups<false>(lw.exp_up, d_mixed_q8, d_mixed_d, d_eu);
+            qwen4_silu_mul_quant_kernel<<<n_tokens * 16, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
+                                                                           n_tokens * 8 * 16);
+            project_groups<true>(lw.exp_down, d_ea_q8, d_ea_d, d_eo);
+            qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
+                d_eo, d_top_w, d_so, d_sh_router, d_block_out, n_tokens);
+        } else {
+            for (int r = 0; r < n_tokens; r += 4) {
+                run_ffn_tile(lw, r, std::min(4, n_tokens - r), false);
+            }
+        }
+    }
+
+    void run_ffn_tile(const Qwen4LayerWeights & lw, int first, int n_tokens, bool grouped) {
         const auto * ctrl  = tile_control(n_tokens);
         const auto * mixed = d_mixed + first * kDim;
         const auto * q     = d_mixed_q8 + first * kDim;
         const auto * scale = d_mixed_d + first * kDim / 32;
-        m4::project_f32(lw.router, mixed, d_router, ctrl, nullptr, stream);
+        const int    tiles = (n_tokens + 3) / 4;
+        if (grouped) {
+            router_projection<<<dim3(256, tiles), 256, 0, stream>>>(lw.router, mixed, d_router, n_tokens);
+        } else {
+            m4::project_f32(lw.router, mixed, d_router, ctrl, nullptr, stream);
+        }
         qwen4_shared_router_kernel<<<n_tokens, 256, 0, stream>>>(mixed, lw.shared_router, d_sh_router, n_tokens);
-        qwen4_route_compact_kernel<<<n_tokens, 256, 0, stream>>>(d_router, d_top_ids, d_top_w, d_union, n_tokens);
-        m4::compact(d_top_ids, ctrl, 256, d_union, stream);
+        if (!grouped) {
+            qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
+            m4::compact(d_top_ids, ctrl, 256, d_union, stream);
+        }
 
         // Shared expert gate + up + silu + Q8_1 (1 fused launch for Q8_0/RQ8/MQ4, zero sg/su DRAM!)
         if (lw.sh_gate.type == lw.sh_up.type &&
             (lw.sh_gate.type == 8 || lw.sh_gate.type == 100 || lw.sh_gate.type == 101)) {
             if (lw.sh_gate.type == 100) {
                 qwen4_shared_gu_silu_quant_kernel<100>
-                    <<<16, 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
+                    <<<dim3(16, tiles), 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
             } else if (lw.sh_gate.type == 101) {
                 qwen4_shared_gu_silu_quant_kernel<101>
-                    <<<16, 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
+                    <<<dim3(16, tiles), 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
             } else {
                 qwen4_shared_gu_silu_quant_kernel<8>
-                    <<<16, 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
+                    <<<dim3(16, tiles), 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
             }
         } else {
             project_dense(lw.sh_gate, q, scale, d_sg, n_tokens);
@@ -1507,6 +1554,9 @@ struct Qwen4Engine::Impl {
                                                                                      n_tokens * 16);
         }
         project_dense(lw.sh_down, d_sa_q8, d_sa_d, d_so, n_tokens);
+        if (grouped) {
+            return;
+        }
 
         // Routed experts gate + up + silu + down
         m4::project(lw.exp_gate, q, scale, d_eg, ctrl, d_union, false, nullptr, stream);
@@ -1585,6 +1635,19 @@ struct Qwen4Engine::Impl {
             qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, vocab);
             qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
         }
+    }
+
+    void set_gdn_layout(Qwen4Slot & seq, bool transposed) {
+        if (seq.transposed == transposed) {
+            return;
+        }
+        for (auto & st : seq.states) {
+            if (!st.is_attn) {
+                transpose_gdn_state<<<dim3(4, 4, 32), dim3(32, 8), 0, stream>>>(st.gdn_state);
+            }
+        }
+        hip_check(hipGetLastError(), "GDN layout switch");
+        seq.transposed = transposed;
     }
 
     // Emit the full 40-layer Qwen 4 decode body + logits + argmax onto `stream` (graph-capture-safe!).
@@ -1856,6 +1919,7 @@ void Qwen4Engine::batch_reset(int slot) {
 int32_t Qwen4Engine::batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last) {
     auto & e = *impl_;
     e.check_span(slot, tokens, count, position);
+    e.set_gdn_layout(e.slots[slot], false);
     auto & seq     = e.slots[slot];
     auto & history = seq.token_history;
     history.insert(history.end(), tokens, tokens + count);
@@ -1908,6 +1972,7 @@ void Qwen4Engine::batch_decode(const int * slots,
     }
     for (int i = 0; i < count; ++i) {
         e.slots[slots[i]].mtp_token = -1;
+        e.set_gdn_layout(e.slots[slots[i]], true);
     }
     const int width     = e.cfg.max_batch_rows;
     // Canonical order keeps the graph reusable across scheduler rotations.
@@ -1934,7 +1999,10 @@ void Qwen4Engine::batch_decode(const int * slots,
             tile.sequences[r] = &seq;
             dense &= tile.positions[r] < kQSATopK + kQSARatio - 1;
         }
-        TileGraph * cache = dense ? e.graph_for(mask) : nullptr;
+        // During admission the row set often changes every step. Avoid
+        // building and evicting large graphs for these one-off batches.
+        TileGraph * cache = dense && mask == e.last_dense_mask ? e.graph_for(mask) : nullptr;
+        e.last_dense_mask = dense ? mask : 0;
         e.decode_batch(tile_tokens, 0, n, true, true, slots[indices[0]], &tile, cache);
         if (logits) {
             for (int r = 0; r < n; ++r) {

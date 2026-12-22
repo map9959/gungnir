@@ -387,6 +387,12 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
                                                                     int n_tokens) {
     __shared__ int8_t s_q8[4][256];
     __shared__ float  s_d[4][8];
+    const int         first = 4 * int(blockIdx.y);
+    n_tokens                = min(4, n_tokens - first);
+    lo_q8 += first * kHCLowRank;
+    lo_d += first * (kHCLowRank / 32);
+    xn += first * kHCDim;
+    mixed += first * kDim;
 
     const int tid  = int(threadIdx.x);
     const int wave = tid >> 5;
@@ -529,7 +535,12 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
                                                              float * __restrict__ out,
                                                              int n_tokens) {
     __shared__ float sm[4][4];  // [wave][t]
-    const int        row = int(blockIdx.x);
+    const int        first = 4 * int(blockIdx.y);
+    n_tokens               = min(4, n_tokens - first);
+    x_q8 += first * kHCDim;
+    x_d += first * (kHCDim / 32);
+    out += first * w.rows;
+    const int row = int(blockIdx.x);
     if (row >= w.rows) {
         return;
     }
@@ -636,13 +647,19 @@ __global__ __launch_bounds__(256) void qwen4_shared_gu_silu_quant_kernel(Matrix 
                                                                          int8_t * __restrict__ out_q8,
                                                                          float * __restrict__ out_d,
                                                                          int n_tokens) {
-    __shared__ float sm_val[4][32];                    // [t][row_in_group]
-    const int        grp_row = int(blockIdx.x);        // 0..15 (output Q8 group of 32 rows)
-    const int        wave    = int(threadIdx.x) >> 5;  // 0..7
-    const int        lane    = int(threadIdx.x) & 31;
-    const int        g       = lane >> 2;              // 0..7
-    const int        sub     = lane & 3;               // 0..3
-    const int        groups  = kDim >> 5;              // 64
+    __shared__ float sm_val[4][32];  // [t][row_in_group]
+    const int        first = 4 * int(blockIdx.y);
+    n_tokens               = min(4, n_tokens - first);
+    x_q8 += first * kDim;
+    x_d += first * (kDim / 32);
+    out_q8 += first * 512;
+    out_d += first * 16;
+    const int grp_row = int(blockIdx.x);        // 0..15 (output Q8 group of 32 rows)
+    const int wave    = int(threadIdx.x) >> 5;  // 0..7
+    const int lane    = int(threadIdx.x) & 31;
+    const int g       = lane >> 2;              // 0..7
+    const int sub     = lane & 3;               // 0..3
+    const int groups  = kDim >> 5;              // 64
 
     for (int r_off = wave; r_off < 32; r_off += 8) {
         const int row   = grp_row * 32 + r_off;
@@ -1092,6 +1109,168 @@ __global__ __launch_bounds__(128) void qwen4_gdn_conv_norm_kernel(const float * 
     }
 }
 
+// Prefill and sequential verification use [head, value, key]. Switch to
+// [head, key, value] once on entry to independent decode. Each CTA owns
+// both halves of a symmetric tile pair, so the transpose is its own inverse.
+__global__ void transpose_gdn_state(float * state) {
+    const int i = blockIdx.x, j = blockIdx.y;
+    if (i > j) {
+        return;
+    }
+    __shared__ float a[32][33], b[32][33];
+    const int        x = threadIdx.x, y = threadIdx.y;
+    float *          p = state + blockIdx.z * 128 * 128 + i * 32 * 128 + j * 32;
+    float *          q = state + blockIdx.z * 128 * 128 + j * 32 * 128 + i * 32;
+#pragma unroll
+    for (int k = y; k < 32; k += 8) {
+        a[k][x] = p[k * 128 + x];
+        if (i != j) {
+            b[k][x] = q[k * 128 + x];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = y; k < 32; k += 8) {
+        q[k * 128 + x] = a[x][k];
+        if (i != j) {
+            p[k * 128 + x] = b[x][k];
+        }
+    }
+}
+
+// One wave per router row. Keep the two sums in their original order so
+// parallel selection cannot perturb expert weights at a quantization boundary.
+__global__ void qwen4_route_kernel(const float * logits, int * ids, float * weights) {
+    const int        lane = threadIdx.x, row = blockIdx.x;
+    __shared__ float p[256];
+    float            values[8], mx = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        values[i] = logits[row * 256 + 32 * i + lane];
+        mx        = fmaxf(mx, values[i]);
+    }
+    mx = q4_wave_max(mx);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        values[i]        = expf(values[i] - mx);
+        p[32 * i + lane] = values[i];
+    }
+    __syncthreads();
+    float sum = 0.f;
+    if (!lane) {
+#pragma unroll 16
+        for (int i = 0; i < 256; ++i) {
+            sum += p[i];
+        }
+    }
+    const float inv = 1.f / __shfl(sum, 0, 32);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        // Keep IDs in range and distinct even for a nonfinite router row.
+        // Propagate invalid weights to the output for finiteness checks.
+        values[i] = isfinite(inv) ? values[i] * inv : 0.f;
+    }
+    float norm = 0.f, selected = 0.f;
+    for (int k = 0; k < 8; ++k) {
+        float best = -1.f;
+        int   id   = 256;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (values[i] > best) {
+                best = values[i];
+                id   = 32 * i + lane;
+            }
+        }
+        const float local = best;
+        best              = q4_wave_max(local);
+        // Pick the lowest expert index among equal probabilities.
+        int winner        = local == best ? id : 256;
+#pragma unroll
+        for (int m = 16; m; m >>= 1) {
+            winner = min(winner, __shfl_xor(winner, m, 32));
+        }
+        if (lane == k) {
+            ids[row * 8 + k] = winner;
+            selected         = best;
+        }
+        norm += best;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (32 * i + lane == winner) {
+                values[i] = -1.f;
+            }
+        }
+    }
+    if (lane < 8) {
+        weights[row * 8 + lane] = selected * (norm > 0.f ? 1.f / norm : NAN);
+    }
+}
+
+struct ExpertGroups {
+    int            count;
+    m4::UnionEntry entries[kMaxARRows * 8];
+};
+
+__global__ void router_projection(Matrix w, const float * x, float * out, int rows) {
+    __shared__ float scratch[32];
+    const int        first = 4 * int(blockIdx.y);
+    m4::device::f32_row_task(w, x + first * kDim, out + first * 256, min(4, rows - first), blockIdx.x, 256, scratch);
+}
+
+// Group up to four assignments to an expert across the full batch. The
+// atomic order affects only scheduling: each result goes to its original
+// (token, rank) and the final weighted sum retains rank order.
+__global__ void group_experts(const int * ids, int rows, ExpertGroups * groups) {
+    __shared__ int counts[256], indices[256][4], total;
+    const int      i = threadIdx.x;
+    counts[i]        = 0;
+    if (!i) {
+        total = 0;
+    }
+    __syncthreads();
+    const bool active = i < rows * 8;
+    const int  expert = active ? ids[i] : 0;
+    const int  rank   = active ? atomicAdd(counts + expert, 1) : 0;
+    __syncthreads();
+    if (active && rank % 4 == 0) {
+        indices[expert][rank / 4] = atomicAdd(&total, 1);
+    }
+    __syncthreads();
+    if (!i) {
+        groups->count = total;
+    }
+    if (active) {
+        auto & entry = groups->entries[indices[expert][rank / 4]];
+        if (rank % 4 == 0) {
+            entry.id         = expert;
+            entry.token_mask = (1u << min(4, counts[expert] - rank)) - 1;
+        }
+        entry.slot[rank % 4] = i;
+    }
+}
+
+template <int Type, bool Down>
+__global__ __launch_bounds__(128) void grouped_projection(Matrix               w,
+                                                          const int8_t *       q,
+                                                          const float *        d,
+                                                          float *              out,
+                                                          const ExpertGroups * groups) {
+    constexpr int rows = Down ? 2048 : 512;
+    w.rows             = rows;
+    w.cols             = Down ? 512 : 2048;
+    for (int task = blockIdx.x * 4 + threadIdx.x / 32; task < groups->count * rows; task += gridDim.x * 4) {
+        const auto * entry = &groups->entries[task / rows];
+        const int    n     = __popc(entry->token_mask);
+        if (n == 1) {
+            m4::device::row_task<Type, false, 1, true>(w, q, d, out, 1, entry, Down, task % rows);
+        } else if (n == 2) {
+            m4::device::row_task<Type, false, 2, true>(w, q, d, out, 2, entry, Down, task % rows);
+        } else {
+            m4::device::row_task<Type, false, 4, true>(w, q, d, out, n, entry, Down, task % rows);
+        }
+    }
+}
+
 // Kernel 2: GDN Recurrence + RMSNorm + SIGMOID(z) gate + Q8_1 quantize (for ssm_out)!
 // Optional `state_snap` [3][32*128*128] saves post-token state for t=0,1,2 (zero-replay MTP rollback!).
 // Grid: 32 blocks (1 per value head), Block: 128 threads (1 thread per V dim).
@@ -1130,11 +1309,13 @@ __global__ __launch_bounds__(128) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
     const int        wave = v >> 5;
     const int        lane = v & 31;
 
-    float * srow = state + (size_t(h) * 128 + v) * 128;
-    float   sreg[128];
-#pragma unroll 4
+    constexpr bool independent = std::is_same_v<History, GDNHistories>;
+    constexpr int  stride      = independent ? 128 : 1;
+    float *        srow        = state + size_t(h) * 128 * 128 + (independent ? v : v * 128);
+    float          sreg[128];
+#pragma unroll
     for (int d = 0; d < 128; ++d) {
-        sreg[d] = srow[d];
+        sreg[d] = srow[d * stride];
     }
 
     const float nw = ssm_norm[v];
@@ -1154,7 +1335,7 @@ __global__ __launch_bounds__(128) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
         const float g         = expf(sp * da);
 
         float sk = 0.0f;
-#pragma unroll 4
+#pragma unroll
         for (int d = 0; d < 128; ++d) {
             sreg[d] *= g;
             sk = fmaf(sreg[d], k_s[d], sk);
@@ -1162,7 +1343,7 @@ __global__ __launch_bounds__(128) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
         const float v_in  = conv_out[size_t(t) * 8192 + 4096 + h * 128 + v];
         const float delta = b * (v_in - sk);
         float       sq    = 0.0f;
-#pragma unroll 4
+#pragma unroll
         for (int d = 0; d < 128; ++d) {
             sreg[d] = fmaf(delta, k_s[d], sreg[d]);
             sq      = fmaf(sreg[d], q_s[d], sq);
@@ -1170,7 +1351,7 @@ __global__ __launch_bounds__(128) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
 
         if (state_snap && t < 3 && t + 1 < n_tokens) {
             float * sd = state_snap + size_t(t) * 32 * 128 * 128 + (size_t(h) * 128 + v) * 128;
-#pragma unroll 4
+#pragma unroll
             for (int d = 0; d < 128; ++d) {
                 sd[d] = sreg[d];
             }
@@ -1196,9 +1377,9 @@ __global__ __launch_bounds__(128) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
     }
 
     if (update_state) {
-#pragma unroll 4
+#pragma unroll
         for (int d = 0; d < 128; ++d) {
-            srow[d] = sreg[d];
+            srow[d * stride] = sreg[d];
         }
     }
 }
@@ -1208,6 +1389,15 @@ __global__ __launch_bounds__(128) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
 // ============================================================================
 
 // Store raw indexer keys [T, 128] into per-layer FP16 cache [capacity, 128] (device-parameterized base_pos for HIP Graphs!).
+struct IndexCaches {
+    __half * rows[kMaxARRows];
+};
+
+__global__ void store_index_rows(const float * keys, IndexCaches caches, const int * positions) {
+    const int row = blockIdx.x, d = threadIdx.x;
+    caches.rows[row][size_t(positions[row]) * kIdxDim + d] = __float2half_rn(keys[row * kIdxDim + d]);
+}
+
 __global__ __launch_bounds__(128) void qsa_store_k_dev_kernel(const float * __restrict__ idx_k,
                                                               __half * __restrict__ idx_k_cache,
                                                               const int * __restrict__ d_base_pos,

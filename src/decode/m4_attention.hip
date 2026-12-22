@@ -442,14 +442,14 @@ __device__ __forceinline__ float half_bytes(const unsigned char * p) {
     return __half2float(__ushort_as_half(unsigned(p[0]) | (unsigned(p[1]) << 8)));
 }
 
-template <bool KvQ8>
+template <bool KvQ8, class Cache = void *>
 __global__ __launch_bounds__(256) void batch_norm_rope_kv_dev(const float * __restrict__ qgate,
                                                               const float * __restrict__ key,
                                                               const float * __restrict__ value,
                                                               const float * __restrict__ qw,
                                                               const float * __restrict__ kw,
                                                               float * __restrict__ q_out,
-                                                              void * __restrict__ kc,
+                                                              Cache keys,
                                                               void * __restrict__ vc,
                                                               const int * __restrict__ d_base,
                                                               int   capacity,
@@ -457,14 +457,24 @@ __global__ __launch_bounds__(256) void batch_norm_rope_kv_dev(const float * __re
                                                               float eps) {
     __shared__ float partial[8];
     __shared__ float x_s[256];
-    const int        base = *d_base;
-    const int        h    = int(blockIdx.x);
-    const int        r    = int(blockIdx.y);
-    const int        i    = int(threadIdx.x);
-    const int        lane = i & 31;
-    const int        wid  = i >> 5;
-    const float val = (h < 16) ? qgate[size_t(r) * 8192 + 2 * h * 256 + i] : key[size_t(r) * 512 + (h - 16) * 256 + i];
-    float       s   = wave_sum32(fmaf(val, val, 0.0f));
+    void *           kc;
+    int              base;
+    if constexpr (std::is_same_v<Cache, AttentionCaches>) {
+        const int row = blockIdx.y;
+        kc            = keys.key[row];
+        vc            = keys.value[row];
+        base          = d_base[row] - row;  // The sequential path below addresses base + r.
+    } else {
+        kc   = keys;
+        base = *d_base;
+    }
+    const int   h    = int(blockIdx.x);
+    const int   r    = int(blockIdx.y);
+    const int   i    = int(threadIdx.x);
+    const int   lane = i & 31;
+    const int   wid  = i >> 5;
+    const float val  = (h < 16) ? qgate[size_t(r) * 8192 + 2 * h * 256 + i] : key[size_t(r) * 512 + (h - 16) * 256 + i];
+    float       s    = wave_sum32(fmaf(val, val, 0.0f));
     if (lane == 0) {
         partial[wid] = s;
     }
@@ -499,9 +509,9 @@ __global__ __launch_bounds__(256) void batch_norm_rope_kv_dev(const float * __re
     }
 }
 
-template <int Rows, bool KvQ8>
+template <int Rows, bool KvQ8, class Cache = void *>
 __global__ __launch_bounds__(256) void split_kv_gqa_pass1_dev(const float * __restrict__ q_scaled,
-                                                              const void * __restrict__ kc,
+                                                              Cache keys,
                                                               const void * __restrict__ vc,
                                                               float * __restrict__ partials,
                                                               const int * __restrict__ d_base,
@@ -510,17 +520,27 @@ __global__ __launch_bounds__(256) void split_kv_gqa_pass1_dev(const float * __re
     constexpr int     BT = 16;
     __shared__ __half k_s[BT][256];
     __shared__ __half v_s[BT][256];
-    const int         base     = *d_base;
-    const int         split    = int(blockIdx.x);
-    const int         kv_h     = int(blockIdx.y);
-    const int         tid      = int(threadIdx.x);
-    const int         lane     = tid & 31;
-    const int         qh_local = tid >> 5;
-    const int         h        = kv_h * 8 + qh_local;
-    const int         total_kv = base + Rows;
-    const int         chunk    = (total_kv + num_splits - 1) / num_splits;
-    const int         t_begin  = split * chunk;
-    const int         t_end    = min(total_kv, t_begin + chunk);
+    const void *      kc;
+    constexpr bool    independent = std::is_same_v<Cache, AttentionCaches>;
+    const int         seq         = independent ? int(blockIdx.z) : 0;
+    if constexpr (independent) {
+        kc = keys.key[seq];
+        vc = keys.value[seq];
+        q_scaled += seq * 4096;
+    } else {
+        kc = keys;
+    }
+    const int base     = d_base[seq];
+    const int split    = int(blockIdx.x);
+    const int kv_h     = int(blockIdx.y);
+    const int tid      = int(threadIdx.x);
+    const int lane     = tid & 31;
+    const int qh_local = tid >> 5;
+    const int h        = kv_h * 8 + qh_local;
+    const int total_kv = base + Rows;
+    const int chunk    = (total_kv + num_splits - 1) / num_splits;
+    const int t_begin  = split * chunk;
+    const int t_end    = min(total_kv, t_begin + chunk);
 
     float q_reg[Rows][8];
     float o_acc[Rows][8];
@@ -645,7 +665,8 @@ __global__ __launch_bounds__(256) void split_kv_gqa_pass1_dev(const float * __re
 
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-        float * dst = partials + ((size_t(split) * Rows + r) * 16 + h) * 258;
+        const int stride = independent ? int(gridDim.z) : Rows;
+        float *   dst    = partials + ((size_t(split) * stride + seq + r) * 16 + h) * 258;
         if (lane == 0) {
             dst[0] = m_val[r];
             dst[1] = d_val[r];
@@ -706,28 +727,42 @@ __global__ __launch_bounds__(256) void split_kv_gqa_reduce_quant(const float * _
 }
 }  // namespace
 
-void attention_batch_splitkv_dev(const float * qgate,
-                                 const float * key,
-                                 const float * value,
-                                 const float * query_norm,
-                                 const float * key_norm,
-                                 int           rows,
-                                 const int *   d_base,
-                                 int           capacity,
-                                 void *        key_cache,
-                                 void *        value_cache,
-                                 float *       out,
-                                 int8_t *      out_q8,
-                                 float *       out_scale,
-                                 float *       out_sum,
-                                 float *       workspace,
-                                 float *       normalized,
-                                 bool          kv_q8,
-                                 float         epsilon,
-                                 hipStream_t   stream) {
+void attention_batch_splitkv_dev(const float *           qgate,
+                                 const float *           key,
+                                 const float *           value,
+                                 const float *           query_norm,
+                                 const float *           key_norm,
+                                 int                     rows,
+                                 const int *             d_base,
+                                 int                     capacity,
+                                 void *                  key_cache,
+                                 void *                  value_cache,
+                                 float *                 out,
+                                 int8_t *                out_q8,
+                                 float *                 out_scale,
+                                 float *                 out_sum,
+                                 float *                 workspace,
+                                 float *                 normalized,
+                                 bool                    kv_q8,
+                                 float                   epsilon,
+                                 hipStream_t             stream,
+                                 const AttentionCaches * caches) {
     constexpr int NumSplits = 20;
     const float   ts        = powf(10000000.0f, -2.0f / 64.0f);
-    if (kv_q8) {
+    if (caches) {
+        auto launch = [&](auto q8) {
+            constexpr bool quantized = decltype(q8)::value;
+            batch_norm_rope_kv_dev<quantized, AttentionCaches><<<dim3(18, rows), 256, 0, stream>>>(
+                qgate, key, value, query_norm, key_norm, normalized, *caches, nullptr, d_base, capacity, ts, epsilon);
+            split_kv_gqa_pass1_dev<1, quantized, AttentionCaches><<<dim3(NumSplits, 2, rows), 256, 0, stream>>>(
+                normalized, *caches, nullptr, workspace, d_base, capacity, NumSplits);
+        };
+        if (kv_q8) {
+            launch(std::true_type{});
+        } else {
+            launch(std::false_type{});
+        }
+    } else if (kv_q8) {
         batch_norm_rope_kv_dev<true><<<dim3(18, rows), 256, 0, stream>>>(
             qgate, key, value, query_norm, key_norm, normalized, key_cache, value_cache, d_base, capacity, ts, epsilon);
         const dim3 g1(NumSplits, 2);

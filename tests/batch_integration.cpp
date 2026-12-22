@@ -184,10 +184,12 @@ void run(Engine & engine) {
                 prefill_chunk(engine, r);
             }
         }
-        for (int n : { 16, 15, 8, 5, 4, 7, 4 }) {
+        // First visit, graph capture and replay at full width. B has four
+        // reference steps; only A participates after the 15-row step.
+        for (int n : { 16, 16, 16, 15, 8, 5, 4, 7 }) {
             std::vector<Request *> rows;
             for (int i = 0; i < n; ++i) {
-                rows.push_back(&copies[n == 4 || n == 7 ? 2 * i + 1 : i]);
+                rows.push_back(&copies[n <= 8 ? 2 * i + 1 : i]);
             }
             decode(rows);
         }
