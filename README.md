@@ -59,6 +59,14 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
+**Phase 9 still trails Loom.** In the [matched HTTP panel](docs/phase9.md#release-http-comparison),
+original-weight Gungnir at 100 W reached 51.49 tok/s on 2K decode and
+118.02 tok/s on four-stream overlap. Loom publishes 93.8 and 211.2 tok/s
+at 123 W. Original-weight 8K prefill reached 2,051 versus 4,067 tok/s.
+At 32K, first-text latency reached 192 seconds amid heavy storage reads.
+The [16-client burst](docs/phase9.md#release-batching-regression) reached
+206.33 tok/s on Qwen4 and 235.48 tok/s on Qwen3.6.
+
 In the [combined Phase 9 prefill trial](docs/phase9.md#combined-prefill-and-decode),
 original-weight M4 prefill improved **2.9% / 7.5% / 10.7%** at 512 / 2,048 /
 4,096 input tokens versus `7e9c8c1`. All 192 greedy tokens matched M3.

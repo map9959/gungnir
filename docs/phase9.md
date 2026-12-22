@@ -22,6 +22,38 @@ first. Report lossy MQ4 and Q8 KV separately.
 | 9.11 | GUNG-278 | Keep [four predictors by default](phase9-batch.md); wider speculation is optional. |
 | 9.12 | GUNG-279 | Report [combined correctness](#combined-correctness-checks) separately from HTTP performance. |
 
+## Release HTTP comparison
+
+`d50ee95` passed 35/35 CTests, all four long rollback configurations
+and 716/716 internal oracle tokens (384 cross-model, 32 real 8K, 300 essay)
+with zero prompt KLD and maximum logit difference. The server ran at 100 W
+with M4 depth 3, FP16 KV and 65,536 draft rows. Use the [client commands](continuous-batching.md#loom-p4-and-c4-decode-workloads)
+with a fresh server per row, one slot except C4 (four slots and four
+predictors). Loom's published original-weight results use 123 W.
+MQ4 is lossy. All rates are tok/s.
+
+| Workload | Timed samples per layout | Original | MQ4 | Loom original |
+|---|---:|---:|---:|---:|
+| 2K decode | 4 prompts | 51.49 | 59.93 | 93.8 |
+| 32K decode | 1 | 52.43 | 4.44 | 89.7 |
+| C4 steady overlap | 3 passes | 118.02 | 131.61 | 211.2 |
+| 1K prefill | 2 | 2,045.01 | 1,642.97 | 3,173 |
+| 2K prefill | 2 | 1,991.84 | 2,018.93 | 3,582 |
+| 8K prefill | 2 | 2,051.04 | 1,845.73 | 4,067 |
+| 16K prefill | 2 | 1,855.58 | 1,614.93 | 4,186 |
+| 32K prefill | 2 | 235.25 | 1,226.06 | 4,218 |
+
+Original-weight C4 reached 55.9% of Loom's rate. The 2K client accepted
+all four streams per layout, including an MQ4 response with 212 completion
+tokens and 211 text events. The 32K decode requests each returned 128
+tokens from 33,389 inputs after 192.34 s (original) and 59.80 s (MQ4)
+to first text. The separate 33,409-token prefill panel ended with server
+`read_bytes` counters of 20.91 GB and 26.05 GB respectively. The second
+timed original-weight prefill took 184.88 s versus 22.12 s for MQ4.
+These severe slowdowns are included. Process counters alone cannot
+attribute the delay to a file or distinguish kernel time from paging.
+None of the HTTP comparisons against historical runs are paired ABBA.
+
 ## Combined correctness checks
 
 The integration build with DFlash2 (`e69a338`), PLE upload events
