@@ -27,6 +27,11 @@ tok/s. The untruncated 32K request took 27.09 s to first text. At the same
 33,792-position capacity the 4K frozen reference matched 64/64 with zero
 top-64 KLD. That reference checks the changed stride at 4K only.
 
+With lossy MQ4, the same 33,389-token request completed 128 tokens in
+128 text events at 45.42 tok/s after 68.55 s to first text (`7de3cd5`).
+Both 32K decode figures are single samples. Neither first-text time is
+a `pf32k` measurement: that workload uses a separate prompt and warm-up.
+
 The original-weight C4 run used `7de3cd5`, `--parallel 4 --speculative-slots 1`,
 five full warm-ups and three timed passes (103.19, 95.17 and 104.10 tok/s).
 All twelve timed streams completed 400 tokens. With one predictor and four
