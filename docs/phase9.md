@@ -63,15 +63,18 @@ cycles accepted 17/17 drafts and accounted for 232 ms of kernel time.
 These are profiled durations from one synthetic run, unsuitable for
 estimating production throughput.
 
-| Prefill kernel group | Kernel ms | Share |
+One 382 ms dispatch (#670) dominates the raw dense total of 767.5 ms.
+The other 39 dispatches with the same grid took 1.39–1.75 ms each.
+Excluding that outlier from both numerator and denominator leaves 964 ms:
+
+| Prefill kernel group | Kernel ms | Share excluding #670 |
 | --- | ---: | ---: |
-| Q8 dense BF16 WMMA 128×128, epilogue 0 | 767.5 | 57.0% |
-| Routed gate/up and down WMMA | 233.4 | 17.3% |
-| HC combine/norm and pre-gate | 116.0 | 8.6% |
-| GDN scan and gate | 58.3 | 4.3% |
-| Flash attention | 41.9 | 3.1% |
+| Q8 dense BF16 WMMA 128×128, epilogue 0 | 385.5 | 40.0% |
+| Routed gate/up and down WMMA | 233.4 | 24.2% |
+| HC combine/norm and pre-gate | 116.0 | 12.0% |
+| GDN scan and gate | 58.3 | 6.0% |
+| Flash attention | 41.9 | 4.3% |
 
 The dense kernel used 224 VGPRs, 40 KiB LDS and zero scratch. At 64 KiB
-LDS per CU, only one such workgroup fits. The `4096 × 16 × 1` global
-grid alone accounted for 442.8 ms over 40 calls. Prioritize this shape
-alongside the routed expert experiments and validate with unprofiled ABBA.
+LDS per CU, only one such workgroup fits. Prioritize dense WMMA alongside
+the routed expert experiments and validate with unprofiled ABBA.
