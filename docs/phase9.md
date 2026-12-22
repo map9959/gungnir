@@ -178,6 +178,25 @@ All runs accepted every draft. Decode changed by less than 0.2% on these
 synthetic inputs. This comparison predates the split-KV correction and
 does not establish prose throughput or sparse rollback correctness.
 
+## Release batching regression
+
+`d50ee95` used the README's original-weight M4 burst protocol: 16 slots,
+512 context each, four predictors, depth three, 65,536 draft rows. Burst
+rates are median aggregate tok/s over four repetitions [min, max].
+The sustained run used three turns per client. Both models completed
+172 timed requests each, including 48 sustained responses.
+
+| Model | 1 | 2 | 4 | 8 | 16 | Sustained 16 |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 | 48.12 [45.89, 48.49] | 73.54 [73.19, 74.42] | 115.71 [105.12, 116.11] | 155.56 [139.34, 156.08] | 206.33 [181.53, 206.54] | 206.43 |
+| Qwen3.6 | 80.69 [80.65, 80.89] | 93.91 [92.42, 94.20] | 142.10 [141.20, 145.49] | 182.23 [180.92, 182.80] | 235.48 [234.95, 235.55] | 235.64 |
+
+Qwen3.6 stayed within 0.8% of the historical README M4 rates. Qwen4
+one-client throughput was 4.1% below the earlier 50.2, and four clients
+were 3.9% above 111.4. These are separate runs, without interleaving.
+The 16-client numbers include queueing and prefill; use C4 for Loom's
+four-way steady-state comparison.
+
 ## Regression baseline
 
 The [science lesson](continuous-batching.md) control on `bd04ea5` used
