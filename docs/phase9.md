@@ -89,3 +89,11 @@ Excluding that outlier from both numerator and denominator leaves 964 ms:
 The dense kernel used 224 VGPRs, 40 KiB LDS and zero scratch. At 64 KiB
 LDS per CU, only one such workgroup fits. Prioritize dense WMMA alongside
 the routed expert experiments and validate with unprofiled ABBA.
+
+Repeating with `--max-tokens 1 --warmup 1 --reps 3` confirmed the split:
+958–963 ms total kernel time, 385–389 ms dense and 234–240 ms routed per
+timed prefill. A separate M3 `--pmc SQ_WAVES,SQ_INSTS_VALU` pass counted
+1,241,984 waves and 9,199,690,800 VALU instructions across the 340 dense
+Q8 dispatches. Kernel tracing worked with a profiler-enabled HIP/HSA runtime;
+counter collection also required a compatible AQL profiling library. Check
+both when a trace is empty or counter setup aborts during queue creation.
