@@ -4,6 +4,27 @@ Baseline: `7e9c8c1`, Qwen4-35B-A3B-UD-Q4_K_XL (two shards), `gfx1151`, 100 W.
 Keep the 32 GiB allocation cap and 2 GiB reserve. Measure original weights
 first. Report lossy MQ4 and Q8 KV separately.
 
+## Regression baseline
+
+Original weights, M4 depth 3, 65,536 draft rows, 64 output tokens,
+`--prompt-tokens N --warmup 1 --reps 3`. The Qwen3.6 file is from the
+**MTP** distribution (`b8efbbec`); the similarly named non-MTP distribution
+has a different tensor layout. Qwen4 uses the two shards from `252c8a4e`.
+
+| Model | Input | Prefill tok/s | Decode tok/s | Decode range |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 | 512 | 1813 | 107.23 | 106.72–107.31 |
+| Qwen4 | 2048 | 2045 | 101.68 | 101.68–102.84 |
+| Qwen4 | 4096 | 1968 | 101.42 | 101.38–101.45 |
+| Qwen3.6 | 512 | 2284 | 132.58 | 132.57–132.69 |
+| Qwen3.6 | 2048 | 2951 | 128.66 | 128.46–129.12 |
+| Qwen3.6 | 4096 | 2869 | 124.90 | 124.60–124.95 |
+
+All six M4 checks matched the M3 reference at 64/64 generated tokens
+with zero prompt top-64 KLD. Draft acceptance was 100% on these repetitive
+inputs. This tests regression against the engine itself; see the independent
+reference procedure below for external comparisons.
+
 ## Reproducing the diagnostics
 
 Set `MODEL` to the first GGUF shard. Use the Release build from the README.
