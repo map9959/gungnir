@@ -47,3 +47,26 @@ loading and tokenization. It does not identify the affected file, isolate
 GPU time or separate prefill faults from decode faults. Run one output
 token to measure prefill alone. This native document probe uses different
 prompt formatting from the HTTP panel.
+
+## Single-stream hybrid HTTP comparison
+
+Use the same Qwen4 target, template, context, draft vocabulary and client
+for both servers. Run one server at a time under the benchmark lock:
+
+```sh
+build/gungnir-serve --model "$MODEL" --mode m4 --parallel 1 --ctx 4096 \
+  --draft-vocab 65536 --depth 3 --port 18476
+build/gungnir-serve --model "$MODEL" --mode m4 --parallel 1 --ctx 4096 \
+  --draft-vocab 65536 --depth 7 --dflash2 "$DRAFT" --port 18476
+```
+
+After readiness, run `build/gungnir-concurrent local 3 --loom short "$DATA"`
+or replace `short` with `2k`. The [draft checkpoint](phase9-dflash2.md)
+requires a Qwen4 MTP block, one slot and depth 4–7. The server can fall
+back to MTP for a request, so report this as a hybrid. Leave the draft
+checkpoint out of C4. The default server settings are unchanged.
+
+On the original target, the single-slot hybrid and M3 returned identical
+non-streaming choices, finish reasons and usage for prose, counting and
+a weather tool call (96-token cap, context 4,096). This checks the HTTP
+response after detokenization. The frozen token checks run separately.

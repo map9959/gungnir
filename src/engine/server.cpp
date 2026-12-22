@@ -477,7 +477,7 @@ class Generator {
                                                     engine.generate_m3(prompt, limit, false, publish);
             }
         }
-        return {};
+        return GenerationResult{};
     }
 };
 
@@ -664,6 +664,11 @@ int main(int argc, char ** argv) {
                 mode = need(i, "--mode");
             } else if (a == "--depth") {
                 depth = std::stoi(need(i, "--depth"));
+            } else if (a == "--dflash2") {
+                cfg.dflash2_path = need(i, "--dflash2");
+                if (cfg.dflash2_path.empty()) {
+                    throw std::invalid_argument("--dflash2 requires a checkpoint path");
+                }
             } else if (a == "--draft-vocab") {
                 cfg.draft_vocab_limit = std::stoi(need(i, "--draft-vocab"));
             } else if (a == "--kv-q8") {
@@ -677,7 +682,7 @@ int main(int argc, char ** argv) {
         if (cfg.model_path.empty()) {
             std::fprintf(stderr,
                          "Usage: gungnir-serve --model MODEL.gguf [--host 127.0.0.1] [--port 8005] "
-                         "[--ctx 8448] [--mode m3|m4] [--depth 3] [--draft-vocab 0] [--kv-q8] "
+                         "[--ctx 8448] [--mode m3|m4] [--depth 3] [--dflash2 DRAFT.gguf] [--draft-vocab 0] [--kv-q8] "
                          "[--repack none|rq8|mq4-dense|mq4] [--parallel 1] [--max-batch-rows 16] "
                          "[--prefill-chunk 256] [--speculative-slots 1] [--batch-cooperative] [--batch-stats]\n");
             return 2;
@@ -691,6 +696,13 @@ int main(int argc, char ** argv) {
                 "--parallel and --max-batch-rows must be 1..16; --prefill-chunk and --ctx must be positive");
         }
         cfg.enable_mtp = (mode == "m4");
+        if (!cfg.dflash2_path.empty()) {
+            if (!cfg.enable_mtp || cfg.parallel != 1 || depth < 4 || depth > 7) {
+                throw std::invalid_argument("--dflash2 requires --mode m4 --parallel 1 --depth 4..7");
+            }
+        } else if (cfg.enable_mtp && (depth < 0 || depth > 3)) {
+            throw std::invalid_argument("MTP requires --depth 0..3 without --dflash2");
+        }
         if (!spec_slots_set && cfg.enable_mtp && cfg.parallel > 1 && depth >= 1) {
             cfg.speculative_slots = std::min(4, cfg.parallel);
         }
