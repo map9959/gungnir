@@ -180,6 +180,21 @@ void dispatch_hc_up_collapse_decode(Matrix         w_up,
                                     float *        mixed_d,
                                     int            n_tokens,
                                     hipStream_t    stream) {
+    if (n_tokens > 4 && n_tokens <= 16 && (w_up.type == 8 || w_up.type == 100 || w_up.type == 101)) {
+        const dim3 grid(kDim / 32, 1);
+        if (w_up.type == 100) {
+            hc_up_collapse_wmma_kernel<100>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+        } else if (w_up.type == 101) {
+            hc_up_collapse_wmma_kernel<101>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+        } else {
+            hc_up_collapse_wmma_kernel<8>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+        }
+        hip_check(hipGetLastError(), "hc_up_collapse_wmma");
+        return;
+    }
     const dim3 grid(kDim / 32, (n_tokens + 3) / 4);
     switch (w_up.type) {
         case 8:
@@ -217,6 +232,18 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                              int                 n_tokens,
                              hipStream_t         stream) {
     if (w_down.cols == kHCDim && (w_down.type == 8 || w_down.type == 100 || w_down.type == 101)) {
+        if (n_tokens > 4 && n_tokens <= 16) {
+            const dim3 grid(w_down.rows, 1);
+            if (w_down.type == 100) {
+                hc_down_splitk_kernel<100, 16><<<grid, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+            } else if (w_down.type == 101) {
+                hc_down_splitk_kernel<101, 16><<<grid, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+            } else {
+                hc_down_splitk_kernel<8, 16><<<grid, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+            }
+            hip_check(hipGetLastError(), "hc_down_splitk_wide");
+            return;
+        }
         const dim3 grid(w_down.rows, (n_tokens + 3) / 4);
         if (w_down.type == 100) {
             hc_down_splitk_kernel<100><<<grid, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
@@ -1329,7 +1356,11 @@ struct Qwen4Engine::Impl {
     }
 
     void project_bf16(Matrix w, const float * x, float * out, int rows) {
-        bf16_matvec_kernel<<<dim3((w.rows + 3) / 4, (rows + 3) / 4), 128, 0, stream>>>(w, x, out, rows);
+        if (rows > 4 && rows <= 16) {
+            bf16_matvec_kernel<16><<<dim3((w.rows + 3) / 4, 1), 128, 0, stream>>>(w, x, out, rows);
+            return;
+        }
+        bf16_matvec_kernel<4><<<dim3((w.rows + 3) / 4, (rows + 3) / 4), 128, 0, stream>>>(w, x, out, rows);
     }
 
     // Full tiles share a constant control. d_ctrl holds the final tile's count.
@@ -1340,6 +1371,10 @@ struct Qwen4Engine::Impl {
     // tile sizes and solo verification: a rounding change can alter the next Q8
     // quantization and expert selection. Leave single-request MTP unchanged.
     void project_dense(Matrix w, const int8_t * q, const float * scale, float * out, int rows) {
+        if (w.type == 14 && rows > 4 && rows <= 16) {
+            qwen4_q6k_wmma_kernel<<<(w.rows + 15) / 16, 256, 0, stream>>>(w, q, scale, out, rows);
+            return;
+        }
         if (w.type == 14 && rows >= 1 && rows <= 4) {
             const int blocks = (w.rows + 3) / 4;
             if (rows == 1) {
@@ -1798,8 +1833,13 @@ struct Qwen4Engine::Impl {
         };
         const bool fused_gu = !grouped && lw.exp_gate.type == lw.exp_up.type && k_ok(lw.exp_gate);
         const bool fused_t1 = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
-        qwen4_router_shared_f32_kernel<<<dim3(257, tiles), 128, 0, stream>>>(lw.router, lw.shared_router, mixed,
-                                                                             d_router, d_sh_router, n_tokens);
+        if (n_tokens > 4 && n_tokens <= 16) {
+            qwen4_router_shared_f32_kernel<16>
+                <<<dim3(257, 1), 128, 0, stream>>>(lw.router, lw.shared_router, mixed, d_router, d_sh_router, n_tokens);
+        } else {
+            qwen4_router_shared_f32_kernel<4><<<dim3(257, tiles), 128, 0, stream>>>(lw.router, lw.shared_router, mixed,
+                                                                                    d_router, d_sh_router, n_tokens);
+        }
         if (!grouped) {
             qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
             if (!fused_t1) {
@@ -1807,8 +1847,8 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        // Shared expert gate + up + silu + Q8_1 (1 fused launch for Q8_0/RQ8/MQ4, zero sg/su DRAM!)
-        if (lw.sh_gate.type == lw.sh_up.type &&
+        // Shared expert gate + up + silu + Q8_1: for T<=4 use single fused launch; for T>4 use single-read wide WMMA!
+        if (n_tokens <= 4 && lw.sh_gate.type == lw.sh_up.type &&
             (lw.sh_gate.type == 8 || lw.sh_gate.type == 100 || lw.sh_gate.type == 101)) {
             if (lw.sh_gate.type == 100) {
                 qwen4_shared_gu_silu_quant_kernel<100>

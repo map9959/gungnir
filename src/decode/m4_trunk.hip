@@ -48,24 +48,30 @@ struct CycleState {
     int old_bank;
 };
 
+struct WideExpertGroups {
+    int            count;
+    m4::UnionEntry entries[16 * 8];
+};
+
 struct Buffers {
     static constexpr int N = 16;
     float                attention_normalized[N * 4608];
     float       x[N * 2048], norm[N * 2048], update[N * 2048], qkv[N * 8192], z[N * 4096], alpha[N * 32], beta[N * 32];
     float       key[N * 512], value[N * 512], mixed[4 * 4096], conv[N * 8192], raw[4 * 4096];
     float       router[N * 256], weights[N * 8], eg[4 * 4096], eu[4 * 4096], ea[4 * 4096], eo[N * 16384];
-    float       sg[4 * 512], su[4 * 512], sa[N * 512], so[N * 2048], gate[N];
+    float       sg[N * 512], su[N * 512], sa[N * 512], so[N * 2048], gate[N];
     int         ids[N * 8];
     int8_t      quant[N * 4096];
     float       scale[N * 128], sum[N * 128];
-    int8_t      quant_sa[4 * 8 * 512];
-    float       scale_sa[4 * 8 * 16], sum_sa[4 * 8 * 16];
+    int8_t      quant_sa[N * 8 * 512];
+    float       scale_sa[N * 8 * 16], sum_sa[N * 8 * 16];
     m4::Control control;
     m4::Control tail;
     CycleState  cycle_state;
     // Retention captures actual GPU routing without extra per-layer launches or
     // host synchronization. stats() performs one readback after the traversal.
-    m4::ExpertUnion maps[40];
+    m4::ExpertUnion  maps[40];
+    WideExpertGroups wide_groups;
 };
 
 __global__ void setup(m4::Control * c, int rows) {
@@ -387,6 +393,127 @@ __global__ __launch_bounds__(512) void replay_recur_gatednorm_quant_2k(m4::Repla
     }
 }
 
+// 0-spill float4 pure-read / compute / pure-write burst GDN kernel for independent batched decode (rows=1..16).
+// 32 blocks (1 per value head) x rows x 512 threads (16 waves x 8 V-cols, float4 s[8] = 32 VGPRs/lane, 2 KiB LDS).
+__global__ __launch_bounds__(512) void replay_recur_gatednorm_quant_wide_2k(m4::ReplayView v,
+                                                                            const float * __restrict__ conv,
+                                                                            const float * __restrict__ alpha,
+                                                                            const float * __restrict__ beta,
+                                                                            const float * __restrict__ dt,
+                                                                            const float * __restrict__ decay,
+                                                                            const float * __restrict__ nw,
+                                                                            const float * __restrict__ z,
+                                                                            int8_t * __restrict__ out_q8,
+                                                                            float * __restrict__ out_scale,
+                                                                            float * __restrict__ out_sum,
+                                                                            const int * __restrict__ slots) {
+    __shared__ alignas(16) float q_s[128];
+    __shared__ alignas(16) float k_s[128];
+    __shared__ float             v_s[128];
+    __shared__ float             raw_s[128];
+    __shared__ float             g_s, b_s;
+    __shared__ float             sq_s[4];
+
+    const int h    = int(blockIdx.x);
+    const int row  = int(blockIdx.y);
+    const int kh   = h & 15;
+    const int tid  = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+
+    float * state = v.state + size_t(slots[row]) * m4::replay_state_floats;
+    conv += size_t(row) * m4::replay_channels;
+    alpha += size_t(row) * 32;
+    beta += size_t(row) * 32;
+    z += size_t(row) * 4096;
+    out_q8 += size_t(row) * 4096;
+    out_scale += size_t(row) * 128;
+    out_sum += size_t(row) * 128;
+
+    if (tid < 128) {
+        q_s[tid] = conv[kh * 128 + tid];
+        k_s[tid] = conv[(16 + kh) * 128 + tid];
+        v_s[tid] = conv[(32 + h) * 128 + tid];
+    }
+    if (tid == 0) {
+        const float a  = alpha[h] + dt[h];
+        const float sp = a > 20.0f ? a : logf(1.0f + expf(a));
+        g_s            = expf(sp * decay[h]);
+        b_s            = 1.0f / (1.0f + expf(-beta[h]));
+    }
+    __syncthreads();
+
+    float4 *  sp4 = reinterpret_cast<float4 *>(state + size_t(h) * 128 * 128);
+    const int c0  = wid * 8;
+
+    // Phase 1: Pure coalesced 128-bit float4 read burst.
+    float4 s[8];
+#pragma unroll
+    for (int ci = 0; ci < 8; ++ci) {
+        s[ci] = sp4[size_t(c0 + ci) * 32 + lane];
+    }
+
+    // Phase 2: Pure register compute (zero DRAM reads/writes during recurrence).
+    constexpr float inv_sqrt_d = 1.0f / 11.313708498984761f;
+    const float4    kv         = reinterpret_cast<const float4 *>(k_s)[lane];
+    const float4    qv         = reinterpret_cast<const float4 *>(q_s)[lane];
+    const float     g          = g_s;
+    const float     b          = b_s;
+#pragma unroll
+    for (int ci = 0; ci < 8; ++ci) {
+        const int   col = c0 + ci;
+        const float p   = m4::replay_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
+        const float d   = (v_s[col] - g * p) * b;
+        s[ci].x         = fmaf(g, s[ci].x, kv.x * d);
+        s[ci].y         = fmaf(g, s[ci].y, kv.y * d);
+        s[ci].z         = fmaf(g, s[ci].z, kv.z * d);
+        s[ci].w         = fmaf(g, s[ci].w, kv.w * d);
+        const float out =
+            m4::replay_sum(fmaf(s[ci].x, qv.x, fmaf(s[ci].y, qv.y, fmaf(s[ci].z, qv.z, s[ci].w * qv.w)))) * inv_sqrt_d;
+        if (!lane) {
+            raw_s[col] = out;
+        }
+    }
+
+    // Phase 3: Pure coalesced 128-bit float4 write burst.
+#pragma unroll
+    for (int ci = 0; ci < 8; ++ci) {
+        sp4[size_t(c0 + ci) * 32 + lane] = s[ci];
+    }
+    __syncthreads();
+
+    if (wid < 4) {
+        const int   col = wid * 32 + lane;
+        const float rv  = raw_s[col];
+        const float sq  = m4::replay_sum(rv * rv);
+        if (!lane) {
+            sq_s[wid] = sq;
+        }
+    }
+    __syncthreads();
+    if (wid < 4) {
+        const float tot = (sq_s[0] + sq_s[1]) + (sq_s[2] + sq_s[3]);
+        const float sc  = rsqrtf(tot / 128.0f + 1.e-6f);
+        const int   col = wid * 32 + lane;
+        const float rv  = raw_s[col];
+        const float zv  = z[h * 128 + col];
+        const float y   = ((sc * rv) * nw[col]) * (zv / (1.0f + expf(-zv)));
+        float       mx = fabsf(y), sm = y;
+#pragma unroll
+        for (int m = 16; m; m >>= 1) {
+            mx = fmaxf(mx, __shfl_xor(mx, m, 32));
+            sm += __shfl_xor(sm, m, 32);
+        }
+        const int   grp         = h * 4 + wid;
+        const float dq          = mx / 127.0f;
+        out_q8[grp * 32 + lane] = (mx == 0.0f) ? 0 : int8_t(roundf(y / dq));
+        if (!lane) {
+            out_scale[grp] = __half2float(__float2half_rn(dq));
+            out_sum[grp]   = __half2float(__float2half_rn(sm));
+        }
+    }
+}
+
 // The graph captures addresses only. Both the selected slot and the length of
 // its prefix can change on every launch.
 struct BatchKV {
@@ -555,6 +682,331 @@ __global__ __launch_bounds__(512) void residual_norm_q8_kernel(float * __restric
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
             hd[it * 512 + tid] = ns[it * 512 + tid];
+        }
+    }
+}
+
+// Fast float4 F32 projection for Alpha/Beta (K=2048, MaxT=4 or 16, single weight read across all tokens!).
+template <int MaxT>
+__global__ __launch_bounds__(128) void trunk_f32_wide_kernel(Matrix w,
+                                                             const float * __restrict__ x,
+                                                             float * __restrict__ out,
+                                                             int n_tokens) {
+    __shared__ float sm[MaxT][4];
+    const int        row  = int(blockIdx.x);
+    const int        tid  = int(threadIdx.x);
+    const int        wave = tid >> 5;
+    const int        lane = tid & 31;
+    const auto *     wp4  = reinterpret_cast<const float4 *>(static_cast<const float *>(w.data) + size_t(row) * 2048);
+
+    float acc[MaxT] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int    c4 = tid + i * 128;
+        const float4 wv = wp4[c4];
+        for (int t = 0; t < n_tokens; ++t) {
+            const float4 xv = reinterpret_cast<const float4 *>(x + size_t(t) * 2048)[c4];
+            acc[t]          = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[t]))));
+        }
+    }
+    for (int t = 0; t < n_tokens; ++t) {
+        const float ws = m4::replay_sum(acc[t]);
+        if (lane == 0) {
+            sm[t][wave] = ws;
+        }
+    }
+    __syncthreads();
+    if (tid < n_tokens) {
+        out[size_t(tid) * w.rows + row] = (sm[tid][0] + sm[tid][1]) + (sm[tid][2] + sm[tid][3]);
+    }
+}
+
+// Fast float4 fused Router [256, 2048] + SharedRouter [1, 2048] projection (257 CTAs x 128 threads, single read!).
+template <int MaxT>
+__global__ __launch_bounds__(128) void trunk_router_shared_f32_kernel(Matrix w_router,
+                                                                      Matrix w_shared,
+                                                                      const float * __restrict__ x,
+                                                                      float * __restrict__ out_router,
+                                                                      float * __restrict__ out_shared,
+                                                                      int n_tokens) {
+    __shared__ float sm[MaxT][4];
+    const int        row  = int(blockIdx.x);
+    const int        tid  = int(threadIdx.x);
+    const int        wave = tid >> 5;
+    const int        lane = tid & 31;
+    const auto *     wp4 =
+        reinterpret_cast<const float4 *>(row < 256 ? (static_cast<const float *>(w_router.data) + size_t(row) * 2048) :
+                                                     static_cast<const float *>(w_shared.data));
+
+    float acc[MaxT] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int    c4 = tid + i * 128;
+        const float4 wv = wp4[c4];
+        for (int t = 0; t < n_tokens; ++t) {
+            const float4 xv = reinterpret_cast<const float4 *>(x + size_t(t) * 2048)[c4];
+            acc[t]          = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[t]))));
+        }
+    }
+    for (int t = 0; t < n_tokens; ++t) {
+        const float ws = m4::replay_sum(acc[t]);
+        if (lane == 0) {
+            sm[t][wave] = ws;
+        }
+    }
+    __syncthreads();
+    if (tid < n_tokens) {
+        const float tot = (sm[tid][0] + sm[tid][1]) + (sm[tid][2] + sm[tid][3]);
+        if (row < 256) {
+            out_router[size_t(tid) * 256 + row] = tot;
+        } else {
+            out_shared[tid] = tot;
+        }
+    }
+}
+
+// Fused SiLU(sg) * su -> Q8_1 quantize (1 wave = 1 Q8_1 group of 32 floats).
+__global__ __launch_bounds__(256) void trunk_silu_mul_quant_kernel(const float * __restrict__ sg,
+                                                                   const float * __restrict__ su,
+                                                                   int8_t * __restrict__ q,
+                                                                   float * __restrict__ scale,
+                                                                   float * __restrict__ sum,
+                                                                   int n_groups) {
+    const int grp  = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int lane = int(threadIdx.x) & 31;
+    if (grp >= n_groups) {
+        return;
+    }
+    const int   idx = grp * 32 + lane;
+    const float gv  = sg[idx];
+    const float v   = (gv / (1.0f + expf(-gv))) * su[idx];
+    float       mx = fabsf(v), sm = v;
+#pragma unroll
+    for (int m = 16; m; m >>= 1) {
+        mx = fmaxf(mx, __shfl_xor(mx, m, 32));
+        sm += __shfl_xor(sm, m, 32);
+    }
+    const float dq = mx / 127.0f;
+    q[idx]         = (mx == 0.0f) ? 0 : int8_t(roundf(v / dq));
+    if (!lane) {
+        scale[grp] = __half2float(__float2half_rn(dq));
+        sum[grp]   = __half2float(__float2half_rn(sm));
+    }
+}
+
+// Cross-batch expert grouping (up to 4 consumers per group across all rows=5..16).
+__global__ void trunk_group_experts_kernel(const int * __restrict__ ids, int rows, WideExpertGroups * groups) {
+    __shared__ int counts[256], indices[256][4], total;
+    const int      i = int(threadIdx.x);
+    counts[i]        = 0;
+    if (!i) {
+        total = 0;
+    }
+    __syncthreads();
+    const bool active = i < rows * 8;
+    const int  expert = active ? ids[i] : 0;
+    const int  rank   = active ? atomicAdd(counts + expert, 1) : 0;
+    __syncthreads();
+    if (active && rank % 4 == 0) {
+        indices[expert][rank / 4] = atomicAdd(&total, 1);
+    }
+    __syncthreads();
+    if (!i) {
+        groups->count = total;
+    }
+    if (active) {
+        auto & entry = groups->entries[indices[expert][rank / 4]];
+        if (rank % 4 == 0) {
+            entry.id         = expert;
+            entry.token_mask = (1u << min(4, counts[expert] - rank)) - 1;
+        }
+        entry.slot[rank % 4] = i;
+    }
+}
+
+template <int Type, int Consumers>
+__device__ __forceinline__ void trunk_kquant_dot_reg(Matrix         w,
+                                                     const int8_t * x,
+                                                     const float *  scale,
+                                                     int            tokens,
+                                                     int            expert_id,
+                                                     unsigned       mask,
+                                                     const int *    slots,
+                                                     int            row,
+                                                     float (&acc)[Consumers]) {
+    using F            = m4::device::Format<Type>;
+    const int    lane  = int(threadIdx.x) & 31;
+    const int    sub   = lane % F::lanes;
+    const size_t pitch = size_t(w.cols / F::block) * F::bytes;
+    const auto * weights =
+        static_cast<const unsigned char *>(w.data) + size_t(expert_id) * w.expert_stride + size_t(row) * pitch;
+#pragma unroll
+    for (int t = 0; t < Consumers; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int block = lane / F::lanes; block < w.cols / F::block; block += 32 / F::lanes) {
+        const m4::device::Fragment<Type> f(weights + size_t(block) * F::bytes, sub);
+        const float                      d             = f.scale(Type == 14 ? 208 : 0);
+        const float                      dm            = (Type == 12 || Type == 13) ? f.scale(2) : 0.0f;
+        float                            sd[Consumers] = {}, sm[Consumers] = {};
+#pragma unroll
+        for (int plane = 0; plane < 2; ++plane) {
+            const int g         = Type == 14 ? 4 * (sub / 16) + (sub % 16) / 8 + 2 * plane : 2 * (sub / 4) + plane;
+            unsigned  packed[2] = {};
+            int       sc = 0, mn = 0;
+            if constexpr (Type == 14) {
+                sc = f.sc(g, sub);
+            } else {
+                sc = f.sc(g);
+                mn = f.mn(g);
+            }
+#pragma unroll
+            for (int j = 0; j < (Type == 14 ? 1 : 2); ++j) {
+                if constexpr (Type == 14) {
+                    packed[j] = f.packed(g, sub);
+                } else {
+                    packed[j] = f.packed(g, j);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < Consumers; ++t) {
+                if (t < tokens && (mask & (1u << t))) {
+                    const int    input = slots[t] / 8;
+                    const size_t base  = size_t(input) * (w.cols / 32);
+                    const size_t group = base + block * (F::block / 32) + g;
+                    int          dot = 0, sum = 0;
+#pragma unroll
+                    for (int j = 0; j < (Type == 14 ? 1 : 2); ++j) {
+                        const int      start = Type == 14 ? 4 * (sub % 8) : 4 * (sub % 4) + 16 * j;
+                        const unsigned xv    = *reinterpret_cast<const unsigned *>(x + group * 32 + start);
+                        dot                  = __builtin_amdgcn_sudot4(Type == 14, packed[j], true, xv, dot, false);
+                        if constexpr (Type == 12 || Type == 13) {
+                            sum = __builtin_amdgcn_sudot4(false, 0x01010101, true, xv, sum, false);
+                        }
+                    }
+                    const float dx = scale[group];
+                    sd[t] += dx * float(dot * sc);
+                    if constexpr (Type != 14) {
+                        sm[t] += dx * float(sum * mn);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < Consumers; ++t) {
+            if (t < tokens && (mask & (1u << t))) {
+                if constexpr (Type == 14) {
+                    acc[t] += d * sd[t];
+                } else {
+                    acc[t] += d * sd[t] - dm * sm[t];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Consumers; ++t) {
+        if (t < tokens && (mask & (1u << t))) {
+            acc[t] = m4::replay_sum(acc[t]);
+        }
+    }
+}
+
+// Cross-batch grouped fused Expert Gate+Up+SiLU+Q8_1 (reads each unique expert ONCE across all rows=5..16!).
+template <int Type>
+__global__ __launch_bounds__(256) void trunk_moe_gu_silu_quant_kernel(Matrix w_gate,
+                                                                      Matrix w_up,
+                                                                      const int8_t * __restrict__ x_q8,
+                                                                      const float * __restrict__ x_d,
+                                                                      const WideExpertGroups * __restrict__ groups,
+                                                                      int8_t * __restrict__ ea_q8,
+                                                                      float * __restrict__ ea_d) {
+    const int grp   = int(blockIdx.x);
+    const int e_idx = int(blockIdx.y);
+    if (e_idx >= groups->count) {
+        return;
+    }
+    const auto &   e         = groups->entries[e_idx];
+    const int      expert_id = e.id;
+    const unsigned mask      = e.token_mask;
+    const int      tok_lim   = __popc(mask);
+    int            slots[4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        slots[t] = e.slot[t];
+    }
+    w_gate.cols = 2048;
+    w_gate.rows = 512;
+    w_up.cols   = 2048;
+    w_up.rows   = 512;
+
+    __shared__ float sm_val[4][32];
+    const int        wave = int(threadIdx.x) >> 5;
+    const int        lane = int(threadIdx.x) & 31;
+    const int        r0   = grp * 32;
+
+    for (int ri = 0; ri < 4; ++ri) {
+        const int r_in = wave * 4 + ri;
+        const int row  = r0 + r_in;
+        if (tok_lim == 1) {
+            const int t0    = __ffs(mask) - 1;
+            int       s1[1] = { slots[t0] };
+            float     g1[1], u1[1];
+            trunk_kquant_dot_reg<Type, 1>(w_gate, x_q8, x_d, 1, expert_id, 1u, s1, row, g1);
+            trunk_kquant_dot_reg<Type, 1>(w_up, x_q8, x_d, 1, expert_id, 1u, s1, row, u1);
+            if (lane == 0) {
+                sm_val[t0][r_in] = (g1[0] / (1.0f + expf(-g1[0]))) * u1[0];
+            }
+        } else {
+            float g_acc[4], u_acc[4];
+            trunk_kquant_dot_reg<Type, 4>(w_gate, x_q8, x_d, tok_lim, expert_id, mask, slots, row, g_acc);
+            trunk_kquant_dot_reg<Type, 4>(w_up, x_q8, x_d, tok_lim, expert_id, mask, slots, row, u_acc);
+            if (lane == 0) {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < tok_lim && (mask & (1u << t))) {
+                        sm_val[t][r_in] = (g_acc[t] / (1.0f + expf(-g_acc[t]))) * u_acc[t];
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (wave < tok_lim && (mask & (1u << wave))) {
+        const float v  = sm_val[wave][lane];
+        float       mx = fabsf(v);
+#pragma unroll
+        for (int m = 16; m; m >>= 1) {
+            mx = fmaxf(mx, __shfl_xor(mx, m, 32));
+        }
+        const float  dq                    = mx / 127.0f;
+        const size_t slot_flat             = size_t(slots[wave]);
+        ea_q8[slot_flat * 512 + r0 + lane] = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / dq));
+        if (lane == 0) {
+            ea_d[slot_flat * 16 + grp] = __half2float(__float2half_rn(dq));
+        }
+    }
+}
+
+// Cross-batch grouped Expert Down projection (reads each unique expert ONCE across all rows=5..16!).
+template <int Type>
+__global__ __launch_bounds__(128) void trunk_grouped_down_kernel(Matrix                   w,
+                                                                 const int8_t *           q,
+                                                                 const float *            d,
+                                                                 float *                  out,
+                                                                 const WideExpertGroups * groups) {
+    w.rows = 2048;
+    w.cols = 512;
+    for (int task = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); task < groups->count * 2048;
+         task += int(gridDim.x) * 4) {
+        const auto * entry = &groups->entries[task / 2048];
+        const int    n     = __popc(entry->token_mask);
+        if (n == 1) {
+            m4::device::row_task<Type, false, 1, true>(w, q, d, out, 1, entry, true, task % 2048);
+        } else if (n == 2) {
+            m4::device::row_task<Type, false, 2, true>(w, q, d, out, 2, entry, true, task % 2048);
+        } else {
+            m4::device::row_task<Type, false, 4, true>(w, q, d, out, n, entry, true, task % 2048);
         }
     }
 }
@@ -1018,6 +1470,14 @@ static void run_trunk(MK4Handle * h,
                 }
             };
             auto project_float = [&](Matrix w, float * out) {
+                if (w.type == 0 && w.cols == 2048 && rows >= 1 && rows <= 16) {
+                    if (rows <= 4) {
+                        trunk_f32_wide_kernel<4><<<w.rows, 128, 0, s>>>(w, b->norm, out, rows);
+                    } else {
+                        trunk_f32_wide_kernel<16><<<w.rows, 128, 0, s>>>(w, b->norm, out, rows);
+                    }
+                    return;
+                }
                 for (int i = 0; i < rows; i += 4) {
                     m4::project_f32(w, b->norm + i * 2048, out + i * w.rows, control(i), nullptr, s);
                 }
@@ -1060,9 +1520,9 @@ static void run_trunk(MK4Handle * h,
                     if (slots) {
                         replay_conv_norm_2k<true>
                             <<<dim3(64, rows), 128, 0, s>>>(l.replay, nullptr, b->qkv, v(ConvWeight), b->conv, slots);
-                        replay_recur_gatednorm_quant_2k<true><<<dim3(32, rows), 512, 0, s>>>(
-                            l.replay, nullptr, b->conv, b->alpha, b->beta, v(Dt), v(Decay), v(SsmNorm), b->z, b->quant,
-                            b->scale, b->sum, slots);
+                        replay_recur_gatednorm_quant_wide_2k<<<dim3(32, rows), 512, 0, s>>>(
+                            l.replay, b->conv, b->alpha, b->beta, v(Dt), v(Decay), v(SsmNorm), b->z, b->quant, b->scale,
+                            b->sum, slots);
                     } else {
                         const auto replay = l.replay.for_slot(verify_slot);
                         replay_conv_norm_2k<false>
@@ -1075,26 +1535,72 @@ static void run_trunk(MK4Handle * h,
                 project(l.m[l.attention ? O : SOut], b->update);
                 residual_norm_q8_kernel<true>
                     <<<rows, 512, 0, s>>>(b->x, b->update, v(PostNorm), b->norm, b->quant, b->scale, b->sum, nullptr);
-                project_float(l.m[Router], b->router);
-                project_float(l.m[SharedRouter], b->gate);
-                // ExpertUnion is a four-row ABI. Retain that bound and reuse
-                // scratch only after the corresponding expert down projection.
-                for (int i = 0; i < rows; i += 4) {
-                    auto      c = control(i);
-                    const int n = std::min(4, rows - i);
-                    gung95::route(b->router + i * 256, b->ids + i * 8, b->weights + i * 8, n, s);
-                    m4::compact(b->ids + i * 8, c, 256, map, s);
-                    fusion::launch(l.m[ExpertGate], l.m[ExpertUp], b->quant + i * 2048, b->scale + i * 64, b->ea, c,
-                                   map, s);
-                    shared_gu_silu_batch_kernel<<<64, 256, 0, s>>>(l.m[SharedGate], l.m[SharedUp], b->quant + i * 2048,
-                                                                   b->scale + i * 64, b->sa + i * 512, n);
-                    m4::quantize(b->ea, b->quant_sa, b->scale_sa, b->sum_sa, 512, true, c, s);
-                    m4::project_staged_down(l.m[ExpertDown], b->quant_sa, b->scale_sa, b->eo + i * 16384, c, map, true,
-                                            nullptr, s);
+                if (l.m[Router].type == 0 && l.m[SharedRouter].type == 0 && l.m[Router].cols == 2048 && rows >= 1 &&
+                    rows <= 16) {
+                    if (rows <= 4) {
+                        trunk_router_shared_f32_kernel<4>
+                            <<<257, 128, 0, s>>>(l.m[Router], l.m[SharedRouter], b->norm, b->router, b->gate, rows);
+                    } else {
+                        trunk_router_shared_f32_kernel<16>
+                            <<<257, 128, 0, s>>>(l.m[Router], l.m[SharedRouter], b->norm, b->router, b->gate, rows);
+                    }
+                } else {
+                    project_float(l.m[Router], b->router);
+                    project_float(l.m[SharedRouter], b->gate);
                 }
-                for (int i = 0; i < rows; i += 4) {
-                    m4::quantize(b->sa + i * 512, b->quant + i * 512, b->scale + i * 16, b->sum + i * 16, 512, false,
-                                 control(i), s);
+                const auto & eg           = l.m[ExpertGate];
+                const auto & eu           = l.m[ExpertUp];
+                const auto & ed           = l.m[ExpertDown];
+                const bool   wide_grouped = rows > 4 && rows <= 16 && eg.type == eu.type &&
+                                          (eg.type == 12 || eg.type == 13 || eg.type == 14) &&
+                                          (ed.type == 12 || ed.type == 13 || ed.type == 14);
+                if (wide_grouped) {
+                    gung95::route(b->router, b->ids, b->weights, rows, s);
+                    trunk_group_experts_kernel<<<1, 256, 0, s>>>(b->ids, rows, &b->wide_groups);
+                    if (eg.type == 12) {
+                        trunk_moe_gu_silu_quant_kernel<12><<<dim3(16, rows * 8), 256, 0, s>>>(
+                            eg, eu, b->quant, b->scale, &b->wide_groups, b->quant_sa, b->scale_sa);
+                    } else if (eg.type == 13) {
+                        trunk_moe_gu_silu_quant_kernel<13><<<dim3(16, rows * 8), 256, 0, s>>>(
+                            eg, eu, b->quant, b->scale, &b->wide_groups, b->quant_sa, b->scale_sa);
+                    } else {
+                        trunk_moe_gu_silu_quant_kernel<14><<<dim3(16, rows * 8), 256, 0, s>>>(
+                            eg, eu, b->quant, b->scale, &b->wide_groups, b->quant_sa, b->scale_sa);
+                    }
+                    if (ed.type == 12) {
+                        trunk_grouped_down_kernel<12>
+                            <<<256, 128, 0, s>>>(ed, b->quant_sa, b->scale_sa, b->eo, &b->wide_groups);
+                    } else if (ed.type == 13) {
+                        trunk_grouped_down_kernel<13>
+                            <<<256, 128, 0, s>>>(ed, b->quant_sa, b->scale_sa, b->eo, &b->wide_groups);
+                    } else {
+                        trunk_grouped_down_kernel<14>
+                            <<<256, 128, 0, s>>>(ed, b->quant_sa, b->scale_sa, b->eo, &b->wide_groups);
+                    }
+                    project(l.m[SharedGate], b->sg);
+                    project(l.m[SharedUp], b->su);
+                    trunk_silu_mul_quant_kernel<<<(rows * 16 + 7) / 8, 256, 0, s>>>(b->sg, b->su, b->quant, b->scale,
+                                                                                    b->sum, rows * 16);
+                } else {
+                    // ExpertUnion is a four-row ABI. Retain that bound and reuse
+                    // scratch only after the corresponding expert down projection.
+                    for (int i = 0; i < rows; i += 4) {
+                        auto      c = control(i);
+                        const int n = std::min(4, rows - i);
+                        gung95::route(b->router + i * 256, b->ids + i * 8, b->weights + i * 8, n, s);
+                        m4::compact(b->ids + i * 8, c, 256, map, s);
+                        fusion::launch(l.m[ExpertGate], l.m[ExpertUp], b->quant + i * 2048, b->scale + i * 64, b->ea, c,
+                                       map, s);
+                        shared_gu_silu_batch_kernel<<<64, 256, 0, s>>>(
+                            l.m[SharedGate], l.m[SharedUp], b->quant + i * 2048, b->scale + i * 64, b->sa + i * 512, n);
+                        m4::quantize(b->ea, b->quant_sa, b->scale_sa, b->sum_sa, 512, true, c, s);
+                        m4::project_staged_down(l.m[ExpertDown], b->quant_sa, b->scale_sa, b->eo + i * 16384, c, map,
+                                                true, nullptr, s);
+                    }
+                    for (int i = 0; i < rows; i += 4) {
+                        m4::quantize(b->sa + i * 512, b->quant + i * 512, b->scale + i * 16, b->sum + i * 16, 512,
+                                     false, control(i), s);
+                    }
                 }
                 project(l.m[SharedDown], b->so);
                 combine_experts_batch_kernel<<<dim3(8, rows), 256, 0, s>>>(b->x, b->eo, b->weights, b->so, b->gate);

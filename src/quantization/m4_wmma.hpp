@@ -267,15 +267,16 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
         if (row < w.rows) {
             const auto * data = static_cast<const unsigned char *>(w.data);
             if constexpr (Type == 8) {
-                const auto * p = reinterpret_cast<const uint16_t *>(data + (size_t(row) * groups + g) * 34);
+                const auto * p = data + (size_t(row) * groups + g) * 34;
                 if (!plane) {
-                    dh = p[0];
+                    uint16_t hb;
+                    memcpy(&hb, p, 2);
+                    dh = hb;
                 }
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int k = 1 + plane * 8 + 2 * j;
-                    weight[j]   = int(unsigned(p[k]) | (unsigned(p[k + 1]) << 16));
-                }
+                uint64_t q0, q1;
+                memcpy(&q0, p + 2 + plane * 16, 8);
+                memcpy(&q1, p + 2 + plane * 16 + 8, 8);
+                weight = WmmaI4{ int(q0 & 0xFFFFFFFFull), int(q0 >> 32), int(q1 & 0xFFFFFFFFull), int(q1 >> 32) };
             } else {
                 constexpr int bytes = Type == 100 ? 144 : 272;
                 const auto *  p     = data + (size_t(row) * (groups / 8) + g / 8) * bytes;
@@ -291,11 +292,8 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
         }
         if (col < tokens) {
             const size_t group = size_t(col) * groups + g;
-            const auto * p     = reinterpret_cast<const int *>(x + group * 32) + plane * 4;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                input[j] = p[j];
-            }
+            const uint4  xv    = reinterpret_cast<const uint4 *>(x + group * 32)[plane];
+            input              = WmmaI4{ int(xv.x), int(xv.y), int(xv.z), int(xv.w) };
             if (!plane) {
                 sx = dx[group];
             }
@@ -308,10 +306,8 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
         }
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            // Replicate the eight-byte dot in both half-waves, zero-padding K to 16.
             WmmaI4 a = {}, b = {};
             if constexpr (Type == 100) {
-                // MQ4 T1 pairs the low and high nibble planes of one packed word.
                 const unsigned word = __shfl(unsigned(weight[h]), col, 32);
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
@@ -335,30 +331,28 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
         }
     }
 
-    // Transpose wave ownership from K group to token pair. Consecutive lanes
-    // access consecutive LDS words on both sides of the barrier.
-    __shared__ float partial[8][4][8][32];
+    __shared__ float partial[8][8][32];
+    const int        token = 2 * wave + plane;
+    float            sum[4];
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            partial[wave][h][i][lane] = acc[h][i];
+            partial[wave][i][lane] = acc[h][i];
+        }
+        __syncthreads();
+        if (token < tokens && row < w.rows) {
+            const float p0 = partial[0][wave][lane] + partial[4][wave][lane];
+            const float p1 = partial[1][wave][lane] + partial[5][wave][lane];
+            const float p2 = partial[2][wave][lane] + partial[6][wave][lane];
+            const float p3 = partial[3][wave][lane] + partial[7][wave][lane];
+            sum[h]         = (p0 + p2) + (p1 + p3);
+        }
+        if (h < 3) {
+            __syncthreads();
         }
     }
-    __syncthreads();
-    const int token = 2 * wave + plane;
     if (token < tokens && row < w.rows) {
-        // T1 lane = 4 * source_wave + h; XOR deltas 16, 8, 4, then 2, 1.
-        float sum[4];
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            float pair[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                pair[i] = partial[i][h][wave][lane] + partial[i + 4][h][wave][lane];
-            }
-            sum[h] = (pair[0] + pair[2]) + (pair[1] + pair[3]);
-        }
         y[size_t(token) * w.rows + row] = (sum[0] + sum[2]) + (sum[1] + sum[3]);
     }
 }

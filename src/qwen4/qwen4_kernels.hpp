@@ -455,7 +455,7 @@ __global__ __launch_bounds__(256) void hc_pre_gated_kernel(const float * __restr
 // Ultra-fast DECODE fused hc_up (256 -> 8192) + sigmoid(gate)*xn + mean_4 -> mixed + Q8_1 (mixed_q8, mixed_d)!
 // Eliminates both the 8192-float gate DRAM round-trip AND the separate qwen4_quant_f32_kernel launch!
 // Grid: dim3(kDim / 32, tiles) = dim3(64, tiles), Block: 256 threads (8 waves x 4 dims = 32 dims = 1 Q8_1 group!).
-template <int Type>
+template <int Type, int MaxT = 4>
 __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
                                                                     const int8_t * __restrict__ lo_q8,
                                                                     const float * __restrict__ lo_d,
@@ -464,11 +464,11 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
                                                                     int8_t * __restrict__ mixed_q8,
                                                                     float * __restrict__ mixed_d,
                                                                     int n_tokens) {
-    __shared__ int8_t s_q8[4][256];
-    __shared__ float  s_d[4][8];
-    __shared__ float  sm_out[4][32];
-    const int         first = 4 * int(blockIdx.y);
-    n_tokens                = min(4, n_tokens - first);
+    __shared__ int8_t s_q8[MaxT][256];
+    __shared__ float  s_d[MaxT][8];
+    __shared__ float  sm_out[MaxT][32];
+    const int         first = MaxT * int(blockIdx.y);
+    n_tokens                = min(MaxT, n_tokens - first);
     lo_q8 += first * kHCLowRank;
     lo_d += first * (kHCLowRank / 32);
     xn += first * kHCDim;
@@ -496,15 +496,14 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
     const int sub = lane & 3;   // 0..3
 
     for (int di = 0; di < 4; ++di) {
-        const int d_in     = wave * 4 + di;
-        const int d        = d0 + d_in;
-        float     sum_t[4] = {};
+        const int d_in        = wave * 4 + di;
+        const int d           = d0 + d_in;
+        float     sum_t[MaxT] = {};
 #pragma unroll
         for (int s = 0; s < kHC; ++s) {
-            const int row   = s * kDim + d;
-            float     gt[4] = {};
+            const int row      = s * kDim + d;
+            float     gt[MaxT] = {};
             if constexpr (Type == 100) {
-                // Contiguous 144-byte MQ4 superblock (K=256 is 1 superblock!)
                 const unsigned char * p   = static_cast<const unsigned char *>(w_up.data) + size_t(row) * 144;
                 const unsigned        hd  = (lane < 4) ? reinterpret_cast<const unsigned *>(p)[lane] : 0u;
                 const unsigned        sc2 = __shfl(hd, g >> 1, 32);
@@ -512,15 +511,12 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
                 const unsigned word = reinterpret_cast<const unsigned *>(p + 16)[lane];
                 const unsigned lo   = (((word & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
                 const unsigned hi   = ((((word >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
-#pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    if (t < n_tokens) {
-                        const unsigned xv_lo = q4_packed_at(&s_q8[t][g * 32 + 4 * sub]);
-                        const unsigned xv_hi = q4_packed_at(&s_q8[t][g * 32 + 16 + 4 * sub]);
-                        int            dot   = __builtin_amdgcn_sudot4(true, lo, true, xv_lo, 0, false);
-                        dot                  = __builtin_amdgcn_sudot4(true, hi, true, xv_hi, dot, false);
-                        gt[t]                = (dw * s_d[t][g]) * float(dot);
-                    }
+                for (int t = 0; t < n_tokens; ++t) {
+                    const unsigned xv_lo = q4_packed_at(&s_q8[t][g * 32 + 4 * sub]);
+                    const unsigned xv_hi = q4_packed_at(&s_q8[t][g * 32 + 16 + 4 * sub]);
+                    int            dot   = __builtin_amdgcn_sudot4(true, lo, true, xv_lo, 0, false);
+                    dot                  = __builtin_amdgcn_sudot4(true, hi, true, xv_hi, dot, false);
+                    gt[t]                = (dw * s_d[t][g]) * float(dot);
                 }
             } else if constexpr (Type == 101) {
                 const unsigned char * p   = static_cast<const unsigned char *>(w_up.data) + size_t(row) * 272;
@@ -528,33 +524,28 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
                 const unsigned        sc2 = __shfl(hd, g >> 1, 32);
                 const float dw = __half2float(__ushort_as_half(uint16_t((g & 1) ? (sc2 >> 16) : (sc2 & 0xFFFFu))));
                 const uint2 q2 = reinterpret_cast<const uint2 *>(p + 16)[lane];
-#pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    if (t < n_tokens) {
-                        const unsigned xv0 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub]);
-                        const unsigned xv1 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub + 4]);
-                        int            dot = __builtin_amdgcn_sudot4(true, q2.x, true, xv0, 0, false);
-                        dot                = __builtin_amdgcn_sudot4(true, q2.y, true, xv1, dot, false);
-                        gt[t]              = (dw * s_d[t][g]) * float(dot);
-                    }
+                for (int t = 0; t < n_tokens; ++t) {
+                    const unsigned xv0 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub]);
+                    const unsigned xv1 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub + 4]);
+                    int            dot = __builtin_amdgcn_sudot4(true, q2.x, true, xv0, 0, false);
+                    dot                = __builtin_amdgcn_sudot4(true, q2.y, true, xv1, dot, false);
+                    gt[t]              = (dw * s_d[t][g]) * float(dot);
                 }
             } else if constexpr (Type == 8) {
                 const unsigned char * p  = static_cast<const unsigned char *>(w_up.data) + (size_t(row) * 8 + g) * 34;
                 const float           dw = q4_half_at(p);
-                const unsigned        q0 = q4_packed_at(p + 2 + 8 * sub);
-                const unsigned        q1 = q4_packed_at(p + 2 + 8 * sub + 4);
-#pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    if (t < n_tokens) {
-                        const unsigned xv0 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub]);
-                        const unsigned xv1 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub + 4]);
-                        int            dot = __builtin_amdgcn_sudot4(true, q0, true, xv0, 0, false);
-                        dot                = __builtin_amdgcn_sudot4(true, q1, true, xv1, dot, false);
-                        gt[t]              = (dw * s_d[t][g]) * float(dot);
-                    }
+                uint64_t              qw;
+                std::memcpy(&qw, p + 2 + 8 * sub, 8);
+                const unsigned q0 = unsigned(qw & 0xFFFFFFFFull);
+                const unsigned q1 = unsigned(qw >> 32);
+                for (int t = 0; t < n_tokens; ++t) {
+                    const unsigned xv0 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub]);
+                    const unsigned xv1 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub + 4]);
+                    int            dot = __builtin_amdgcn_sudot4(true, q0, true, xv0, 0, false);
+                    dot                = __builtin_amdgcn_sudot4(true, q1, true, xv1, dot, false);
+                    gt[t]              = (dw * s_d[t][g]) * float(dot);
                 }
             } else {
-                // Q4_K (12) / Q5_K (13) single 256-elem superblock (used by blk.40 MTP!)
                 const size_t          sb_sz = (Type == 12) ? 144 : 176;
                 const unsigned char * p     = static_cast<const unsigned char *>(w_up.data) + size_t(row) * sb_sz;
                 const float           d_sb  = q4_half_at(p);
@@ -574,50 +565,41 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
                     q0 |= ((q4_packed_at(hp) >> g) & 0x01010101u) << 4;
                     q1 |= ((q4_packed_at(hp + 4) >> g) & 0x01010101u) << 4;
                 }
-#pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    if (t < n_tokens) {
-                        const unsigned xv0 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub]);
-                        const unsigned xv1 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub + 4]);
-                        int            dot = __builtin_amdgcn_sudot4(false, q0, true, xv0, 0, false);
-                        dot                = __builtin_amdgcn_sudot4(false, q1, true, xv1, dot, false);
-                        int isum           = __builtin_amdgcn_sudot4(false, 0x01010101u, true, xv0, 0, false);
-                        isum               = __builtin_amdgcn_sudot4(false, 0x01010101u, true, xv1, isum, false);
-                        gt[t]              = (ds * float(dot) + mm * float(isum)) * s_d[t][g];
-                    }
+                for (int t = 0; t < n_tokens; ++t) {
+                    const unsigned xv0 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub]);
+                    const unsigned xv1 = q4_packed_at(&s_q8[t][g * 32 + 8 * sub + 4]);
+                    int            dot = __builtin_amdgcn_sudot4(false, q0, true, xv0, 0, false);
+                    dot                = __builtin_amdgcn_sudot4(false, q1, true, xv1, dot, false);
+                    int isum           = __builtin_amdgcn_sudot4(false, 0x01010101u, true, xv0, 0, false);
+                    isum               = __builtin_amdgcn_sudot4(false, 0x01010101u, true, xv1, isum, false);
+                    gt[t]              = (ds * float(dot) + mm * float(isum)) * s_d[t][g];
                 }
             }
-#pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                if (t < n_tokens) {
-                    const float gsum = q4_wave_sum(gt[t]);
-                    if (lane == 0) {
-                        const float sig = 1.0f / (1.0f + expf(-gsum));
-                        sum_t[t]        = fmaf(xn[size_t(t) * kHCDim + size_t(s) * kDim + d], sig, sum_t[t]);
-                    }
+            for (int t = 0; t < n_tokens; ++t) {
+                const float gsum = q4_wave_sum(gt[t]);
+                if (lane == 0) {
+                    const float sig = 1.0f / (1.0f + expf(-gsum));
+                    sum_t[t]        = fmaf(xn[size_t(t) * kHCDim + size_t(s) * kDim + d], sig, sum_t[t]);
                 }
             }
         }
         if (lane == 0) {
-#pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                if (t < n_tokens) {
-                    sm_out[t][d_in] = 0.25f * sum_t[t];
-                }
+            for (int t = 0; t < n_tokens; ++t) {
+                sm_out[t][d_in] = 0.25f * sum_t[t];
             }
         }
     }
     __syncthreads();
 
-    if (wave < n_tokens) {
-        const float v                          = sm_out[wave][lane];
-        mixed[size_t(wave) * kDim + d0 + lane] = v;
+    for (int t = wave; t < n_tokens; t += 8) {
+        const float v                       = sm_out[t][lane];
+        mixed[size_t(t) * kDim + d0 + lane] = v;
         if (mixed_q8) {
-            const float mx                            = q4_wave_max(fabsf(v));
-            const float dq                            = mx / 127.0f;
-            mixed_q8[size_t(wave) * kDim + d0 + lane] = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / dq));
+            const float mx                         = q4_wave_max(fabsf(v));
+            const float dq                         = mx / 127.0f;
+            mixed_q8[size_t(t) * kDim + d0 + lane] = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / dq));
             if (lane == 0) {
-                mixed_d[size_t(wave) * (kDim / 32) + grp] = __half2float(__float2half_rn(dq));
+                mixed_d[size_t(t) * (kDim / 32) + grp] = __half2float(__float2half_rn(dq));
             }
         }
     }
@@ -628,15 +610,158 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
 // WAIT: even better — ALL 4 K-splits for 1 row live in the SAME 128-thread CTA (4 waves = 2048 cols/wave),
 // reducing directly in LDS with ZERO global partial buffer and ZERO second kernel launch!!
 // Grid: rows (260 or 256 CTAs = 6.5 CTAs/CU = 26 waves/CU -> 100% CU saturation!), Block: 128 threads (4 waves).
+// WMMA 16x16x16 INT8 fused hc_up (256 -> 8192) + sigmoid(gate)*xn + mean_4 -> mixed + Q8_1 for T=5..16!
+// Grid: 64 CTAs (kDim/32 = 64 Q8_1 groups), Block: 256 threads (8 waves = 8 K-groups of 32 cols!).
+// Loads lo_q8/lo_d ONCE and w_up ONCE across all 16 tokens; 10 KiB LDS, ~36 VGPRs, 16 WMMAs/wave.
+using Q4WmmaI4 = int __attribute__((ext_vector_type(4)));
+using Q4WmmaI8 = int __attribute__((ext_vector_type(8)));
+
 template <int Type>
+__global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
+                                                                  const int8_t * __restrict__ lo_q8,
+                                                                  const float * __restrict__ lo_d,
+                                                                  const float * __restrict__ xn,
+                                                                  float * __restrict__ mixed,
+                                                                  int8_t * __restrict__ mixed_q8,
+                                                                  float * __restrict__ mixed_d,
+                                                                  int n_tokens) {
+    static_assert(Type == 8 || Type == 100 || Type == 101);
+    __shared__ float partial[8][8][32];
+    __shared__ float sm_out[16][32];
+
+    const int tid   = int(threadIdx.x);
+    const int wave  = tid >> 5;   // 0..7 = K-group g (8 groups of 32 = 256 cols!)
+    const int lane  = tid & 31;
+    const int col   = lane & 15;  // 0..15 (output row within 16-row half, or token idx)
+    const int plane = lane >> 4;  // 0..1
+    const int grp   = int(blockIdx.x);
+    const int d0    = grp * 32;
+    const int token = 2 * wave + plane;
+
+    // Load lo_q8 and lo_d ONCE per K-group wave and reuse across all 2 halves x 4 streams!
+    Q4WmmaI4 input = {};
+    float    sx    = 0.0f;
+    if (col < n_tokens) {
+        const size_t group = size_t(col) * 8 + wave;
+        const uint4  xv    = reinterpret_cast<const uint4 *>(lo_q8 + group * 32)[plane];
+        input              = Q4WmmaI4{ int(xv.x), int(xv.y), int(xv.z), int(xv.w) };
+        if (!plane) {
+            sx = lo_d[group];
+        }
+    }
+    float sx_shfl[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sx_shfl[i] = __shfl(sx, 2 * i + plane, 32);
+    }
+
+    const auto * wdata = static_cast<const unsigned char *>(w_up.data);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int d       = d0 + half * 16 + col;
+        float     acc_dim = 0.0f;
+#pragma unroll
+        for (int s = 0; s < kHC; ++s) {
+            const int row = s * kDim + d;
+            Q4WmmaI4  wv{};
+            unsigned  dh = 0u;
+            if constexpr (Type == 8) {
+                const auto * p = wdata + (size_t(row) * 8 + wave) * 34;
+                if (!plane) {
+                    uint16_t hb;
+                    std::memcpy(&hb, p, 2);
+                    dh = hb;
+                }
+                uint64_t q0, q1;
+                std::memcpy(&q0, p + 2 + plane * 16, 8);
+                std::memcpy(&q1, p + 2 + plane * 16 + 8, 8);
+                wv = Q4WmmaI4{ int(q0 & 0xFFFFFFFFull), int(q0 >> 32), int(q1 & 0xFFFFFFFFull), int(q1 >> 32) };
+            } else if constexpr (Type == 100) {
+                const auto * p = wdata + size_t(row) * 144;
+                if (!plane) {
+                    dh            = reinterpret_cast<const uint16_t *>(p)[wave];
+                    const uint4 v = reinterpret_cast<const uint4 *>(p + 16)[wave];
+                    wv            = Q4WmmaI4{ int(v.x), int(v.y), int(v.z), int(v.w) };
+                }
+            } else {
+                const auto * p = wdata + size_t(row) * 272;
+                if (!plane) {
+                    dh = reinterpret_cast<const uint16_t *>(p)[wave];
+                }
+                const uint4 v = reinterpret_cast<const uint4 *>(p + 16)[2 * wave + plane];
+                wv            = Q4WmmaI4{ int(v.x), int(v.y), int(v.z), int(v.w) };
+            }
+            const float dw = __half2float(__ushort_as_half(uint16_t(__shfl(int(dh), col, 32))));
+            float       sub_sum[4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                Q4WmmaI4 a = {}, b = {};
+                if constexpr (Type == 100) {
+                    const unsigned word = unsigned(__shfl(wv[h], col, 32));
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const unsigned nib = (word >> (4 * j)) & 0x0f0f0f0fu;
+                        a[j]               = int(((nib | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                        b[j]               = __shfl(input[h], col + j * 16, 32);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int k = 2 * (h & 1) + j, src = col + (h >> 1) * 16;
+                        a[j] = __shfl(wv[k], src, 32);
+                        b[j] = __shfl(input[k], src, 32);
+                    }
+                }
+                const Q4WmmaI8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, Q4WmmaI8{}, false);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    partial[wave][i][lane] = (dw * sx_shfl[i]) * float(dot[i]);
+                }
+                __syncthreads();
+                if (token < n_tokens) {
+                    const float p0 = partial[0][wave][lane] + partial[4][wave][lane];
+                    const float p1 = partial[1][wave][lane] + partial[5][wave][lane];
+                    const float p2 = partial[2][wave][lane] + partial[6][wave][lane];
+                    const float p3 = partial[3][wave][lane] + partial[7][wave][lane];
+                    sub_sum[h]     = (p0 + p2) + (p1 + p3);
+                }
+                __syncthreads();
+            }
+            if (token < n_tokens) {
+                const float gsum = (sub_sum[0] + sub_sum[2]) + (sub_sum[1] + sub_sum[3]);
+                const float sig  = 1.0f / (1.0f + expf(-gsum));
+                acc_dim          = fmaf(xn[size_t(token) * kHCDim + size_t(s) * kDim + d], sig, acc_dim);
+            }
+        }
+        if (token < n_tokens) {
+            sm_out[token][half * 16 + col] = 0.25f * acc_dim;
+        }
+    }
+    __syncthreads();
+
+    for (int t = wave; t < n_tokens; t += 8) {
+        const float v                       = sm_out[t][lane];
+        mixed[size_t(t) * kDim + d0 + lane] = v;
+        if (mixed_q8) {
+            const float mx                         = q4_wave_max(fabsf(v));
+            const float dq                         = mx / 127.0f;
+            mixed_q8[size_t(t) * kDim + d0 + lane] = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / dq));
+            if (lane == 0) {
+                mixed_d[size_t(t) * (kDim / 32) + grp] = __half2float(__float2half_rn(dq));
+            }
+        }
+    }
+}
+
+template <int Type, int MaxT = 4>
 __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
                                                              const int8_t * __restrict__ x_q8,
                                                              const float * __restrict__ x_d,
                                                              float * __restrict__ out,
                                                              int n_tokens) {
-    __shared__ float sm[4][4];  // [wave][t]
-    const int        first = 4 * int(blockIdx.y);
-    n_tokens               = min(4, n_tokens - first);
+    __shared__ float sm[4][MaxT];  // [wave][t]
+    const int        first = MaxT * int(blockIdx.y);
+    n_tokens               = min(MaxT, n_tokens - first);
     x_q8 += first * kHCDim;
     x_d += first * (kHCDim / 32);
     out += first * w.rows;
@@ -652,7 +777,7 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
     const int sb_end = sb_beg + 8;
     const int groups = kHCDim >> 5;            // 256
 
-    float acc[4] = {};
+    float acc[MaxT] = {};
     if constexpr (Type == 100) {
         const unsigned char * rptr = static_cast<const unsigned char *>(w.data) + size_t(row) * 32 * 144;
 #pragma unroll 2
@@ -665,16 +790,13 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
             const unsigned lo   = (((word & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
             const unsigned hi   = ((((word >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
             const int      blk  = sb * 8 + g;
-#pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                if (t < n_tokens) {
-                    const size_t   grp   = size_t(t) * groups + blk;
-                    const unsigned xv_lo = q4_packed_at(x_q8 + grp * 32 + 4 * sub);
-                    const unsigned xv_hi = q4_packed_at(x_q8 + grp * 32 + 16 + 4 * sub);
-                    int            dot   = __builtin_amdgcn_sudot4(true, lo, true, xv_lo, 0, false);
-                    dot                  = __builtin_amdgcn_sudot4(true, hi, true, xv_hi, dot, false);
-                    acc[t] += (dw * x_d[grp]) * float(dot);
-                }
+            for (int t = 0; t < n_tokens; ++t) {
+                const size_t   grp   = size_t(t) * groups + blk;
+                const unsigned xv_lo = q4_packed_at(x_q8 + grp * 32 + 4 * sub);
+                const unsigned xv_hi = q4_packed_at(x_q8 + grp * 32 + 16 + 4 * sub);
+                int            dot   = __builtin_amdgcn_sudot4(true, lo, true, xv_lo, 0, false);
+                dot                  = __builtin_amdgcn_sudot4(true, hi, true, xv_hi, dot, false);
+                acc[t] += (dw * x_d[grp]) * float(dot);
             }
         }
     } else if constexpr (Type == 101) {
@@ -687,16 +809,13 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
             const float dw  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (sc2 >> 16) : (sc2 & 0xFFFFu))));
             const uint2 q2  = reinterpret_cast<const uint2 *>(p + 16)[lane];
             const int   blk = sb * 8 + g;
-#pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                if (t < n_tokens) {
-                    const size_t   grp = size_t(t) * groups + blk;
-                    const unsigned xv0 = q4_packed_at(x_q8 + grp * 32 + 8 * sub);
-                    const unsigned xv1 = q4_packed_at(x_q8 + grp * 32 + 8 * sub + 4);
-                    int            dot = __builtin_amdgcn_sudot4(true, q2.x, true, xv0, 0, false);
-                    dot                = __builtin_amdgcn_sudot4(true, q2.y, true, xv1, dot, false);
-                    acc[t] += (dw * x_d[grp]) * float(dot);
-                }
+            for (int t = 0; t < n_tokens; ++t) {
+                const size_t   grp = size_t(t) * groups + blk;
+                const unsigned xv0 = q4_packed_at(x_q8 + grp * 32 + 8 * sub);
+                const unsigned xv1 = q4_packed_at(x_q8 + grp * 32 + 8 * sub + 4);
+                int            dot = __builtin_amdgcn_sudot4(true, q2.x, true, xv0, 0, false);
+                dot                = __builtin_amdgcn_sudot4(true, q2.y, true, xv1, dot, false);
+                acc[t] += (dw * x_d[grp]) * float(dot);
             }
         }
     } else {
@@ -706,28 +825,24 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
         for (int blk = sb_beg * 8 + g; blk < sb_end * 8; blk += 8) {
             const unsigned char * p  = rptr + size_t(blk) * 34;
             const float           dw = q4_half_at(p);
-            const unsigned        q0 = q4_packed_at(p + 2 + 8 * sub);
-            const unsigned        q1 = q4_packed_at(p + 2 + 8 * sub + 4);
-#pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                if (t < n_tokens) {
-                    const size_t   grp = size_t(t) * groups + blk;
-                    const unsigned xv0 = q4_packed_at(x_q8 + grp * 32 + 8 * sub);
-                    const unsigned xv1 = q4_packed_at(x_q8 + grp * 32 + 8 * sub + 4);
-                    int            dot = __builtin_amdgcn_sudot4(true, q0, true, xv0, 0, false);
-                    dot                = __builtin_amdgcn_sudot4(true, q1, true, xv1, dot, false);
-                    acc[t] += (dw * x_d[grp]) * float(dot);
-                }
+            uint64_t              qw;
+            std::memcpy(&qw, p + 2 + 8 * sub, 8);
+            const unsigned q0 = unsigned(qw & 0xFFFFFFFFull);
+            const unsigned q1 = unsigned(qw >> 32);
+            for (int t = 0; t < n_tokens; ++t) {
+                const size_t   grp = size_t(t) * groups + blk;
+                const unsigned xv0 = q4_packed_at(x_q8 + grp * 32 + 8 * sub);
+                const unsigned xv1 = q4_packed_at(x_q8 + grp * 32 + 8 * sub + 4);
+                int            dot = __builtin_amdgcn_sudot4(true, q0, true, xv0, 0, false);
+                dot                = __builtin_amdgcn_sudot4(true, q1, true, xv1, dot, false);
+                acc[t] += (dw * x_d[grp]) * float(dot);
             }
         }
     }
-#pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        if (t < n_tokens) {
-            const float s = q4_wave_sum(acc[t]);
-            if (lane == 0) {
-                sm[wave][t] = s;
-            }
+    for (int t = 0; t < n_tokens; ++t) {
+        const float s = q4_wave_sum(acc[t]);
+        if (lane == 0) {
+            sm[wave][t] = s;
         }
     }
     __syncthreads();
@@ -891,22 +1006,23 @@ __global__ __launch_bounds__(256) void qwen4_shared_gu_silu_quant_kernel(Matrix 
 // 3. BF16 Matrix-Vector Projection (four tokens per grid.y tile for PLE and QSA)
 // ============================================================================
 // Coalesced uint4 BF16 loads (8 BF16s per lane x 32 lanes = 256 cols/iter!).
-// Grid: ((rows + 3) / 4, (n_tokens + 3) / 4), Block: 128 (4 waves/CTA).
+// MaxT=4 for T<=4, MaxT=16 for T=5..16 (single weight read across all 16 rows!).
+template <int MaxT = 4>
 __global__ __launch_bounds__(128) void bf16_matvec_kernel(Matrix w,
                                                           const float * __restrict__ x,
                                                           float * __restrict__ y,
                                                           int n_tokens) {
-    const int first = int(blockIdx.y) * 4;
+    const int first = int(blockIdx.y) * MaxT;
     x += first * w.cols;
     y += first * w.rows;
-    n_tokens -= first;
+    n_tokens       = min(MaxT, n_tokens - first);
     const int row  = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
     const int lane = int(threadIdx.x) & 31;
     if (row >= w.rows) {
         return;
     }
-    const uint16_t * wr     = static_cast<const uint16_t *>(w.data) + size_t(row) * w.cols;
-    float            acc[4] = {};
+    const uint16_t * wr        = static_cast<const uint16_t *>(w.data) + size_t(row) * w.cols;
+    float            acc[MaxT] = {};
     for (int k = lane * 8; k < w.cols; k += 256) {
         const uint4    u    = *reinterpret_cast<const uint4 *>(wr + k);
         const uint32_t v[4] = { u.x, u.y, u.z, u.w };
@@ -916,29 +1032,23 @@ __global__ __launch_bounds__(128) void bf16_matvec_kernel(Matrix w,
             wf[2 * j + 0] = __uint_as_float((v[j] & 0xFFFFu) << 16);
             wf[2 * j + 1] = __uint_as_float(v[j] & 0xFFFF0000u);
         }
-#pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            if (t < n_tokens) {
-                const float4 * xp = reinterpret_cast<const float4 *>(x + size_t(t) * w.cols + k);
-                const float4   x0 = xp[0], x1 = xp[1];
-                acc[t] = fmaf(wf[0], x0.x, acc[t]);
-                acc[t] = fmaf(wf[1], x0.y, acc[t]);
-                acc[t] = fmaf(wf[2], x0.z, acc[t]);
-                acc[t] = fmaf(wf[3], x0.w, acc[t]);
-                acc[t] = fmaf(wf[4], x1.x, acc[t]);
-                acc[t] = fmaf(wf[5], x1.y, acc[t]);
-                acc[t] = fmaf(wf[6], x1.z, acc[t]);
-                acc[t] = fmaf(wf[7], x1.w, acc[t]);
-            }
+        for (int t = 0; t < n_tokens; ++t) {
+            const float4 * xp = reinterpret_cast<const float4 *>(x + size_t(t) * w.cols + k);
+            const float4   x0 = xp[0], x1 = xp[1];
+            acc[t] = fmaf(wf[0], x0.x, acc[t]);
+            acc[t] = fmaf(wf[1], x0.y, acc[t]);
+            acc[t] = fmaf(wf[2], x0.z, acc[t]);
+            acc[t] = fmaf(wf[3], x0.w, acc[t]);
+            acc[t] = fmaf(wf[4], x1.x, acc[t]);
+            acc[t] = fmaf(wf[5], x1.y, acc[t]);
+            acc[t] = fmaf(wf[6], x1.z, acc[t]);
+            acc[t] = fmaf(wf[7], x1.w, acc[t]);
         }
     }
-#pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        if (t < n_tokens) {
-            const float sum = q4_wave_sum(acc[t]);
-            if (lane == 0) {
-                y[size_t(t) * w.rows + row] = sum;
-            }
+    for (int t = 0; t < n_tokens; ++t) {
+        const float sum = q4_wave_sum(acc[t]);
+        if (lane == 0) {
+            y[size_t(t) * w.rows + row] = sum;
         }
     }
 }
@@ -1380,17 +1490,17 @@ __global__ __launch_bounds__(32) void qwen4_ple_dequant_iq4nl_kernel(const uint8
 }
 
 // Fast float4 fused Router [256, 2048] + Shared Router [1, 2048] projection (257 CTAs x 128 threads).
-// Eliminates low-occupancy f32_kernel (93 GB/s) and separate qwen4_shared_router_kernel launch!
-// Grid: dim3(257, tiles), Block: 128 (4 waves).
+// MaxT=4 for T<=4, MaxT=16 for T=5..16 (reads 2.1 MB router weights ONCE instead of 4x!).
+template <int MaxT = 4>
 __global__ __launch_bounds__(128) void qwen4_router_shared_f32_kernel(Matrix w_router,
                                                                       const float * __restrict__ w_shared,
                                                                       const float * __restrict__ x,
                                                                       float * __restrict__ out_router,
                                                                       float * __restrict__ out_shared,
                                                                       int n_tokens) {
-    __shared__ float sm[4][4];
-    const int        first = 4 * int(blockIdx.y);
-    n_tokens               = min(4, n_tokens - first);
+    __shared__ float sm[MaxT][4];
+    const int        first = MaxT * int(blockIdx.y);
+    n_tokens               = min(MaxT, n_tokens - first);
     x += size_t(first) * kDim;
     out_router += size_t(first) * 256;
     out_shared += first;
@@ -1402,26 +1512,20 @@ __global__ __launch_bounds__(128) void qwen4_router_shared_f32_kernel(Matrix w_r
     const auto * wp4  = reinterpret_cast<const float4 *>(
         row < 256 ? (static_cast<const float *>(w_router.data) + size_t(row) * kDim) : w_shared);
 
-    float acc[4] = {};
+    float acc[MaxT] = {};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int    c4 = tid + i * 128;  // 4 * 128 = 512 float4s = 2048 floats!
         const float4 wv = wp4[c4];
-#pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            if (t < n_tokens) {
-                const float4 xv = reinterpret_cast<const float4 *>(x + size_t(t) * kDim)[c4];
-                acc[t]          = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[t]))));
-            }
+        for (int t = 0; t < n_tokens; ++t) {
+            const float4 xv = reinterpret_cast<const float4 *>(x + size_t(t) * kDim)[c4];
+            acc[t]          = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[t]))));
         }
     }
-#pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        if (t < n_tokens) {
-            const float ws = q4_wave_sum(acc[t]);
-            if (lane == 0) {
-                sm[t][wave] = ws;
-            }
+    for (int t = 0; t < n_tokens; ++t) {
+        const float ws = q4_wave_sum(acc[t]);
+        if (lane == 0) {
+            sm[t][wave] = ws;
         }
     }
     __syncthreads();
@@ -1499,6 +1603,131 @@ __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
         if (lane == 0) {
             out[size_t(t) * w.rows + row] = sum;
         }
+    }
+}
+
+// WMMA 16x16x16 INT8 Q6_K wide projection for T=5..16 (reads 417 MB Q6_K lm_head ONCE at full bandwidth!).
+// Each 16-element Q6_K sub-block maps 1-to-1 to one 16x16x16 INT8 WMMA.
+// Grid: (w.rows + 15) / 16, Block: 256 (8 waves = 8 superblocks in parallel; 8 KiB LDS).
+__global__ __launch_bounds__(256) void qwen4_q6k_wmma_kernel(Matrix w,
+                                                             const int8_t * __restrict__ x_q8,
+                                                             const float * __restrict__ x_d,
+                                                             float * __restrict__ out,
+                                                             int n_tokens) {
+    const int lane     = int(threadIdx.x) & 31;
+    const int wave     = int(threadIdx.x) >> 5;
+    const int col      = lane & 15;
+    const int plane    = lane >> 4;
+    const int row      = int(blockIdx.x) * 16 + col;
+    const int n_blocks = w.cols >> 8;
+    const int groups   = w.cols >> 5;
+
+    float acc[8] = {};
+    for (int blk = wave; blk < n_blocks; blk += 8) {
+        const unsigned char * p    = static_cast<const unsigned char *>(w.data) + (size_t(row) * n_blocks + blk) * 210;
+        uint16_t              dh16 = 0u;
+        uint32_t              sc_u[4] = {};
+        if (row < w.rows && !plane) {
+            std::memcpy(&dh16, p + 208, 2);
+            uint64_t s0, s1;
+            std::memcpy(&s0, p + 192, 8);
+            std::memcpy(&s1, p + 200, 8);
+            sc_u[0] = uint32_t(s0 & 0xFFFFFFFFull);
+            sc_u[1] = uint32_t(s0 >> 32);
+            sc_u[2] = uint32_t(s1 & 0xFFFFFFFFull);
+            sc_u[3] = uint32_t(s1 >> 32);
+        }
+        const float dw = __half2float(__ushort_as_half(uint16_t(__shfl(int(dh16), col, 32))));
+
+#pragma unroll 1
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+            uint32_t qh[4] = {};
+            if (row < w.rows) {
+                uint64_t a, b;
+                std::memcpy(&a, p + 128 + half_idx * 32 + plane * 16, 8);
+                std::memcpy(&b, p + 128 + half_idx * 32 + plane * 16 + 8, 8);
+                qh[0] = uint32_t(a);
+                qh[1] = uint32_t(a >> 32);
+                qh[2] = uint32_t(b);
+                qh[3] = uint32_t(b >> 32);
+            }
+#pragma unroll 1
+            for (int pl4 = 0; pl4 < 4; ++pl4) {
+                uint32_t ql[4] = {};
+                if (row < w.rows) {
+                    const int ql_off = half_idx * 64 + (pl4 & 1) * 32 + plane * 16;
+                    uint64_t  a, b;
+                    std::memcpy(&a, p + ql_off, 8);
+                    std::memcpy(&b, p + ql_off + 8, 8);
+                    ql[0] = uint32_t(a);
+                    ql[1] = uint32_t(a >> 32);
+                    ql[2] = uint32_t(b);
+                    ql[3] = uint32_t(b >> 32);
+                }
+                const int g   = half_idx * 4 + pl4;
+                const int grp = blk * 8 + g;
+
+                Q4WmmaI4 input = {};
+                float    sx    = 0.0f;
+                if (col < n_tokens) {
+                    const size_t xgrp = size_t(col) * groups + grp;
+                    const uint4  xv   = reinterpret_cast<const uint4 *>(x_q8 + xgrp * 32)[plane];
+                    input             = Q4WmmaI4{ int(xv.x), int(xv.y), int(xv.z), int(xv.w) };
+                    if (!plane) {
+                        sx = x_d[xgrp];
+                    }
+                }
+                float sx_shfl[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sx_shfl[i] = __shfl(sx, 2 * i + plane, 32);
+                }
+
+                const int lo_sh = 4 * (pl4 >> 1);
+                const int hi_sh = 2 * pl4;
+                Q4WmmaI4  w_sub;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned v = ((ql[j] >> lo_sh) & 0x0f0f0f0fu) | (((qh[j] >> hi_sh) & 0x03030303u) << 4);
+                    w_sub[j]         = int(((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+                }
+                const uint32_t sc_word = uint32_t(__shfl(int(sc_u[g >> 1]), col, 32));
+#pragma unroll 1
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int src = col + sub * 16;
+                    Q4WmmaI4  a, b;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        a[j] = __shfl(w_sub[j], src, 32);
+                        b[j] = __shfl(input[j], src, 32);
+                    }
+                    const Q4WmmaI8 dot =
+                        __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, Q4WmmaI8{}, false);
+                    const int   sc_b   = ((g & 1) * 2 + sub) * 8;
+                    const int   sc     = int(int8_t((sc_word >> sc_b) & 0xFFu));
+                    const float wscale = dw * float(sc);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[i] = fmaf(wscale * sx_shfl[i], float(dot[i]), acc[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    __shared__ float partial[8][8][32];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        partial[wave][i][lane] = acc[i];
+    }
+    __syncthreads();
+    const int token = 2 * wave + plane;
+    if (token < n_tokens && row < w.rows) {
+        const float p0                    = partial[0][wave][lane] + partial[4][wave][lane];
+        const float p1                    = partial[1][wave][lane] + partial[5][wave][lane];
+        const float p2                    = partial[2][wave][lane] + partial[6][wave][lane];
+        const float p3                    = partial[3][wave][lane] + partial[7][wave][lane];
+        out[size_t(token) * w.rows + row] = (p0 + p2) + (p1 + p3);
     }
 }
 

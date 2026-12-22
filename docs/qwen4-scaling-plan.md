@@ -110,12 +110,23 @@
   - Qwen 4 M4 MQ4: `159.0 → 204.3` warm burst / **`204.0`** sustained (beats upstream ROCm on both burst and sustained!), TTFT p50/p95 **`442 / 444 ms`**.
   - `4` and `8` clients also jumped: Qwen 3.6 M3 `118.1 / 159.3`, M4 MQ4 `130.1 / 167.3`; Qwen 4 M3 `101.3 / 138.5`, M4 MQ4 `108.6 / 154.7`.
 
-### Phase 4 — Steady-State 16-Row Decode Kernel Overhaul (Beat Upstream ROCm on Pure AR)
-- **Files:** `src/quantization/m4_wmma.hpp`, `src/quantization/m4_quant.hip`, `src/decode/m4_trunk.hip`, `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_kernels.hpp`
-- Redesign `wmma_wide_kernel` to use 2 full `16×16×16` WMMA ops + `acc[8]` (`~88` VGPRs, `8 KiB` LDS, `2–4 CTAs/CU`, double-buffered loads).
-- Unified cross-batch fused MoE (`Gate+Up+SiLU+Q8_1` + multi-token tiled/WMMA expert kernels + direct weighted `Down` accumulation) for both Qwen 3.6 and Qwen 4.
-- Qwen 4 16-row host/HC cleanup: pinned host PLE staging with GPU `IQ4_NL` dequant, 16-row shared-weight HC projections, single-pass shared expert on Qwen 3.6.
-- **Target:** Qwen 3.6 16-client native `≥ 220` / MQ4 `≥ 230 tok/s`; Qwen 4 native `≥ 200` / MQ4 `≥ 220 tok/s` (burst & sustained).
+### Phase 4 — Steady-State 16-Row Decode Kernel Overhaul (`GUNG-255`, Complete)
+- **Files:** `src/quantization/m4_wmma.hpp`, `src/decode/m4_router.hpp`, `src/decode/m4_trunk.hip`, `src/qwen4/qwen4_kernels.hpp`, `src/qwen4/qwen4_engine.hip`, `tests/gpu/qwen4/qwen4_kernels_test.hip`
+- `wmma_wide_kernel`: switched `Q8_0` loads to 64-bit `memcpy` and shrank LDS `partial` from `32 KiB` to `8 KiB` (`4×` CTA occupancy) while remaining bit-exact (`max KLD 0`).
+- Qwen 4 16-row decode (`71.14 → 57.28 ms` GPU/step, `-13.86 ms/step`):
+  - Added WMMA `16×16×16` INT8 `qwen4_q6k_wmma_kernel` (`94` VGPRs, `0` spills, `8 KiB` LDS), cutting `Q6_K` `lm_head` from `11.73 ms` to `3.31 ms` (`3.54×`, `140.9 dB` SNR).
+  - Added bit-exact WMMA `hc_up_collapse_wmma_kernel` (`50–56` VGPRs, `0` spills, `10 KiB` LDS), cutting `hc_up` from `7.21 ms` to `1.99 ms` (`3.6×`).
+  - Added 16-row single-read `hc_down_splitk_kernel<Type, 16>`, `qwen4_router_shared_f32_kernel<16>`, `bf16_matvec_kernel<16>`, and wide WMMA `sh_gate`/`sh_up`.
+- Qwen 3.6 16-row decode:
+  - Ported 0-spill 512-thread `float4` pure-read/compute/pure-write burst `replay_recur_gatednorm_quant_wide_2k` (`58` VGPRs, `0` spills, `2 KiB` LDS).
+  - Added cross-batch `trunk_group_experts_kernel` + fused `trunk_moe_gu_silu_quant_kernel<12/13/14>` + `trunk_grouped_down_kernel<12/13/14>` (`0` spills), reading each unique active expert once across all 16 tokens instead of 4× per-tile.
+  - Added 16-row single-read `float4` `trunk_f32_wide_kernel`, fused `trunk_router_shared_f32_kernel`, zero-spill `router_rows<8>`, and wide WMMA `SharedGate`/`SharedUp` + fused `trunk_silu_mul_quant_kernel`.
+- **Measured (3-rep medians, 33-token prompts, 64 output, 16 slots × 512 ctx — beats upstream ROCm `8fc9d4a` on BOTH models even on original unrepacked weights!):**
+  - Qwen 3.6 M3 native (`repack none`, `max KLD 0`, `SNR inf dB`): `1/2/4/8/16` = `59.9 / 71.5 / 130.3 / 182.2 / 235.3` burst, **`235.0`** sustained (beats upstream ROCm `218.4 / 214.5` by `+16.9 / +20.5 tok/s`; TTFT `348 / 349 ms` vs `630 / 638 ms`).
+  - Qwen 3.6 M4 MQ4 (`max KLD 0`, `SNR inf dB`): `1/2/4/8/16` = `88.3 / 96.3 / 152.1 / 199.1 / 248.0` burst, **`248.0`** sustained (`+29.6 / +33.5 tok/s` vs ROCm; TTFT `344 / 341 ms`).
+  - Qwen 4 M3 native (`repack none`, `max KLD 4.37e-13`, `SNR 137.9 dB`): `1/2/4/8/16` = `47.1 / 69.8 / 104.4 / 156.1 / 205.5` burst, **`205.6`** sustained (beats upstream ROCm `195.4 / 169.9` by `+10.1 / +35.7 tok/s`; TTFT `452 / 451 ms` vs `746 / 1,278 ms`).
+  - Qwen 4 M4 MQ4 (`max KLD 0`, `SNR inf dB`): `1/2/4/8/16` = `65.3 / 78.1 / 115.3 / 170.7 / 216.0` burst, **`216.5`** sustained (`+20.6 / +46.6 tok/s` vs ROCm; TTFT `449 / 443 ms`).
+  - All 28/28 CTests and `gungnir-batch-test --wide --mtp --long --scheduler` gates passed.
 
 ### Phase 5 — Batched Multi-Slot Speculation (Post-AR Parity)
 - Once pure AR exceeds upstream ROCm at 16 clients, benchmark shared batched speculative verification (2–8 clients contributing 1–2 draft tokens into one shared 16-row verification batch) to widen the 2–8 client lead without regressing 16-client AR.

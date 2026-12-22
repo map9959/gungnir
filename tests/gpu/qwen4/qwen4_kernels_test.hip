@@ -1030,7 +1030,7 @@ void test_ple_router_q6k() {
     check_hip(hipMemcpy(d_ws, h_ws.data(), h_ws.size() * 4, hipMemcpyHostToDevice), "ws h2d");
     check_hip(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice), "x h2d");
     Matrix m_r{ d_wr, 0, kDim, 256, 1, 0 };
-    qwen4_router_shared_f32_kernel<<<dim3(257, 1), 128>>>(m_r, d_ws, d_x, d_or, d_os, T);
+    qwen4_router_shared_f32_kernel<4><<<dim3(257, 1), 128>>>(m_r, d_ws, d_x, d_or, d_os, T);
     std::vector<float> got_r(T * 256), got_s(T);
     check_hip(hipMemcpy(got_r.data(), d_or, got_r.size() * 4, hipMemcpyDeviceToHost), "or d2h");
     check_hip(hipMemcpy(got_s.data(), d_os, got_s.size() * 4, hipMemcpyDeviceToHost), "os d2h");
@@ -1105,6 +1105,60 @@ void test_ple_router_q6k() {
     std::printf("q6k_gemv: SNR=%.1f dB (max=%.2e)\n", s6, me6);
     if (me6 > 1e-4f) {
         throw std::runtime_error("qwen4_q6k_gemv mismatch");
+    }
+    // 4. Verify qwen4_q6k_wmma_kernel (T=13, rows=37, cols=2048) matches qwen4_q6k_gemv_kernel<1>.
+    {
+        constexpr int        wrows = 37, wcols = 2048, wblks = wcols / 256, wt = 13;
+        std::vector<uint8_t> hw(size_t(wrows) * wblks * 210);
+        for (int r = 0; r < wrows; ++r) {
+            for (int b = 0; b < wblks; ++b) {
+                uint8_t * p = hw.data() + (size_t(r) * wblks + b) * 210;
+                for (int i = 0; i < 208; ++i) {
+                    p[i] = uint8_t((r * 131 + b * 57 + i * 19) & 0xFF);
+                }
+                const uint16_t hb = __half_as_ushort(__float2half_rn(0.05f * (1 + (r + b) % 4)));
+                std::memcpy(p + 208, &hb, 2);
+            }
+        }
+        std::vector<int8_t> hxq(wt * wcols);
+        std::vector<float>  hxd(wt * (wcols / 32));
+        for (size_t i = 0; i < hxq.size(); ++i) {
+            hxq[i] = int8_t(int((i * 37) % 200) - 100);
+        }
+        for (size_t i = 0; i < hxd.size(); ++i) {
+            hxd[i] = 0.02f * (1.0f + std::fabs(det(int(i) + 17)));
+        }
+        uint8_t * dw  = nullptr;
+        int8_t *  dxq = nullptr;
+        float *   dxd = nullptr, *dy_ref = nullptr, *dy_wmma = nullptr;
+        check_hip(hipMalloc(&dw, hw.size()), "w6w");
+        check_hip(hipMalloc(&dxq, hxq.size()), "xqw");
+        check_hip(hipMalloc(&dxd, hxd.size() * 4), "xdw");
+        check_hip(hipMalloc(&dy_ref, wt * wrows * 4), "yrw");
+        check_hip(hipMalloc(&dy_wmma, wt * wrows * 4), "yww");
+        check_hip(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice), "w6w h2d");
+        check_hip(hipMemcpy(dxq, hxq.data(), hxq.size(), hipMemcpyHostToDevice), "xqw h2d");
+        check_hip(hipMemcpy(dxd, hxd.data(), hxd.size() * 4, hipMemcpyHostToDevice), "xdw h2d");
+        Matrix mw{ dw, 14, wcols, wrows, 1, 0 };
+        for (int t = 0; t < wt; ++t) {
+            qwen4_q6k_gemv_kernel<1><<<(wrows + 3) / 4, 128>>>(
+                mw, dxq + size_t(t) * wcols, dxd + size_t(t) * (wcols / 32), dy_ref + size_t(t) * wrows);
+        }
+        qwen4_q6k_wmma_kernel<<<(wrows + 15) / 16, 256>>>(mw, dxq, dxd, dy_wmma, wt);
+        std::vector<float> yref(wt * wrows), ywmma(wt * wrows);
+        check_hip(hipMemcpy(yref.data(), dy_ref, yref.size() * 4, hipMemcpyDeviceToHost), "yrw d2h");
+        check_hip(hipMemcpy(ywmma.data(), dy_wmma, ywmma.size() * 4, hipMemcpyDeviceToHost), "yww d2h");
+        float        mew = 0.f;
+        const double sw  = snr_db(yref, ywmma, mew);
+        std::printf("q6k_wmma: SNR=%.1f dB (max=%.2e)\n", sw, mew);
+        if (sw < 110.0) {
+            throw std::runtime_error("qwen4_q6k_wmma mismatch");
+        }
+        check_hip(hipFree(dw), "free w6w");
+        check_hip(hipFree(dxq), "free xqw");
+        check_hip(hipFree(dxd), "free xdw");
+        check_hip(hipFree(dy_ref), "free yrw");
+        check_hip(hipFree(dy_wmma), "free yww");
     }
     check_hip(hipFree(d_w6), "free w6");
     check_hip(hipFree(d_xq), "free xq");
