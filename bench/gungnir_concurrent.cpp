@@ -254,7 +254,9 @@ template <class Wait> void run(const Options & opts, const Request & request, St
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, Stream::receive);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
+        // Cold 32K requests can exceed 90 s before the first text event.
+        const bool long_context = opts.loom == "32k" || opts.loom == "pf32k";
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, long_context ? 240L : 90L);
     }
     s.start = wait();
     if (curl && headers) {
