@@ -681,8 +681,9 @@ struct Qwen4Engine::Impl {
     float *                    d_trunk_last = nullptr;  // [dec, 8192] saved trunk res_hc for MTP
     // Logits & argmax
     float *                    d_logits     = nullptr;  // [dec, vocab]
-    float *                    d_amx_val    = nullptr;  // [256]
-    int32_t *                  d_amx_idx    = nullptr;  // [256]
+    static constexpr int       kHeadParts   = 128;
+    float *                    d_amx_val    = nullptr;  // [dec, kHeadParts]
+    int32_t *                  d_amx_idx    = nullptr;  // [dec, kHeadParts]
     int32_t *                  d_draft_ids  = nullptr;
     int32_t *                  d_argmax     = nullptr;  // [dec]
 
@@ -1049,8 +1050,8 @@ struct Qwen4Engine::Impl {
         d_mtp_eh_d   = alloc<float>(4 * 128);
         d_trunk_last = alloc<float>(dec * kHCDim);
         d_logits     = alloc<float>(dec * vocab);
-        d_amx_val    = alloc<float>(256);
-        d_amx_idx    = alloc<int32_t>(256);
+        d_amx_val    = alloc<float>(dec * kHeadParts);
+        d_amx_idx    = alloc<int32_t>(dec * kHeadParts);
         d_argmax     = alloc<int32_t>(dec);
         // Only the single-request 16K Q6_K policy uses context buckets.
         if (has_mtp_block && cfg.parallel == 1 && head.type == 14 && cfg.draft_vocab_limit == 16384 &&
@@ -2371,10 +2372,14 @@ struct Qwen4Engine::Impl {
             ctrl.tokens = 1;
             hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl=1");
             run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, 1);
-            project_dense(head, d_mixed_q8, d_mixed_d, d_logits, 1);
-            qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, vocab);
-            qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
+            target_head(1);
         }
+    }
+
+    void target_head(int rows) {
+        project_dense(head, d_mixed_q8, d_mixed_d, d_logits, rows);
+        qwen4_argmax_stage1_kernel<<<dim3(kHeadParts, rows), 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, vocab);
+        qwen4_argmax_stage2_kernel<<<rows, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, kHeadParts);
     }
 
     // Emit the full 40-layer Qwen 4 decode body + logits + argmax onto `stream` (graph-capture-safe!).
@@ -2473,12 +2478,7 @@ struct Qwen4Engine::Impl {
 
         if (want_logits) {
             run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, n_tokens);
-            project_dense(head, d_mixed_q8, d_mixed_d, d_logits, n_tokens);
-            for (int t = 0; t < n_tokens; ++t) {
-                qwen4_argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits + size_t(t) * vocab, d_amx_val, d_amx_idx,
-                                                                    vocab);
-                qwen4_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax + t, 128);
-            }
+            target_head(n_tokens);
         }
     }
 
@@ -3047,12 +3047,7 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
         ctrl.tokens = (n_fin - 1) % 4 + 1;
         hip_check(hipMemcpyAsync(e.d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, e.stream), "multi ctrl");
         e.run_hc_mix_decode(e.output_hc_norm, e.output_hc_down, e.output_hc_up, false, false, n_fin);
-        e.project_dense(e.head, e.d_mixed_q8, e.d_mixed_d, e.d_logits, n_fin);
-        for (int f = 0; f < n_fin; ++f) {
-            qwen4_argmax_stage1_kernel<<<128, 256, 0, e.stream>>>(e.d_logits + size_t(f) * e.vocab, e.d_amx_val,
-                                                                  e.d_amx_idx, e.vocab);
-            qwen4_argmax_stage2_kernel<<<1, 256, 0, e.stream>>>(e.d_amx_val, e.d_amx_idx, e.d_argmax + f, 128);
-        }
+        e.target_head(n_fin);
         std::vector<int32_t> fin_seeds(static_cast<size_t>(n_fin));
         hip_check(hipMemcpyAsync(fin_seeds.data(), e.d_argmax, size_t(n_fin) * sizeof(int32_t), hipMemcpyDeviceToHost,
                                  e.stream),

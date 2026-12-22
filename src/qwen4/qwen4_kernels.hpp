@@ -1727,29 +1727,22 @@ __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
     float acc[T] = {};
     for (int blk = 0; blk < n_blocks; ++blk) {
         const unsigned char * p  = row_ptr + size_t(blk) * 210;
-        uint32_t              ql = 0u, qh = 0u, scales = 0u;
-        uint16_t              dh16 = 0u;
+        // Each lane owns the same low word for both planes. Adjacent
+        // groups of eight lanes share high bits; let the coalescer handle
+        // duplicate addresses instead of shuffling across the wave.
+        uint32_t              ql, qh;
+        uint16_t              dh16;
         std::memcpy(&ql, p + size_t(lane) * 4, 4);
-        if (lane < 16) {
-            std::memcpy(&qh, p + 128 + size_t(lane) * 4, 4);
-        }
-        if (lane < 4) {
-            std::memcpy(&scales, p + 192 + size_t(lane) * 4, 4);
-        }
-        if (lane == 0) {
-            std::memcpy(&dh16, p + 208, 2);
-        }
-        const float d     = __half2float(__ushort_as_half(uint16_t(__shfl(int(dh16), 0, 32))));
+        std::memcpy(&qh, p + 128 + (lane / 16 * 8 + lane % 8) * 4, 4);
+        std::memcpy(&dh16, p + 208, 2);
+        const float d     = __half2float(__ushort_as_half(dh16));
         float       sd[T] = {};
 #pragma unroll
         for (int plane = 0; plane < 2; ++plane) {
             const int      g     = 4 * (lane / 16) + (lane % 16) / 8 + 2 * plane;
             const int      idx   = 2 * g + (lane % 8) / 4;
-            const int      sc    = int(int8_t(__shfl(int(scales), idx / 4, 32) >> ((idx % 4) * 8)));
-            const int      pl4   = g % 4;
-            const unsigned lo    = unsigned(__shfl(int(ql), (g / 4) * 16 + (pl4 % 2) * 8 + (lane % 8), 32));
-            const unsigned hi    = unsigned(__shfl(int(qh), (g / 4) * 8 + (lane % 8), 32));
-            const unsigned v     = ((lo >> (4 * (pl4 / 2))) & 0x0f0f0f0fu) | (((hi >> (2 * pl4)) & 0x03030303u) << 4);
+            const int      sc    = int(int8_t(p[192 + idx]));
+            const unsigned v     = ((ql >> (4 * plane)) & 0x0f0f0f0fu) | (((qh >> (2 * (g % 4))) & 0x03030303u) << 4);
             const unsigned pack  = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
             const int      start = 4 * (lane % 8);
 #pragma unroll
@@ -3949,6 +3942,9 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * 
                                                                   int             n,
                                                                   const int32_t * ids    = nullptr,
                                                                   int             prefix = 0) {
+    // One grid row per query, including when the verifier needs all scores
+    // for subsequent contextual drafting.
+    logits += size_t(blockIdx.y) * n;
     __shared__ float   sv[8];
     __shared__ int32_t si[8];
     const int          tid  = int(threadIdx.x);
@@ -3991,8 +3987,9 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * 
             }
         }
         if (lane == 0) {
-            part_val[blockIdx.x] = mx;
-            part_idx[blockIdx.x] = id;
+            const int part = blockIdx.y * gridDim.x + blockIdx.x;
+            part_val[part] = mx;
+            part_idx[part] = id;
         }
     }
 }
@@ -4001,6 +3998,8 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage2_kernel(const float * 
                                                                   const int32_t * __restrict__ part_idx,
                                                                   int32_t * __restrict__ out_id,
                                                                   int n_parts) {
+    part_val += blockIdx.x * n_parts;
+    part_idx += blockIdx.x * n_parts;
     __shared__ float   sv[8];
     __shared__ int32_t si[8];
     const int          tid  = int(threadIdx.x);
@@ -4043,7 +4042,7 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage2_kernel(const float * 
             }
         }
         if (lane == 0) {
-            *out_id = id;
+            out_id[blockIdx.x] = id;
         }
     }
 }

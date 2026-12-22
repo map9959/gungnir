@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 using namespace gungnir;
@@ -1193,11 +1194,54 @@ void test_ple_router_q6k() {
         if (sw < 110.0) {
             throw std::runtime_error("qwen4_q6k_wmma mismatch");
         }
+        // Shared weights must give exactly the same scores as independent
+        // queries, including the final partial workgroup.
+        auto verify = [&](auto count) {
+            constexpr int T = decltype(count)::value;
+            qwen4_q6k_gemv_kernel<T><<<(wrows + 3) / 4, 128>>>(mw, dxq, dxd, dy_wmma);
+            check_hip(hipMemcpy(ywmma.data(), dy_wmma, T * wrows * sizeof(float), hipMemcpyDeviceToHost), "shared Q6");
+            for (int i = 0; i < T * wrows; ++i) {
+                if (!std::isfinite(ywmma[i]) || ywmma[i] != yref[i]) {
+                    throw std::runtime_error("shared Q6 score mismatch");
+                }
+            }
+        };
+        verify(std::integral_constant<int, 2>{});
+        verify(std::integral_constant<int, 3>{});
+        verify(std::integral_constant<int, 4>{});
         check_hip(hipFree(dw), "free w6w");
         check_hip(hipFree(dxq), "free xqw");
         check_hip(hipFree(dxd), "free xdw");
         check_hip(hipFree(dy_ref), "free yrw");
         check_hip(hipFree(dy_wmma), "free yww");
+    }
+    // Distinct winners per row with tied maxima across reduction partitions.
+    {
+        constexpr int n = 773, parts = 3;
+        std::vector<float> scores(kMaxARRows * n, -3.f);
+        for (int t = 0; t < kMaxARRows; ++t) {
+            scores[t * n + 511 - t] = scores[t * n + 769] = -1.f;
+        }
+        float * logits = nullptr, *values = nullptr;
+        int * ids = nullptr, *out = nullptr;
+        check_hip(hipMalloc(&logits, scores.size() * sizeof(float)), "logits");
+        check_hip(hipMalloc(&values, kMaxARRows * parts * sizeof(float)), "partial values");
+        check_hip(hipMalloc(&ids, kMaxARRows * parts * sizeof(int)), "partial ids");
+        check_hip(hipMalloc(&out, kMaxARRows * sizeof(int)), "winners");
+        check_hip(hipMemcpy(logits, scores.data(), scores.size() * sizeof(float), hipMemcpyHostToDevice), "logits");
+        qwen4_argmax_stage1_kernel<<<dim3(parts, kMaxARRows), 256>>>(logits, values, ids, n);
+        qwen4_argmax_stage2_kernel<<<kMaxARRows, 256>>>(values, ids, out, parts);
+        int winners[kMaxARRows];
+        check_hip(hipMemcpy(winners, out, sizeof(winners), hipMemcpyDeviceToHost), "winners");
+        for (int t = 0; t < kMaxARRows; ++t) {
+            if (winners[t] != 511 - t) {
+                throw std::runtime_error("multi-row argmax tie mismatch");
+            }
+        }
+        check_hip(hipFree(logits), "free logits");
+        check_hip(hipFree(values), "free partial values");
+        check_hip(hipFree(ids), "free partial ids");
+        check_hip(hipFree(out), "free winners");
     }
     // 5. Verify shared_gu_silu_t1<8> matches shared_gu_silu_quant<8>.
     {
