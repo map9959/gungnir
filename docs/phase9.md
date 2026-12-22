@@ -62,6 +62,22 @@ and replay on original and MQ4 weights. The mixed schedule exercised two
 and six rejected spans respectively, with zero subsequent AR KLD against
 isolated execution at the same chunk sizes.
 
+### Four-predictor C4 overlap
+
+The batched draft build with 12 rollback rows completed all 24 timed
+streams (400 tokens each) using `--parallel 4 --speculative-slots 4
+--ctx 1024 --batch-stats`. Both layouts reached nine verification rows.
+These runs used `--warmups 1`, shorter than the default C4 warm-up.
+
+| Weights | GPU GiB | Three timed overlap rates (tok/s) | Median | Accepted / drafted |
+| --- | ---: | --- | ---: | ---: |
+| Original | 24.63 | 113.54, 116.00, 115.16 | 115.16 | 1,876 / 2,932 |
+| MQ4 | 25.82 | 122.41, 125.33, 126.21 | 125.33 | 1,876 / 2,953 |
+
+Original throughput reached 54.5% of Loom's published 211.2 tok/s. The
+one-predictor and four-predictor measurements used different warm-ups and
+timestamped prompts; their difference is descriptive only.
+
 ## Original-weight optimization checks
 
 The [four-head QSA prefill](phase9-qsa.md) also improved original weights.
