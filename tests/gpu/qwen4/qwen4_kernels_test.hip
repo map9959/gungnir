@@ -212,11 +212,13 @@ void test_hc_fused_mix_combine() {
              { "MQ4",  m_mq4, 24.0 }
     }) {
         if (mat.type == 8) {
-            hc_up_collapse_decode_kernel<8><<<kDim / 8, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, T);
+            hc_up_collapse_decode_kernel<8><<<kDim / 32, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, nullptr, nullptr, T);
         } else if (mat.type == 101) {
-            hc_up_collapse_decode_kernel<101><<<kDim / 8, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, T);
+            hc_up_collapse_decode_kernel<101>
+                <<<kDim / 32, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, nullptr, nullptr, T);
         } else {
-            hc_up_collapse_decode_kernel<100><<<kDim / 8, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, T);
+            hc_up_collapse_decode_kernel<100>
+                <<<kDim / 32, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_mix, nullptr, nullptr, T);
         }
         check_hip(hipDeviceSynchronize(), "hc_up sync");
         std::vector<float> got(ref_mixed.size());
@@ -872,8 +874,8 @@ void test_gdn_512_and_qsa_splitkv() {
         throw std::runtime_error("qsa_wmma_prefill mismatch");
     }
     // 4. Verify block-grouped WMMA QSA prefill (T=19, partial group + partial causal tail blocks!).
-    constexpr int      TG = 19, g_base = 2050, g_cap = 2100, g_blks = (g_base + TG + 3) / 4, g_groups = (TG + 15) / 16;
-    std::vector<float> gq(TG * 4096), gqg(TG * 8192), gg(TG * 4096);
+    constexpr int        TG = 19, g_base = 2050, g_blks = (g_base + TG + 3) / 4, g_groups = (TG + 15) / 16;
+    std::vector<float>   gq(TG * 4096), gqg(TG * 8192), gg(TG * 4096);
     std::vector<int32_t> gsel(TG * (kQSATopK + kQSARatio)), gcnt(TG);
     for (int t = 0; t < TG; ++t) {
         for (int h = 0; h < 16; ++h) {

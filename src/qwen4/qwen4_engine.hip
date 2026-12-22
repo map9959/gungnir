@@ -113,7 +113,7 @@ void dispatch_dense_bf16(Matrix           w,
                          int              tokens,
                          int              epilogue,
                          hipStream_t      stream) {
-    const bool use_128 = (tokens > 64 && w.rows >= 512 && w.cols >= 256);
+    const bool use_128 = (tokens > 64 && w.rows >= 256 && w.cols >= 256);
     switch (w.type) {
         case 0:
             launch_dense_bf16_ep<0>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
@@ -176,24 +176,31 @@ void dispatch_hc_up_collapse_decode(Matrix         w_up,
                                     const float *  lo_d,
                                     const float *  xn,
                                     float *        mixed,
+                                    int8_t *       mixed_q8,
+                                    float *        mixed_d,
                                     int            n_tokens,
                                     hipStream_t    stream) {
-    const dim3 grid(kDim / 8, (n_tokens + 3) / 4);
+    const dim3 grid(kDim / 32, (n_tokens + 3) / 4);
     switch (w_up.type) {
         case 8:
-            hc_up_collapse_decode_kernel<8><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            hc_up_collapse_decode_kernel<8>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
             break;
         case 12:
-            hc_up_collapse_decode_kernel<12><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            hc_up_collapse_decode_kernel<12>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
             break;
         case 13:
-            hc_up_collapse_decode_kernel<13><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            hc_up_collapse_decode_kernel<13>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
             break;
         case 100:
-            hc_up_collapse_decode_kernel<100><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            hc_up_collapse_decode_kernel<100>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
             break;
         case 101:
-            hc_up_collapse_decode_kernel<101><<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, n_tokens);
+            hc_up_collapse_decode_kernel<101>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
             break;
         default:
             throw std::runtime_error("unsupported Qwen4 hc_up weight type: " + std::to_string(w_up.type));
@@ -1245,6 +1252,19 @@ struct Qwen4Engine::Impl {
     // tile sizes and solo verification: a rounding change can alter the next Q8
     // quantization and expert selection. Leave single-request MTP unchanged.
     void project_dense(Matrix w, const int8_t * q, const float * scale, float * out, int rows) {
+        if (w.type == 8 && rows >= 1 && rows <= 4) {
+            const int blocks = (w.rows + 3) / 4;
+            if (rows == 1) {
+                qwen4_q8_gemv_kernel<1><<<blocks, 128, 0, stream>>>(w, q, scale, out);
+            } else if (rows == 2) {
+                qwen4_q8_gemv_kernel<2><<<blocks, 128, 0, stream>>>(w, q, scale, out);
+            } else if (rows == 3) {
+                qwen4_q8_gemv_kernel<3><<<blocks, 128, 0, stream>>>(w, q, scale, out);
+            } else {
+                qwen4_q8_gemv_kernel<4><<<blocks, 128, 0, stream>>>(w, q, scale, out);
+            }
+            return;
+        }
         if ((rows > 4 && (w.type == 8 || w.type == repack::TypeRQ8)) ||
             (cfg.parallel > 1 && rows >= 4 && w.type == repack::TypeMQ4)) {
             m4::project_wide(w, q, scale, out, rows, stream);
@@ -1471,8 +1491,8 @@ struct Qwen4Engine::Impl {
         hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16,
                                                           has_inject ? d_inject : nullptr, w_down.rows, n_tokens);
         dispatch_dense_bf16(w_up, d_lo_bf16, d_hc_gate, nullptr, n_tokens, 0, stream);
-        hc_pre_gated_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(d_xn, d_hc_gate, d_mixed, d_mixed_bf16,
-                                                                            n_tokens);
+        hc_pre_gated_kernel<<<dim3(kDim / 1024, n_tokens), 256, 0, stream>>>(d_xn, d_hc_gate, d_mixed, d_mixed_bf16,
+                                                                             n_tokens);
     }
 
     // HC split-K and fused collapse both use four-token accumulators.
@@ -1489,9 +1509,7 @@ struct Qwen4Engine::Impl {
         dispatch_hc_down_splitk(w_down, d_xn_q8, d_xn_d, d_lo_inj, d_ctrl, d_ctrl4, n_tokens, stream);
         hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, d_lo_q8, d_lo_d, nullptr,
                                                           has_inject ? d_inject : nullptr, w_down.rows, n_tokens);
-        dispatch_hc_up_collapse_decode(w_up, d_lo_q8, d_lo_d, d_xn, d_mixed, n_tokens, stream);
-        qwen4_quant_f32_kernel<<<(n_tokens * 64 + 7) / 8, 256, 0, stream>>>(d_mixed, d_mixed_q8, d_mixed_d,
-                                                                            n_tokens * 64);
+        dispatch_hc_up_collapse_decode(w_up, d_lo_q8, d_lo_d, d_xn, d_mixed, d_mixed_q8, d_mixed_d, n_tokens, stream);
     }
 
     // Run FFN (Routed MoE + Shared Expert) for PREFILL -> writes d_block_out [n_tokens, 2048].
@@ -1580,6 +1598,46 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    template <int Mode>
+    void dispatch_moe_gu_fused(Matrix wg, Matrix wu, const int8_t * q, const float * d, int n_tokens, int max_entries) {
+        const dim3 grid(16, max_entries);
+        switch (wg.type) {
+            case 12:
+                qwen4_moe_gu_silu_quant_kernel<12, Mode>
+                    <<<grid, 256, 0, stream>>>(wg, wu, q, d, d_top_ids, d_union, d_groups, d_ea_q8, d_ea_d, n_tokens);
+                break;
+            case 13:
+                qwen4_moe_gu_silu_quant_kernel<13, Mode>
+                    <<<grid, 256, 0, stream>>>(wg, wu, q, d, d_top_ids, d_union, d_groups, d_ea_q8, d_ea_d, n_tokens);
+                break;
+            case 14:
+                qwen4_moe_gu_silu_quant_kernel<14, Mode>
+                    <<<grid, 256, 0, stream>>>(wg, wu, q, d, d_top_ids, d_union, d_groups, d_ea_q8, d_ea_d, n_tokens);
+                break;
+            default:
+                throw std::logic_error("unsupported fused moe gu type");
+        }
+    }
+
+    void dispatch_moe_down_combine_t1(Matrix wd, float * out) {
+        switch (wd.type) {
+            case 12:
+                qwen4_moe_down_combine_t1_kernel<12>
+                    <<<kDim / 4, 128, 0, stream>>>(wd, d_ea_q8, d_ea_d, d_top_ids, d_top_w, d_so, d_sh_router, out);
+                break;
+            case 13:
+                qwen4_moe_down_combine_t1_kernel<13>
+                    <<<kDim / 4, 128, 0, stream>>>(wd, d_ea_q8, d_ea_d, d_top_ids, d_top_w, d_so, d_sh_router, out);
+                break;
+            case 14:
+                qwen4_moe_down_combine_t1_kernel<14>
+                    <<<kDim / 4, 128, 0, stream>>>(wd, d_ea_q8, d_ea_d, d_top_ids, d_top_w, d_so, d_sh_router, out);
+                break;
+            default:
+                throw std::logic_error("unsupported fused moe down type");
+        }
+    }
+
     void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens) {
         auto supported = [](Matrix w) {
             return w.type >= 12 && w.type <= 14;
@@ -1589,10 +1647,15 @@ struct Qwen4Engine::Impl {
             run_ffn_tile(lw, 0, n_tokens, true);
             qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
             group_experts<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_groups);
-            project_groups<false>(lw.exp_gate, d_mixed_q8, d_mixed_d, d_eg);
-            project_groups<false>(lw.exp_up, d_mixed_q8, d_mixed_d, d_eu);
-            qwen4_silu_mul_quant_kernel<<<n_tokens * 16, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
-                                                                           n_tokens * 8 * 16);
+            if (lw.exp_gate.type == lw.exp_up.type) {
+                dispatch_moe_gu_fused<2>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens,
+                                         std::min(128, n_tokens * 8));
+            } else {
+                project_groups<false>(lw.exp_gate, d_mixed_q8, d_mixed_d, d_eg);
+                project_groups<false>(lw.exp_up, d_mixed_q8, d_mixed_d, d_eu);
+                qwen4_silu_mul_quant_kernel<<<n_tokens * 16, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
+                                                                               n_tokens * 8 * 16);
+            }
             project_groups<true>(lw.exp_down, d_ea_q8, d_ea_d, d_eo);
             qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
                 d_eo, d_top_w, d_so, d_sh_router, d_block_out, n_tokens);
@@ -1609,6 +1672,11 @@ struct Qwen4Engine::Impl {
         const auto * q     = d_mixed_q8 + first * kDim;
         const auto * scale = d_mixed_d + first * kDim / 32;
         const int    tiles = (n_tokens + 3) / 4;
+        auto         k_ok  = [](Matrix w) {
+            return w.type >= 12 && w.type <= 14;
+        };
+        const bool fused_gu = !grouped && lw.exp_gate.type == lw.exp_up.type && k_ok(lw.exp_gate);
+        const bool fused_t1 = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
         if (grouped) {
             router_projection<<<dim3(256, tiles), 256, 0, stream>>>(lw.router, mixed, d_router, n_tokens);
         } else {
@@ -1617,7 +1685,9 @@ struct Qwen4Engine::Impl {
         qwen4_shared_router_kernel<<<n_tokens, 256, 0, stream>>>(mixed, lw.shared_router, d_sh_router, n_tokens);
         if (!grouped) {
             qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
-            m4::compact(d_top_ids, ctrl, 256, d_union, stream);
+            if (!fused_t1) {
+                m4::compact(d_top_ids, ctrl, 256, d_union, stream);
+            }
         }
 
         // Shared expert gate + up + silu + Q8_1 (1 fused launch for Q8_0/RQ8/MQ4, zero sg/su DRAM!)
@@ -1644,11 +1714,20 @@ struct Qwen4Engine::Impl {
             return;
         }
 
-        // Routed experts gate + up + silu + down
-        m4::project(lw.exp_gate, q, scale, d_eg, ctrl, d_union, false, nullptr, stream);
-        m4::project(lw.exp_up, q, scale, d_eu, ctrl, d_union, false, nullptr, stream);
-        qwen4_silu_mul_quant_kernel<<<(n_tokens * 8 * 16 + 7) / 8, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
-                                                                                     n_tokens * 8 * 16);
+        // Routed experts gate + up + silu + down (+ combine)
+        if (fused_t1) {
+            dispatch_moe_gu_fused<0>(lw.exp_gate, lw.exp_up, q, scale, 1, 8);
+            dispatch_moe_down_combine_t1(lw.exp_down, d_block_out + first * kDim);
+            return;
+        }
+        if (fused_gu) {
+            dispatch_moe_gu_fused<1>(lw.exp_gate, lw.exp_up, q, scale, n_tokens, 32);
+        } else {
+            m4::project(lw.exp_gate, q, scale, d_eg, ctrl, d_union, false, nullptr, stream);
+            m4::project(lw.exp_up, q, scale, d_eu, ctrl, d_union, false, nullptr, stream);
+            qwen4_silu_mul_quant_kernel<<<(n_tokens * 8 * 16 + 7) / 8, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
+                                                                                         n_tokens * 8 * 16);
+        }
         m4::project(lw.exp_down, d_ea_q8, d_ea_d, d_eo, ctrl, d_union, true, nullptr, stream);
 
         qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
@@ -1751,8 +1830,8 @@ struct Qwen4Engine::Impl {
             hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16, d_inject,
                                                               kHCDownRows, n_tokens);
             dispatch_dense_bf16(lw.hc_ffn_up, d_lo_bf16, d_hc_gate, nullptr, n_tokens, 0, stream);
-            hc_pre_gated_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(d_xn, d_hc_gate, d_mixed, d_mixed_bf16,
-                                                                                n_tokens);
+            hc_pre_gated_kernel<<<dim3(kDim / 1024, n_tokens), 256, 0, stream>>>(d_xn, d_hc_gate, d_mixed, d_mixed_bf16,
+                                                                                 n_tokens);
 
             run_ffn_prefill(lw, n_tokens);
             hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(

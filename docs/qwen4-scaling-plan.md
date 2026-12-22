@@ -75,6 +75,18 @@
   - 16-client Qwen 4 M4 MQ4 ABBA: `157.8–159.5` vs `155.4–158.2` baseline (`TTFT p95 1.461 s`).
   - **Profiler note for Phase 4:** Native `T=1` AR decode spends `39.4%` (`10.0 ms/tok`) in `wmma_q8_kernel`'s `T!=4` scalar fallback (`~145 GB/s`, `72` VGPRs, `uint16_t` loads in `Fragment<8>`). Optimizing `Q8_0` loads/occupancy in Phase 4 will lift both single-stream native AR (`42.8 → ~48+ tok/s`) and 16-row native batching.
 
+### Phase 2C / P8.6 — Qwen 4 `T=1..4` SOTA Decode & 4K HC Prefill (`GUNG-257`, Complete)
+- **Files:** `src/qwen4/qwen4_kernels.hpp`, `src/qwen4/qwen4_engine.hip`, `tests/gpu/qwen4/qwen4_kernels_test.hip`
+- Added dedicated `qwen4_q8_gemv_kernel<1..4>` (`20–40` VGPRs, `0 B` LDS, 64-bit `global_load_dwordx2` + `sudot4`), replacing `wmma_q8_kernel`'s `145 GB/s` scalar fallback and hitting `~208+ GB/s` on native `Q8_0` decode (`T=1..4`).
+- Added fused Routed MoE `qwen4_moe_gu_silu_quant_kernel` (`T=1`, `T=2..4`, and `T=5..16`) + fused `T=1` `qwen4_moe_down_combine_t1_kernel` (eliminating `d_eg`/`d_eu`/`d_eo` DRAM round-trips and 160 launches/tok at `T=1`).
+- Fused `qwen4_quant_f32_kernel` directly into `hc_up_collapse_decode_kernel` (`dim3(64, tiles)`, eliminating 81 launches/step) and upgraded `qsa_sparse_splitkv_pass1_dev` to 16-token FP16 LDS tiles with `uint4` 128-bit loads.
+- Enabled `128×128` WMMA for `w.rows >= 256` (`hc_down_inject=260`, `router=256`) and vectorized `hc_pre_gated_kernel` + prefill `hc_combine_norm_quant_kernel` with `float4`.
+- **Measured (`512 / 2,048 / 4,096` single-stream, 64 output):**
+  - AR first text: `316 / 1,038 / 2,172 ms` (`-557 ms` at 4K vs `main`; beats Strix at 2K and upstream ROCm by `>1.0 s` at 4K).
+  - AR decode: native `50.1 / 48.1 / 47.9` (`+66% / +69%` at 2K/4K; beats upstream ROCm at all three lengths), MQ4 `61.6 / 58.5 / 58.4` (`4K` total wall `3.259 s`, faster than Strix `3.295 s`).
+  - MTP decode: native `55.3–66.1 / 54.9 / 52.5`, wall `1.280–1.465 / 2.203 / 3.398 s` (beats both upstream ROCm and Strix at 2K & 4K!); MQ4 `63.4 / 53.9 / 59.2`, wall `1.315 / 2.227 / 3.265 s` (beats both at all three lengths!).
+  - 16-client Qwen 4 bonus win: native M3 `130.9 → 136.1 tok/s`, M4 MQ4 `159.0 → 166.8 tok/s` (`+7.8 tok/s`, matching Qwen 3.6 M4 MQ4).
+
 ### Phase 3 — Multi-Sequence Batched Prefill
 - **Files:** `src/engine/batch.cpp`, `src/engine/engine.hip`, `src/engine/engine.hpp`, `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_engine.hpp`
 - Add `batch_prefill_multi(...)` concatenating multiple waiting short prompts (up to `prefill_chunk` / `512` tokens) into one shared dense/MoE prefill pass while keeping GDN and attention per-sequence.
