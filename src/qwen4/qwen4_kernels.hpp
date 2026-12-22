@@ -3308,6 +3308,175 @@ __global__ __launch_bounds__(256) void qsa_group_union_kernel(const int32_t * __
     }
 }
 
+// Keep the same XOR 16,8,4,2,1 reduction tree as q4_wave_{max,sum}.
+// DPP and permlane avoid moving every partial through the LDS permute path.
+template <bool Max> __device__ __forceinline__ float qsa_reduce(float x) {
+    auto merge = [](float a, int b) __attribute__((always_inline)) {
+        float y = __int_as_float(b);
+        return Max ? fmaxf(a, y) : a + y;
+    };
+    x = merge(x, __builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
+    x = merge(x, __builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 15, 15, false));
+    x = merge(x, __builtin_amdgcn_permlane16(0, __float_as_int(x), 0x32107654, 0xba98fedc, false, false));
+    x = merge(x, __builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, false));
+    return merge(x, __builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, false));
+}
+
+__global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const float * __restrict__ q_all,
+                                                             const float * __restrict__ qgate,
+                                                             const void * __restrict__ kc,
+                                                             const void * __restrict__ vc,
+                                                             const int32_t * __restrict__ union_blks,
+                                                             const uint32_t * __restrict__ union_masks,
+                                                             const int32_t * __restrict__ union_cnt,
+                                                             uint16_t * __restrict__ out_bf16,
+                                                             int base_pos,
+                                                             int capacity,
+                                                             int n_tokens,
+                                                             int max_blks) {
+    using H16 = _Float16 __attribute__((ext_vector_type(16)));
+    using F8  = float __attribute__((ext_vector_type(8)));
+    auto load = [](const _Float16 * p) __attribute__((always_inline))->H16 {
+        H16 v;
+        *reinterpret_cast<uint4 *>(&v)       = *reinterpret_cast<const uint4 *>(p);
+        *(reinterpret_cast<uint4 *>(&v) + 1) = *(reinterpret_cast<const uint4 *>(p) + 1);
+        return v;
+    };
+
+    // Two waves per query head, eight heads per KV head. Each wave keeps
+    // Q across the whole union; the workgroup shares one copy of K and V.
+    __shared__ union {
+        _Float16 k[32][264];
+        float    score[128][32];
+    } tile;
+
+    // One lane writes eight transposed V rows with a 40-half pitch. Pad each
+    // eight-row group by eight halves to distribute stores across LDS banks.
+    __shared__ _Float16 vt[32][328];
+    __shared__ _Float16 p[128][40];
+    __shared__ float    m[128], den[128], corr[128];
+    __shared__ int      pos[32];
+    __shared__ uint32_t mask[32];
+    const int           tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int           head = wave >> 1, half = wave & 1, kv = blockIdx.x;
+    const int           h = kv * 8 + head, g = blockIdx.y, q0 = g * 16;
+    const int           row = lane & 15, qr = q0 + row;
+    const auto *        k     = static_cast<const _Float16 *>(kc) + size_t(kv) * capacity * 256;
+    const auto *        v     = static_cast<const _Float16 *>(vc) + size_t(kv) * capacity * 256;
+    const int           n     = union_cnt[g];
+    const auto *        blks  = union_blks + size_t(g) * max_blks;
+    const auto *        masks = union_masks + size_t(g) * max_blks;
+    H16                 q[16];
+
+    const auto * src = reinterpret_cast<const float4 *>(q_all);
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float4 a        = qr < n_tokens ? src[(size_t(qr) * 16 + h) * 64 + j * 4 + i] : make_float4(0, 0, 0, 0);
+            q[j][4 * i + 0] = static_cast<_Float16>(a.x * 0.0625f);
+            q[j][4 * i + 1] = static_cast<_Float16>(a.y * 0.0625f);
+            q[j][4 * i + 2] = static_cast<_Float16>(a.z * 0.0625f);
+            q[j][4 * i + 3] = static_cast<_Float16>(a.w * 0.0625f);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    }
+    if (tid < 128) {
+        m[tid]   = -INFINITY;
+        den[tid] = 0;
+    }
+    F8 out[8] = {};
+    for (int start = 0; start < n; start += 8) {
+        if (tid < 32) {
+            const int b = start + (tid >> 2);
+            pos[tid]    = b < n ? blks[b] * 4 + (tid & 3) : -1;
+            mask[tid]   = b < n ? masks[b] : 0;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int part = 0; part < 2; part++) {
+            const int    t = wave + part * 16, s = pos[t];
+            const int    d     = lane * 8;
+            const bool   valid = s >= 0 && s < capacity;
+            const size_t off   = size_t(s) * 256 + d;
+            const uint4  key   = valid ? *reinterpret_cast<const uint4 *>(k + off) : make_uint4(0, 0, 0, 0);
+            const uint4  val   = valid ? *reinterpret_cast<const uint4 *>(v + off) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&tile.k[t][d]) = key;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                vt[lane][i * 40 + t] = reinterpret_cast<const _Float16 *>(&val)[i];
+            }
+        }
+        __syncthreads();
+        F8 score = {};
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q[j], load(&tile.k[half * 16 + row][j * 16]), score);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            tile.score[head * 16 + 2 * i + (lane >> 4)][half * 16 + row] = score[i];
+        }
+        __syncthreads();
+        const int      s    = pos[lane];
+        // For softmax the two waves split query rows (0..7, 8..15),
+        // each reducing all 32 original KV columns in one wave.
+        const uint32_t bits = mask[lane] >> (half * 8);
+#pragma unroll 2
+        for (int i = 0; i < 8; i++) {
+            const int   r      = wave * 8 + i;
+            const bool  active = ((bits >> i) & 1u) && s <= base_pos + q0 + half * 8 + i;
+            const float val    = active ? tile.score[r][lane] : -INFINITY;
+            const float prev   = m[r];
+            const float next   = fmaxf(prev, qsa_reduce<true>(val));
+            const float c      = isfinite(next) ? expf(prev - next) : 0;
+            const float prob   = isfinite(val) ? expf(val - next) : 0;
+            const float sum    = qsa_reduce<false>(prob);
+            p[r][lane]         = static_cast<_Float16>(prob);
+            if (lane == 0) {
+                m[r]    = next;
+                den[r]  = den[r] * c + sum;
+                corr[r] = c;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float c = corr[head * 16 + 2 * i + (lane >> 4)];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                out[j][i] *= c;
+            }
+        }
+        const H16 p0 = load(&p[head * 16 + row][0]), p1 = load(&p[head * 16 + row][16]);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int d = half * 128 + j * 16 + row;
+            out[j]      = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p0, load(&vt[d >> 3][(d & 7) * 40]), out[j]);
+            out[j]      = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p1, load(&vt[d >> 3][(d & 7) * 40 + 16]), out[j]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int r = 2 * i + (lane >> 4), t = q0 + r;
+        if (t < n_tokens) {
+            const float z   = den[head * 16 + r];
+            const float inv = z > 0 ? 1.0f / z : 0;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int   d    = half * 128 + j * 16 + row;
+                const float gate = qgate[size_t(t) * 8192 + (2 * h + 1) * 256 + d];
+                out_bf16[(size_t(t) * 16 + h) * 256 + d] =
+                    prefill_fast::f32_to_bf16_rne((out[j][i] * inv) * (1.0f / (1.0f + expf(-gate))));
+            }
+        }
+    }
+}
+
 // Block-grouped RDNA3.5 FP16 WMMA QSA Sparse GQA Prefill (16 query tokens x 4 Q heads sharing 1 KV head!).
 // Grid: dim3(4, (T+15)/16), Block: 256 (8 waves). Each CTA stages K/V once for all four heads.
 template <bool KvQ8>

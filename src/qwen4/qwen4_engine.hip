@@ -2003,7 +2003,7 @@ struct Qwen4Engine::Impl {
                     d_attn_q, d_qkv_split + size_t(row) * 8192, st.kc, st.vc, u_blks, u_masks, u_cnt, out_bf16,
                     base_pos, cfg.capacity, n_tokens, max_blks);
             } else {
-                qsa_sparse_grouped_wmma_prefill<false><<<dim3(4, n_groups), 256, 0, stream>>>(
+                qsa_shared_kv_prefill<<<dim3(2, n_groups), 512, 0, stream>>>(
                     d_attn_q, d_qkv_split + size_t(row) * 8192, st.kc, st.vc, u_blks, u_masks, u_cnt, out_bf16,
                     base_pos, cfg.capacity, n_tokens, max_blks);
             }
