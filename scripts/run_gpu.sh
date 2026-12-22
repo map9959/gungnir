@@ -193,7 +193,12 @@ if [[ "$EXCLUSIVE_BUILD" -eq 1 ]]; then
 fi
 
 if command -v systemd-run >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
-    exec systemd-run --user --scope --quiet \
+    # Leave shell expressions in bash -c arguments for the child shell.
+    scope_args=()
+    if systemd-run --expand-environment=no --help >/dev/null 2>&1; then
+        scope_args+=(--expand-environment=no)
+    fi
+    exec systemd-run --user --scope --quiet "${scope_args[@]}" \
         -p "RuntimeMaxSec=${TIMEOUT_SEC}" \
         -p "TimeoutStopSec=15" \
         -- "${run_cmd[@]}"
