@@ -113,3 +113,13 @@ Both arms used 25.123 GiB and accepted 222/225 on Numbers and 148/270
 on Prose including MTP. Pooled four-sample medians were 154.0 → 155.5
 and 68.48 → 68.58 tok/s. One slow sample per prompt skews the means of
 process medians in opposite directions. Treat Prose as flat.
+
+To check the slow Numbers sample, a second warm ABBA used three timed
+runs per invocation. A1 154.289 [153.580–154.782], B1 155.145
+[154.754–156.732], B2 154.915 [154.752–156.235], A2 154.114
+[153.661–155.381] tok/s. Means of process medians improved **0.54%**
+(154.20 → 155.03); total time fell from 1,731.31 to 1,721.61 ms.
+Both arms again accepted 222/225. This small gain on predictable text
+does not establish an improvement across workloads. The position
+diagnostics are available separately in `9c09774` for builds retaining
+the Phase 9 execution path.
