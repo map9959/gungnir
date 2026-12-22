@@ -186,6 +186,56 @@ int main(int argc, char ** argv) {
             }
         }
         printf("PASS all %d attention + norm + poisoned future KV + replay cases\n", cases);
+        // Compare device-position verification with consecutive single-token calls.
+        // Cross both the 20-split rounding boundary and the 16-token LDS tile size.
+        auto             positions = m.alloc<int>(cap);
+        std::vector<int> pos(cap);
+        for (int i = 0; i < cap; ++i) {
+            pos[i] = i;
+        }
+        upload(positions, pos);
+        auto partials = m.alloc<float>(20 * 4 * 16 * 258);
+        int  failures = 0;
+        for (bool q8 : { false, true }) {
+            auto split = [&](int base, int offset, int rows, float * out) {
+                m4::attention_batch_splitkv_dev(q + offset * 8192, k + offset * 512, v + offset * 512, qw, kw, rows,
+                                                positions + base + offset, cap, ka, va, out + offset * 4096, nullptr,
+                                                nullptr, nullptr, partials, norm, q8);
+                ck(hipGetLastError());
+            };
+            // Populate a valid history in the actual cache format.
+            for (int i = 0; i < 324; i += 4) {
+                upload(k, random(4 * 512));
+                upload(v, random(4 * 512));
+                split(i, 0, 4, oa);
+            }
+            for (int base : { 17, 18, 19, 20, 317, 318, 319, 320 }) {
+                for (int rows = 2; rows <= 4; ++rows) {
+                    upload(q, random(4 * 8192));
+                    upload(k, random(4 * 512));
+                    upload(v, random(4 * 512));
+                    for (int r = 0; r < rows; ++r) {
+                        split(base, r, 1, oa);
+                    }
+                    split(base, 0, rows, ob);
+                    std::vector<float> solo(rows * 4096), multi(rows * 4096);
+                    ck(hipMemcpy(solo.data(), oa, solo.size() * sizeof(float), hipMemcpyDeviceToHost));
+                    ck(hipMemcpy(multi.data(), ob, multi.size() * sizeof(float), hipMemcpyDeviceToHost));
+                    for (size_t i = 0; i < solo.size(); ++i) {
+                        if (!std::isfinite(solo[i]) || solo[i] != multi[i]) {
+                            fprintf(stderr, "split KV q8=%d base=%d rows=%d index=%zu solo=%a multi=%a\n", q8, base,
+                                    rows, i, solo[i], multi[i]);
+                            ++failures;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (failures) {
+            throw std::runtime_error("split KV verification differs from solo attention");
+        }
+        printf("PASS split KV solo vs verification (FP16 and Q8)\n");
 #ifdef GUNGNIR_COMPILED_ATTENTION
         if (argc == 2) {
             std::vector<__half> initial(nc);

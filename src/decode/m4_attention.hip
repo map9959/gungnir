@@ -537,10 +537,18 @@ __global__ __launch_bounds__(256) void split_kv_gqa_pass1_dev(const float * __re
     const int lane     = tid & 31;
     const int qh_local = tid >> 5;
     const int h        = kv_h * 8 + qh_local;
-    const int total_kv = base + Rows;
-    const int chunk    = (total_kv + num_splits - 1) / num_splits;
-    const int t_begin  = split * chunk;
-    const int t_end    = min(total_kv, t_begin + chunk);
+    // Keep the single-query softmax reduction order even when verification
+    // crosses a split-size boundary. Stage the enclosing interval once in LDS.
+    int       row_begin[Rows], row_end[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const int length = base + r + 1;
+        const int chunk  = (length + num_splits - 1) / num_splits;
+        row_begin[r]     = split * chunk;
+        row_end[r]       = min(length, (split + 1) * chunk);
+    }
+    const int t_begin = row_begin[0];
+    const int t_end   = row_end[Rows - 1];
 
     float q_reg[Rows][8];
     float o_acc[Rows][8];
@@ -635,7 +643,7 @@ __global__ __launch_bounds__(256) void split_kv_gqa_pass1_dev(const float * __re
             const float2    v2 = __half22float2(vp[2]), v3 = __half22float2(vp[3]);
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
-                if (t_abs <= base + r) {
+                if (t_abs >= row_begin[r] && t_abs < row_end[r]) {
                     float dot = fmaf(
                         q_reg[r][0], k0.x,
                         fmaf(q_reg[r][1], k0.y,
