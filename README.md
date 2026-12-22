@@ -73,6 +73,13 @@ prose, code and long input. Greedy prefixes matched 34/64, 64/64 and 4/4
 respectively. Matching Gungnir's own M3 reference establishes internal
 consistency only.
 
+For predictable structured output, `gungnir-bench --mode m4 --depth 7
+--dflash2 "$DRAFT" --draft-vocab 65536 --model "$MODEL"` enables the
+[experimental single-stream DFlash2 drafter](docs/phase9-dflash2.md).
+The initial MQ4 trials improved counting and regular JSON by 52% and 44%,
+but slowed binary search and multiplication tables by 7–8%. Use `--repack mq4`
+to reproduce those trials. The default MTP path needs no draft checkpoint.
+
 ### Continuous Batching Performance
 
 Gungnir leads upstream `llama.cpp` ROCm and `strix-llama.cpp` Vulkan across
