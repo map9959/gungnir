@@ -80,6 +80,15 @@ combined build separately.
 
 ## Regression baseline
 
+On `bd04ea5` (before the split-KV correction), original-weight Qwen3.6 M4
+with 16 slots, four predictors, 512 context per slot and 65,536 draft rows
+completed the README burst panel. Four repetitions at 1/2/4/8/16 clients
+gave medians of 80.82 / 93.90 / 142.67 / 181.14 / 234.45 aggregate tok/s.
+At 16 clients, first text was 351/355 ms (p50/p95). One sustained
+`--clients 16 --turns 3` run gave 234.81 tok/s. All 172 timed requests
+completed 64 outputs from 33 input tokens. All six rates were within
+0.4% of the historical README row; these are separate runs, not ABBA.
+
 Original weights, M4 depth 3, 65,536 draft rows, 64 output tokens,
 `--prompt-tokens N --warmup 1 --reps 3`. The Qwen3.6 file is from the
 **MTP** distribution (`b8efbbec`); the similarly named non-MTP distribution
