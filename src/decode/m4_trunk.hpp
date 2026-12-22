@@ -62,25 +62,44 @@ void        mk4_verify(MK4Handle *,
                        float *     logits,
                        int *       argmax,
                        float *     hidden);
+
+struct MK4VerifySlot {
+    int slot;
+    int row_offset;
+    int rows;
+    int base;
+    int accepted;
+};
+
+void     mk4_verify_multi(MK4Handle *,
+                          const int *           tokens,
+                          const int *           flat_slots,
+                          const int *           flat_positions,
+                          int                   total_rows,
+                          const MK4VerifySlot * spans,
+                          int                   n_spans,
+                          float *               logits,
+                          int *                 argmax,
+                          float *               hidden);
 // Default-stream decode: one committed token per independent row (1..4).
 // Device arrays in row order. Caller supplies distinct allocated slots, each
 // with its own initialized state and position in [0, capacity). Keep addresses
 // stable for graph reuse; contents may change between calls. Outputs optional.
 // Reset replay metadata before switching back to speculative verification.
-void        mk4_batch_step(MK4Handle *,
-                           const int * tokens,
-                           const int * slots,
-                           const int * positions,
-                           int         rows,
-                           float *     logits,
-                           int *       argmax,
-                           float *     hidden);
-void        mk4_sync(MK4Handle *);
+void     mk4_batch_step(MK4Handle *,
+                        const int * tokens,
+                        const int * slots,
+                        const int * positions,
+                        int         rows,
+                        float *     logits,
+                        int *       argmax,
+                        float *     hidden);
+void     mk4_sync(MK4Handle *);
 // Blocking default-stream readback of the retained GPU maps (31,040 bytes).
 // Include this cost in cycle benchmarks when called per cycle. No host routing.
 // Throws before a successful verify, after reset, or after a failed verify.
-MK4Stats    mk4_stats(MK4Handle *);
-void        mk4_destroy(MK4Handle *);
+MK4Stats mk4_stats(MK4Handle *);
+void     mk4_destroy(MK4Handle *);
 }  // namespace gungnir
 
 // out is a HOST pointer; zeroed on error. Returns 0 on success, -1 on error

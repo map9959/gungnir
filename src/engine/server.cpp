@@ -623,10 +623,11 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
 int main(int argc, char ** argv) {
     try {
         EngineConfig cfg;
-        std::string  host  = "127.0.0.1";
-        int          port  = 8005;
-        std::string  mode  = "m3";
-        int          depth = 3;
+        std::string  host           = "127.0.0.1";
+        int          port           = 8005;
+        std::string  mode           = "m3";
+        int          depth          = 3;
+        bool         spec_slots_set = false;
 
         auto need = [&](int & i, const char * flag) -> std::string {
             if (i + 1 >= argc) {
@@ -650,6 +651,7 @@ int main(int argc, char ** argv) {
                 cfg.parallel = std::stoi(need(i, "--parallel"));
             } else if (a == "--speculative-slots") {
                 cfg.speculative_slots = std::stoi(need(i, "--speculative-slots"));
+                spec_slots_set        = true;
             } else if (a == "--max-batch-rows") {
                 cfg.max_batch_rows = std::stoi(need(i, "--max-batch-rows"));
             } else if (a == "--prefill-chunk") {
@@ -689,6 +691,9 @@ int main(int argc, char ** argv) {
                 "--parallel and --max-batch-rows must be 1..16; --prefill-chunk and --ctx must be positive");
         }
         cfg.enable_mtp = (mode == "m4");
+        if (!spec_slots_set && cfg.enable_mtp && cfg.parallel > 1 && depth >= 1) {
+            cfg.speculative_slots = std::min(4, cfg.parallel);
+        }
         if (cfg.speculative_slots < 1 || cfg.speculative_slots > cfg.parallel ||
             (cfg.speculative_slots > 1 && (!cfg.enable_mtp || depth < 1))) {
             throw std::invalid_argument(

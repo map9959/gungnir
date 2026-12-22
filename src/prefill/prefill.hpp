@@ -33,7 +33,21 @@ void            prefill_run(PrefillHandle *,
                             float *     hidden,
                             float *     logits,
                             float *     trace = nullptr);
-void            prefill_destroy(PrefillHandle *);
+
+struct PrefillSegment {
+    int         slot        = 0;
+    const int * tokens      = nullptr;
+    int         count       = 0;
+    int         base        = 0;
+    float *     hidden      = nullptr;  // Optional device [count, 2048]
+    bool        want_logits = false;
+};
+
+// Multi-sequence batched prefill: shares all dense + MoE GEMMs across all segments
+// while keeping per-slot GDN and attention histories isolated.
+// `logits` must have space for n_finish * vocab floats (in segment order of want_logits).
+void prefill_run_multi(PrefillHandle *, const PrefillSegment * segs, int n_segs, float * logits);
+void prefill_destroy(PrefillHandle *);
 
 namespace prefill {
 // Testable native-compressed multirow projection. ids device [rows,8] for

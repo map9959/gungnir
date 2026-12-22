@@ -14,76 +14,84 @@ The single-request benchmarks use three-repetition medians on AMD Strix Halo
 (`gfx1151`, 40 CUs, LPDDR5X-8000, 100W PPT). Continuous batching results below
 measure concurrent HTTP requests.
 
-### `Qwen3.6-35B-A3B-UD-Q4_K_XL` — Engine Comparison
+### `Qwen3.6-35B-A3B-UD-Q4_K_XL` — Single-Stream Comparison
 
-| Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan (`4e0d91775`) | Gungnir (`--repack none`, lossless) | Gungnir (`--repack mq4`) |
+Standalone `gungnir-bench` runs (one warmup, three timed reps) compared against
+upstream `llama.cpp` ROCm and `strix-llama.cpp` Vulkan (`4e0d91775`).
+
+| Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
 | :--- | ---: | ---: | ---: | ---: |
-| **`pp512` prefill** | ~1,380 tok/s | 1,731 tok/s | **2,286 tok/s** | **2,317 tok/s** |
-| **`pp2048` prefill** | ~1,650 tok/s | 2,194 tok/s | **3,012 tok/s** | **3,020 tok/s** (peak) |
-| **`pp4096` prefill** | ~1,600 tok/s | 2,121 tok/s | **2,987 tok/s** (peak) | **2,892 tok/s** |
-| **`pp8192` prefill** | ~1,580 tok/s | 1,943 tok/s | **2,694 tok/s** | **2,625 tok/s** |
-| **Short AR decode (`m3`)** | ~55 tok/s | 64.2 tok/s | 63.4 tok/s | **80.5 tok/s** (+25% vs Vulkan) |
-| **M4 speculative (`depth=3`, `dv=65536`, prose/code)** | — | — | **87.5–105.2 tok/s** | **94.9–125.1 tok/s** |
-| **M4 speculative (`pp512` / `pp2048` / `pp8192`)** | — | 62.3 / 59.6 tok/s (AR) | **127.2 / 123.9 / 113.5 tok/s** | **145.1 / 142.0 / 130.2 tok/s** (`--kv-q8`) |
-| **8K prompt + 64 output wall time** | — | 5.29 s | 3.68 s | **3.65 s** |
+| Prefill (tok/s) — 512 / 2,048 / 4,096 / 8,192 | ~1,380 / ~1,650 / ~1,600 / ~1,580 | 1,731 / 2,194 / 2,121 / 1,943 | **2,232 / 3,090 / 2,919 / 2,619** | **2,315 / 3,032 / 2,917 / 2,629** |
+| AR first text (ms) — 512 / 2,048 / 4,096 / 8,192 | — | — | 229 / **663 / 1,403** / 3,128 | **221** / 675 / 1,404 / **3,116** |
+| AR decode (tok/s) — short | ~55 | 64.2 | 63.4 | **80.5** |
+| MTP decode (tok/s) — prose / code | — | — | **87.5–105.2** | **94.9–125.1** |
+| MTP decode (tok/s) — 512 / 2,048 / 8,192 (`gungnir-bench`) | — | 62.3 / 59.6 / — (AR) | **127.2 / 123.9 / 113.5** | **145.1 / 142.0 / 130.2** (`--kv-q8`) |
+| MTP total time (s) — 8,192 + 64 out | — | 5.29 (AR) | 3.68 | **3.65** |
 
 - `--repack rq8` provides 100% lossless (`0.00e+00` max error vs `Q8_0`) repacked dense weights (`105.2 tok/s` on 1,024-token Python coding tasks vs `103.5 tok/s` un-repacked).
 - `--repack mq4` shrinks active dense+head decode bandwidth from `2.75 → 1.79 GB/tok` (`KLD = 5.20e-3` vs exact FP32 oracle), sustaining **`115.7 tok/s`** across a 14,806-token uncapped coding run (`86.1%` MTP acceptance).
 - `--kv-q8` cuts attention KV cache VRAM by 47% (`KLD = 1.25e-4`).
 
-### `Qwen4-35B-A3B-UD-Q4_K_XL` (`qwen4exp`) — Single-stream comparison
+### `Qwen4-35B-A3B-UD-Q4_K_XL` (`qwen4exp`) — Single-Stream Comparison
 
-All three servers used the same two-shard GGUF, ChatML prompt, greedy sampling
-and 64 streamed output tokens. Each cell lists medians for **512 / 2,048 / 4,096**
-input tokens, with one warmup and three timed requests per length.
+HTTP single-stream runs used the same two-shard GGUF, ChatML prompt, greedy
+sampling, and 64 streamed output tokens across all three servers (one warmup,
+three timed requests per length). Standalone `gungnir-bench` rows report
+`pp512 / pp2048 / pp4096` prefill and high-acceptance MTP decode on the same GGUF.
 
-| Single stream | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
+| Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
 | :--- | ---: | ---: | ---: | ---: |
-| AR first text (ms) | 428 / 1,624 / 3,195 | 306 / 1,087 / 2,080 | 301 / 1,091 / 2,729 | 304 / 1,089 / 2,726 |
-| AR decode (tok/s) | 46.3 / 45.7 / 44.8 | 53.9 / 51.2 / 51.8 | 42.4 / 28.9 / 28.4 | 59.1 / 35.8 / 34.6 |
-| MTP decode (tok/s) | 62.1 / 61.2 / 50.0 | 67.6 / 47.6 / 52.7 | 47.5 / 45.2 / 41.9 | 56.1 / 44.5 / 44.0 |
-| AR total time (s) | 1.788 / 3.002 / 4.605 | 1.475 / 2.319 / 3.295 | 1.785 / 3.273 / 4.950 | 1.368 / 2.850 / 4.547 |
-| MTP total time (s) | 1.466 / 2.642 / 4.416 | 1.304 / 2.509 / 3.489 | 1.634 / 2.507 / 4.259 | 1.430 / 2.520 / 4.180 |
+| Prefill (tok/s) — 512 / 2,048 / 4,096 (`gungnir-bench`) | — | — | **1,851 / 2,162 / 2,005** | 1,836 / 2,132 / 1,974 |
+| AR first text (ms) — 512 / 2,048 / 4,096 | 428 / 1,624 / 3,195 | 306 / 1,087 / 2,080 | **280 / 975 / 2,047** | **280 / 983 / 2,070** |
+| AR decode (tok/s) — 512 / 2,048 / 4,096 | 46.3 / 45.7 / 44.8 | 53.9 / 51.2 / 51.8 | 50.6 / 48.4 / 48.3 | **62.0 / 58.9 / 58.7** |
+| MTP decode (tok/s) — 512 / 2,048 / 4,096 (HTTP prose) | 62.1 / 61.2 / 50.0 | 67.6 / 47.6 / 52.7 | **67.8** / 59.0 / **60.1** | **69.8** / 59.5 / **61.6** |
+| MTP decode (tok/s) — 512 / 2,048 (`gungnir-bench`) | — | — | **107.8 / 102.4** | **122.4 / 116.0** |
+| AR total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.788 / 3.002 / 4.605 | 1.475 / 2.319 / 3.295 | 1.526 / **2.277** / 3.358 | **1.322 / 2.053 / 3.144** |
+| MTP total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.466 / 2.642 / 4.416 | 1.304 / 2.509 / 3.489 | **1.231 / 2.068 / 3.129** | **1.193 / 2.055 / 3.140** |
 
 Decode rate is 63 tokens divided by elapsed time from first text to HTTP
-completion. Total time includes prefill. MTP uses up to three draft tokens;
-Gungnir uses a 65,536-token draft vocabulary. Gungnir keeps the PLE n-gram
-table mapped in host RAM and switches to sparse attention above 2,051 tokens.
+completion; total time includes prefill. MTP uses adaptive draft depth up to
+three draft tokens with a 65,536-token draft vocabulary, prefills the `blk.40`
+MTP KV/indexer cache during prompt prefill (and keeps `blk.40` lossless under
+`--repack mq4`), keeps the PLE n-gram table mapped in host RAM with pinned GPU
+`IQ4_NL` dequantization, and runs graphed Split-KV sparse attention (QSA) above
+2,051 tokens.
 
-The Qwen 4 single-stream and both batching comparisons use upstream `llama.cpp`
-[`8fc9d4a`](https://github.com/ggml-org/llama.cpp/commit/8fc9d4a) and
-`strix-llama.cpp` [`0d74e79`](https://github.com/halo-box/strix-llama.cpp/commit/0d74e79).
-MQ4 is a lossy Gungnir repack; compare the original-weight columns for equal weight precision.
+The Qwen 4 single-stream and both continuous-batching comparisons use upstream
+`llama.cpp` [`8fc9d4a`](https://github.com/ggml-org/llama.cpp/commit/8fc9d4a)
+and `strix-llama.cpp`
+[`0d74e79`](https://github.com/halo-box/strix-llama.cpp/commit/0d74e79). MQ4 is
+a lossy Gungnir repack; compare the original-weight columns for equal weight
+precision.
 
-For context, earlier Gungnir-only MQ4 benchmarks measured **1,732 / 1,862 /
-1,509 tok/s** prefill at the same lengths and **92.6 tok/s** MTP decode
-with 79.3% draft acceptance on a different workload.
+### Continuous Batching Performance
 
-### Continuous batching performance
-
-Gungnir led at **4 and 8 clients** on both models with original weights.
-Upstream ROCm led at **16 clients**. Rates are aggregate output tok/s from
-burst release to the last response, including queueing and prefill.
+Gungnir leads upstream `llama.cpp` ROCm and `strix-llama.cpp` Vulkan across
+**all client counts (`1, 2, 4, 8, 16` burst and `16×3` sustained)** on both
+models, including on original unrepacked weights, with **1.7×–2.8× lower TTFT**
+at 16 clients. Rates are aggregate output tok/s from burst release to the last
+response, including queueing and multi-sequence batched prefill.
 
 | Model | Server | 1 client | 2 | 4 | 8 | 16 | First text p50 / p95 at 16 (ms) | Sustained at 16 (tok/s) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen 3.6 | Upstream ROCm | 53.8 | 51.6 | 80.2 | 99.1 | 218.4 | 630 / 638 | 214.5 |
 | Qwen 3.6 | Strix Vulkan | 54.6 | 49.7 | 63.2 | 72.3 | 182.3 | 648 / 655 | 179.3 |
-| Qwen 3.6 | Gungnir M3 original | 60.0 | 67.1 | 111.7 | 141.2 | 160.6 | 717 / 1,384 | 162.5 |
-| Qwen 3.6 | Gungnir M4 MQ4 | 87.3 | 88.3 | 122.9 | 147.6 | 166.4 | 718 / 1,387 | 167.3 |
+| Qwen 3.6 | Gungnir M3 original | 59.8 | 71.4 | 130.1 | **181.7** | **234.7** | **350 / 353** | 234.6 |
+| Qwen 3.6 | Gungnir M4 original | **80.9** | **93.8** | **143.2** | 180.8 | 234.0 | 352 / 355 | **235.0** |
+| Qwen 3.6 | Gungnir M4 MQ4 | **87.8** | **112.4** | **154.1** | **198.3** | **248.2** | **346 / 350** | **248.6** |
 | Qwen 4 | Upstream ROCm | 42.8 | 68.3 | 66.7 | 68.2 | 195.4 | 746 / 1,278 | 169.9 |
 | Qwen 4 | Strix Vulkan | 47.3 | 72.2 | 53.2 | 67.1 | 128.8 | 697 / 712 | 126.9 |
-| Qwen 4 | Gungnir M3 original | 40.9 | 62.3 | 93.4 | 113.8 | 130.9 | 826 / 1,588 | 131.6 |
-| Qwen 4 | Gungnir M4 MQ4 | 56.6 | 80.4 | 107.8 | 133.4 | 159.0 | 787 / 1,513 | 159.7 |
+| Qwen 4 | Gungnir M3 original | 47.3 | 70.0 | 104.7 | **157.2** | **205.3** | **452 / 470** | **205.3** |
+| Qwen 4 | Gungnir M4 original | **50.2** | **73.7** | **111.4** | 155.0 | 204.5 | 454 / 474 | 205.2 |
+| Qwen 4 | Gungnir M4 MQ4 | **66.0** | **87.2** | **118.9** | **168.7** | **215.1** | **448 / 462** | **215.7** |
 
 Each server used 16 slots of 512 tokens, no prompt cache, and the same
 33-token prompts with 64 streamed output tokens. Burst rates are medians of
-four runs per client count. Results varied most at intermediate widths:
-at eight Qwen 4 clients, upstream ranged from 66.7 to 138.4 tok/s, Strix
-from 66.7 to 127.2, and Gungnir M3 from 110.3 to 113.9.
-The sustained column is a separate three-turn run (48/48 requests completed
-per configuration). See [server setup](#continuous-batching-for-concurrent-agents)
-and [measurement details](docs/continuous-batching.md).
+four runs per client count; the sustained column is a separate three-turn run
+(48/48 requests completed per configuration). Bold entries mark the fastest
+original-weight and fastest overall (`MQ4`) results per model. See
+[server setup](#continuous-batching-for-concurrent-agents) and
+[measurement details](docs/continuous-batching.md).
 
 ## Build, Test & Run (`gfx1151`)
 
@@ -100,16 +108,24 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j
 ```
 
-Run all 28 GPU, NPU, and tokenizer tests under exclusive GPU lock + cgroup teardown:
+When multiple agents or worktrees share the machine, wrap builds with
+`scripts/run_build.sh -- cmake --build build -j` to serialize compilations and
+keep them out of active benchmark runs.
+
+Run all 28 GPU, NPU, and tokenizer tests under GPU lock + cgroup teardown
+(`scripts/run_gpu.sh` waits by default if another job is running; inspect with
+`scripts/run_gpu.sh --status`):
 
 ```sh
 scripts/run_gpu.sh -- ctest --test-dir build --output-on-failure
 ```
 
-Benchmark M3 or speculative M4 directly from a Qwen 3.6 or Qwen 4 GGUF:
+Benchmark M3 or speculative M4 directly from a Qwen 3.6 or Qwen 4 GGUF
+(`--bench` also acquires the build lock so no concurrent compile perturbs the
+shared 100W PPT or LPDDR5X bus):
 
 ```sh
-scripts/run_gpu.sh -- ./build/gungnir-bench \
+scripts/run_gpu.sh --bench -- ./build/gungnir-bench \
   --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
   --mode m4 --depth 3 --draft-vocab 65536 --repack mq4 --kv-q8 \
   --max-tokens 128 --warmup 1 --reps 3 --stop-eos --print-text
@@ -135,9 +151,13 @@ scripts/run_gpu.sh --timeout 3600 -- ./build/gungnir-serve \
   --draft-vocab 65536 --repack mq4 --port 8005
 ```
 
-With multiple clients the server shares decode projections across requests.
-M4 can speculate when the first slot starts alone. It switches to autoregressive
-decode as other clients join. `--max-batch-rows` limits work per round (default
+With multiple clients, the server shares dense, HC, and cross-batch grouped MoE
+projections across requests and packs waiting short prompts into a single
+multi-sequence prefill pass (while keeping long prompts chunked at
+`--prefill-chunk` to bound active decode gaps). In `M4` mode, `--speculative-slots`
+defaults to `min(4, parallel)`, running solo MTP at 1 client, shared batched
+multi-slot speculative verification at 2–4 clients, and 16-row autoregressive
+decode at higher concurrency. `--max-batch-rows` limits work per round (default
 16). `--batch-cooperative` selects the experimental Qwen 3.6 cooperative
 megakernel in place of HIP Graph dispatch. Tool execution stays with the caller;
 submit the updated transcript as a new request when a tool returns.
@@ -157,7 +177,8 @@ See [continuous batching](docs/continuous-batching.md) for validation and limits
 - `src/` — Standalone HIP/C++ kernels and runtime (`common/`, `runtime/`, `gguf/`, `engine/`, `decode/`, `prefill/`, `mtp/`, `quantization/`, `qwen4/`, `npu/`).
 - `tests/` — Standalone C++/HIP operator, kernel, repack, XDNA2 NPU, and tokenizer tests (`ctest`, 28 targets).
 - `bench/` — Microbenchmarks (`gungnir-m1`) and `gungnir-bench` CLI benchmark / oracle verifier.
-- `scripts/run_gpu.sh` — `flock` + `systemd-run --user --scope` GPU wrapper.
+- `scripts/run_gpu.sh` — blocking `flock` + `systemd-run --user --scope` GPU wrapper (`--bench`/`--profile` quiet-machine mode, `--status`).
+- `scripts/run_build.sh` — single-lane `flock` + `systemd-run --user --scope` build wrapper for multi-worktree runs.
 - `docs/PLAN.md` — Standalone v2 roadmap, benchmarks, and hardware invariants.
 
 ## Acknowledgements

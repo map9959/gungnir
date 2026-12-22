@@ -35,6 +35,7 @@ class Qwen4Engine {
     // Synchronous host API. Positions count committed inputs, excluding the pending token.
     void    batch_reset(int slot);
     int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
+    void    batch_prefill_multi(const PrefillSpan * spans, int n_spans, int32_t * out_seeds);
     // Optionally copy count x vocab_size() diagnostic logits to the host.
     void    batch_decode(const int * slots,
                          const int * tokens,
@@ -45,6 +46,7 @@ class Qwen4Engine {
     // After final prefill or speculation on this slot. Verify the pending token
     // plus rows - 1 drafts (0..3); return the number of predictions written.
     int     batch_speculate(int slot, int token, int position, int rows, int * out);
+    void    batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts);
 
     int batch_speculate(int token, int position, int rows, int * out) {
         return batch_speculate(0, token, position, rows, out);

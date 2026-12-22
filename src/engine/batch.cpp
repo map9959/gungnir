@@ -186,6 +186,10 @@ struct BatchScheduler::Impl {
                     next_decode =
                         (ready[count < cfg.max_batch_rows && speculative ? 0 : count - 1] + 1) % active.size();
                 }
+                SpecRequest spec_reqs[16]{};
+                bool        spec_keep[16]{};
+                int         n_spec    = 0;
+                const int   multi_cap = speculative >= 4 ? 1 : (speculative >= 2 ? 2 : depth);
                 for (int i = 0; i < count; ++i) {
                     const int s = ready[i];
                     auto &    j = active[s];
@@ -193,37 +197,58 @@ struct BatchScheduler::Impl {
                         // One final verification commits deferred replay on
                         // transition to shared autoregressive decode.
                         const bool keep      = live <= cfg.speculative_slots && live < cfg.max_batch_rows;
-                        const int  share     = keep ? (spare + speculative - 1) / speculative : 0;
+                        const int  share     = keep ? std::min(multi_cap, (spare + speculative - 1) / speculative) : 0;
                         const int  requested = std::min(
                             { 1 + std::min(share, j->draft_depth), room[s], j->limit - int(j->result.tokens.size()) });
                         spare -= requested - 1;
                         --speculative;
-                        const int n = engine.batch_speculate(s, j->pending, j->cursor, requested, out);
-                        if (n < 1 || n > requested) {
-                            throw std::runtime_error("invalid speculative result count");
-                        }
-                        ++j->result.spec_cycles;
-                        j->result.peak_batch_rows = std::max(j->result.peak_batch_rows, requested);
-                        j->result.spec_drafted += requested - 1;
-                        j->result.spec_accepted += n - 1;
-                        j->cursor += n;
-                        j->speculative = keep;
-                        if (live > 1 && requested > 1) {
-                            if (n == requested) {
-                                j->draft_depth = std::min(depth, j->draft_depth + 1);
-                            } else {
-                                j->draft_depth = std::max(1, j->draft_depth - 1);
-                            }
-                        }
-                        for (int i = 0; i < n && j; ++i) {
-                            publish(j, out[i]);
-                        }
-                        advanced = true;
+                        spec_reqs[n_spec] = { s, j->pending, j->cursor, requested };
+                        spec_keep[n_spec] = keep;
+                        ++n_spec;
                         continue;
                     }
                     slots[rows]       = s;
                     inputs[rows]      = j->pending;
                     positions[rows++] = j->cursor;
+                }
+                if (n_spec > 0) {
+                    int spec_out[64]{};
+                    int spec_counts[16]{};
+                    int total_spec_rows = 0;
+                    for (int i = 0; i < n_spec; ++i) {
+                        total_spec_rows += spec_reqs[i].rows;
+                    }
+                    if (n_spec == 1) {
+                        spec_counts[0] = engine.batch_speculate(spec_reqs[0].slot, spec_reqs[0].token,
+                                                                spec_reqs[0].position, spec_reqs[0].rows, spec_out);
+                    } else {
+                        engine.batch_speculate_multi(spec_reqs, n_spec, spec_out, spec_counts);
+                    }
+                    for (int idx = 0; idx < n_spec; ++idx) {
+                        const auto & r = spec_reqs[idx];
+                        auto &       j = active[r.slot];
+                        const int    n = spec_counts[idx];
+                        if (n < 1 || n > r.rows) {
+                            throw std::runtime_error("invalid speculative result count");
+                        }
+                        ++j->result.spec_cycles;
+                        j->result.peak_batch_rows = std::max(j->result.peak_batch_rows, total_spec_rows);
+                        j->result.spec_drafted += r.rows - 1;
+                        j->result.spec_accepted += n - 1;
+                        j->cursor += n;
+                        j->speculative = spec_keep[idx];
+                        if (live > 1 && r.rows > 1) {
+                            if (n == r.rows) {
+                                j->draft_depth = std::min(depth, j->draft_depth + 1);
+                            } else {
+                                j->draft_depth = std::max(1, j->draft_depth - 1);
+                            }
+                        }
+                        for (int k = 0; k < n && j; ++k) {
+                            publish(j, spec_out[idx * 4 + k]);
+                        }
+                    }
+                    advanced = true;
                 }
                 if (rows) {
                     engine.batch_decode(slots, inputs, positions, rows, out, nullptr, live == 1 && !depth);
@@ -235,12 +260,13 @@ struct BatchScheduler::Impl {
                     }
                     advanced = true;
                 }
-                // Amortize decode rounds during bursts of short prompts. Bound
-                // the total token budget and never split a second prompt just
-                // to fill leftover space: chunk boundaries affect numerics.
-                int          budget     = cfg.prefill_chunk;
-                int          admissions = 0;
-                const size_t first      = next_prefill;
+                // Pack multiple waiting short prompts into one shared multi-sequence
+                // prefill batch (1 weight pass instead of N), while keeping long prompts
+                // chunked at cfg.prefill_chunk so active decoders keep bounded gaps.
+                const int                short_budget = std::max(cfg.prefill_chunk, 1024);
+                int                      budget       = short_budget;
+                std::vector<PrefillSpan> spans;
+                const size_t             first = next_prefill;
                 for (size_t k = 0; k < active.size(); ++k) {
                     const int s = (first + k) % active.size();
                     auto &    j = active[s];
@@ -249,29 +275,38 @@ struct BatchScheduler::Impl {
                     }
                     const int remaining = int(j->prompt.size()) - j->cursor;
                     const int n         = std::min(cfg.prefill_chunk, remaining);
-                    if (n > budget || (admissions && n > 64)) {
+                    if (!spans.empty() && (n > budget || n > 64)) {
                         break;
                     }
                     if (!j->cursor) {
                         engine.batch_reset(s);
                     }
-                    const double before = j->elapsed();
-                    const int    token =
-                        engine.batch_prefill(s, j->prompt.data() + j->cursor, n, j->cursor, n == remaining);
-                    j->result.prefill_ms += j->elapsed() - before;
-                    j->cursor += n;
-                    if (n == remaining) {
-                        j->speculative = depth > 0 && live < cfg.max_batch_rows && s < cfg.speculative_slots &&
-                                         live <= cfg.speculative_slots && j->cursor >= 2;
-                        j->draft_depth = depth;
-                        publish(j, token);
-                    }
+                    spans.push_back({ s, j->prompt.data() + j->cursor, n, j->cursor, n == remaining });
                     next_prefill = (s + 1) % active.size();
-                    advanced     = true;
                     budget -= n;
-                    if (++admissions == 3 || n > 64 || !budget) {
+                    if (n > 64 || budget <= 0) {
                         break;
                     }
+                }
+                if (!spans.empty()) {
+                    std::vector<int32_t> seeds(spans.size(), -1);
+                    const auto           t0 = Clock::now();
+                    engine.batch_prefill_multi(spans.data(), int(spans.size()), seeds.data());
+                    const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    for (size_t idx = 0; idx < spans.size(); ++idx) {
+                        const auto & sp = spans[idx];
+                        auto &       j  = active[sp.slot];
+                        j->result.prefill_ms += elapsed;
+                        j->cursor += sp.count;
+                        if (sp.last) {
+                            j->speculative = depth > 0 && live < cfg.max_batch_rows &&
+                                             sp.slot < cfg.speculative_slots && live <= cfg.speculative_slots &&
+                                             j->cursor >= 2;
+                            j->draft_depth = depth;
+                            publish(j, seeds[idx]);
+                        }
+                    }
+                    advanced = true;
                 }
                 if (!advanced) {
                     std::unique_lock lock(mu);
