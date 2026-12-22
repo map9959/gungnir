@@ -21,6 +21,7 @@ use 123 W; Gungnir ran at 100 W. All rates are tokens per second.
 | 1K prefill | 1,128 | 2 | 1,928 | 3,173 |
 | 2K prefill | 2,205 | 2 | 1,832 | 3,582 |
 | 8K prefill | 8,181 | 2 | 1,756 | 4,067 |
+| 16K prefill | 16,615 | 2 | 1,595 | 4,186 |
 | 32K prefill | 33,409 | 2 | 1,375 | 4,218 |
 
 The short and 32K requests completed 300 and 128 tokens respectively. The
@@ -36,8 +37,9 @@ a `pf32k` measurement: that workload uses a separate prompt and warm-up.
 
 At 8K the two timed first-text latencies were 4.659 and 4.657 seconds.
 The baseline 16K warm-up completed in 12.51 seconds, but the first timed
-request timed out. At 32K the unmodified baseline returned HTTP 500.
-Neither failed workload contributes a rate to the table.
+request timed out. A fresh 16K run with the longer client timeout gave
+10.39 and 10.44 s after a 10.38 s warm-up. At 32K the unmodified baseline
+returned HTTP 500. The table excludes failed requests.
 
 With the stride fix, the 32K prefill warm-up took 24.31 s. The timed
 requests took 23.89 and 24.71 s (1,398.51 and 1,352.28 tok/s). Server
