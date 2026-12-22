@@ -49,6 +49,7 @@ void usage() {
                  "  --tokenizer PATH      Explicit tokenizer.json (default: synthesize from GGUF via toks)\n"
                  "  --mode m3|m4          Engine mode (default: m3)\n"
                  "  --prompt TEXT         Prompt text\n"
+                 "  --prompt-file PATH    Read prompt text from a file, preserving trailing newlines\n"
                  "  --raw                 Do not wrap prompt in Qwen ChatML template\n"
                  "  --thinking            Enable thinking in ChatML template\n"
                  "  --prompt-tokens N     Build deterministic prompt of exact length N tokens\n"
@@ -88,6 +89,12 @@ Options parse_args(int argc, char ** argv) {
             o.mode = need(i, "--mode");
         } else if (a == "--prompt") {
             o.prompt = need(i, "--prompt");
+        } else if (a == "--prompt-file") {
+            const auto    path = need(i, "--prompt-file");
+            std::ifstream input(path, std::ios::binary);
+            if (!std::getline(input, o.prompt, '\0') || !input.eof()) {
+                throw std::invalid_argument("expected a readable, nonempty prompt file without NUL bytes: " + path);
+            }
         } else if (a == "--raw") {
             o.chat = false;
         } else if (a == "--thinking") {

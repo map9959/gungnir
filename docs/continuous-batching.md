@@ -138,6 +138,16 @@ curl -fsSL "$base/scripts/{prompt_set,c4_steady}.py" -o "$data/#1.py"
 sha256sum "$data/prompts.txt"  # f29ddde27351eab499d47079ecff02dd56bc65d31b9d0c59c544ca47f3487240
 ```
 
+For a standalone kernel diagnostic, `gungnir-bench` can read the document
+directly. This avoids the Linux per-argument size limit and preserves final
+newlines. The standalone run omits the HTTP benchmark's nonce and question;
+use the HTTP client below for matched rates.
+
+```bash
+scripts/run_gpu.sh --bench -- ./build/gungnir-bench --model "$MODEL" \
+  --prompt-file "$data/doc_32000.txt" --ctx 33792 --mode m3 --max-tokens 1
+```
+
 Run each row on a fresh server under `scripts/run_gpu.sh --bench`, with the
 server and client in the same locked shell. For example, set `MODEL` to the
 first GGUF shard and run the following once per `row`. The example selects
