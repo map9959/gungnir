@@ -97,3 +97,24 @@ oracle. Values are medians [min, max] over two samples per mode.
 This predictable sequence gained 50.3% in decode throughput and used
 0.817 GiB more GPU memory. The result does not establish a speedup for
 low-acceptance prompts. DFlash2 remains opt-in.
+
+## Repeat with final cache synchronization
+
+With `663f4ce` and the draft transition fix from `d50ee95`, the timer waits
+for pending GPU updates before returning. All 35 CTests passed. The four
+96-token DFlash2 checks above and both 96-token MTP controls (numbers,
+prose) passed with zero prompt KLD and maximum logit difference.
+
+Use the same original-weight ABBA protocol with `--warmup 1 --reps 2`,
+without `--spec-stats`. Both prompts generated 256 tokens in every timed
+run. Rates are means of the two process medians [min, max over four
+samples]; times include prefill.
+
+| Prompt | MTP tok/s | DFlash2 tok/s | Change | Total ms, MTP → hybrid | Acceptance, MTP → hybrid |
+|---|---:|---:|---:|---:|---:|
+| Numbers | 100.21 [92.42, 103.07] | 152.13 [147.40, 154.44] | +51.8% | 2,630 → 1,755 | 97.93% → 98.67% |
+| Prose | 69.25 [68.26, 70.18] | 67.83 [67.26, 68.22] | −2.1% | 3,758 → 3,834 | 61.51% → 54.81% |
+
+The counting result is specific to a highly predictable continuation.
+Even with automatic fallback, starting with the wider draft cost time
+on prose.

@@ -78,7 +78,9 @@ For predictable structured output, `gungnir-bench --mode m4 --depth 7
 [experimental single-stream DFlash2 drafter](docs/phase9-dflash2.md).
 The initial MQ4 trials improved counting and regular JSON by 52% and 44%,
 but slowed binary search and multiplication tables by 7–8%. Use `--repack mq4`
-to reproduce those trials. The default MTP path needs no draft checkpoint.
+to reproduce those trials. With original weights and [synchronized timing](docs/phase9-hybrid-int.md#repeat-with-final-cache-synchronization),
+counting improved from 100.21 to 152.13 tok/s (+51.8%) while prose fell
+from 69.25 to 67.83 tok/s (−2.1%). The default MTP path needs no draft checkpoint.
 
 ### Continuous Batching Performance
 
