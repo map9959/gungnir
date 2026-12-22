@@ -10,8 +10,9 @@ for Strix Halo bandwidth math and empirical findings.
 
 ## Benchmarks (`gfx1151`, Radeon 8060S, 100W PPT)
 
-All numbers below are 3-repetition medians measured on the same AMD Strix Halo
-(`gfx1151`, 40 CUs, LPDDR5X-8000, 100W PPT) system.
+The single-request benchmarks use three-repetition medians on AMD Strix Halo
+(`gfx1151`, 40 CUs, LPDDR5X-8000, 100W PPT). Continuous batching results below
+measure concurrent HTTP requests.
 
 ### `Qwen3.6-35B-A3B-UD-Q4_K_XL` — Engine Comparison
 
@@ -41,6 +42,27 @@ Native 2-shard GGUF support (keeps shard 1's 11.5 GiB `IQ4_NL` PLE n-gram table 
 | **M4 speculative (`blk.40`, `depth=3`, `dv=65536`)** | **78.9 tok/s** (`81.1%` accept) | **92.6 tok/s** (`36.5 ms/cyc`, `79.3%` accept; 1K PDE: **78.5 tok/s**) |
 
 *(Upstream ROCm `llama.cpp` and `strix-llama.cpp` `4e0d91775` on the same machine could not load the released `Qwen4-35B-A3B` GGUF due to `unknown model architecture: 'qwen4exp'` / `unknown pre-tokenizer type: 'qwen4'`.)*
+
+### Continuous batching performance
+
+With 16 simultaneous clients, Gungnir delivered **166.5 tok/s on Qwen 3.6**
+and **158.9 tok/s on Qwen 4**. Throughput is aggregate output tokens per
+second from burst release to the last response, including queueing and prefill.
+
+| Model | 1 client | 2 | 4 | 8 | 16 | First text p50 / p95 at 16 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen 3.6 35B-A3B | 87.4 | 88.7 | 123.4 | 147.9 | **166.5** | 707 / 1,378 ms |
+| Qwen 4 35B-A3B | 57.2 | 80.8 | 107.8 | 134.0 | **158.9** | 785 / 1,512 ms |
+
+Each request used a 33-token prompt and streamed 64 output tokens. Both servers
+used `--parallel 16 --ctx 512 --mode m4 --draft-vocab 65536 --repack mq4`
+(lossy MQ4). Throughput is the median of four bursts per client count for
+Qwen 3.6 and two for Qwen 4.
+
+With 16 clients each submitting three requests in succession, both models
+completed **48/48 requests**. Qwen 3.6 sustained **168.4 tok/s** and Qwen 4
+**160.4 tok/s**. See [how to run concurrent requests](#continuous-batching-for-concurrent-agents)
+and [benchmark methodology and limits](docs/continuous-batching.md).
 
 ## Build, Test & Run (`gfx1151`)
 
