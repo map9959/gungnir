@@ -233,6 +233,11 @@ __global__ __launch_bounds__(256) void hc_grouped_norm_quant_kernel(const float 
     }
 }
 
+// HC prefill consumes 32 consecutive channels per token and K step.
+__device__ __forceinline__ int hc_packed_index(int t, int c, int tokens) {
+    return ((c / 32) * tokens + t) * 32 + c % 32;
+}
+
 // Fused HC combine + next sub-block grouped RMSNorm + Q8_1/BF16 quantize!
 // res_hc[t, s, d] += (2 * sigmoid(inject[t, s])) * block_out[t, d], then grouped RMSNorm + quantize.
 __global__ __launch_bounds__(256) void hc_combine_norm_quant_kernel(float * __restrict__ res_hc,
@@ -244,7 +249,8 @@ __global__ __launch_bounds__(256) void hc_combine_norm_quant_kernel(float * __re
                                                                     float * __restrict__ xn_d,
                                                                     uint16_t * __restrict__ xn_bf16,
                                                                     int   n_tokens,
-                                                                    float eps) {
+                                                                    float eps,
+                                                                    bool  packed = false) {
     __shared__ float smem[8];
     const int        s = int(blockIdx.x);
     const int        t = int(blockIdx.y);
@@ -317,8 +323,15 @@ __global__ __launch_bounds__(256) void hc_combine_norm_quant_kernel(float * __re
                 uint32_t(prefill_fast::f32_to_bf16_rne(o1.x)) | (uint32_t(prefill_fast::f32_to_bf16_rne(o1.y)) << 16);
             const uint32_t c1 =
                 uint32_t(prefill_fast::f32_to_bf16_rne(o1.z)) | (uint32_t(prefill_fast::f32_to_bf16_rne(o1.w)) << 16);
-            xb2[tid]       = make_uint2(a0, a1);
-            xb2[tid + 256] = make_uint2(c0, c1);
+            if (packed) {
+                auto *    dst                                   = reinterpret_cast<uint2 *>(xn_bf16);
+                const int c                                     = s * kDim + tid * 4;
+                dst[hc_packed_index(t, c, n_tokens) / 4]        = make_uint2(a0, a1);
+                dst[hc_packed_index(t, c + 1024, n_tokens) / 4] = make_uint2(c0, c1);
+            } else {
+                xb2[tid]       = make_uint2(a0, a1);
+                xb2[tid + 256] = make_uint2(c0, c1);
+            }
         }
         return;
     }

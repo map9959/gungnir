@@ -1318,7 +1318,7 @@ void test_ple_router_q6k() {
 // Exercise a full tile and a tail. Compare against the unfused WMMA path.
 void test_gated_prefill() {
     constexpr int        rows = 133;
-    std::vector<uint8_t> weights(kHCDim * kHCLowRank / 32 * 34);
+    std::vector<uint8_t> weights(kHCDim * kHCDownRows / 32 * 34);
     for (size_t i = 0; i < weights.size(); i += 34) {
         const uint16_t scale = __half_as_ushort(__float2half_rn(0.001f));
         std::memcpy(weights.data() + i, &scale, 2);
@@ -1355,7 +1355,31 @@ void test_gated_prefill() {
     hc_pre_gated_bf16_kernel<<<dim3(2, rows), 256>>>(x, tmp, ref, rows);
     gated_prefill<8, true><<<dim3(64, 2), 256>>>(hc, {}, x, x, got, rows);
     compare(kDim);
-    Matrix gate{ w, 8, kDim, 512, 1, 0 }, up{ w + weights.size() / 2, 8, kDim, 512, 1, 0 };
+    Matrix                down{ w, 8, kHCDim, kHCDownRows, 1, 0 };
+    std::vector<uint16_t> packed(input.size());
+    for (int t = 0; t < rows; ++t) {
+        for (int c = 0; c < kHCDim; ++c) {
+            packed[(c / 32 * rows + t) * 32 + c % 32] = input[t * kHCDim + c];
+        }
+    }
+    uint16_t * xp;
+    check_hip(hipMalloc(&xp, packed.size() * 2), "packed");
+    check_hip(hipMemcpy(xp, packed.data(), packed.size() * 2, hipMemcpyHostToDevice), "packed");
+    gated_prefill<8, true, true><<<dim3(64, 2), 256>>>(hc, {}, x, xp, got, rows);
+    compare(kDim);
+    prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(3, 2), 256>>>(down, x, tmp, nullptr, rows);
+    constexpr int count = rows * kHCDownRows;
+    check_hip(hipMemset(tmp + count, 0xff, count * sizeof(float)), "poison");
+    q8_projection<96, kHCDim, kHCDownRows, true><<<dim3(3, 2), 192>>>(w, xp, tmp + count, rows);
+    std::vector<float> values(2 * count);
+    check_hip(hipMemcpy(values.data(), tmp, values.size() * sizeof(float), hipMemcpyDeviceToHost), "down");
+    for (int i = 0; i < count; i++) {
+        if (!std::isfinite(values[i]) || values[i] != values[i + count]) {
+            throw std::runtime_error("HC down mismatch");
+        }
+    }
+    check_hip(hipFree(xp), "packed");
+    Matrix gate{ w, 8, kDim, 512, 1, 0 }, up{ w + kDim * 512 / 32 * 34, 8, kDim, 512, 1, 0 };
     prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(4, 2), 256>>>(gate, x, tmp, nullptr, rows);
     prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(4, 2), 256>>>(up, x, tmp + rows * 512, nullptr, rows);
     prefill_fast::silu_mul_to_bf16_kernel<<<(rows + 1) / 2, 256>>>(tmp, tmp + rows * 512, ref, rows * 128);

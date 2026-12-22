@@ -4,10 +4,92 @@
 
 namespace gungnir::qwen4 {
 
+// Two threads load each row. Each wave owns B/2 tokens by 32 columns;
+// the last block may have partial tiles on both axes. Clamp loads to a
+// valid row and discard the corresponding outputs in the epilogue.
+template <int B, int K, int N, bool Packed = false>
+__global__ __launch_bounds__(B * 2) void q8_projection(const unsigned char * __restrict__ w,
+                                                       const uint16_t * __restrict__ x,
+                                                       float * __restrict__ y,
+                                                       int tokens) {
+    using namespace prefill_fast;
+    static_assert(B % 32 == 0 && K % 32 == 0);
+    constexpr int       MT = B / 32;
+    __shared__ uint16_t ws[B][40], xs[B][40];
+    const int           tid = threadIdx.x, lane = tid % 32, wave = tid / 32, row = tid / 2, half = tid % 2;
+    const int           m = blockIdx.y * B, n = blockIdx.x * B;
+    const int           wm = (wave % 2) * (B / 2), wn = (wave / 2) * 32;
+    const auto *        wp         = w + min(n + row, N - 1) * (K / 32 * 34) + half * 16;
+    const auto *        xp         = x + min(m + row, tokens - 1) * (Packed ? 32 : K) + half * 16;
+    F8                  acc[MT][2] = {};
+    auto                compute    = [&]() __attribute__((always_inline)) {
+#pragma unroll
+        for (int k = 0; k < 32; k += 16) {
+            B16 a[2], b[MT];
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                a[j] = *reinterpret_cast<const B16 *>(&ws[wn + j * 16 + (lane % 16)][k]);
+            }
+#pragma unroll
+            for (int i = 0; i < MT; i++) {
+                b[i] = *reinterpret_cast<const B16 *>(&xs[wm + i * 16 + (lane % 16)][k]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int i = 0; i < MT; i++)
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b[i], a[j], acc[i][j]);
+                }
+        }
+    };
+    // Issue the next Q8 and activation loads before consuming the previous
+    // tile. Wait for all waves to finish reading before reusing the LDS.
+#pragma unroll 1
+    for (int k = 0; k < K; k += 32) {
+        const auto * p = wp + k / 32 * 34;
+        uint32_t     q[4];
+        std::memcpy(q, p + 2, 16);
+        uint16_t scale;
+        std::memcpy(&scale, p - half * 16, 2);
+        const B16 v = *reinterpret_cast<const B16 *>(xp + k * (Packed ? tokens : 1));
+        __builtin_amdgcn_sched_barrier(0);
+        if (k) {
+            compute();
+            __syncthreads();
+        }
+        *reinterpret_cast<B16 *>(&xs[row][half * 16]) = v;
+        const float d                                 = __half2float(__ushort_as_half(scale));
+        auto *      wd                                = reinterpret_cast<uint32_t *>(&ws[row][half * 16]);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            uint32_t u    = q[i];
+            wd[i * 2]     = pack_bf16x2_rne(d * float(int8_t(u)), d * float(int8_t(u >> 8)));
+            wd[i * 2 + 1] = pack_bf16x2_rne(d * float(int8_t(u >> 16)), d * float(int8_t(u >> 24)));
+        }
+        __syncthreads();
+    }
+    compute();
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        const int col = n + wn + 16 * j + lane % 16;
+        if (col < N)
+#pragma unroll
+            for (int i = 0; i < MT; i++)
+#pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    const int t = m + wm + 16 * i + 2 * r + lane / 16;
+                    if (t < tokens) {
+                        y[t * N + col] = acc[i][j][r];
+                    }
+                }
+    }
+}
+
 // Project 128 tokens by 128 rows. Assign all projections for a given
 // (token, channel) to one wave so the epilogue can consume FP32 accumulators
 // directly. HC groups four 32-row strips; shared gate/up groups two 64-row strips.
-template <int Type, bool HC>
+template <int Type, bool HC, bool Packed = false>
 __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
                                                      Matrix up,
                                                      const uint16_t * __restrict__ x,
@@ -81,8 +163,9 @@ __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
                 if constexpr (HC) {
 #pragma unroll
                     for (int g = 0; g < groups; ++g) {
-                        float v = __uint_as_float(uint32_t(xn[t * kHCDim + g * kDim + c]) << 16);
-                        y       = fmaf(v, 1.f / (1.f + expf(-acc[i][g][j])), y);
+                        int   idx = Packed ? hc_packed_index(t, g * kDim + c, tokens) : t * kHCDim + g * kDim + c;
+                        float v   = __uint_as_float(uint32_t(xn[idx]) << 16);
+                        y         = fmaf(v, 1.f / (1.f + expf(-acc[i][g][j])), y);
                     }
                     y *= 0.25f;
                 } else {
