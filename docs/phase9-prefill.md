@@ -42,8 +42,11 @@ apart from signed zero. Frozen baseline top-64 and greedy checks:
 | 513 | M3 | 0 | 0 | 8/8 |
 | 4,097 | M3 | 0 | 0 | 8/8 |
 | 8,192 | M4 depth 3, draft vocab 65,536 | 7.03e-6 | 4.7394 | 8/8 |
+| 4,096 | M3 MQ4 vs MQ4 | 0 | 0 | 4/4 |
 
-The 8K check passed the 1e-3 KLD gate but showed logit drift. These checks
+The 8K check passed the 1e-3 KLD gate but showed logit drift. Repeating the
+baseline gave zero difference. The scratch and batching changes alone gave
+the same KLD and maximum difference as the fused build. These checks
 use the benchmark's repeated synthetic prompt and do not establish exact
 equivalence on arbitrary prompts.
 
@@ -62,3 +65,13 @@ small sample, treat the Qwen3.6 control as a regression check only.
 
 Qwen4 reported 24.312 → 24.103 GiB at both lengths. Median TTFT fell from
 2,001.6 to 1,854.1 ms at 4K and from 4,532.1 to 4,133.4 ms at 8K.
+
+Separately, MQ4 at 4K moved from 2,009.0 [1,995.7, 2,022.4] to 2,017.9
+[2,014.3, 2,021.5] tokens/s (+0.4%). The ranges overlap; there is no clear
+throughput gain here. Allocation fell from 25.496 to 25.287 GiB.
+
+A second 4K ABBA held the new scratch layout and batch sizes fixed. The
+unfused build reached 2,064.5 [2,047.4, 2,081.6] tokens/s, versus 2,199.4
+[2,199.1, 2,199.7] with fusion (+6.5%). This rules out larger batches alone
+as the main explanation for the 4K speedup. The comparison measures the
+HC, shared gate/up and gated store changes together.
