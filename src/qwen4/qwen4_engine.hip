@@ -3424,6 +3424,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
         }
     }
 
+    // Include the last asynchronous rollback and cache updates in request
+    // timing without adding a synchronization between speculative cycles.
+    hip_check(hipStreamSynchronize(impl_->stream), "speculative generation completion");
     const auto t_end = Clock::now();
     res.total_ms     = elapsed_ms(t0, t_end);
     res.decode_ms    = elapsed_ms(t_first, t_end);

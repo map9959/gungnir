@@ -49,8 +49,14 @@ to MTP; DFlash2 and target verification use the full 248,320-token head.
    MTP for the request once the committed position reaches 8,192 or, after
    at least four cycles, cumulative acceptance averages fewer than two
    drafts per cycle. MTP resumes at depth two and adapts up to three.
-   Multi-slot execution uses the existing MTP/AR paths. Missing MTP support
-   falls back to AR; invalid draft files and insufficient memory raise errors.
+   Configuring DFlash2 requires a single slot and a target with the embedded
+   `blk.40` MTP block enabled. The engine rejects other configurations,
+   invalid draft files and insufficient memory. Omit `--dflash2` for batching.
+
+Per-stage statistics measure host wall time. Asynchronous cache updates
+can count toward the next draft. The initial results below stopped timing
+after the final token callback and may exclude outstanding cache updates.
+The integrated timer now waits for the last update before reporting totals.
 
 The default target capacity is 8,448 tokens; `--ctx` must be a multiple of
 256, with a nonempty prompt shorter than capacity. The 2,048-token draft
