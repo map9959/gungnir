@@ -55,6 +55,15 @@ with zero prompt top-64 KLD. Draft acceptance was 100% on these repetitive
 inputs. This tests regression against the engine itself; see the independent
 reference procedure below for external comparisons.
 
+At `f0e81a4`, `gungnir-batch-test "$MODEL" --mtp --wide` and the separate
+`--mtp --scheduler` check passed on both original-weight models. With
+identical prefill chunks, maximum AR KLD versus isolated execution was
+7.58e−13 or less. The streams matched after six rejected spans on Qwen3.6
+and two on Qwen4. Both passed stalled-reader, cancellation and reuse checks.
+Changing the prompt chunk boundaries still affected greedy output: Qwen3.6
+matched 4/5 on B, Qwen4 matched 0/9 on A. See the [batching experiments](phase9-batch.md)
+for the separate Qwen4 baseline reproduction and transition tolerances.
+
 ## Reproducing the diagnostics
 
 Set `MODEL` to the first GGUF shard. Use the Release build from the README.
