@@ -254,6 +254,8 @@ void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, 
     const int tiles = 1 + (w.rows - 1) / 16;
     if (w.type == 8) {
         wmma_wide_kernel<8><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
+    } else if (w.type == 100 && rows == 4) {
+        wmma_repacked_kernel<100, false, true><<<tiles, 256, 0, stream>>>(w, q, scale, out, nullptr, nullptr);
     } else if (w.type == 100) {
         wmma_wide_kernel<100><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
     } else {

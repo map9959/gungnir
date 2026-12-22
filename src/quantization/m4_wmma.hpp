@@ -103,7 +103,7 @@ __global__ __launch_bounds__(256) void wmma_q8_kernel(Matrix               w,
 }
 
 // Coalesced 16-byte aligned MQ4 (Type=100) / RQ8 (Type=101) INT8 WMMA T=4 dense kernel.
-template <int Type, bool Count>
+template <int Type, bool Count, bool FixedFour = false>
 __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix               w,
                                                             const int8_t *       x,
                                                             const float *        dx,
@@ -111,7 +111,7 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
                                                             const Control *      control,
                                                             unsigned long long * counter) {
     static_assert(Type == 100 || Type == 101);
-    const int tokens = device::ready(control);
+    const int tokens = FixedFour ? 4 : device::ready(control);
     const int lane   = int(threadIdx.x) & 31;
     const int wave   = int(threadIdx.x) >> 5;
     const int tile   = int(blockIdx.x) * 16;
@@ -152,8 +152,10 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
                 raw_nxt                  = *reinterpret_cast<const uint4 *>(pn + 16 + wave * 16);
             }
             const int      g  = sb * 8 + wave;
-            const auto *   xp = reinterpret_cast<const int *>(x + (t * groups + g) * 32 + h * 8);
-            const int      q0 = xp[0], q1 = xp[1];
+            // Wide verification must match repacked_row_task: pair both nibble
+            // planes of word h in integer arithmetic before applying the scale.
+            const auto *   xp = reinterpret_cast<const int *>(x + (t * groups + g) * 32 + h * (FixedFour ? 4 : 8));
+            const int      q0 = xp[0], q1 = xp[FixedFour ? 4 : 1];
             const float    dw   = __half2float(__ushort_as_half(__shfl(dh_cur, lane & 15, 32)));
             const uint32_t r[4] = { __shfl(raw_cur.x, lane & 15, 32), __shfl(raw_cur.y, lane & 15, 32),
                                     __shfl(raw_cur.z, lane & 15, 32), __shfl(raw_cur.w, lane & 15, 32) };
@@ -167,7 +169,11 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
                 for (int j = 0; j < 4; ++j) {
                     const unsigned nib = (r[j] >> sh) & 0x0F0F0F0Fu;
                     a[j]               = int(((nib | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                    b[j]               = (h / 2 == half && j / 2 == h % 2) ? (j % 2 ? q1 : q0) : 0;
+                    if constexpr (FixedFour) {
+                        b[j] = j == h ? (half ? q1 : q0) : 0;
+                    } else {
+                        b[j] = (h / 2 == half && j / 2 == h % 2) ? (j % 2 ? q1 : q0) : 0;
+                    }
                 }
                 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, dot, false);
             }

@@ -1712,7 +1712,7 @@ struct Qwen4Engine::Impl {
     // The M4 T=4 MQ4 specialization groups adjacent bytes before scaling, whereas
     // T=1..3 pair the two nibble planes. Preserve the latter reduction tree across
     // tile sizes and solo verification: a rounding change can alter the next Q8
-    // quantization and expert selection. Leave single-request MTP unchanged.
+    // quantization and expert selection, including in single-request MTP.
     void project_dense(Matrix w, const int8_t * q, const float * scale, float * out, int rows) {
         if (w.type == 14 && rows > 4 && rows <= 16) {
             qwen4_q6k_wmma_kernel<<<(w.rows + 15) / 16, 256, 0, stream>>>(w, q, scale, out, rows);
@@ -1744,8 +1744,7 @@ struct Qwen4Engine::Impl {
             }
             return;
         }
-        if ((rows > 4 && (w.type == 8 || w.type == repack::TypeRQ8)) ||
-            ((rows > 4 || (cfg.parallel > 1 && rows == 4)) && w.type == repack::TypeMQ4)) {
+        if ((rows > 4 && (w.type == 8 || w.type == repack::TypeRQ8)) || (rows >= 4 && w.type == repack::TypeMQ4)) {
             m4::project_wide(w, q, scale, out, rows, stream);
             return;
         }

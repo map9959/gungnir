@@ -762,6 +762,13 @@ int main(int argc, char ** argv) {
         for (int type : { 8, 100, 101 }) {
             run_wide(type, 7, type == 8 ? 288 : 256);
             run_wide(type, 33, 2048);
+            if (type == 100) {
+                // Qwen4 MQ4 verifier: compare every query to solo decode on
+                // shapes that also select the four-token WMMA path in project().
+                run_wide(type, 512, 2048);
+                run_wide(type, 2048, 512);
+                run_wide(type, 2048, 4096);
+            }
         }
         for (int type : { 8, 12, 13, 14 }) {
             schedule_test(type);
