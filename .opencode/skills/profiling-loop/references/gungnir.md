@@ -12,8 +12,10 @@ architecture and phases.
   `hipMallocManaged` or `GGML_CUDA_ENABLE_UNIFIED_MEMORY`.
 - **Wavefront & LDS:** Native `wave32`, RDNA 3.5 `16×16×16` WMMA, **64 KiB LDS per CU**.
   Cap occupancy math at 64 KiB even when newer ROCm runtimes report 128 KiB/WGP.
-- **GPU exclusivity & teardown:** Always launch GPU work via `scripts/run_gpu.sh`
-  (`flock -n /tmp/opencode/gungnir-gpu.lock` + `systemd-run --user --scope`).
+- **GPU & build exclusivity / teardown:** Launch GPU work via `scripts/run_gpu.sh`
+  (blocking `flock` on `/tmp/opencode/gungnir-gpu.lock` + `systemd-run --user --scope`;
+  use `--bench` or `--profile` to also hold `/tmp/opencode/gungnir-build.lock` for a
+  quiet 100W PPT / LPDDR5X bus) and builds via `scripts/run_build.sh`.
   Keep remote hostnames and credentials outside the repository.
 
 ## Canonical model profile (`Qwen3.6-35B-A3B`)

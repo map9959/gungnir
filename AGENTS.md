@@ -15,14 +15,17 @@ Read [`docs/PLAN.md`](docs/PLAN.md) for current architecture and active phases.
 - **Formatting:** Use `clang-format` for C++/HIP formatting.
 - **Fast closed-loop GPU iteration:**
   1. Work in a `git worktree` (or clean branch) for candidate kernel changes.
-  2. Build incrementally with Ninja (`cmake --build build`).
+  2. Build incrementally with Ninja via `scripts/run_build.sh -- cmake --build build`
+     (serializes builds across worktrees and avoids competing with benchmarks).
   3. Gate correctness first with `ctest` (SNR / max-abs-err / finiteness) and
      end-to-end KLD / greedy-token checks against the reference oracle. Do not
      block valid optimizations on `-0.0` vs `+0.0` signed-zero artifacts.
-  4. Run GPU tests/benchmarks through `scripts/run_gpu.sh` (`flock` +
-     `systemd-run --user --scope`). Use `rocprofv3` hardware counters
-     (bandwidth, VALU/WMMA/VMEM waits, VGPR/LDS occupancy) to pick the next
-     hypothesis.
+  4. Run GPU tests through `scripts/run_gpu.sh` and ABBA benchmarks/profiling
+     through `scripts/run_gpu.sh --bench` / `--profile` (blocking `flock` +
+     `systemd-run --user --scope`; `--bench` and `--profile` also lock out
+     concurrent builds for a quiet 100W PPT / LPDDR5X bus; `--status` inspects
+     active lock holders). Use `rocprofv3` hardware counters (bandwidth,
+     VALU/WMMA/VMEM waits, VGPR/LDS occupancy) to pick the next hypothesis.
   5. Keep measured end-to-end wins; revert regressions cleanly.
 - **Strix Halo (`gfx1151`) invariants:**
   - Respect the 32 GiB GPU cap / 2 GiB reserve unless explicitly overridden.
