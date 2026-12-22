@@ -1573,16 +1573,22 @@ struct Qwen4Engine::Impl {
                                             d_out4k_d, d_out4k_sum, d_attn_work, d_attn_norm, cfg.kv_q8, rms_eps,
                                             stream, &caches);
         } else if (tile) {
-            // Mixed sparse/dense rows reuse top-k and attention scratch in stream order.
-            for (int r = 0; r < n_tokens; ++r) {
+            // Match isolated verification when a span crosses the QSA boundary:
+            // all its queries use the same attention path, including the first.
+            // AR and draft tiles have one independent query per slot.
+            const int spans = tile->n_spec_spans ? tile->n_spec_spans : n_tokens;
+            for (int i = 0; i < spans; ++i) {
+                const int  r       = tile->n_spec_spans ? tile->spec_spans[i].row_offset : i;
+                const int  rows    = tile->n_spec_spans ? tile->spec_spans[i].rows : 1;
                 auto &     state   = row_state(r);
-                const bool row_qsa = (tile->positions[r] + 1 > kQSATopK + kQSARatio - 1);
-                if (row_qsa) {
+                const int  end     = tile->positions[r] + rows;
+                const bool use_qsa = end > kQSATopK + kQSARatio - 1;
+                if (use_qsa) {
                     ensure_qsa_pooled(state, lw, tile->positions[r]);
                 }
-                attention_span(lw, state, tile->positions[r], 1, false, r);
-                if (row_qsa) {
-                    state.pooled_blks = std::max(state.pooled_blks, (tile->positions[r] + 1) / kQSARatio);
+                attention_span(lw, state, tile->positions[r], rows, false, r);
+                if (use_qsa) {
+                    state.pooled_blks = std::max(state.pooled_blks, end / kQSARatio);
                 }
             }
         } else if (is_prefill) {

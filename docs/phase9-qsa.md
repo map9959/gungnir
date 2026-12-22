@@ -86,8 +86,8 @@ different execution schedule and is not the isolated matched-chunk oracle.
 64-step windows per process. Warm ABBA aggregate throughput (median, min–max)
 was 81.33 (81.16–81.70) tok/s eager and 81.17 (77.44–81.42) with replay.
 
-**Keep** mixed speculative trunk replay with attention grouped by verification
-span. Route an entire crossing span through QSA, matching isolated verification.
+The initial mixed speculative trunk trial combined replay with attention
+grouped by verification span. Route an entire crossing span through QSA, matching isolated verification.
 Pool committed prefixes outside capture. Device positions govern new blocks;
 publish only committed complete blocks after verification. Cache keys include
 the ordered slot/width pairs and sparse row mask. Ordinary AR and predictor
@@ -104,3 +104,30 @@ The baseline mixed path diverged at the first long-slot output (210 versus
 206 tokens). The candidate matched all 206 long and 211 short tokens. The
 benchmark and parity drivers used explicit library selection; `ldd` confirmed
 the engine and Qwen 4 libraries resolved to their respective builds.
+
+### Integration regression
+
+The original `7e9c8c1` test verified slots sequentially with `batch_speculate`.
+It passed `--mtp --long --repack mq4`, but did not exercise the packed call.
+The expanded `batch_speculate_multi` schedule failed at `delayed step 1`
+with KLD 0.002552 both before and after the 4K prefill change. AR-only
+checks passed in all three runs. The failing schedule verifies three rows
+starting at position 2,050 alongside two other requests. Isolated verification
+selects QSA for all three rows; routing each row separately selects dense
+attention for the first row.
+
+Grouping by span restored zero subsequent AR KLD with FP16 KV on both
+layouts. To isolate replay, compare eager span dispatch (A) against graph
+capture (B), using the same 2,050/59 prompt lengths and 12 + 3×32 cycles
+above. Compare all per-slot counts and emitted token IDs, including warm-up,
+across A/B/B/A. They matched exactly within each layout. Both variants
+emitted 383 timed tokens per process. Median [min–max] over six windows
+per variant, counting **all emitted tokens** per second:
+
+| FP16 KV | Eager spans | Captured spans |
+| --- | ---: | ---: |
+| Original | 105.30 [104.40–106.06] | 105.19 [104.48–106.00] |
+| MQ4 | 119.11 [118.67–122.14] | 118.54 [118.00–121.93] |
+
+**Keep span routing, revert sparse replay.** Neither layout showed a
+throughput gain from capture alone. Dense graph reuse is unchanged.

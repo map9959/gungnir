@@ -269,9 +269,13 @@ struct SpecStream {
         rows(schedule) {}
 };
 
-void mixed_mtp(Engine & engine, bool extended) {
+void mixed_mtp(Engine & engine, bool extended, bool replay = false) {
     SpecStream a("code", 0, 0, { 2, 4, 1, 4, 1 }), b("random", 2, 29, { 4, 3, 1 }), c("reuse", 2, 67, { 3, 2, 4, 1 });
     SpecStream d("delayed", 1, extended ? 2050 : 13, { 3, 4, 1 });
+    if (replay) {
+        c.rows.assign(6, 2);
+        d.rows.assign(6, 4);
+    }
     a.request.prompt =
         engine.tokenizer().encode("def fibonacci(n):\n    if n <= 1:\n        return n\n    return", true);
     const int vocab    = engine.vocab_size();
@@ -299,7 +303,9 @@ void mixed_mtp(Engine & engine, bool extended) {
         } else {
             const auto & ref = s.expected.at(s.cycle);
             if (!std::equal(out, out + n, ref.begin(), ref.end())) {
-                throw std::runtime_error(label + ": verification length or greedy tokens differ from isolation");
+                throw std::runtime_error(label + ": expected " + std::to_string(ref.size()) + " tokens starting at " +
+                                         std::to_string(ref.front()) + ", got " + std::to_string(n) + " starting at " +
+                                         std::to_string(out[0]));
             }
             if (n < rows && out[n - 1] != engine.tokenizer().eos_id()) {
                 ++rejected;
@@ -381,16 +387,39 @@ void mixed_mtp(Engine & engine, bool extended) {
     start(b, false);
     verify({ &a });
     start(d, false);
-    verify({ &b, &d, &a });  // Eight snapshots; slot order differs from physical order.
-    verify({ &a, &b });      // A skips drafting, then resumes later.
+    if (replay) {
+        verify({ &b, &a });
+    } else {
+        verify({ &b, &d, &a });  // Eight snapshots; slot order differs from physical order.
+    }
+    verify({ &a, &b });          // A skips drafting, then resumes later.
     verify({ &b });
     ar({ &b });
     ar({ &b });
     start(c, false);  // Retire B and reuse its slot while A still has pending verification state.
-    verify({ &c, &d, &a });
-    verify({ &c, &a });
-    verify({ &c, &d });
-    verify({ &c });
+    if (replay) {
+        int rollbacks = 0;
+        while (d.cycle < d.rows.size()) {
+            const int end = d.request.cursor + d.rows.at(d.cycle);
+            if (d.cycle % 2) {
+                verify({ &c, &d });
+            } else {
+                verify({ &d, &c });
+            }
+            rollbacks += d.request.cursor / 4 < end / 4;
+        }
+        if (!rollbacks) {
+            throw std::runtime_error("missing rollback across a pooled block");
+        }
+        std::printf("PASS: %d sparse pooled block rollbacks\n", rollbacks);
+        verify({ &a });
+        verify({ &a });
+    } else {
+        verify({ &c, &d, &a });
+        verify({ &c, &a });
+        verify({ &c, &d });
+        verify({ &c });
+    }
     ar({ &c, &a, &d });
     ar({ &d, &c, &a });
     const int predictors = engine.config().speculative_slots;
@@ -489,7 +518,7 @@ void stalled_client(Engine & engine) {
 }
 
 void long_context(Engine & engine) {
-    Request a("long", 0, 2050, 4), b("short", 1, 59, 4);
+    Request a("long", 0, 2050, 9), b("short", 1, 59, 9);
     isolate(engine, a);
     isolate(engine, b);
     for (auto r : { &a, &b }) {
@@ -500,7 +529,7 @@ void long_context(Engine & engine) {
     const int          slots[] = { 0, 1 }, vocab = engine.vocab_size();
     std::vector<float> logits(size_t(vocab) * 2);
     Metrics            m;
-    for (int step = 0; step < 4; ++step) {
+    for (int step = 0; step < a.steps; ++step) {
         const int tokens[] = { a.greedy[step], b.greedy[step] }, positions[] = { a.cursor + step, b.cursor + step };
         int       out[2];
         engine.batch_decode(slots, tokens, positions, 2, out, logits.data());
@@ -573,6 +602,9 @@ int main(int argc, char ** argv) try {
     }
     if (cfg.enable_mtp) {
         mixed_mtp(engine, extended);
+        if (extended && engine.batch_memory().snapshot_rows && cfg.parallel == 3) {
+            mixed_mtp(engine, true, true);
+        }
     }
     return 0;
 } catch (const std::exception & e) {
