@@ -29,5 +29,6 @@ void   prefill_gdn_ordered(GDNConfig     c,
                            float         epsilon      = 1.e-6f,
                            hipStream_t   stream       = nullptr,
                            uint16_t *    out_bf16     = nullptr,
-                           bool          sigmoid_gate = false);
+                           bool          sigmoid_gate = false,
+                           bool          pack_bf16    = false);  // [value_heads*4][rows][32], rows > 64
 }  // namespace gungnir

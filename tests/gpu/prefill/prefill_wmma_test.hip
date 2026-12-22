@@ -127,7 +127,7 @@ void test_dense(int type, int cols, int rows, int tokens) {
     std::snprintf(label, sizeof(label), "dense-bf16 t=%d K=%d N=%d", type, cols, rows);
     check_snr(ref, got, label);
 
-    if (type == 8 && cols <= 2048) {
+    if (type == 8) {
         // Qwen4 selects this specialization outside dense_gemm_bf16.
         // Exercise incomplete tiles on both axes, including clamped loads.
         --m.rows;
@@ -135,7 +135,19 @@ void test_dense(int type, int cols, int rows, int tokens) {
         prefill_fast::dense_bf16_wmma_128x128<8, 0><<<grid, 256>>>(m, d_xb, d_ref, nullptr, tokens);
         ck(hipGetLastError());
         ck(hipMemset(d_y, 0xff, got.size() * sizeof(float)));
-        prefill_fast::dense_bf16_wmma_128x128<8, 0, true><<<grid, 256>>>(m, d_xb, d_y, nullptr, tokens);
+        if (cols == 4096) {
+            std::vector<uint16_t> x(h_x.size()), packed(x.size());
+            ck(hipMemcpy(x.data(), d_xb, x.size() * 2, hipMemcpyDeviceToHost));
+            for (int t = 0; t < tokens; ++t) {
+                for (int c = 0; c < cols; ++c) {
+                    packed[(c / 32 * tokens + t) * 32 + c % 32] = x[t * cols + c];
+                }
+            }
+            ck(hipMemcpy(d_xb, packed.data(), packed.size() * 2, hipMemcpyHostToDevice));
+            prefill_fast::dense_bf16_wmma_128x128<8, 0, true, true><<<grid, 256>>>(m, d_xb, d_y, nullptr, tokens);
+        } else {
+            prefill_fast::dense_bf16_wmma_128x128<8, 0, true><<<grid, 256>>>(m, d_xb, d_y, nullptr, tokens);
+        }
         ck(hipGetLastError());
         ref.resize(size_t(tokens) * m.rows);
         got.resize(ref.size());

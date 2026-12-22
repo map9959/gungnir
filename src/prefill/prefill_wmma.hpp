@@ -334,7 +334,7 @@ __device__ __forceinline__ void load_w_tile_64x64_bf16(const unsigned char * __r
 //   2 = gated residual add y[m, n] += acc * sigmoid(gate[m])
 //   3 = gated store (128x128 only)
 // ============================================================================
-template <int Type, int Epilogue, bool Prefetch = false>
+template <int Type, int Epilogue, bool Prefetch = false, bool PackedX = false>
 __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                                                                const uint16_t * __restrict__ x_bf16,
                                                                float * __restrict__ y,
@@ -411,12 +411,14 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
         }
     };
 
+    // PackedX stores contiguous [K/32][tokens][32] tiles from the GDN scan.
+    static_assert(!PackedX || Prefetch);
     if constexpr (Prefetch) {
         static_assert(Type == 8);
         // Clamp inactive rows so VMEM can issue without divergent branches.
         // The epilogue discards all outputs that depend on those rows.
         const auto * wp = w_base + size_t(min(n0 + r128, w.rows - 1)) * (w.cols >> 5) * 34;
-        const auto * xp = x_bf16 + size_t(min(tok, tokens - 1)) * w.cols + half * 16;
+        const auto * xp = x_bf16 + size_t(min(tok, tokens - 1)) * (PackedX ? 32 : w.cols) + half * 16;
         auto *       xd = reinterpret_cast<uint4 *>(&x_s[0][r128][half * 16]);
         auto *       wd = reinterpret_cast<uint32_t *>(&w_s[0][r128][half * 16]);
         for (int k = 0; k < w.cols; k += 32) {
@@ -425,7 +427,7 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
             std::memcpy(q, p + 2 + half * 16, 16);
             uint16_t scale;
             std::memcpy(&scale, p, 2);
-            const auto * xs = reinterpret_cast<const uint4 *>(xp + k);
+            const auto * xs = reinterpret_cast<const uint4 *>(xp + size_t(k) * (PackedX ? tokens : 1));
             const uint4  x0 = xs[0], x1 = xs[1];
             __builtin_amdgcn_sched_barrier(0);
             if (k != 0) {

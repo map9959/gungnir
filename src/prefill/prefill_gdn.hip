@@ -308,7 +308,8 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
                                                                  float * __restrict__ out_f32,
                                                                  uint16_t * __restrict__ out_bf16,
                                                                  float scale,
-                                                                 float eps) {
+                                                                 float eps,
+                                                                 bool  pack_bf16) {
     constexpr int       C = 16;
     __shared__ _Float16 k_s[C][136];   // 4352 B
     __shared__ _Float16 q_s[C][136];   // 4352 B
@@ -587,9 +588,10 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
                     *reinterpret_cast<float4 *>(out_f32 + pos) = make_float4(o0, o1, o2, o3);
                 }
                 if (out_bf16) {
-                    uint32_t * dp = reinterpret_cast<uint32_t *>(out_bf16 + pos);
-                    dp[0]         = pack_bf16x2_rne(o0, o1);
-                    dp[1]         = pack_bf16x2_rne(o2, o3);
+                    const size_t dst = pack_bf16 ? size_t((v0 + lv4) / 32) * rows * 32 + (t0 + t) * 32 + lv4 % 32 : pos;
+                    uint32_t *   dp  = reinterpret_cast<uint32_t *>(out_bf16 + dst);
+                    dp[0]            = pack_bf16x2_rne(o0, o1);
+                    dp[1]            = pack_bf16x2_rne(o2, o3);
                 }
             }
         }
@@ -668,11 +670,12 @@ void prefill_gdn_ordered(GDNConfig     c,
                          float         eps,
                          hipStream_t   stream,
                          uint16_t *    out_bf16,
-                         bool          sigmoid_gate) {
+                         bool          sigmoid_gate,
+                         bool          pack_bf16) {
     auto need = prefill_gdn_workspace_floats(c, rows);
     if (!qkv || !z || !alpha || !beta || !cw || !dt || !decay || !nw || (!history && c.conv_width > 1) || !state ||
         (!out && !out_bf16) || !work || work_floats < need || base < 0 || capacity < base || rows > capacity - base ||
-        !std::isfinite(eps) || eps <= 0) {
+        !std::isfinite(eps) || eps <= 0 || (pack_bf16 && (!out_bf16 || rows <= 64))) {
         throw std::invalid_argument("invalid prefill GDN buffers/bounds");
     }
     int     nv = c.value_heads * 128, n = 2 * c.key_heads * 128 + nv;
@@ -685,11 +688,11 @@ void prefill_gdn_ordered(GDNConfig     c,
         conv_update_history<<<(n + 127) / 128, 128, 0, stream>>>(n, rows, qkv, history);
         check();
         if (sigmoid_gate) {
-            scan_and_gate_v128_c16<true><<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay,
-                                                                            nw, state, out, out_bf16, scale, eps);
+            scan_and_gate_v128_c16<true><<<c.value_heads, 512, 0, stream>>>(
+                c, rows, work, z, alpha, beta, dt, decay, nw, state, out, out_bf16, scale, eps, pack_bf16);
         } else {
-            scan_and_gate_v128_c16<false><<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay,
-                                                                             nw, state, out, out_bf16, scale, eps);
+            scan_and_gate_v128_c16<false><<<c.value_heads, 512, 0, stream>>>(
+                c, rows, work, z, alpha, beta, dt, decay, nw, state, out, out_bf16, scale, eps, pack_bf16);
         }
         check();
         return;
@@ -700,11 +703,11 @@ void prefill_gdn_ordered(GDNConfig     c,
     check();
     if (rows > 64) {
         if (sigmoid_gate) {
-            scan_and_gate_v128_c16<true><<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay,
-                                                                            nw, state, out, out_bf16, scale, eps);
+            scan_and_gate_v128_c16<true><<<c.value_heads, 512, 0, stream>>>(
+                c, rows, work, z, alpha, beta, dt, decay, nw, state, out, out_bf16, scale, eps, pack_bf16);
         } else {
-            scan_and_gate_v128_c16<false><<<c.value_heads, 512, 0, stream>>>(c, rows, work, z, alpha, beta, dt, decay,
-                                                                             nw, state, out, out_bf16, scale, eps);
+            scan_and_gate_v128_c16<false><<<c.value_heads, 512, 0, stream>>>(
+                c, rows, work, z, alpha, beta, dt, decay, nw, state, out, out_bf16, scale, eps, pack_bf16);
         }
     } else {
         scan_head_tiled<<<c.value_heads * 2, 256, 0, stream>>>(c, rows, work, alpha, beta, dt, decay, state, raw,

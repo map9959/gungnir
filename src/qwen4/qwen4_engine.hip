@@ -318,6 +318,27 @@ __global__ __launch_bounds__(256) void split_qkv_z_prefill_kernel(const float * 
     }
 }
 
+// Split the Q8 weight rows instead of copying 12288 floats per token after GEMM.
+// Both projections end on full WMMA tile boundaries.
+void project_qkv_z_prefill(Matrix           w,
+                           const uint16_t * x,
+                           float *          merged,
+                           float *          qkv,
+                           float *          z,
+                           int              tokens,
+                           hipStream_t      stream) {
+    if (w.type == 8 && w.rows == 12288 && w.cols == kDim && tokens > 64) {
+        w.rows = 8192;
+        dispatch_dense_bf16(w, x, qkv, nullptr, tokens, 0, stream);
+        w.data = static_cast<const unsigned char *>(w.data) + size_t(w.rows) * (w.cols / 32) * 34;
+        w.rows = 4096;
+        dispatch_dense_bf16(w, x, z, nullptr, tokens, 0, stream);
+        return;
+    }
+    dispatch_dense_bf16(w, x, merged, nullptr, tokens, 0, stream);
+    split_qkv_z_prefill_kernel<<<dim3(12288 / 1024, tokens), 256, 0, stream>>>(merged, qkv, z, tokens);
+}
+
 __global__ __launch_bounds__(64) void split_ba_prefill_kernel(const float * __restrict__ ba,
                                                               float * __restrict__ beta_out,
                                                               float * __restrict__ alpha_out,
@@ -2406,16 +2427,23 @@ struct Qwen4Engine::Impl {
                 df2::tap<<<n_tokens * 8, 256, 0, stream>>>(d_mixed_bf16, draft.features, (i - 20) / 4);
             }
             if (!lw.is_attn) {
-                dispatch_dense_bf16(lw.qkv_gate, d_mixed_bf16, d_qkv_gate, nullptr, n_tokens, 0, stream);
+                project_qkv_z_prefill(lw.qkv_gate, d_mixed_bf16, d_qkv_gate, d_qkv_split, d_z_split, n_tokens, stream);
                 dispatch_dense_bf16(lw.beta_alpha, d_mixed_bf16, d_ba, nullptr, n_tokens, 0, stream);
-                split_qkv_z_prefill_kernel<<<dim3(12288 / 1024, n_tokens), 256, 0, stream>>>(d_qkv_gate, d_qkv_split,
-                                                                                             d_z_split, n_tokens);
                 split_ba_prefill_kernel<<<n_tokens, 64, 0, stream>>>(d_ba, d_beta_s, d_alpha_s, n_tokens);
+                // The scan can write a whole single-span projection in K-major tiles.
+                const bool packed =
+                    n_tokens > 64 && lw.ssm_out.type == 8 && lw.ssm_out.cols == 4096 && lw.ssm_out.rows == kDim;
                 prefill_gdn_ordered(gc, d_qkv_split, d_z_split, d_alpha_s, d_beta_s, lw.conv_w, lw.dt_bias, lw.decay_a,
                                     lw.ssm_norm, states[i].conv_hist, states[i].gdn_state, nullptr, d_gdn_work,
                                     gdn_work_fl, n_tokens, base_pos, cfg.capacity, rms_eps, stream, d_gdn_out,
-                                    /*sigmoid_gate=*/true);
-                dispatch_dense_bf16(lw.ssm_out, d_gdn_out, d_block_out, nullptr, n_tokens, 0, stream);
+                                    /*sigmoid_gate=*/true, packed);
+                if (packed) {
+                    const dim3 grid(kDim / 128, (n_tokens + 127) / 128);
+                    prefill_fast::dense_bf16_wmma_128x128<8, 0, true, true>
+                        <<<grid, 256, 0, stream>>>(lw.ssm_out, d_gdn_out, d_block_out, nullptr, n_tokens);
+                } else {
+                    dispatch_dense_bf16(lw.ssm_out, d_gdn_out, d_block_out, nullptr, n_tokens, 0, stream);
+                }
             } else {
                 run_attention(lw, states[i], base_pos, n_tokens, true);
             }
@@ -3054,10 +3082,9 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
         e.run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, total, nullptr,
                              already_normed);
         if (!lw.is_attn) {
-            dispatch_dense_bf16(lw.qkv_gate, e.d_mixed_bf16, e.d_qkv_gate, nullptr, total, 0, e.stream);
+            project_qkv_z_prefill(lw.qkv_gate, e.d_mixed_bf16, e.d_qkv_gate, e.d_qkv_split, e.d_z_split, total,
+                                  e.stream);
             dispatch_dense_bf16(lw.beta_alpha, e.d_mixed_bf16, e.d_ba, nullptr, total, 0, e.stream);
-            split_qkv_z_prefill_kernel<<<dim3(12288 / 1024, total), 256, 0, e.stream>>>(e.d_qkv_gate, e.d_qkv_split,
-                                                                                        e.d_z_split, total);
             split_ba_prefill_kernel<<<total, 64, 0, e.stream>>>(e.d_ba, e.d_beta_s, e.d_alpha_s, total);
             for (int k = 0; k < n_spans; ++k) {
                 const size_t off = size_t(offsets[k]);
