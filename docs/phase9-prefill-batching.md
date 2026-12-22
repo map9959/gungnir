@@ -107,3 +107,18 @@ medians with extrema over all four timed samples per configuration.
 
 Keep 4,096 rows. The larger batch improved prefill 5.48% and cut first
 token latency by 218 ms at a cost of 0.403 GiB. Decode stayed within 0.1%.
+
+### Five-chunk test
+
+With `--ctx 17408`, dump an original-weight M3 oracle on `7e9c8c1` with
+`AMD_SERIALIZE_COPY=3` in the benchmark environment and
+`--prompt "$(cat doc_16000.txt)" --max-tokens 32`. The prompt
+contained 16,576 tokens. GNOR SHA-256:
+`165db8a59246104ee896cca94cebf1ae58f8af353ddb54d9c4f02418e02c3572`.
+The 4,096-row event build with ordinary asynchronous copies matched 32/32
+twice, with zero prompt KLD and maximum logit difference. Five chunks
+force reuse of both banks.
+
+With the same capacity and serialized baseline, `--prompt-tokens 8192
+--max-tokens 8` also matched 8/8 with both logit metrics zero. The old
+asynchronous reference had shown KLD 7.03e−6 and maximum difference 4.7394.
