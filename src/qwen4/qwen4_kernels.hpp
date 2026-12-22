@@ -2112,7 +2112,7 @@ __device__ __forceinline__ void q4_kquant_pair_dot_t1(Matrix         wg,
 }
 
 // Fused Routed MoE Gate + Up + SiLU*mul + Q8_1 Quantize (eliminates d_eg, d_eu DRAM & silu launch!).
-// Mode 0: T=1 solo (reads top_ids[0..7], no compact); Mode 1: T=2..4 ExpertUnion; Mode 2: T=5..16 ExpertGroups.
+// Mode 0: solo; Mode 1: ExpertUnion fallback; Mode 2: packed ExpertGroups (T=2..16).
 // Grid: dim3(16, max_entries), Block: 256 (8 waves x 4 rows = 32 rows = 1 exact Q8_1 group!).
 template <int Type, int Mode>
 __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_gate,
@@ -2227,46 +2227,6 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
     }
 }
 
-// Keep one routing entry per CTA. Each wave processes four rows, sharing
-// each weight fragment among the active consumers before advancing.
-constexpr int kDownStripe = 16;
-
-template <int Type, class Routes>
-__global__ __launch_bounds__(128) void verify_expert_down(Matrix         w,
-                                                          const int8_t * q,
-                                                          const float *  scale,
-                                                          float *        out,
-                                                          const Routes * routes,
-                                                          int            tokens) {
-    if constexpr (std::is_same_v<Routes, m4::ExpertUnion>) {
-        if (routes->error) {
-            return;
-        }
-    }
-    if (int(blockIdx.y) >= routes->count) {
-        return;
-    }
-    w.cols           = 512;
-    w.rows           = kDim;
-    const auto entry = routes->entries[blockIdx.y];
-    const int  first = int(blockIdx.x) * kDownStripe + int(threadIdx.x) / 32;
-#pragma unroll 1
-    for (int r = first; r < first + kDownStripe; r += 4) {
-        if constexpr (std::is_same_v<Routes, m4::ExpertUnion>) {
-            m4::device::union_row_task<Type>(w, q, scale, out, tokens, &entry, true, r);
-        } else {
-            const int n = __popc(entry.token_mask);
-            if (n == 1) {
-                m4::device::row_task<Type, false, 1, true>(w, q, scale, out, 1, &entry, true, r);
-            } else if (n == 2) {
-                m4::device::row_task<Type, false, 2, true>(w, q, scale, out, 2, &entry, true, r);
-            } else {
-                m4::device::row_task<Type, false, 4, true>(w, q, scale, out, n, &entry, true, r);
-            }
-        }
-    }
-}
-
 // Fused T=1 Routed MoE Down (all 8 experts in deterministic rank order) + gated shared expert -> d_block_out!
 // Eliminates d_eo DRAM round-trip and qwen4_ffn_combine_decode_kernel at T=1.
 // Grid: kDim / 4 = 512, Block: 128 (4 waves = 4 output rows/CTA).
@@ -2304,6 +2264,8 @@ __global__ __launch_bounds__(128) void qwen4_moe_down_combine_t1_kernel(Matrix w
     }
 }
 
+constexpr int kDownStripe = 16;
+
 template <int Type, bool Down>
 __global__ __launch_bounds__(128) void grouped_projection(Matrix               w,
                                                           const int8_t *       q,
@@ -2313,15 +2275,30 @@ __global__ __launch_bounds__(128) void grouped_projection(Matrix               w
     constexpr int rows = Down ? 2048 : 512;
     w.rows             = rows;
     w.cols             = Down ? 512 : 2048;
-    for (int task = blockIdx.x * 4 + threadIdx.x / 32; task < groups->count * rows; task += gridDim.x * 4) {
-        const auto * entry = &groups->entries[task / rows];
-        const int    n     = __popc(entry->token_mask);
+    auto project_row   = [&](const m4::UnionEntry * entry, int row) {
+        const int n = __popc(entry->token_mask);
         if (n == 1) {
-            m4::device::row_task<Type, false, 1, true>(w, q, d, out, 1, entry, Down, task % rows);
+            m4::device::row_task<Type, false, 1, true>(w, q, d, out, 1, entry, Down, row);
         } else if (n == 2) {
-            m4::device::row_task<Type, false, 2, true>(w, q, d, out, 2, entry, Down, task % rows);
+            m4::device::row_task<Type, false, 2, true>(w, q, d, out, 2, entry, Down, row);
         } else {
-            m4::device::row_task<Type, false, 4, true>(w, q, d, out, n, entry, Down, task % rows);
+            m4::device::row_task<Type, false, 4, true>(w, q, d, out, n, entry, Down, row);
+        }
+    };
+    if constexpr (Down && Type != 12) {
+        // Keep the same packed consumers across four rows per wave.
+        if (int(blockIdx.y) >= groups->count) {
+            return;
+        }
+        const auto entry = groups->entries[blockIdx.y];
+        const int  first = int(blockIdx.x) * kDownStripe + int(threadIdx.x) / 32;
+#pragma unroll 1
+        for (int r = first; r < first + kDownStripe; r += 4) {
+            project_row(&entry, r);
+        }
+    } else {
+        for (int task = blockIdx.x * 4 + threadIdx.x / 32; task < groups->count * rows; task += gridDim.x * 4) {
+            project_row(&groups->entries[task / rows], task % rows);
         }
     }
 }

@@ -2100,16 +2100,17 @@ struct Qwen4Engine::Impl {
                                                                                      n_tokens);
     }
 
-    template <bool Down> void project_groups(Matrix w, const int8_t * q, const float * d, float * out) {
+    template <bool Down> void project_groups(Matrix w, const int8_t * q, const float * d, float * out, int tokens) {
+        const dim3 grid = Down && w.type != 12 ? dim3(kDim / kDownStripe, 8 * tokens) : dim3(1280);
         switch (w.type) {
             case 12:
-                grouped_projection<12, Down><<<1280, 128, 0, stream>>>(w, q, d, out, d_groups);
+                grouped_projection<12, Down><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
                 break;
             case 13:
-                grouped_projection<13, Down><<<1280, 128, 0, stream>>>(w, q, d, out, d_groups);
+                grouped_projection<13, Down><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
                 break;
             case 14:
-                grouped_projection<14, Down><<<1280, 128, 0, stream>>>(w, q, d, out, d_groups);
+                grouped_projection<14, Down><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
                 break;
             default:
                 throw std::logic_error("unsupported grouped expert type");
@@ -2156,20 +2157,11 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    template <class Routes> void verify_down(Matrix w, const Routes * routes, int tokens) {
-        const dim3 grid(kDim / kDownStripe, tokens * 8);
-        if (w.type == 14) {
-            verify_expert_down<14><<<grid, 128, 0, stream>>>(w, d_ea_q8, d_ea_d, d_eo, routes, tokens);
-        } else {
-            verify_expert_down<13><<<grid, 128, 0, stream>>>(w, d_ea_q8, d_ea_d, d_eo, routes, tokens);
-        }
-    }
-
     void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens) {
         auto supported = [](Matrix w) {
             return w.type >= 12 && w.type <= 14;
         };
-        const bool grouped = n_tokens > 4 && supported(lw.exp_gate) && supported(lw.exp_up) && supported(lw.exp_down);
+        const bool grouped = n_tokens > 1 && supported(lw.exp_gate) && supported(lw.exp_up) && supported(lw.exp_down);
         if (grouped) {
             run_ffn_tile(lw, 0, n_tokens, true);
             qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
@@ -2178,16 +2170,12 @@ struct Qwen4Engine::Impl {
                 dispatch_moe_gu_fused<2>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens,
                                          std::min(128, n_tokens * 8));
             } else {
-                project_groups<false>(lw.exp_gate, d_mixed_q8, d_mixed_d, d_eg);
-                project_groups<false>(lw.exp_up, d_mixed_q8, d_mixed_d, d_eu);
+                project_groups<false>(lw.exp_gate, d_mixed_q8, d_mixed_d, d_eg, n_tokens);
+                project_groups<false>(lw.exp_up, d_mixed_q8, d_mixed_d, d_eu, n_tokens);
                 qwen4_silu_mul_quant_kernel<<<n_tokens * 16, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
                                                                                n_tokens * 8 * 16);
             }
-            if (lw.exp_down.type == 12) {
-                project_groups<true>(lw.exp_down, d_ea_q8, d_ea_d, d_eo);
-            } else {
-                verify_down(lw.exp_down, d_groups, n_tokens);
-            }
+            project_groups<true>(lw.exp_down, d_ea_q8, d_ea_d, d_eo, n_tokens);
             qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
                 d_eo, d_top_w, d_so, d_sh_router, d_block_out, n_tokens);
         } else {
@@ -2274,11 +2262,7 @@ struct Qwen4Engine::Impl {
             qwen4_silu_mul_quant_kernel<<<(n_tokens * 8 * 16 + 7) / 8, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
                                                                                          n_tokens * 8 * 16);
         }
-        if (n_tokens > 1 && (lw.exp_down.type == 13 || lw.exp_down.type == 14)) {
-            verify_down(lw.exp_down, d_union, n_tokens);
-        } else {
-            m4::project(lw.exp_down, d_ea_q8, d_ea_d, d_eo, ctrl, d_union, true, nullptr, stream);
-        }
+        m4::project(lw.exp_down, d_ea_q8, d_ea_d, d_eo, ctrl, d_union, true, nullptr, stream);
 
         qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
             d_eo, d_top_w, d_so, d_sh_router, d_block_out + first * kDim, n_tokens);
