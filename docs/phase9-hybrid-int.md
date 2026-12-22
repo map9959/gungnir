@@ -104,6 +104,9 @@ With `663f4ce` and the draft transition fix from `d50ee95`, the timer waits
 for pending GPU updates before returning. All 35 CTests passed. The four
 96-token DFlash2 checks above and both 96-token MTP controls (numbers,
 prose) passed with zero prompt KLD and maximum logit difference.
+Follow-up checks covered the full timed lengths: both modes matched
+`7e9c8c1` M3 for 256/256 tokens on each prompt (1,024/1,024 total), with
+zero prompt KLD and maximum logit difference in all four checks.
 
 Use the same original-weight ABBA protocol with `--warmup 1 --reps 2`,
 without `--spec-stats`. Both prompts generated 256 tokens in every timed
