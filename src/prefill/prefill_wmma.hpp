@@ -332,6 +332,7 @@ __device__ __forceinline__ void load_w_tile_64x64_bf16(const unsigned char * __r
 //   0 = store y[m, n] = acc
 //   1 = residual add y[m, n] += acc
 //   2 = gated residual add y[m, n] += acc * sigmoid(gate[m])
+//   3 = gated store (128x128 only)
 // ============================================================================
 template <int Type, int Epilogue, bool Prefetch = false>
 __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
@@ -467,7 +468,7 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
             const int out_m = m0 + wm * 64 + tm * 16 + 2 * i + m_half;
             if (out_m < tokens) {
                 float sig = 1.0f;
-                if constexpr (Epilogue == 2) {
+                if constexpr (Epilogue == 2 || Epilogue == 3) {
                     sig = 1.0f / (1.0f + expf(-gate[out_m]));
                 }
 #pragma unroll
@@ -479,6 +480,8 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                             y[pos] = acc[tm][tn][i];
                         } else if constexpr (Epilogue == 1) {
                             y[pos] += acc[tm][tn][i];
+                        } else if constexpr (Epilogue == 3) {
+                            y[pos] = acc[tm][tn][i] * sig;
                         } else {
                             y[pos] += acc[tm][tn][i] * sig;
                         }

@@ -1,5 +1,6 @@
 #include "m4_quant.hpp"
 #include "qwen4_kernels.hpp"
+#include "qwen4_prefill.hpp"
 #include "repack.hpp"
 
 #include <hip/hip_fp16.h>
@@ -1262,9 +1263,61 @@ void test_ple_router_q6k() {
     check_hip(hipFree(d_c), "free c");
 }
 
+// Exercise a full tile and a tail. Compare against the unfused WMMA path.
+void test_gated_prefill() {
+    constexpr int        rows = 133;
+    std::vector<uint8_t> weights(kHCDim * kHCLowRank / 32 * 34);
+    for (size_t i = 0; i < weights.size(); i += 34) {
+        const uint16_t scale = __half_as_ushort(__float2half_rn(0.001f));
+        std::memcpy(weights.data() + i, &scale, 2);
+        for (int j = 2; j < 34; ++j) {
+            weights[i + j] = uint8_t(int8_t(det(i + j) * 120));
+        }
+    }
+    std::vector<uint16_t> input(rows * kHCDim);
+    for (int i = 0; i < rows * kHCDim; ++i) {
+        input[i] = uint16_t(__builtin_bit_cast(uint32_t, det(i)) >> 16);
+    }
+    uint8_t * w;
+    uint16_t *x, *ref, *got;
+    float *   tmp;
+    check_hip(hipMalloc(&w, weights.size()), "weights");
+    check_hip(hipMalloc(&x, input.size() * 2), "inputs");
+    check_hip(hipMalloc(&ref, rows * kDim * 2), "reference");
+    check_hip(hipMalloc(&got, rows * kDim * 2), "fused");
+    check_hip(hipMalloc(&tmp, rows * kHCDim * 4), "gates");
+    check_hip(hipMemcpy(w, weights.data(), weights.size(), hipMemcpyHostToDevice), "weights");
+    check_hip(hipMemcpy(x, input.data(), input.size() * 2, hipMemcpyHostToDevice), "inputs");
+    auto compare = [&](int cols) {
+        std::vector<uint16_t> a(rows * cols), b(rows * cols);
+        check_hip(hipMemcpy(a.data(), ref, a.size() * 2, hipMemcpyDeviceToHost), "reference");
+        check_hip(hipMemcpy(b.data(), got, b.size() * 2, hipMemcpyDeviceToHost), "fused");
+        for (size_t i = 0; i < a.size(); ++i) {
+            if ((b[i] & 0x7f80) == 0x7f80 || (a[i] != b[i] && ((a[i] | b[i]) & 0x7fff))) {
+                throw std::runtime_error("gated prefill mismatch");
+            }
+        }
+    };
+    Matrix hc{ w, 8, kHCLowRank, kHCDim, 1, 0 };
+    prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(64, 2), 256>>>(hc, x, tmp, nullptr, rows);
+    hc_pre_gated_bf16_kernel<<<dim3(2, rows), 256>>>(x, tmp, ref, rows);
+    gated_prefill<8, true><<<dim3(64, 2), 256>>>(hc, {}, x, x, got, rows);
+    compare(kDim);
+    Matrix gate{ w, 8, kDim, 512, 1, 0 }, up{ w + weights.size() / 2, 8, kDim, 512, 1, 0 };
+    prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(4, 2), 256>>>(gate, x, tmp, nullptr, rows);
+    prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(4, 2), 256>>>(up, x, tmp + rows * 512, nullptr, rows);
+    prefill_fast::silu_mul_to_bf16_kernel<<<(rows + 1) / 2, 256>>>(tmp, tmp + rows * 512, ref, rows * 128);
+    gated_prefill<8, false><<<dim3(8, 2), 256>>>(gate, up, x, nullptr, got, rows);
+    compare(512);
+    for (void * ptr : std::vector<void *>{ w, x, ref, got, tmp }) {
+        check_hip(hipFree(ptr), "free");
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_gated_prefill();
     test_iq4nl_embed_hc();
     test_hc_fused_mix_combine();
     test_ple_gate_dilated_conv();
