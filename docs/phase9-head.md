@@ -1,0 +1,93 @@
+# Qwen 4 draft vocabulary and exact verification (GUNG-268, GUNG-273)
+
+## Scope
+
+Single-request M4, Qwen4-35B-A3B-UD-Q4_K_XL, original Q6_K output weights,
+`gfx1151`, 100 W, ROCm Clang 22.0.0, baseline `7e9c8c1`. Depth 3 is an
+upper bound: the engine adapts after acceptance and rejection. The standard
+23-token chat prompt asks for a two-sentence explanation of GPU megakernels.
+For reproducibility, 128 output tokens includes generation after EOG. Repeated
+text in this workload can boost acceptance. Shortlist coverage measures how
+often the **full draft** winner is available. The target can disagree with a
+perfectly reproduced draft, and changing a draft can change subsequent inputs.
+
+One 2,048-column Q6_K row costs 8 × 210 = 1,680 bytes. A 65,536-row draft
+reads 110.10 MB and the full 248,320-row verifier reads 417.18 MB for up to
+four queries together. At 220 GB/s, the respective floors are 0.50 and
+1.90 ms. `rocprofv3 --kernel-trace --stats` via `run_gpu.sh --profile`
+completed without emitting trace files, including on a focused 24-output run.
+
+## Exact target screening
+
+An MQ4 sketch reads 1,152 bytes per row. Even assuming free metadata, perfect
+compaction and peak bandwidth on scattered rereads, an MQ4 first pass plus
+original Q6_K rescoring must skip more than 68.57% of rows to save bytes. For
+multiple verifier queries, the relevant rescore set is the union across rows.
+
+For an argmax-only call, let `x` be the dequantized Q8 input, `w` the original
+row and `s` the sketch. In real arithmetic an upper bound is
+`dot(s,x) + norm2(w-s) * norm2(x)`. Recompute promising candidates using the
+original kernel to seed the incumbent. Rescore every row whose upper bound
+could meet or exceed it, preserving the lower-ID tie rule. A production
+certificate would also need upward rounding of the norms and bound, allowance
+for both kernels' reduction errors, and a full scan on nonfinite or uncertain
+inputs. Comparing with the **true** winning score gives screening its most
+favorable threshold. A top-k recall measurement alone cannot certify a winner.
+Full-logit consumers always require the original complete projection.
+
+## Coverage protocol
+
+The frozen 65,536-prefix M4 oracle contains 45, 37, 17 and 7 token IDs outside
+prefixes of 8,192, 16,384, 32,768 and 65,536, respectively (128 generated
+positions, including repeats). This measures target opportunities; a token
+outside the shortlist can still be emitted as a verified correction or bonus.
+
+To isolate the head, capture the Q8 inputs and scale vectors immediately before
+projection for every draft in a full-vocabulary run and for the verification
+row producing the next committed token in each cycle. Replay both projections
+in C++ using original Q6_K values and a draft-only MQ4 sketch (FP16
+`max_abs / 7` per 32 values, rounded signed nibbles). Check the Q6_K winner
+against the device ID before interpreting the sketch. This is a fixed-query
+experiment: the trunk, target and predictor keep their original weights.
+The CLI `--repack mq4` changes other matrices too and cannot isolate draft
+precision.
+
+The `repack` and `qwen4-kernels` operator gates passed. A temporary capture
+build under `--bench` measured 16 consecutive `project_dense` launches per
+shape with HIP events. Means in ms, excluding argmax:
+
+| Q6_K queries | 16,384 | 65,536 | 248,320 |
+|---|---:|---:|---:|
+| 1 | 0.1234 | 0.5795 | 2.2087 |
+| 4 | 0.1266 | 0.7067 | 2.6436 |
+
+The 65,536-row single-query scan reached 190 GB/s. Reducing it to 16,384
+could save about 0.46 ms per draft before gather cost or acceptance changes.
+The capture run generated 128 tokens with 71/122 accepted drafts across 56
+cycles. Its extra copies and event probes preclude end-to-end timing claims.
+All 178 Q6_K winners matched device IDs in replay.
+
+| Row budget | Prefix hits | Frequency hits | Context hits |
+|---|---:|---:|---:|
+| 8,192 | 88 | 103 | 96 |
+| 16,384 | 95 | 110 | 116 |
+| 32,768 | 109 | 114 | 118 |
+| 65,536 | 115 | 116 | 119 |
+
+Counts are out of 122 full draft winners. The frequency ranking counted
+linewise tokenizer IDs in the repository README, top-level Markdown docs and
+Qwen 4 sources in the capture build. It saw only 4,781 distinct IDs, so the
+lower-ID tiebreak fills much of each list; this is a small technical corpus.
+The context variant keeps a prefix and one winner per consecutive 32-ID
+bucket from the remaining vocabulary, scored by the last committed target
+row. With budget L and vocabulary V, use `ceil((V-L)/31)` buckets and fill
+the remaining slots with prefix IDs. Replay counted only prefix hits before
+the first verification; the GPU candidate can use the last prefill row too.
+The same shortlist serves the entire speculative chain.
+
+MQ4 draft top-1 agreed on 114/122. All 122 original winners appeared in the
+sketch's top eight. Even a perfect full MQ4 sketch reads 286 MB per draft,
+versus 27.5 MB for the 16,384-row Q6_K subset. The optimistic exact target
+bound retained 48,611 of 13,905,920 scores (0.35%) across the 56 captured
+verification queries. These are single committed rows; speculative siblings
+could increase the union substantially.
