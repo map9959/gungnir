@@ -316,6 +316,15 @@ struct BatchScheduler::Impl {
         } catch (...) {
             std::lock_guard lock(mu);
             failure = std::current_exception();
+            // A streaming worker cannot send another HTTP status after its
+            // first delta. Preserve the reason for a truncated stream here.
+            try {
+                std::rethrow_exception(failure);
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "Batch scheduler stopped: %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "Batch scheduler stopped: unknown error\n");
+            }
             for (auto & j : active) {
                 if (j) {
                     j->finish(failure);
