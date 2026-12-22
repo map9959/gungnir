@@ -154,3 +154,22 @@ M3 matched the first 34 tokens. Prefilling every prefix and continuing
 from cached state can yield different choices even before the first
 free-running mismatch. These results do not isolate a particular kernel
 or determine which arithmetic path is more accurate.
+
+### Cached forced replay
+
+Running `058ae2e`'s checker on the integration build with `5250f55`
+reproduced the full-prefix results above. Switching to `check-cached`
+gave the following results against the same CPU traces and 0.001 limit:
+
+| Case | Forced matches | M3 prefix | Full KL mean / max | Rows over limit | Max absolute error |
+|---|---:|---:|---:|---:|---:|
+| Prose | 60/64 | 34/64 | 0.026727 / 0.165742 | 51/64 | 4.0801 |
+| Code | 64/64 | 64/64 | 0.001364 / 0.017095 | 20/64 | 5.3405 |
+| Long | 4/4 | 4/4 | 0.000598 / 0.002388 | 1/4 | 4.3812 |
+
+All three still failed. Cached prose missed steps 34, 45, 49 and 50;
+full-prefix replay missed 8, 25, 34 and 49 (zero-based). At step 34 the
+CPU preferred ID 314 over 25 by 0.10756, and cached Gungnir preferred 25
+by 0.05417. The first cached disagreement matches the free-running
+divergence. Recomputing every prefix accounts for some differing choices,
+but does not explain the external discrepancy.
