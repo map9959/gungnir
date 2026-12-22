@@ -187,6 +187,24 @@ Q8 dispatches. Kernel tracing worked with a profiler-enabled HIP/HSA runtime;
 counter collection also required a compatible AQL profiling library. Check
 both when a trace is empty or counter setup aborts during queue creation.
 
+Repeat the M3 counter command with `--pmc FETCH_SIZE` and `--pmc WRITE_SIZE`
+in **separate** output directories. On this GPU requesting both at once
+exceeded hardware collection limits (ROCm error 38). Summing the SDK's
+KiB values across each pass, including initialization kernels:
+
+| Kernel group | Dispatches per pass | Fetch GiB | Write GiB |
+| --- | ---: | ---: | ---: |
+| Q8 dense 128×128, epilogue 0 | 340 | 13.42 | 4.67 |
+| Routed gate/up and down WMMA | 80 | 13.89 | 1.56 |
+| Hyperconnection kernels (`hc_`) | 246 | 7.06 | 4.02 |
+| Other | 718 | 8.12 | 3.90 |
+| Total | 1,384 | 42.49 | 14.15 |
+
+All dense and routed samples were nonzero. Four HC write records and
+42 fetch / 257 write records in the other group reported zero. The table
+uses the reported values without imputing missing traffic. These counts
+reflect cache effects and exclude host page faults.
+
 ### Prose decode profile
 
 On `7de3cd5`, trace the printing press command above with `--max-tokens 96
