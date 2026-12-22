@@ -41,3 +41,25 @@ times sum the engine's per-depth statistics. Generation excludes queueing
 and tokenization; client TTFT also includes transport and buffering.
 Use `--batch-stats` for parallel sessions. Disable diagnostics for release
 timings because instrumentation adds work to the request.
+
+On `593c388`, two passes through the original-weight HTTP panel showed
+that decode itself can stall. Each pass started with a separate 36-token
+warm-up. The measured 29-token essay used 151 cycles with 148/307 accepted
+both times, matching the [native control](phase10.md#integrated-warm-comparison).
+It delivered 60.06 then 67.79 tok/s, with 4,969 then seven decode major
+faults. The native warm median was 68.82 tok/s.
+
+The fourth 2K sample (2,140 input, 256 output) took 14.00 then 3.78 s
+inside generation. Both passes accepted 172/217 drafts over 83 cycles.
+Prefill took 1.22 then 1.03 s. Decode incurred 1,849 major faults and
+464,306,176 bytes of reads on pass one, zero of each on pass two.
+The first pass delivered only 19.95 tok/s despite the highest acceptance
+of the four samples. This is why we separate paging from proposal quality.
+
+The 33,389-token prompt repeated 68/123 accepted in 59 cycles. Decode
+rose from 7.56 to 68.16 tok/s. Drafting took 172 then 166 ms; verification
+took 16.62 then 1.70 s. Prefill read 5.36 GB then 23.46 MB, taking
+35.42 then 18.56 s. Decode read 409 MB then 4 KiB. All 18 diagnostic
+requests including warm-ups had valid phase records. The diagnostics
+build passed 36 CTests, the 300-token essay oracle and the rejection
+check for `--request-stats --parallel 2`.
