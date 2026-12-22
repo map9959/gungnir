@@ -101,6 +101,13 @@ requests took 23.89 and 24.71 s (1,398.51 and 1,352.28 tok/s). Server
 after readiness. That total cannot identify which request or file caused
 the reads. An earlier run timed out before first text at 90 seconds.
 
+An intermediate `bd04ea5` run illustrates why warm and cold samples need
+separate reporting. The 33,409-token prefill warm-up took 116.81 s and the
+next request took 20.24 s; server storage reads grew by 19.19 GiB across
+the pair. The distinct 32K decode request took 98.69 s to first text.
+The [PLE page-fault trial](phase9-ple-io.md) did not reproduce that pressure
+during ABBA. No change to the memory mapping policy was retained.
+
 The original-weight C4 run used `7de3cd5`, `--parallel 4 --speculative-slots 1`,
 five full warm-ups and three timed passes (103.19, 95.17 and 104.10 tok/s).
 All twelve timed streams completed 400 tokens. With one predictor and four
