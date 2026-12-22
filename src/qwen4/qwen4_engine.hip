@@ -1105,10 +1105,10 @@ struct Qwen4Engine::Impl {
         d_amx_val    = alloc<float>(dec * kHeadParts);
         d_amx_idx    = alloc<int32_t>(dec * kHeadParts);
         d_argmax     = alloc<int32_t>(dec);
-        // Only the single-request 16K Q6_K policy uses context buckets.
-        if (has_mtp_block && cfg.parallel == 1 && head.type == 14 && cfg.draft_vocab_limit == 16384 &&
-            cfg.draft_vocab_limit >= (vocab + 31) / 32 && cfg.draft_vocab_limit < vocab) {
-            d_draft_ids = alloc<int32_t>((vocab + 31) / 32);
+        if (has_mtp_block && cfg.parallel == 1 && head.type == 14 &&
+            (cfg.draft_vocab_limit == 16384 || cfg.draft_vocab_limit == 32768) &&
+            cfg.draft_vocab_limit >= (vocab + 31) / 32 + draft_history_rows() && cfg.draft_vocab_limit < vocab) {
+            d_draft_ids = alloc<int32_t>((vocab + 31) / 32 + draft_history_rows());
         }
         allocate_workspace(dec, predictors);
         if (!cfg.dflash2_path.empty()) {
@@ -2692,6 +2692,8 @@ struct Qwen4Engine::Impl {
         hip_check(hipGraphLaunch(seq.kv_fill_graph, stream), "mtp kv graph launch");
     }
 
+    int draft_history_rows() const { return cfg.draft_vocab_limit == 32768 ? 512 : 0; }
+
     // Run `depth` chained blk.40 MTP draft steps on GPU with a single end-of-chain sync.
     void run_mtp_chain(Qwen4Slot & seq,
                        int32_t     seed_token,
@@ -2721,10 +2723,23 @@ struct Qwen4Engine::Impl {
         if (contextual) {
             // Each bucket saves up to 31 rows. Keep exactly the requested total,
             // reading the last committed target distribution before drafting overwrites it.
-            const int buckets = (vocab - hmat.rows + 30) / 31;
-            prefix -= buckets;
+            const int recent  = draft_history_rows();
+            const int buckets = (vocab - hmat.rows + recent + 30) / 31;
+            prefix -= buckets + recent;
             qwen4_draft_ids<<<(buckets + 7) / 8, 256, 0, stream>>>(d_logits + size_t(logit_row) * vocab, d_draft_ids,
                                                                    prefix, vocab);
+            if (recent) {
+                // Preserve copy candidates even when their previous target score was low.
+                // Fixed width keeps the same graph across prompt lengths and rollbacks.
+                const int count = std::min(recent, int(seq.token_history.size()));
+                auto *    tail  = d_draft_ids + buckets;
+                hip_check(hipMemcpyAsync(tail, seq.token_history.data() + seq.token_history.size() - count,
+                                         count * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                          "mtp recent ids");
+                if (count < recent) {
+                    hip_check(hipMemsetAsync(tail + count, 0, (recent - count) * sizeof(int32_t), stream), "mtp pad");
+                }
+            }
         }
         auto emit_step = [&](int d, int host_pos) {
             embed_init_kernel<false><<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + d, d_mtp_emb, 1);
