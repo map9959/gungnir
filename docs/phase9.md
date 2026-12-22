@@ -4,6 +4,24 @@ Baseline: `7e9c8c1`, Qwen4-35B-A3B-UD-Q4_K_XL (two shards), `gfx1151`, 100 W.
 Keep the 32 GiB allocation cap and 2 GiB reserve. Measure original weights
 first. Report lossy MQ4 and Q8 KV separately.
 
+## Workstream decisions
+
+| Phase | Ticket | Decision and evidence |
+|---|---|---|
+| 9.0 | GUNG-267 | Keep [matched HTTP workloads](#matched-http-workloads), [profiling](#profiling) and [independent checks](qwen4-reference.md). External KL remains above threshold. |
+| 9.1 | GUNG-268 | Enable [contextual drafting](phase9-head.md) at 16K for eligible heads. Preserve 65K and reject [full-width normalization](phase9-norm.md). |
+| 9.2 | GUNG-269 | [Batch MTP drafts](phase9-batch.md) across slots and size verification scratch for all rows. |
+| 9.3 | GUNG-270 | Retain existing routed kernels after [prefill](phase9-moe.md) and [decode](phase9-decode-expert.md) trials. |
+| 9.4 | GUNG-271 | Keep [4K blocks and upload events](phase9-prefill-batching.md). |
+| 9.5 | GUNG-272 | Keep [shared gate fusion](phase9-prefill.md) and [Q8 prefetch](phase9-dense.md) on measured shapes. |
+| 9.6 | GUNG-273 | Keep [screening](phase9-head.md) offline; verify against the full target vocabulary. |
+| 9.7 | GUNG-274 | Keep [adaptive depth](phase9-depth.md) with [per-query reduction boundaries](phase9-kv-parity.md). |
+| 9.8 | GUNG-275 | Keep [per-span sparse routing](phase9-qsa.md); reject sparse graph capture. |
+| 9.9 | GUNG-276 | Keep [four-head sharing](phase9-qsa.md); long-context unions grew without exhausting workspace. |
+| 9.10 | GUNG-277 | Offer [DFlash2](phase9-dflash2.md) explicitly; [prose slowed](phase9-hybrid-int.md). |
+| 9.11 | GUNG-278 | Keep [four predictors by default](phase9-batch.md); wider speculation is optional. |
+| 9.12 | GUNG-279 | Report [combined correctness](#combined-correctness-checks) separately from HTTP performance. |
+
 ## Combined correctness checks
 
 The integration build with DFlash2 (`e69a338`), PLE upload events
