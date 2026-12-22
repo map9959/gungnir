@@ -164,9 +164,9 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
   and paragraph boundary. `32k` requests 128 tokens and reports HTTP 400 as
   over-context. Actual prompt sizes depend on the tokenizer and chat template.
   For Qwen4-35B-A3B-UD-Q4_K_XL the full prompt takes 33,389 tokens, requiring
-  at least 33,517 slots. This exceeds the current FlashAttention capacity
-  limit (32,768). Expect a skipped row on that build. On a server supporting
-  larger contexts, set `ctx=33792` for the full prompt. Never truncate it
+  at least 33,517 positions. Use `ctx=33792` for the full prompt. Qwen4
+  switches to sparse attention before the dense 32,768-position limit;
+  the KV stride can exceed this limit. Never truncate the document
   to fit a shorter context when reporting p4.
 - Each p4 row warms up with a separate 300-token request. Decode tok/s is
   `(completion_tokens - 1) / (HTTP completion time - first text time)`.

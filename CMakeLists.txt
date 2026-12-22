@@ -258,6 +258,8 @@ target_compile_definitions(gungnir-m4-attention-compiled-test PRIVATE
 target_link_libraries(gungnir-m4-attention-compiled-test PRIVATE gungnir_m4_trunk gungnir_m4 gungnir_m2 ${CMAKE_DL_LIBS})
 
 gungnir_add_gpu_test(prefill gungnir-prefill-test tests/gpu/prefill/prefill_test.hip)
+gungnir_add_gpu_test(flash-stride gungnir-flash-stride-test tests/gpu/prefill/flash_stride_test.hip)
+target_link_libraries(gungnir-flash-stride-test PRIVATE gungnir_flash_attention)
 target_compile_definitions(gungnir-prefill-test PRIVATE
     GUNGNIR_TEST_PREFILL_LIBRARY="$<TARGET_FILE:gungnir_prefill>")
 target_link_libraries(gungnir-prefill-test PRIVATE gungnir_prefill gungnir_m4_trunk gungnir_m4 gungnir_m2 ${CMAKE_DL_LIBS})

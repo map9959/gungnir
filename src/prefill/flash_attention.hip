@@ -388,8 +388,10 @@ hipError_t flash_attention_impl(const float * q,
                                 size_t        nf,
                                 float         eps,
                                 hipStream_t   stream) {
+    // cap is the stride between KV heads. Qwen4 uses this dense path only for
+    // the initial prefix, even when its later sparse attention needs a larger cache.
     if (qh != 16 || kh != 2 || dim != 256 || rd != 64 || rb != 10000000.f || rows < 1 || rows > 4096 || cap < 256 ||
-        cap > 32768 || cap % 256 || base < 0 || base > cap - rows || !std::isfinite(eps) || eps <= 0 ||
+        cap % 256 || base < 0 || base > cap - rows || base > 32768 - rows || !std::isfinite(eps) || eps <= 0 ||
         nf < size_t(rows) * 4608 || !(q && k && v && qw && kw && kc && vc && (out_f32 || out_bf16) && n)) {
         return hipErrorInvalidValue;
     }
