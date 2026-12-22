@@ -34,7 +34,7 @@ MQ4 is lossy. All rates are tok/s.
 
 | Workload | Timed samples per layout | Original | MQ4 | Loom original |
 |---|---:|---:|---:|---:|
-| Short decode | last of 3 only | 60.92 | 70.45 | 93.5 |
+| Short decode | 3 | 60.92 | 70.44 | 93.5 |
 | 2K decode | 4 prompts | 51.49 | 59.93 | 93.8 |
 | 32K decode | 1 | 52.43 | 4.44 | 89.7 |
 | C4 steady overlap | 3 passes | 118.02 | 131.61 | 211.2 |
@@ -44,15 +44,21 @@ MQ4 is lossy. All rates are tok/s.
 | 16K prefill | 2 | 1,855.58 | 1,614.93 | 4,186 |
 | 32K prefill | 2 | 235.25 | 1,226.06 | 4,218 |
 
-Only the final short request was available in the captured output. Both
-layouts completed 300 tokens from 29 inputs. These single rates are not
-three-run medians. Original-weight C4 reached 55.9% of Loom's rate. The 2K client accepted
+All six short requests completed 300 tokens from 29 inputs. Original
+rates were 53.66, 60.92 and 60.92 tok/s; MQ4 gave 62.49, 70.44 and
+70.45 tok/s. Original-weight C4 reached 55.9% of Loom's rate. The 2K client accepted
 all four streams per layout, including an MQ4 response with 212 completion
 tokens and 211 text events. The 32K decode requests each returned 128
 tokens from 33,389 inputs after 192.34 s (original) and 59.80 s (MQ4)
-to first text. The separate 33,409-token prefill panel ended with server
-`read_bytes` counters of 20.91 GB and 26.05 GB respectively. The second
-timed original-weight prefill took 184.88 s versus 22.12 s for MQ4.
+to first text. The separate 33,409-token prefill panel recorded these
+latencies and server `read_bytes` deltas from readiness through all three
+requests, including warm-up:
+
+| Layout | Warm-up (s) | Timed 1 (s) | Timed 2 (s) | Storage reads (GB) |
+|---|---:|---:|---:|---:|
+| Original | 26.69 | 115.29 | 184.88 | 20.91 |
+| MQ4 | 178.71 | 35.48 | 22.12 | 25.92 |
+
 These severe slowdowns are included. Process counters alone cannot
 attribute the delay to a file or distinguish kernel time from paging.
 None of the HTTP comparisons against historical runs are paired ABBA.
@@ -216,21 +222,23 @@ does not establish prose throughput or sparse rollback correctness.
 ## Release batching regression
 
 The `d50ee95` single-stream science lesson control used `--single` with
-three timed runs, one slot and 4,608 context. The captured output retained
-the following two lengths (median TTFT ms / decode tok/s / total seconds):
+three timed runs, one slot and 4,608 context. Each entry gives median
+TTFT ms / decode tok/s / total seconds.
 
-| Layout | 2,048 | 4,096 |
-|---|---:|---:|
-| Original M3 | 914 / 48.38 / 2.216 | 1,847 / 48.22 / 3.154 |
-| Original M4 | 933 / 58.71 / 2.007 | 1,894 / 59.93 / 2.945 |
-| MQ4 M3 | 987 / 58.78 / 2.059 | 1,985 / 58.56 / 3.060 |
-| MQ4 M4 | 994 / 59.51 / 2.053 | 2,005 / 61.63 / 3.027 |
+| Layout | 33 | 512 | 2,048 | 4,096 |
+|---|---:|---:|---:|---:|
+| Original M3 | 79 / 50.72 / 1.321 | 276 / 50.46 / 1.525 | 914 / 48.38 / 2.216 | 1,847 / 48.22 / 3.154 |
+| Original M4 | 79 / 52.07 / 1.293 | 289 / 66.63 / 1.247 | 933 / 58.71 / 2.007 | 1,894 / 59.93 / 2.945 |
+| MQ4 M3 | 78 / 62.68 / 1.086 | 281 / 61.80 / 1.300 | 987 / 58.78 / 2.059 | 1,985 / 58.56 / 3.060 |
+| MQ4 M4 | 79 / 65.85 / 1.035 | 293 / 69.76 / 1.194 | 994 / 59.51 / 2.053 | 2,005 / 61.63 / 3.027 |
 
 `d50ee95` used the README's original-weight M4 burst protocol: 16 slots,
 512 context each, four predictors, depth three, 65,536 draft rows. Burst
 rates are median aggregate tok/s over four repetitions [min, max].
 The sustained run used three turns per client. Both models completed
-172 timed requests each, including 48 sustained responses.
+172 timed requests each, including 48 sustained responses. At 16 clients
+burst first-text latency (p50/p95) was 413/431 ms for Qwen4 and 350/354 ms
+for Qwen3.6. Sustained latencies were 412/423 and 347/349 ms, respectively.
 
 | Model | 1 | 2 | 4 | 8 | 16 | Sustained 16 |
 |---|---:|---:|---:|---:|---:|---:|
