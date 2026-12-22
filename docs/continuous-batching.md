@@ -99,6 +99,77 @@ Empty windows still contribute to burst metrics; `steady_tps=NA` means none
 overlapped. `--agents` and `--turns N` with N > 1 omit the steady metrics.
 `--raw` keeps the legacy rows on stdout and sends summaries to stderr.
 
+### Loom p4 and C4 decode workloads
+
+`gungnir-concurrent --loom ROW DIR` uses the client-side decode methodology
+from [Loom's benchmark scripts](https://github.com/loom-fun/loom-skills/tree/01179f6ca99a7b92938f24f30899664217b25833/skills/loom-benchmark/scripts).
+It measures greedy streamed chat with `chat_template_kwargs.enable_thinking=false`.
+These are decode rows only; the client skips the separate prefill sweeps and
+draft-acceptance counters. It leaves all prompt text outside the source tree.
+
+Prepare `DIR` once from the pinned public files, or use local copies of the
+same files. The extraction below reads the two scripts as text. The ten lines
+are the short essay, the first document instruction, three pairs of instruction
+and heading, the C4 essay, and its warm-up greeting.
+
+```bash
+data=$(mktemp -d)
+base=https://raw.githubusercontent.com/loom-fun/loom-skills/01179f6ca99a7b92938f24f30899664217b25833/skills/loom-benchmark
+curl -fsSL "$base/data/doc_{2000,32000}.txt" -o "$data/doc_#1.txt"
+curl -fsSL "$base/scripts/{prompt_set,c4_steady}.py" -o "$data/#1.py"
+{
+  sed -n '/^ESSAY = /p; /^DECODE_2K = /,/^$/p' "$data/prompt_set.py" | grep -o '"[^"]*"' | tr -d '"'
+  sed -nE 's/.*\{i\}\] ([^"]+)".*/\1/p; s/^stream.*"content": "([^"]+)".*/\1/p' "$data/c4_steady.py"
+} > "$data/prompts.txt"
+sha256sum "$data/prompts.txt"  # f29ddde27351eab499d47079ecff02dd56bc65d31b9d0c59c544ca47f3487240
+```
+
+Run each row on a fresh server under `scripts/run_gpu.sh --bench`, with the
+server and client in the same locked shell. For example, set `MODEL` to the
+first GGUF shard and run the following once per `row`. The example selects
+lossy MQ4 with speculative M4. Record the weight layout and server revision
+with the rates.
+
+```bash
+row=2k  # short, 2k, 32k, or c4
+scripts/run_gpu.sh --bench -- bash -eu -c '
+  ctx=4096 parallel=1
+  case "$1" in
+    32k) ctx=33792 ;;
+    c4) ctx=1024 parallel=4 ;;
+  esac
+  ./build/gungnir-serve --model "$2" --port 18476 --ctx "$ctx" --parallel "$parallel" \
+    --mode m4 --depth 3 --draft-vocab 65536 --repack mq4 &
+  pid=$!
+  cleanup() { kill "$pid" 2>/dev/null || :; wait "$pid" || :; }
+  trap cleanup EXIT
+  until curl -fs http://127.0.0.1:18476/health >/dev/null; do kill -0 "$pid"; sleep .25; done
+  ./build/gungnir-concurrent local 1 --loom "$1" "$3"
+' bash "$row" "$MODEL" "$data"
+```
+
+- `short` requests 300 tokens. `2k` takes the median of four distinct
+  256-token requests, including three sections cut by Unicode character count
+  and paragraph boundary. `32k` requests 128 tokens and reports HTTP 400 as
+  over-context. Actual prompt sizes depend on the tokenizer and chat template.
+- Each p4 row warms up with a separate 300-token request. Decode tok/s is
+  `(completion_tokens - 1) / (HTTP completion time - first text time)`.
+  A response below half the requested length gets one retry with a new prefix.
+  A second short response or a reported cache hit above half the prompt drops
+  that sample. Check `valid` before comparing medians; `NA` means no samples.
+- `c4` launches four fresh timestamped essay prompts capped at 400 tokens each.
+  It sends an eight-token greeting request, then three to six full warm-ups
+  until successive rates agree within 10%. `--warmups 1` caps full warm-ups
+  for a smoke run. Positional `REPS` repeats timed passes after warm-up.
+  Shorter completions contribute their actual tokens to the inclusive overlap
+  estimate above. A failed pass or empty overlap is skipped; zero valid
+  timed passes returns failure.
+- Both modes count a nonempty reasoning or content delta once. They request
+  usage and fall back to event counts only when absent (`usage=0` or `*`
+  in C4); `-1` means an unreported prompt or cache count. Event fallback
+  can undercount speculative output. The client expects a finish reason
+  (`stop` or `length`) and `[DONE]` to reject interrupted streams.
+
 ## Reproducing the README comparison
 
 The [README tables](../README.md#continuous-batching-performance) use Gungnir

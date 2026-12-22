@@ -1,0 +1,78 @@
+// Exercise the client's internal callbacks with synthetic timestamps and no server.
+#define GUNGNIR_CONCURRENT_TEST
+#include "../bench/gungnir_concurrent.cpp"
+
+void check(bool ok) {
+    if (!ok) {
+        throw std::runtime_error("HTTP benchmark test failed");
+    }
+}
+
+int main() {
+    using namespace std::chrono_literals;
+    Options opts;
+    opts.loom = "2k";
+    opts.data = "missing-input-directory";
+    try {
+        benchmark(opts);
+        return 1;
+    } catch (const std::runtime_error & e) {
+        check(std::string_view(e.what()).find("prompts.txt") != std::string_view::npos);
+    }
+    check(section("\n# A\néé\n\nrest", "# A", "12345678") == "# A\néé");
+    check(section("\n# A\néé\n\nrest", "# A", "1234é") == "# A\né");
+    auto body = Request{ 0, 300, 0, false, "a\"\\\nπ" }.body();
+    check(body.find(R"("enable_thinking":false)") != body.npos);
+    check(body.find(R"(a\"\\\u000aπ)") != body.npos);
+
+    Stream s;
+    s.loom   = true;
+    s.rc     = CURLE_OK;
+    s.status = 200;
+    Time t{};
+    s.event(R"(data: {"delta":{"content":""}})", t);
+    s.event(R"(data: {"delta":{"reasoning_content":"r"}})", t + 1s);
+    s.event(R"(data: {"delta":{"reasoning_content":"x","content":"y"}})", t + 2s);
+    s.event(R"(data: {"finish_reason":"stop"})", t + 2s);
+    Stream missing = s;
+    s.event(
+        R"(data: {"usage":{"prompt_tokens":10,"completion_tokens":150,"prompt_tokens_details":{"cached_tokens":5}}})",
+        t + 3s);
+    s.event("data: [DONE]\r", t + 3s);
+    s.end = t + 3s;
+    s.finish_loom(300);
+    check(s.arrivals.size() == 2 && s.decode_rate() == 74.5 && s.cached == 5 && !s.valid(300));
+    missing.event("data: [DONE]", t + 3s);
+    missing.finish_loom(300);
+    check(missing.tokens == 2 && !missing.usage_seen);
+    int  attempts = 0;
+    auto rate     = decode("test", 300, 0, [&](const std::string & text, int n) {
+        check(n == 300 && text == (attempts ? "[retry seed p4] test" : "test"));
+        return attempts++ ? s : missing;
+    });
+    check(attempts == 2 && rate == 74.5);
+    attempts = 0;
+    check(!decode("test", 300, 0, [&](auto, int) {
+        ++attempts;
+        return missing;
+    }) && attempts == 2);
+    s.cached = 6;
+    check(!decode("test", 300, 0, [&](auto, int) { return s; }));
+
+    Stream split;
+    split.loom = true;
+    std::string chunks =
+        "data: {\"delta\":{\"content\":\"a\"}}\r\n\ndata: {\"finish_reason\":\"stop\"}\n\ndata: [DONE]\n";
+    for (char & c : chunks) {
+        Stream::receive(&c, 1, 1, &split);
+    }
+    check(split.arrivals.size() == 1 && split.stopped && split.done);
+    split.rc     = CURLE_OK;
+    split.status = 200;
+    split.event(R"(data: {"usage":{"prompt_tokens":2}})", t);
+    try {
+        split.finish_loom(400);
+        return 1;
+    } catch (const std::runtime_error &) {
+    }
+}

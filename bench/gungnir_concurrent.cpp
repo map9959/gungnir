@@ -8,10 +8,12 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <latch>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -27,6 +29,8 @@ double seconds(Time end, Time start) {
 }
 
 struct Options {
+    std::string loom, data;
+    int         warmups = 6;
     int         clients = 0, stall_ms = 0;
     std::string url   = "http://127.0.0.1:18476/v1/chat/completions";
     std::string label = "local";
@@ -35,16 +39,40 @@ struct Options {
     bool        agents = false, disconnect = false, raw = false, require_overlap = false;
 };
 
+std::string escape(std::string_view text) {
+    std::string    out;
+    constexpr char hex[] = "0123456789abcdef";
+    for (unsigned char c : text) {
+        if (c < 32) {
+            out += "\\u00";
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        } else {
+            if (c == '"' || c == '\\') {
+                out += '\\';
+            }
+            out += c;
+        }
+    }
+    return out;
+}
+
 constexpr const char * topics[] = { "rain", "snow",  "wind", "clouds", "storms", "light",  "sound", "heat",
                                     "ice",  "water", "air",  "waves",  "stars",  "plants", "trees", "rocks" };
 
 struct Request {
-    int  topic;
-    int  tokens  = 64;
-    int  context = 0;
-    bool cancel  = false;
+    int         topic;
+    int         tokens  = 64;
+    int         context = 0;
+    bool        cancel  = false;
+    std::string text{};
 
     std::string body() const {
+        if (!text.empty()) {
+            return R"({"model":"qwen","temperature":0,"max_tokens":)" + std::to_string(tokens) +
+                   R"(,"stream":true,"stream_options":{"include_usage":true},"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":")" +
+                   escape(text) + R"("}]})";
+        }
         std::string prompt;
         for (int i = 0; i < context; ++i) {
             prompt += "Use concrete observations and simple language. ";
@@ -84,6 +112,8 @@ int count(std::string_view s) {
 }
 
 struct Stream : concurrent::Trace {
+    bool         loom = false, usage_seen = false, stopped = false;
+    int          cached   = -1;
     int          stall_ms = 0;
     bool         length   = false;
     Time         start{}, end{};
@@ -122,15 +152,22 @@ struct Stream : concurrent::Trace {
         auto reason = value(line, "\"finish_reason\"");
         if (reason.starts_with("\"length\"")) {
             length = true;
+        } else if (loom && reason.starts_with("\"stop\"")) {
+            stopped = true;
         } else if (!reason.empty() && !reason.starts_with("null")) {
             invalid = true;
         }
         if (auto usage = value(line, "\"usage\""); usage.starts_with('{')) {
-            prompt = count(value(usage, "\"prompt_tokens\""));
-            tokens = count(value(usage, "\"completion_tokens\""));
+            usage_seen = true;
+            cached     = count(value(usage, "\"cached_tokens\""));
+            prompt     = count(value(usage, "\"prompt_tokens\""));
+            tokens     = count(value(usage, "\"completion_tokens\""));
         }
-        auto content = value(line, "\"content\"");
-        if (content.size() < 2 || content.front() != '"' || content[1] == '"') {
+        auto nonempty = [&](std::string_view key) {
+            auto text = value(line, key);
+            return text.size() >= 2 && text.front() == '"' && text[1] != '"';
+        };
+        if (!nonempty("\"content\"") && !(loom && nonempty("\"reasoning_content\""))) {
             return;
         }
         arrivals.push_back(arrival);
@@ -172,13 +209,32 @@ struct Stream : concurrent::Trace {
         }
         return rc == CURLE_OK && done && length && prompt > 0 && tokens == expected;
     }
+
+    void finish_loom(int limit) {
+        if (!usage_seen) {
+            tokens = static_cast<int>(arrivals.size());
+        }
+        if (status != 200 || rc != CURLE_OK || invalid || !done || !(length || stopped) ||
+            (usage_seen && prompt <= 0) || tokens < 0 || tokens > limit ||
+            (arrivals.empty() && !(stopped && tokens <= 1))) {
+            throw std::runtime_error("invalid stream: HTTP=" + std::to_string(status) +
+                                     " curl=" + curl_easy_strerror(rc) + " tokens=" + std::to_string(tokens));
+        }
+    }
+
+    double decode_rate() const {
+        return tokens > 1 && !arrivals.empty() && end > arrivals.front() ?
+                   (tokens - 1) / seconds(end, arrivals.front()) :
+                   0;
+    }
 };
 
-template <class Wait> void run(const Options & opts, Request request, Stream & s, Wait wait) {
+template <class Wait> void run(const Options & opts, const Request & request, Stream & s, Wait wait) {
     auto   body    = request.body();
     auto * curl    = curl_easy_init();
     auto * headers = curl_slist_append(nullptr, "Content-Type: application/json");
     s.cancel       = request.cancel;
+    s.loom         = !request.text.empty();
     if (curl && headers) {
         curl_easy_setopt(curl, CURLOPT_URL, opts.url.c_str());
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -192,6 +248,9 @@ template <class Wait> void run(const Options & opts, Request request, Stream & s
     if (curl && headers) {
         s.rc  = curl_easy_perform(curl);
         s.end = Clock::now();
+        if (s.loom && !s.pending.empty()) {
+            s.event(s.pending, s.end);
+        }
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &s.status);
     }
     s.release_joiners();  // Also unblock on failed or empty anchor responses.
@@ -347,7 +406,190 @@ bool batch(const Options & opts, int rep, int n, Stats & stats) {
     return true;
 }
 
+std::string document(const std::string & path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in || in.peek() == EOF) {
+        throw std::runtime_error("missing or empty " + path);
+    }
+    return { std::istreambuf_iterator<char>(in), {} };
+}
+
+// prompt_set.py limits sections in Unicode code points, then trims a partial paragraph.
+std::string section(std::string_view doc, const std::string & heading, std::string_view example) {
+    auto start = doc.find("\n" + heading + "\n");
+    if (start == doc.npos) {
+        throw std::runtime_error("missing p4 section: " + heading);
+    }
+    doc.remove_prefix(start + 1);
+    auto leading = [](unsigned char c) {
+        return (c & 0xc0) != 0x80;
+    };
+    auto   left = std::count_if(example.begin(), example.end(), leading);
+    size_t i    = 0;
+    for (; i < doc.size(); ++i) {
+        if (leading(doc[i]) && left-- == 0) {
+            break;
+        }
+    }
+    doc      = doc.substr(0, i);
+    auto cut = doc.rfind("\n\n");
+    return std::string(doc.substr(0, cut ? cut : doc.npos));
+}
+
+Stream fetch(const Options & opts, const std::string & text, int limit) {
+    Stream s;
+    run(opts, { 0, limit, 0, false, text }, s, [] { return Clock::now(); });
+    if (s.status != 400 || limit != 128) {
+        s.finish_loom(limit);
+    }
+    return s;
+}
+
+template <class Fetch> std::optional<double> decode(const std::string & text, int limit, int index, Fetch request) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto s = request(attempt ? "[retry seed p4] " + text : text, limit);
+        std::cout << "sample=" << index << " attempt=" << attempt + 1;
+        if (s.status == 400) {
+            std::cout << " over_context\n";
+            return {};
+        }
+        std::cout << " prompt=" << s.prompt << " completion=" << s.tokens << " events=" << s.arrivals.size()
+                  << " usage=" << s.usage_seen << " cached=" << s.cached;
+        if (s.cached > s.prompt / 2) {
+            std::cout << " cache_hit\n";
+            return {};
+        }
+        if (s.tokens >= limit / 2 && s.decode_rate() > 0) {
+            std::cout << " ttft_s=" << seconds(s.arrivals.front(), s.start) << " decode_tps=" << s.decode_rate()
+                      << std::endl;
+            return std::round(s.decode_rate() * 100) / 100;
+        }
+        std::cout << " short_response\n";
+    }
+    return {};
+}
+
+double c4_pass(const Options & opts, const std::string & essay) {
+    std::vector<Stream>       streams(4);
+    std::vector<std::jthread> workers;
+    for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([&, i] {
+            auto now = std::chrono::system_clock::now().time_since_epoch();
+            char stamp[40];
+            auto result = std::to_chars(stamp, stamp + sizeof(stamp), std::chrono::duration<double>(now).count(),
+                                        std::chars_format::fixed);
+            auto text   = "[" + std::string(stamp, result.ptr) + " " + std::to_string(i) + "] " + essay;
+            run(opts, { 0, 400, 0, false, text }, streams[i], [] { return Clock::now(); });
+        });
+    }
+    workers.clear();
+    for (auto & s : streams) {
+        s.finish_loom(400);
+    }
+    auto window = concurrent::overlap(streams);
+    if (!window) {
+        throw std::runtime_error("no four-stream decode overlap");
+    }
+    double rate = window->tokens / window->seconds;
+    std::cout << " window_s=" << window->seconds << " window_tokens=" << window->tokens << " completion/events=";
+    for (const auto & s : streams) {
+        std::cout << s.tokens << '/' << s.arrivals.size() << (s.usage_seen ? " " : "* ");
+    }
+    std::cout << "agg_tps=" << rate << std::endl;
+    return rate;
+}
+
+struct PromptSet {
+    std::string essay, instruction[4], heading[4], concurrent_essay, greeting;
+
+    explicit PromptSet(const std::string & dir) {
+        std::ifstream input(dir + "/prompts.txt");
+        auto          read = [&](std::string & line) {
+            if (!std::getline(input, line) || line.empty() || line.back() == '\r') {
+                throw std::runtime_error("expected ten LF-delimited lines in prompts.txt");
+            }
+        };
+        read(essay);
+        for (int i = 0; i < 4; ++i) {
+            read(instruction[i]);
+            if (i) {
+                read(heading[i]);
+            }
+        }
+        read(concurrent_essay);
+        read(greeting);
+    }
+
+    std::vector<std::string> render(const std::string & row, const std::string & dir) const {
+        if (row == "short") {
+            return { essay };
+        }
+        auto large = document(dir + "/doc_32000.txt");
+        if (row == "32k") {
+            return { "[seed p4 ctx32] " + instruction[0] + "\n\n" + large };
+        }
+        auto                     small = document(dir + "/doc_2000.txt");
+        std::vector<std::string> prompts;
+        for (int i = 0; i < 4; ++i) {
+            prompts.push_back("[seed p4 ctx2k-" + std::to_string(i) + "] " + instruction[i] + "\n\n" +
+                              (i ? section(large, heading[i], small) : small));
+        }
+        return prompts;
+    }
+};
+
+bool loom_benchmark(const Options & opts) {
+    PromptSet p(opts.data);
+    std::cout << std::fixed << std::setprecision(6);
+    if (opts.loom == "c4") {
+        fetch(opts, p.greeting, 8);
+        double prev = 0;
+        for (int i = 1; i <= opts.warmups; ++i) {
+            std::cout << "warmup=" << i;
+            double rate = c4_pass(opts, p.concurrent_essay);
+            if (i >= 3 && std::abs(rate - prev) <= .10 * std::max(rate, prev)) {
+                break;
+            }
+            prev = rate;
+        }
+        Samples rates;
+        for (int rep = 1; rep <= opts.reps; ++rep) {
+            try {
+                std::cout << "rep=" << rep;
+                rates.push_back(c4_pass(opts, p.concurrent_essay));
+            } catch (const std::runtime_error & e) {
+                std::cerr << " skipped: " << e.what() << '\n';
+            }
+        }
+        if (rates.empty()) {
+            return false;
+        }
+        std::cout << opts.label << " c4_steady=" << median(rates) << " valid=" << rates.size() << '/' << opts.reps
+                  << '\n';
+        return true;
+    }
+    auto prompts = p.render(opts.loom, opts.data);
+    int  limit   = opts.loom == "short" ? 300 : opts.loom == "2k" ? 256 : 128;
+    for (int rep = 1; rep <= opts.reps; ++rep) {
+        auto warm = fetch(opts, "[warm-up seed p4] " + p.essay, 300);
+        std::cout << "rep=" << rep << " warmup_decode_tps=" << warm.decode_rate() << std::endl;
+        Samples rates;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            if (auto rate =
+                    decode(prompts[i], limit, i, [&](const auto & text, int n) { return fetch(opts, text, n); })) {
+                rates.push_back(*rate);
+            }
+        }
+        std::cout << opts.label << " p4=" << opts.loom << " valid=" << rates.size() << '/' << prompts.size()
+                  << " median_tps=" << (rates.empty() ? "NA" : std::to_string(median(rates))) << '\n';
+    }
+    return true;
+}
+
 bool benchmark(const Options & opts) {
+    if (!opts.loom.empty()) {
+        return loom_benchmark(opts);
+    }
     std::map<int, Stats> stats;
     Stats                warmup;
     if (!batch(opts, 0, 2, warmup)) {
@@ -381,6 +623,7 @@ bool benchmark(const Options & opts) {
 }
 }  // namespace
 
+#ifndef GUNGNIR_CONCURRENT_TEST
 int main(int argc, char ** argv) {
     Options opts;
     auto    usage = [] {
@@ -389,6 +632,8 @@ int main(int argc, char ** argv) {
                   "N | --agents "
                   "[--disconnect] "
                   "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
+                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom short|2k|32k|c4 DIR [--warmups "
+                  "N]\n"
                   "--turns repeats each client's request without a barrier. --tool-tokens approximates tool context.\n"
                   "Default: local 1, http://127.0.0.1:18476/v1/chat/completions. --raw writes legacy rows to stdout.\n"
                   "TTFT and gaps use nonempty content events. Agent TPS excludes aborted output.\n";
@@ -400,6 +645,18 @@ int main(int argc, char ** argv) {
         if (arg == "--help") {
             usage();
             return 0;
+        } else if (arg == "--loom" && i + 2 < argc) {
+            opts.loom = argv[++i];
+            opts.data = argv[++i];
+            if (opts.loom != "short" && opts.loom != "2k" && opts.loom != "32k" && opts.loom != "c4") {
+                return usage();
+            }
+        } else if (arg == "--warmups" && i + 1 < argc) {
+            std::string_view v(argv[++i]);
+            auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), opts.warmups);
+            if (ec != std::errc{} || end != v.data() + v.size() || opts.warmups < 0) {
+                return usage();
+            }
         } else if (arg == "--url" && i + 1 < argc) {
             opts.url = argv[++i];
         } else if ((arg == "--clients" || arg == "--stall-ms") && i + 1 < argc) {
@@ -445,13 +702,20 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    if (opts.agents && (opts.raw || opts.turns != 1 || opts.clients)) {
+    if ((!opts.loom.empty() && (opts.agents || opts.raw || opts.clients || opts.turns != 1)) ||
+        (opts.warmups != 6 && opts.loom != "c4") || (opts.agents && (opts.raw || opts.turns != 1 || opts.clients))) {
         return usage();
     }
     if (curl_global_init(CURL_GLOBAL_ALL) != CURLE_OK) {
         return 1;
     }
-    bool ok = benchmark(opts);
+    bool ok = false;
+    try {
+        ok = benchmark(opts);
+    } catch (const std::exception & e) {
+        std::cerr << e.what() << '\n';
+    }
     curl_global_cleanup();
     return ok ? 0 : 1;
 }
+#endif
