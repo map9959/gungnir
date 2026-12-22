@@ -17,6 +17,7 @@ use 123 W; Gungnir ran at 100 W. All rates are tokens per second.
 | Short decode | 29 | 1 | 53.88 | 93.5 |
 | 2K decode | 2,005–2,215 | 4 | 52.00 | 93.8 |
 | 32K decode | 33,389 | 1 | 48.00 | 89.7 |
+| C4 overlap, one predictor | four timestamped prompts | 3 | 103.19 | 211.2 |
 | 1K prefill | 1,128 | 2 | 1,928 | 3,173 |
 | 2K prefill | 2,205 | 2 | 1,832 | 3,582 |
 
@@ -25,6 +26,11 @@ four 2K prompts each completed 256 tokens at 43.77, 52.10, 51.89 and 72.86
 tok/s. The untruncated 32K request took 27.09 s to first text. At the same
 33,792-position capacity the 4K frozen reference matched 64/64 with zero
 top-64 KLD. That reference checks the changed stride at 4K only.
+
+The original-weight C4 run used `7de3cd5`, `--parallel 4 --speculative-slots 1`,
+five full warm-ups and three timed passes (103.19, 95.17 and 104.10 tok/s).
+All twelve timed streams completed 400 tokens. With one predictor and four
+live requests, the scheduler uses shared autoregressive decode.
 
 Four concurrent MQ4 requests with `--parallel 4 --speculative-slots 1`
 completed 400 tokens each. One timed run after one warm-up measured
