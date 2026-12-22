@@ -1,0 +1,92 @@
+# Qwen 4 Long-Context MTP/QSA & 16-Client Batching Plan
+
+**Branch base:** `main` (`1ce3f93`) · **Hardware:** AMD Strix Halo (`gfx1151`, 40 CUs, LPDDR5X-8000, 100W PPT)  
+**Comparison baselines:** upstream `llama.cpp` ROCm (`8fc9d4a`), `strix-llama.cpp` Vulkan (`0d74e79`), Gungnir `main` (`645f036`)
+
+## 1. Baseline Gaps
+
+### Qwen 4 single-stream (`Qwen4-35B-A3B-UD-Q4_K_XL`, `512 / 2,048 / 4,096` input, 64 output)
+
+| Metric | Upstream ROCm | Strix Vulkan | Gungnir original | Gungnir MQ4 |
+| :--- | ---: | ---: | ---: | ---: |
+| AR first text (ms) | 428 / 1,624 / 3,195 | 306 / 1,087 / 2,080 | 301 / 1,091 / 2,729 | 304 / 1,089 / 2,726 |
+| AR decode (tok/s) | 46.3 / 45.7 / 44.8 | 53.9 / 51.2 / 51.8 | 42.4 / 28.9 / 28.4 | 59.1 / 35.8 / 34.6 |
+| MTP decode (tok/s) | 62.1 / 61.2 / 50.0 | 67.6 / 47.6 / 52.7 | 47.5 / 45.2 / 41.9 | 56.1 / 44.5 / 44.0 |
+
+### 16-client continuous batching (33-token prompts, 64 output, 16 slots × 512 ctx)
+
+| Model | Server | Steady 16-row step | Steady tok/s | TTFT p50 / p95 (ms) | Burst / Sustained (tok/s) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Qwen 3.6 | Upstream ROCm (AR) | 66.2 ms | 241.7 | 630 / 638 | 218.4 / 214.5 |
+| Qwen 3.6 | Gungnir M3 original | 81.1 ms | 197.3 | 717 / 1,384 | 160.6 / 162.5 |
+| Qwen 3.6 | Gungnir M4 MQ4 | 78.2 ms | 204.6 | 718 / 1,387 | 166.4 / 167.3 |
+| Qwen 4 | Upstream ROCm (AR) | 71.9 ms | 222.5 | 746 / 1,278 | 195.4 / 169.9 |
+| Qwen 4 | Gungnir M3 original | 101.8 ms | 157.2 | 826 / 1,588 | 130.9 / 131.6 |
+| Qwen 4 | Gungnir M4 MQ4 | 80.5 ms | 198.8 | 787 / 1,513 | 159.0 / 159.7 |
+
+## 2. Root Causes
+
+### Track A — Qwen 4 single-stream AR & MTP
+1. **Unprefilled MTP KV cache & full-acceptance KV hole (`src/qwen4/qwen4_engine.hip`):**
+   - `generate_mtp()` resets `seq.mtp_pos = 0` after prefill (`line 2157`) and never runs `blk.40` over the prompt hidden states, leaving the MTP attention layer blind to the prompt.
+   - On full acceptance (`accepted == depth`), `generate_mtp()` advances `seq.mtp_pos` by `depth + 1` without running the `kv_only` catch-up step (`batch_speculate()` already has this fix at `line 2052`), leaving an uninitialized KV slot. On rejection, `generate_mtp()` also omits clamping `state.pooled_blks`.
+   - `run_mtp_step()` performs a D2H copy + `hipStreamSynchronize()` on every draft token (3 round-trips per cycle), and `kv_only` runs outside a HIP Graph. `restore_snapshot()` issues 30 separate 2 MiB D2D `hipMemcpyAsync` calls per rejection.
+2. **QSA `> 2,051`-token cliff (`59.1 → 35.8` tok/s AR MQ4):**
+   - HIP Graphs are disabled above `2,051` tokens for both trunk decode (`line 1751`) and MTP drafting (`line 1813`) because QSA kernels take scalar host positions instead of device pointers.
+   - `qsa_sparse_gqa_kernel` launches only `dim3(2, n_tokens)` = 2 CTAs on a 40-CU GPU (5% CU occupancy), followed by an unfused FP32 DRAM round-trip in `qwen4_attn_gate_quant_kernel`.
+   - `qsa_select_topk_kernel` executes 31 serial bit-by-bit passes + 2 emission passes per layer.
+   - Prefill above `2,051` tokens drops off FlashAttention WMMA onto scalar `qsa_sparse_gqa_kernel` (`4,096` TTFT `2,729` vs Strix `2,080 ms`).
+3. **Uncoalesced, spilling single-stream GDN (`src/qwen4/qwen4_kernels.hpp`):**
+   - Single-stream AR/MTP runs the untransposed `[h, v, k]` GDN kernel (`184 B` scratch, `65` VGPR spills/thread, 512-byte strided reads).
+
+### Track B — 16-client continuous batching & sustained throughput
+1. **Sequential single-slot prefill (`src/engine/batch.cpp:241–275`):**
+   - `BatchScheduler` prefills one slot at a time (≤3/turn), reading the entire ~22–25 GB model 16 times for 16 × 33-token arrivals (`~1.35 s` total vs upstream's single ~528-token batched prefill pass). Causes the 2× TTFT p95 gap and ~20–25 tok/s burst/sustained loss.
+2. **Routed MoE at 16 rows (`~31–45 ms`, ~50% of step time):**
+   - Qwen 3.6 (`src/decode/m4_trunk.hip:1082`) still tiles MoE in 4-row groups (up to 4× redundant expert reads).
+   - Qwen 4 groups across 16 rows, but runs Gate and Up separately (extra `d_eg`/`d_eu` DRAM round-trips), writes `d_eo` (`40 MiB/step`), and uses scalar 1–4 consumer `row_task` instead of a multi-token WMMA/vectorized expert kernel.
+3. **`wmma_wide_kernel` occupancy & WMMA efficiency (`src/quantization/m4_wmma.hpp:253`):**
+   - Uses 176 VGPRs + 32 KiB LDS (`1 CTA/CU`), 4 half-padded WMMA ops per Q8 group instead of 2 full ops, and unaligned 2-byte `Q8_0` loads without prefetching.
+4. **Qwen 4 16-row host/HC/GDN overhead:**
+   - Single-threaded synchronous CPU `IQ4_NL` PLE dequant into pageable `std::vector<float>` before each graph launch.
+   - 4-row HC down/up tiling re-reading weights 4× across 16 rows (`7.4 ms`).
+   - 44 B scratch spill in Qwen 4 GDN (`6.69 ms`).
+
+## 3. Execution Phases
+
+### Phase 1 — Qwen 4 MTP Prompt Prefill, Correctness, & Chained Graph Drafting
+- **Files:** `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_kernels.hpp`, `tests/gpu/qwen4/qwen4_kernels_test.hip`
+- Prefill `blk.40` KV cache from shifted trunk hidden states `(h_{p-1}, token_p)` during `prefill_chunk` whenever MTP is enabled (both single-stream and speculative batch slots).
+- Fix `generate_mtp()` full-acceptance `kv_only` fill and QSA `pooled_blks` rollback clamp; unify draft/verify logic with `batch_speculate()`.
+- Eliminate per-draft-token host sync by capturing chained device-driven draft execution (and graphed `kv_only`), plus batched GPU snapshot restore.
+- **Gate:** `ctest`, `gungnir-batch-test --wide --mtp --long`, 64/64 greedy parity vs `main`, measurable MTP acceptance and decode speed gain across `512 / 2,048 / 4,096`.
+
+### Phase 2 — Qwen 4 Long-Context QSA Split-KV, Graphed QSA, & 0-Spill Cooperative GDN
+- **Files:** `src/qwen4/qwen4_kernels.hpp`, `src/qwen4/qwen4_engine.hip`, `tests/gpu/qwen4/qwen4_kernels_test.hip`
+- Port Qwen 3.6's 0-spill 512-thread cooperative GDN kernel (`sigmoid(z)` gate, coalesced `[h, k, v]`) for both single-stream (`T=1..4` with in-kernel snapshot) and wide batch decode (`T=1..16`).
+- Replace 2-CTA `qsa_sparse_gqa_kernel` decode with a Split-KV sparse attention pass (`16–20 × 2` CTAs) + fused reduce/gate/Q8_1 quantize.
+- Device-parameterize QSA kernels (`d_attn_base`, `d_pooled_blks`) so HIP Graphs stay enabled above `2,051` tokens for both trunk and `blk.40`.
+- Replace 31-pass bit-radix `qsa_select_topk_kernel` with fast multi-bit LDS radix selection (preserving deterministic tie-breaking).
+- Accelerate `> 2,051` QSA prefill using block-grouped WMMA sparse attention.
+- **Target:** Qwen 4 AR flat across `512 / 2,048 / 4,096` (`≥ 50` native, `≥ 60` MQ4); MTP `≥ 65–70` native, `≥ 75–85` MQ4; `4,096` TTFT `≤ 2,100 ms`.
+
+### Phase 3 — Multi-Sequence Batched Prefill
+- **Files:** `src/engine/batch.cpp`, `src/engine/engine.hip`, `src/engine/engine.hpp`, `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_engine.hpp`
+- Add `batch_prefill_multi(...)` concatenating multiple waiting short prompts (up to `prefill_chunk` / `512` tokens) into one shared dense/MoE prefill pass while keeping GDN and attention per-sequence.
+- Update `BatchScheduler` to batch waiting short prompts while keeping long prompts chunked for bounded decode gaps (`--agents --tool-tokens 8192`).
+- **Target:** 16-client TTFT p95 `≤ 650 ms` (Qwen 3.6) / `≤ 800 ms` (Qwen 4); `+20–25 tok/s` burst & sustained on both models.
+
+### Phase 4 — Steady-State 16-Row Decode Kernel Overhaul (Beat Upstream ROCm on Pure AR)
+- **Files:** `src/quantization/m4_wmma.hpp`, `src/quantization/m4_quant.hip`, `src/decode/m4_trunk.hip`, `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_kernels.hpp`
+- Redesign `wmma_wide_kernel` to use 2 full `16×16×16` WMMA ops + `acc[8]` (`~88` VGPRs, `8 KiB` LDS, `2–4 CTAs/CU`, double-buffered loads).
+- Unified cross-batch fused MoE (`Gate+Up+SiLU+Q8_1` + multi-token tiled/WMMA expert kernels + direct weighted `Down` accumulation) for both Qwen 3.6 and Qwen 4.
+- Qwen 4 16-row host/HC cleanup: pinned host PLE staging with GPU `IQ4_NL` dequant, 16-row shared-weight HC projections, single-pass shared expert on Qwen 3.6.
+- **Target:** Qwen 3.6 16-client native `≥ 220` / MQ4 `≥ 230 tok/s`; Qwen 4 native `≥ 200` / MQ4 `≥ 220 tok/s` (burst & sustained).
+
+### Phase 5 — Batched Multi-Slot Speculation (Post-AR Parity)
+- Once pure AR exceeds upstream ROCm at 16 clients, benchmark shared batched speculative verification (2–8 clients contributing 1–2 draft tokens into one shared 16-row verification batch) to widen the 2–8 client lead without regressing 16-client AR.
+
+## 4. Verification Protocol
+- Build serialized via `scripts/run_build.sh -- cmake --build build -j8`.
+- Correctness tests via `scripts/run_gpu.sh -- ctest --test-dir build --output-on-failure` and `gungnir-batch-test`.
+- Benchmarks & profiling via `scripts/run_gpu.sh --bench` (or `--profile`) with warm interleaved ABBA against saved `main` (`1ce3f93`) and upstream ROCm `8fc9d4a`.
