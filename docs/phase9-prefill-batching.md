@@ -87,3 +87,23 @@ copy diagnostic implicates timing but does not identify a particular transfer
 in isolation. Recheck the integrated event fix against the serialized oracle
 with normal asynchronous copies and exercise a prompt spanning at least three
 chunks. No event implementation or default change is included in this report.
+
+## Follow-up with upload events
+
+On `1cd4c69` with the event change from `81ade7b`, both 2,048 and 4,096
+rows matched the serialized baseline for 32/32 tokens, with zero prompt
+KLD and maximum logit difference under normal asynchronous copies.
+The smaller configuration used each pinned bank twice. For the ABBA
+comparison, set `cfg.prefill_block_rows` to 2,048 in the benchmark client
+for A and use the default for B. Both clients linked the same engine.
+Use the real 8,143-token input above, original weights, M3, `--ctx 9216
+--max-tokens 32 --warmup 1 --reps 2`. Rates are means of two process
+medians with extrema over all four timed samples per configuration.
+
+| Rows | Prefill tok/s [min, max] | TTFT ms | Total ms | GPU GiB |
+|---:|---:|---:|---:|---:|
+| 2,048 | 1,942.25 [1,940.71, 1,943.20] | 4,192.57 | 4,835.89 | 23.718 |
+| 4,096 | 2,048.71 [2,047.44, 2,050.67] | 3,974.70 | 4,618.40 | 24.121 |
+
+Keep 4,096 rows. The larger batch improved prefill 5.48% and cut first
+token latency by 218 ms at a cost of 0.403 GiB. Decode stayed within 0.1%.
