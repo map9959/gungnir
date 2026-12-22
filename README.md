@@ -52,6 +52,12 @@ below, bold marks the fastest overall result for each metric.
 - Standalone `gungnir-bench` high-acceptance MTP (`pp512 / pp2048`) reaches **107.8 / 102.4 tok/s** with original weights (**122.4 / 116.0 tok/s** with MQ4).
 - Gungnir uses adaptive MTP depth up to three draft tokens with a 65,536-token draft vocabulary, prefills the `blk.40` MTP KV/indexer cache during prompt prefill (keeping `blk.40` lossless under `--repack mq4`), keeps the PLE n-gram table mapped in host RAM with pinned GPU `IQ4_NL` dequantization, and runs graphed Split-KV sparse attention (QSA) above 2,051 tokens.
 
+For a comparison with [Loom](https://loom-fun.dev/models.html?baseline=best#Qwen4-35B-A3B-UD-Q4_K_XL),
+use the [pinned p4 prompts and four-stream overlap benchmark](docs/continuous-batching.md#loom-p4-and-c4-decode-workloads).
+The single-stream table above uses 64 output tokens, and the burst rates below
+include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
+for draft acceptance, profiling and regression checks.
+
 ### Continuous Batching Performance
 
 Gungnir leads upstream `llama.cpp` ROCm and `strix-llama.cpp` Vulkan across
@@ -99,7 +105,7 @@ When multiple agents or worktrees share the machine, wrap builds with
 `scripts/run_build.sh -- cmake --build build -j` to serialize compilations and
 keep them out of active benchmark runs.
 
-Run all 28 GPU, NPU, and tokenizer tests under GPU lock + cgroup teardown
+Run the full CTest suite under GPU lock + cgroup teardown
 (`scripts/run_gpu.sh` waits by default if another job is running; inspect with
 `scripts/run_gpu.sh --status`):
 
