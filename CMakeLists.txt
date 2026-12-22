@@ -157,9 +157,13 @@ endif()
 add_executable(gungnir-batch-test tests/batch_integration.cpp)
 target_link_libraries(gungnir-batch-test PRIVATE gungnir_engine Threads::Threads)
 
-# Standalone GPU unit/operator test suite
 enable_testing()
 
+add_executable(gungnir-concurrent-window-test tests/concurrent_window.cpp)
+target_compile_features(gungnir-concurrent-window-test PRIVATE cxx_std_20)
+add_test(NAME concurrent-window COMMAND gungnir-concurrent-window-test)
+
+# Standalone GPU unit/operator test suite
 function(gungnir_add_gpu_test name target source)
     add_executable(${target} ${source} ${ARGN})
     target_include_directories(${target} PRIVATE ${GUNGNIR_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu/common)

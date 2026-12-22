@@ -1,4 +1,6 @@
 // c++ -std=c++20 -O2 -pthread bench/gungnir_concurrent.cpp $(pkg-config --cflags --libs libcurl)
+#include "concurrent_window.hpp"
+
 #include <curl/curl.h>
 
 #include <algorithm>
@@ -16,8 +18,8 @@
 #include <vector>
 
 namespace {
-using Clock   = std::chrono::steady_clock;
-using Time    = Clock::time_point;
+using concurrent::Clock;
+using concurrent::Time;
 using Samples = std::vector<double>;
 
 double seconds(Time end, Time start) {
@@ -81,13 +83,12 @@ int count(std::string_view s) {
     return ec == std::errc{} && ptr != s.data() + s.size() && std::string_view(",} \t").find(*ptr) != s.npos ? n : -1;
 }
 
-struct Stream {
+struct Stream : concurrent::Trace {
     int          stall_ms = 0;
     bool         length   = false;
-    Time         start{}, first{}, last{}, end{};
-    Samples      gaps;
+    Time         start{}, end{};
     std::string  pending;
-    int          prompt = -1, tokens = -1;
+    int          prompt = -1;
     bool         done = false, invalid = false, cancel = false, aborted = false;
     long         status = 0;
     CURLcode     rc     = CURLE_FAILED_INIT;
@@ -132,16 +133,13 @@ struct Stream {
         if (content.size() < 2 || content.front() != '"' || content[1] == '"') {
             return;
         }
-        if (first == Time{}) {
-            first = arrival;
+        arrivals.push_back(arrival);
+        if (arrivals.size() == 1) {
             release_joiners();
             if (stall_ms) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
             }
-        } else {
-            gaps.push_back(seconds(arrival, last));
         }
-        last = arrival;
     }
 
     static size_t receive(char * p, size_t size, size_t n, void * data) {
@@ -158,7 +156,7 @@ struct Stream {
             begin = nl + 1;
         }
         s.pending.erase(0, begin);
-        if (s.cancel && s.gaps.size() >= 3 && !s.done && s.tokens < 0) {
+        if (s.cancel && s.arrivals.size() >= 4 && !s.done && s.tokens < 0) {
             s.aborted = true;
             return 0;
         }
@@ -166,7 +164,7 @@ struct Stream {
     }
 
     bool valid(int expected) const {
-        if (status != 200 || invalid || first == Time{}) {
+        if (status != 200 || invalid || arrivals.empty()) {
             return false;
         }
         if (cancel) {
@@ -217,6 +215,7 @@ void distribution(std::ostream & out, const char * name, Samples & v) {
 
 struct Stats {
     Samples            throughput, first, latency, gaps;
+    Samples            steady, windows, window_tokens;
     std::map<int, int> prompts;
     int                joins = 0, replacements = 0, cancellations = 0;
 
@@ -229,6 +228,16 @@ struct Stats {
         distribution(out, "ttft", first);
         distribution(out, "latency", latency);
         distribution(out, "gap", gaps);
+        if (!opts.agents && opts.turns == 1) {
+            out << " steady_runs=" << steady.size() << '/' << opts.reps;
+            if (steady.empty()) {
+                out << " steady_tps=NA";
+            } else {
+                auto [lo, hi] = std::minmax_element(steady.begin(), steady.end());
+                out << " steady_tps[median,min,max]=" << median(steady) << ',' << *lo << ',' << *hi
+                    << " window_s[median]=" << median(windows) << " window_tokens[median]=" << median(window_tokens);
+            }
+        }
         out << " prompt_tokens:count";
         for (auto [len, freq] : prompts) {
             out << ' ' << len << ':' << freq;
@@ -297,7 +306,7 @@ bool batch(const Options & opts, int rep, int n, Stats & stats) {
         auto & s = streams[i];
         if (!s.valid(requests[i].tokens)) {
             std::cerr << "failed rep=" << rep << " n=" << n << " request=" << i << " HTTP=" << s.status
-                      << " curl=" << curl_easy_strerror(s.rc) << " content=" << (s.first != Time{})
+                      << " curl=" << curl_easy_strerror(s.rc) << " content=" << !s.arrivals.empty()
                       << " done=" << s.done << " prompt=" << s.prompt << " tokens=" << s.tokens
                       << " expected=" << requests[i].tokens << " cancel=" << s.cancel << '\n';
             return false;
@@ -312,17 +321,25 @@ bool batch(const Options & opts, int rep, int n, Stats & stats) {
         total += s.tokens;
         end = std::max(end, s.end);
         ++stats.prompts[s.prompt];
-        stats.first.push_back(seconds(s.first, s.start));
+        stats.first.push_back(seconds(s.arrivals.front(), s.start));
         stats.latency.push_back(seconds(s.end, s.start));
-        stats.gaps.insert(stats.gaps.end(), s.gaps.begin(), s.gaps.end());
+        for (size_t j = 1; j < s.arrivals.size(); ++j) {
+            stats.gaps.push_back(seconds(s.arrivals[j], s.arrivals[j - 1]));
+        }
         if (opts.raw) {
             std::cout << opts.label << ' ' << rep << ' ' << n << ' ' << s.prompt << ' ' << s.tokens << ' '
                       << stats.first.back() << ' ' << stats.latency.back() << '\n';
         }
     }
     if (agents) {
-        stats.joins += streams[2].first < streams[0].last;
-        stats.replacements += streams[3].first < streams[0].last;
+        stats.joins += streams[2].arrivals.front() < streams[0].arrivals.back();
+        stats.replacements += streams[3].arrivals.front() < streams[0].arrivals.back();
+    } else if (rep && opts.turns == 1) {
+        if (auto window = concurrent::overlap(streams)) {
+            stats.steady.push_back(window->tokens / window->seconds);
+            stats.windows.push_back(window->seconds);
+            stats.window_tokens.push_back(window->tokens);
+        }
     }
     if (rep) {
         stats.throughput.push_back(total / seconds(end, start));

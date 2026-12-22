@@ -79,6 +79,26 @@ exercising backpressure even when TCP buffers would absorb all output.
 `--agents --tool-tokens 8192` simulates a large incoming tool response using
 repeated text. Allow context for the prompt plus its output (e.g. `--ctx 8448`).
 
+### Burst and steady decode throughput
+
+Run `gungnir-concurrent local 5 --clients 4` for five measured four-stream
+bursts after warm-up. `tps` divides all completed output tokens by wall time
+from the start barrier through the last HTTP completion.
+
+For synchronized single-turn bursts, `steady_tps` follows
+[Loom's c4_steady.py](https://raw.githubusercontent.com/loom-fun/loom-skills/main/skills/loom-benchmark/scripts/c4_steady.py).
+The window starts at the latest first nonempty content delta and ends at the
+earliest last one. Count both endpoints. For each stream, multiply its count
+of deltas inside the window by `usage.completion_tokens / total_content_deltas`.
+This estimates speculative token delivery when individual delta sizes vary.
+Sum across streams and divide by `window_s` for each repetition before
+summarizing rates. `window_tokens` and `window_s` show separate medians.
+
+`steady_runs` counts positive-duration windows over all measured repetitions.
+Empty windows still contribute to burst metrics; `steady_tps=NA` means none
+overlapped. `--agents` and `--turns N` with N > 1 omit the steady metrics.
+`--raw` keeps the legacy rows on stdout and sends summaries to stderr.
+
 ## Reproducing the README comparison
 
 The [README tables](../README.md#continuous-batching-performance) use Gungnir
