@@ -28,6 +28,19 @@ full target verification. Require repeatable gains above 3% or strong
 evidence for a simpler, smaller win. Report MQ4, Q8 KV, hybrid drafting
 and independent numerical failures separately.
 
+## Integration decisions
+
+| Experiment | Outcome versus `d924222` in isolated trials |
+|---|---|
+| [Dense projections](phase11-dense.md) | Keep `c4980cb`. Direct QKV/gate outputs and packed GDN output improved prefill by 3.3–4.3%. |
+| [Sparse attention](phase11-qsa.md) | Keep `03d72d4`. Sharing FP16 KV across eight heads improved real 8K/16K prefill by 6.01/8.70%. |
+| [Draft selection](phase11-draft.md) | Keep `9fb1ed6` for single-slot Q6_K `--draft-vocab 32768`. Against the previous 32K prefix, code/JSON/reasoning gained 4.8/5.4/2.7%; prose was flat. Primary runs still use 65,536. |
+| [Experts](phase11-expert.md) | Reject two specializations. Prose gained 0.68% and 1.15%; wider verification regressed with the first. |
+| [Scheduling](phase11-batch.md) | Reject confidence pruning. Confirmation showed C4 +0.4% and burst −2.1%. |
+| [PLE](phase11-ple.md) | Reject shorter prefetch windows and wider cache eligibility. First-use stalls persisted and repeat total latency gains were under 1%. |
+| [Routed prefill](phase11-moe.md) | Reject paired waves. Real 2K gained 1.29%, 8K lost 0.34%. |
+| [Numerical comparison](phase11-parity.md) | No semantic fix identified. The head alone exceeded KL 0.001 on matched inputs. Upstream differences remained with CPU-equivalent head arithmetic. |
+
 ## Single-slot diagnostics
 
 Add `--request-stats` to `gungnir-serve --parallel 1` to emit one
@@ -63,3 +76,24 @@ took 16.62 then 1.70 s. Prefill read 5.36 GB then 23.46 MB, taking
 requests including warm-ups had valid phase records. The diagnostics
 build passed 36 CTests, the 300-token essay oracle and the rejection
 check for `--request-stats --parallel 2`.
+
+## Local Loom control
+
+Repeated the [pinned Loom 0.3.0 setup](phase10-loom.md) on the same GPU,
+using the same weights, client hash `adfbbde8…`, greedy requests and three
+timed passes. Two 2,048-prefill launches returned an empty smoke-test
+response before timing. The successful single-stream sessions used
+64 MiB weight and 16 MiB state slabs, 28.5 GiB elastic backing and a
+32,000,000,000-byte system allocation guard. Prefill capacity was 2,048
+through 16K, then 1,024 at 32K. C4 used the four-row 256-prefill preset
+with 28 GiB backing. Peak sampled VRAM + GTT was 29.38 GiB. Row median
+power ranged from 84.93 to 85.14 W. These controls use the local profile;
+published 123 W results are separate.
+
+Loom's template added 11 tokens. All 15 short and 2K timed samples had
+zero cached tokens. At 32K, the first request used 33,400 input tokens
+and delivered 86.40 tok/s with 10.88 s TTFT. The next two reused 1,024
+tokens each and delivered 92.18 and 92.28 tok/s. All reached 128 outputs.
+C4 delivered 216.56, 208.37 and 222.21 tok/s, all streams reaching 400
+outputs. Different cache histories, templates and speculation policies
+limit direct comparisons between engines.
