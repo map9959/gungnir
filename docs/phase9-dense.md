@@ -65,6 +65,13 @@ only 2048 and 4096 were timed. Other dispatches retain the existing path.
 `prefill-wmma` passed (generic path); the Qwen4 M4 frozen 2048+24 oracle
 gave top-64 KLD 0, max absolute difference 0 and 24/24 greedy matches.
 
+The integrated build before the 4K batching change passed 34/34 CTests,
+including a direct comparison of both Q8 schedules on a 137 × 511 output
+with K = 2048. Poisoning the output before launch catches unwritten elements
+in both partial tiles. M4 with 65,536 draft rows also matched all 384 greedy
+tokens from six M3 references (Qwen4 and Qwen3.6 at 512, 2048 and 4096);
+prompt top-64 KLD and maximum logit difference were zero throughout.
+
 Warm M4 `gungnir-bench` ABBA, one warmup and three timed repetitions per
 process, 24 output tokens. Prefill tok/s below are process medians with
 min–max. Gains compare the means of the two process medians per variant.

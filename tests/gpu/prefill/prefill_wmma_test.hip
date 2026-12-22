@@ -127,6 +127,23 @@ void test_dense(int type, int cols, int rows, int tokens) {
     std::snprintf(label, sizeof(label), "dense-bf16 t=%d K=%d N=%d", type, cols, rows);
     check_snr(ref, got, label);
 
+    if (type == 8 && cols <= 2048) {
+        // Qwen4 selects this specialization outside dense_gemm_bf16.
+        // Exercise incomplete tiles on both axes, including clamped loads.
+        --m.rows;
+        const dim3 grid((m.rows + 127) / 128, (tokens + 127) / 128);
+        prefill_fast::dense_bf16_wmma_128x128<8, 0><<<grid, 256>>>(m, d_xb, d_ref, nullptr, tokens);
+        ck(hipGetLastError());
+        ck(hipMemset(d_y, 0xff, got.size() * sizeof(float)));
+        prefill_fast::dense_bf16_wmma_128x128<8, 0, true><<<grid, 256>>>(m, d_xb, d_y, nullptr, tokens);
+        ck(hipGetLastError());
+        ref.resize(size_t(tokens) * m.rows);
+        got.resize(ref.size());
+        ck(hipMemcpy(got.data(), d_y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        ck(hipMemcpy(ref.data(), d_ref, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+        need(got == ref, "Q8 register prefetch changed the dense output");
+    }
+
     ck(hipFree(d_w));
     ck(hipFree(d_x));
     ck(hipFree(d_xb));
