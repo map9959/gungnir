@@ -131,3 +131,13 @@ per variant, counting **all emitted tokens** per second:
 
 **Keep span routing, revert sparse replay.** Neither layout showed a
 throughput gain from capture alone. Dense graph reuse is unchanged.
+
+### Pinned upload control
+
+With `--mtp --long --repack mq4 --kv-q8`, the build without PLE upload
+events failed the contiguous seed check. Adding the events in `81ade7b`
+restored 10/10 long and short tokens in two runs. Both then failed the
+second delayed speculative cycle. The FP16 control passed both schedules
+with zero subsequent AR KLD. These tests used the experimental replay build;
+the seed comparison occurs before mixed speculative execution. The 2,050
+input tokens require nine 256-row chunks and reuse both host buffers.
