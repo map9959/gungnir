@@ -166,3 +166,17 @@ timed prefill. A separate M3 `--pmc SQ_WAVES,SQ_INSTS_VALU` pass counted
 Q8 dispatches. Kernel tracing worked with a profiler-enabled HIP/HSA runtime;
 counter collection also required a compatible AQL profiling library. Check
 both when a trace is empty or counter setup aborts during queue creation.
+
+### Prose decode profile
+
+On `7de3cd5`, trace the printing press command above with `--max-tokens 96
+--warmup 0 --reps 1`. After the first argmax, 51 cycles accepted 44 of 99
+drafts. Of 1,708 ms summed kernel time, routed gate/up and down took 576 ms,
+Q8 GEMV 385 ms, HC down/up 242 ms and Q6_K heads 191 ms. The raw totals
+include one 35.83 ms HC down call and one 9.28 ms head projection. Tracing
+increased wall time considerably; use unprofiled rates for comparison.
+
+The three-query Q8 GEMV with 12,288 output rows averaged 126.68 µs across
+780 calls, with 40 VGPRs and no scratch. Reading its 12,288 × 2,048 Q8_0
+weights once per call implies 211 GB/s of logical weight traffic. This
+estimate includes scales and does not measure cache hits or DRAM traffic.
