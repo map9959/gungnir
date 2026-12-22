@@ -116,7 +116,7 @@ A focused native ABBA repeat (`--clients 16`) gave A 189.53 [173.81,
 but B remained slower. Across all four bursts per build the 16-client medians
 were 176.90 and 167.67 tok/s (−5.2%). The final A and B server logs reported
 zero drafts at 16 clients; the last B burst spent 849 ms on the large prefill
-versus 304 ms for A. This is an unresolved saturated-AR performance risk.
+versus 304 ms for A. The full-width warmup check below revisits this result.
 Keep wider speculation opt-in and recheck this width before changing defaults.
 
 Separate MQ4 ABBA with four predictors and `--clients 4`: A 121.77
@@ -136,3 +136,48 @@ A issued 171 one-row dispatches (104.09 ms total); B issued 139 one-row and
 VGPRs respectively and no scratch or LDS. The two-row kernel averaged 632 µs
 versus 631 µs for one row on B. These are individual traces with different
 instrumentation; use the unprofiled ABBA results for throughput.
+
+## Saturated AR: full-width warmup
+
+To separate first use of the 16-row graph from repeated execution, keep the
+same native server settings and compare `7e9c8c1` (A) with `759bed7` (B).
+Run a separate A/B/B/A sequence per predictor count, one process per letter,
+under `scripts/run_gpu.sh --bench`. With each server listening on the client
+port, use `gungnir-concurrent local 4 --clients 16 --raw`. Discard the built-in
+two-client warmup and **all of burst 1**. Use the raw rows for bursts 2–4;
+the client's aggregate summary includes burst 1. Each measured burst has
+16 streams × 64 output tokens. Their start time is the same barrier release,
+so burst tok/s is `1024 / max(latency_seconds)`. There are six measured
+bursts per build per predictor count.
+
+Match the 16 server `--batch-stats` records per burst in completion order
+after excluding the first 18 requests. Use the largest queue, prefill and
+first-token times in each burst. The interval from last first token to last
+completion is approximated by `max(total_ms) − max(ttft_ms)`; request start
+times differ slightly. This isolates the shared decode portion better than
+the earliest stream's decode rate, which includes other streams' prefill.
+Server stages overlap and should not be summed.
+
+| Predictors | Build | Output tok/s [min, max] | Queue ms | Prefill ms | First token ms | Decode interval ms |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 4 | A | 205.77 [198.85, 206.23] | 82.5 | 314.4 | 422.8 | 4554.6 |
+| 4 | B | 206.03 [200.38, 206.24] | 82.2 | 314.5 | 423.0 | 4544.0 |
+| 8 | A | 206.36 [205.22, 206.92] | 81.9 | 315.9 | 424.2 | 4540.4 |
+| 8 | B | 206.26 [203.63, 206.51] | 82.1 | 315.1 | 423.7 | 4539.8 |
+
+All 384 measured streams completed, with zero drafts, cancellations or
+errors. Table entries are medians over six bursts. B differed from A by
++0.13% with the default four predictors and −0.05% with eight. The discarded
+first 16-client bursts ranged from 165.73 to 206.27 tok/s on A and 159.62
+to 206.33 on B. The earlier single-burst comparison mixed variable first-use
+costs with steady-state throughput; the cause of the 7.37 s gap remains
+unknown. **The 16-client slowdown did not reproduce after full-width warmup.**
+Neither prefill nor shared decode showed a consistent penalty, so no runtime
+or correctness changes were made.
+
+A allocated 24.96/24.97 GiB at startup (four/eight predictors); B allocated
+25.46 GiB in both cases with 12 snapshot rows. The 32 GiB cap and 2 GiB
+reserve were unchanged. Device-wide VRAM usage sampled at readiness and
+after the bursts stayed below 26.70 GiB; GTT usage stayed at 132.7 MiB and
+server process swap was zero at those points. These are endpoint samples,
+not a continuous peak measurement.
