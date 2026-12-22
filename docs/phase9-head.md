@@ -126,6 +126,15 @@ it with target screening would require preserving those scores or separately
 validating sketch-based bucket selection. The original target remains the
 fallback for every request.
 
+The byte savings also have a small end-to-end ceiling on the captured prose
+workload. Even with **zero** rescoring, a sketch would save at most
+`248320 × (1680 − 1152)` bytes per full verification. At 220 GB/s this
+corresponds to 0.596 ms of streaming traffic per cycle. Across the
+[51 cycles for 96 outputs](phase9.md#prose-decode-profile), that is
+0.317 ms per output, before compaction, certification and rescoring.
+This is a bandwidth estimate, not a predicted speedup. Retain the full
+Q6_K target and use the smaller original-weight shortlist for drafting.
+
 ## Context shortlist GPU trial
 
 A is the original 65,536-ID prefix, B the contextual 16,384-row draft. With
