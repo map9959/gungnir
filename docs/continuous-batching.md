@@ -33,32 +33,42 @@ head projections across 16 rows and runs four-row hyper-connection tiles in
 one grid. Above four rows, Q4_K/Q5_K/Q6_K expert projections group up to four
 assignments to the same expert across the whole batch. Each result returns to
 its original token and rank before summation. Dense attention uses independent
-cache pointers and positions in a shared grid. Qwen 4 retains four recent
+cache pointers and positions in a shared grid. Qwen 4 retains eight recent
 graphs keyed by slot membership or verification span. Independent decode
 uses direct launches until the same dense slot set repeats. Sparse attention
 above 2,051 tokens uses direct launches.
 
-For M4, `--speculative-slots N` reserves independent predictors for the first
-N slots (default 1, maximum `--parallel`). Start with the default. At two
-clients shared autoregressive decode was faster on both models. With N > 1
-the scheduler first reserves a row per ready request, then divides spare rows
-among eligible predictors. Each predictor adapts its depth to acceptance, up
-to `--depth` (maximum 3). Verification spans run sequentially within the round;
-they share scratch and weights. They are not fused into one verification kernel.
-If live requests exceed N or fill the row budget, a final one-row verification
-commits any pending replay before switching to shared AR for the rest of the
-turn. Both models use fixed context slices. Paged KV remains future work.
+For M4 with positive `--depth`, `gungnir-serve` reserves predictors for the
+first `--speculative-slots N` slots. The default is `min(4, parallel)` and the
+maximum is `--parallel`. Each ready decoder gets one row before predictors
+share spare rows. Acceptance adjusts each predictor's depth up to `--depth`
+(maximum 3). If live requests exceed N or fill the row budget, a final
+one-row verification commits pending state before the stream switches to
+shared autoregressive decode. Both models use fixed context slices.
 
-Startup reports the device weight bank including repacks, history memory per
-slot, other resident allocations and deferred predictor workspace. This is a
-startup estimate; HIP graph captures can increase memory later. `--batch-stats`
-logs per-request queue wait, prefill time, first token, completion time, decode
-rate, peak rows, drafted and accepted counts, cancellation and error status.
+Qwen 4 batches active predictors at each draft depth, then reads back the
+packed tokens once for PLE. A shared trunk pass verifies up to 16 rows, with
+independent acceptance and rollback for each sequence. Qwen 3.6 drafts per
+slot and shares trunk verification in graph mode; cooperative mode verifies
+slots individually.
+
+Startup reports weights including repacks, history memory per slot, other
+resident allocations, deferred predictor workspace and the reserve. Qwen 4
+also reports `snapshot_rows`, the shared rollback capacity included in
+`other`. Each draft row needs one snapshot. The scheduler distributes these
+rows in rotating order within the memory and batch limits. Engines without
+this pool report zero. HIP graph captures can increase memory use later.
+See [Qwen 4 shared drafting and rollback](phase9-batch.md) for sizing and
+measurements. `--batch-stats` logs per-request queue wait, prefill time,
+first token, completion time, decode rate, peak rows, drafted and accepted
+counts, cancellation and error status.
 
 Run model-backed checks separately from the model-free CTest suite:
 
 ```sh
 scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --wide --repack mq4
+scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --wide --mtp
+scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --four --mtp
 scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --long --kv-q8
 scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --mtp --repack mq4
 scripts/run_gpu.sh -- ./build/gungnir-batch-test "$MODEL" --mtp --scheduler --repack mq4
@@ -397,9 +407,9 @@ step GDN also produced 33/64 on both. This discrepancy remains unresolved.
 ## Design reference and follow-up work
 
 The sections below describe the original design goals. The implementation
-above uses synchronous ownership, four-row expert unions and separate
-verification launches. Generation-tagged device callbacks, fused mixed-span
-verification, paged KV and reusable transcript checkpoints remain extensions.
+above uses synchronous ownership and supports shared mixed-span verification.
+Generation-tagged device callbacks, paged KV and reusable transcript
+checkpoints remain extensions.
 
 Use one C++ engine owner and one HIP compute stream initially. Network I/O and
 tokenization can progress while a step runs. Keep the existing synchronous API
