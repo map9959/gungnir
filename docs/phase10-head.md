@@ -56,6 +56,14 @@ The small additional difference for packing did not justify another launch
 and buffer. The engine candidate uses direct addressing with dynamic block
 count and retains support for gathered draft rows.
 
+In a separate `rocprofv3` counter pass, the four-query probe executed
+248,320 waves per projection for all three variants (112 dispatches each).
+`SQ_INSTS_VALU / SQ_WAVES` was 1,131 for baseline, 669 for direct loads
+and 579 for packed inputs, excluding the packing kernel. The direct probe
+used 41% fewer VALU instructions per wave. These counts include the probe's
+fixed-size loop specialization; the engine timings below use the general
+kernel.
+
 ## Correctness
 
 `qwen4-kernels` and `repack` passed. Operator checks cover exact scores
