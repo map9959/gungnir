@@ -25,6 +25,8 @@ The four-head FP16 kernel uses 50,176 LDS bytes, 213 VGPRs and zero private
 bytes. `ctest -R qwen4` passed, including grouped attention with 19 rows and
 partial causal blocks. Against a frozen 8,192-token oracle, top-64 KLD and
 max absolute difference were zero and all eight greedy tokens matched.
+A second oracle at 4,097 tokens with Q8 KV also gave zero KLD, zero max
+absolute difference and four of four greedy matches.
 
 **Keep** four-head sharing. Warm `gungnir-bench` ABBA (M3, 8,192 prompt,
 two outputs, one warmup then two timed repetitions per process):
@@ -39,3 +41,66 @@ Across the four samples per implementation, median prefill increased from
 Both paired medians improved; individual samples overlap. The benchmark also
 included the experimental multi-slot changes, which M3 single-stream prefill
 does not exercise. Two output tokens cannot establish steady decode speed.
+
+### Real-document union sizes
+
+An instrumented original-weight M3 build of `c3b9864` used `--prompt-file
+doc_32000.txt --ctx 33792 --max-tokens 1 --warmup 0 --reps 1`. The chat
+prompt contained 33,370 tokens. After each `qsa_group_union_kernel`,
+copy `u_cnt[0..n_groups)` to the host on the same stream and synchronize.
+Group by the first query's zero-based position and omit incomplete groups
+from the averages. The copies and fences invalidate timing comparisons.
+
+| Query positions | Full 16-query groups | Mean union (4-token blocks) | Maximum | Mean / 512 |
+| --- | ---: | ---: | ---: | ---: |
+| 2,048–8,191 | 3,840 | 960.06 | 1,578 | 1.88× |
+| 8,192–16,383 | 5,120 | 1,486.53 | 2,744 | 2.90× |
+| 16,384–33,369 | 10,610 | 1,886.28 | 3,813 | 3.68× |
+
+The denominator is the individual query's complete-block budget, excluding
+its partial causal tail. All 160 sparse spans used the grouped path.
+`n_groups × (2 × max_blks + 1)` peaked at 22.23% of `attn_work_fl`.
+Workspace capacity did not trigger a fallback on this document. The larger
+unions increase masked attention work even though the selection budget is
+fixed.
+
+## Mixed decode and verification
+
+`gungnir-batch-test MODEL --repack mq4 --long --mtp` starts a long request at
+2,050 tokens alongside a short request. Nine AR steps cross the dense limit
+and another block boundary. A separate run verifies four long rows alongside
+two short rows for six cycles, requires rollback over a block boundary, checks
+accepted lengths and greedy tokens against isolation, then compares the
+full-vocabulary AR logits. The six-row case exposed an invalid trunk copy:
+three slots allocated four decode rows. Verification needs workspace for
+anchors plus drafts, bounded by the tile width.
+
+The expanded test observed a rollback over one pooled block. Matched-chunk
+AR KLD was zero at the boundary and after mixed verification; transitions
+through depths 0–3 matched greedy tokens (maximum KLD 1.97e-5). The separate
+original-path diagnostic matched 6/10 long and 10/10 short tokens. It uses a
+different execution schedule and is not the isolated matched-chunk oracle.
+
+**Revert** AR-only sparse graph capture. A two-slot C++ driver used 2,050 and
+59 deterministic prompt tokens, 256-token chunks, 12 warmup steps and three
+64-step windows per process. Warm ABBA aggregate throughput (median, min–max)
+was 81.33 (81.16–81.70) tok/s eager and 81.17 (77.44–81.42) with replay.
+
+**Keep** mixed speculative trunk replay with attention grouped by verification
+span. Route an entire crossing span through QSA, matching isolated verification.
+Pool committed prefixes outside capture. Device positions govern new blocks;
+publish only committed complete blocks after verification. Cache keys include
+the ordered slot/width pairs and sparse row mask. Ordinary AR and predictor
+attention retain their own pooling paths.
+
+The same two-slot driver with two verification rows per slot, 65,536 draft
+vocabulary, 12 warmup cycles and three 32-cycle windows per process measured
+57.92 (57.51–58.41) versus 58.94 (58.56–59.89) **anchors/s** in ABBA (+1.8%).
+This measures two anchors per call, excluding accepted drafts. Acceptance
+histories differ, so it does not establish a replay-only speedup or a gain
+in emitted tokens/s. A separate 108-cycle run checked every emitted token
+against solo verification. Both builds produced identical isolated references.
+The baseline mixed path diverged at the first long-slot output (210 versus
+206 tokens). The candidate matched all 206 long and 211 short tokens. The
+benchmark and parity drivers used explicit library selection; `ldd` confirmed
+the engine and Qwen 4 libraries resolved to their respective builds.
