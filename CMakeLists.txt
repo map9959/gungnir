@@ -111,6 +111,7 @@ target_link_options(gungnir_prefill PRIVATE "LINKER:-Bsymbolic")
 # Standalone GGUF mmap loader + actual-computer/toks tokenizer
 add_library(gungnir_gguf STATIC
     src/gguf/gguf.cpp
+    src/qwen4/dflash2_gguf.cpp
     src/gguf/tokenizer.cpp)
 target_include_directories(gungnir_gguf PUBLIC ${GUNGNIR_INCLUDE_DIRS})
 target_link_libraries(gungnir_gguf PUBLIC toks::toks)
@@ -162,6 +163,11 @@ enable_testing()
 add_executable(gungnir-concurrent-window-test tests/concurrent_window.cpp)
 target_compile_features(gungnir-concurrent-window-test PRIVATE cxx_std_20)
 add_test(NAME concurrent-window COMMAND gungnir-concurrent-window-test)
+
+add_executable(gungnir-dflash2-gguf-test tests/cpu/dflash2_gguf_test.cpp)
+target_link_libraries(gungnir-dflash2-gguf-test PRIVATE gungnir_gguf)
+add_test(NAME dflash2-gguf COMMAND gungnir-dflash2-gguf-test
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/dflash2_q8.header)
 
 # Standalone GPU unit/operator test suite
 function(gungnir_add_gpu_test name target source)
