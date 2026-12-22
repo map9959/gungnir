@@ -38,7 +38,11 @@ completed 400 tokens each. One timed run after one warm-up measured
 four-predictor build, the same workload failed during the trunk state copy:
 four slots provided scratch for four rows while verification needed eight.
 Discard incomplete streams. `f0e81a4` sizes scratch for verification as well
-as the number of resident requests.
+as the number of resident requests. With `gungnir-batch-test "$MODEL"
+--mtp --four`, the integrated fix passed both 4×2 and 4×4 verification
+and replay on original and MQ4 weights. The mixed schedule exercised two
+and six rejected spans respectively, with zero subsequent AR KLD against
+isolated execution at the same chunk sizes.
 
 ## Regression baseline
 
