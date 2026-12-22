@@ -65,3 +65,15 @@ restricts the vocabulary. Recovery timing is covered by the CPU test;
 the integrated benchmark's `--spec-stats` reports totals per depth,
 including depth zero for AR. No MQ4,
 Qwen3.6 or long-generation measurements in this run.
+
+## Follow-up: 300-token printing-press essay
+
+Before the [split-KV correction](phase9-kv-parity.md), the 256-row
+adaptive run matched M3 for 300/300 tokens. It recorded 281 AR cycles,
+17 one-draft cycles and one two-draft cycle, with no drafts accepted.
+Both baseline M4 references (256 and 65,536 rows) diverged from M3 at
+token 61. The apparent 60/300 regression against baseline M4 was thus
+agreement with M3 after the policy switched to AR. Neither the contextual
+16,384 nor the 65,536 run paused; both matched the old M4 reference for
+all 300 tokens. These runs generated different suffixes, so they cannot
+measure the throughput effect of the pause policy on identical text.
