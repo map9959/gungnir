@@ -66,5 +66,19 @@ struct MemoryStats {
         emit("read_bytes", before.read_bytes, read_bytes);
         emit("host_memory_full_us", before.host_full_us, host_full_us);
     }
+
+    void write_phases(std::ostream & out, const MemoryStats & before, const std::optional<MemoryStats> & first) const {
+        out << '[';
+        if (first) {
+            out << R"({"phase":"prefill")";
+            first->write_delta(out, before);
+            out << R"(},{"phase":"decode")";
+            write_delta(out, *first);
+        } else {
+            out << R"({"phase":"unsplit")";
+            write_delta(out, before);
+        }
+        out << "}]";
+    }
 };
 }  // namespace gungnir::bench

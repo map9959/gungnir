@@ -1,5 +1,6 @@
 #include "batch.hpp"
 #include "engine.hpp"
+#include "memory_stats.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <future>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -470,11 +472,34 @@ class Generator {
                 if (cancelled()) {
                     break;
                 }
-                auto publish = [&](int32_t token) {
+                const bool                        stats = engine.config().spec_stats;
+                std::optional<bench::MemoryStats> first;
+                const auto                        before = stats ? bench::MemoryStats::capture() : bench::MemoryStats{};
+                auto                              publish = [&](int32_t token) {
+                    if (stats && !first) {
+                        first = bench::MemoryStats::capture();
+                    }
                     return !cancelled() && (!callback || callback(token));
                 };
-                return engine.config().enable_mtp ? engine.generate_m4(prompt, limit, depth, false, publish) :
-                                                    engine.generate_m3(prompt, limit, false, publish);
+                auto result = engine.config().enable_mtp ? engine.generate_m4(prompt, limit, depth, false, publish) :
+                                                           engine.generate_m3(prompt, limit, false, publish);
+                if (stats) {
+                    const auto after    = bench::MemoryStats::capture();
+                    double     draft_ms = 0, verify_ms = 0;
+                    for (const auto & row : result.by_depth) {
+                        draft_ms += row.draft_ms;
+                        verify_ms += row.verify_ms;
+                    }
+                    std::ostringstream line;
+                    line << "{\"prompt_tokens\":" << prompt.size() << ",\"output_tokens\":" << result.tokens.size()
+                         << ",\"prefill_ms\":" << result.prefill_ms << ",\"total_ms\":" << result.total_ms
+                         << ",\"cycles\":" << result.spec_cycles << ",\"drafted\":" << result.spec_drafted
+                         << ",\"accepted\":" << result.spec_accepted << ",\"draft_ms\":" << draft_ms
+                         << ",\"verify_ms\":" << verify_ms << ",\"memory\":";
+                    after.write_phases(line, before, first);
+                    std::fprintf(stderr, "request_stats %s}\n", line.str().c_str());
+                }
+                return result;
             }
         }
         return GenerationResult{};
@@ -660,6 +685,8 @@ int main(int argc, char ** argv) {
                 cfg.batch_cooperative = true;
             } else if (a == "--batch-stats") {
                 cfg.batch_stats = true;
+            } else if (a == "--request-stats") {
+                cfg.spec_stats = true;
             } else if (a == "--mode") {
                 mode = need(i, "--mode");
             } else if (a == "--depth") {
@@ -684,7 +711,8 @@ int main(int argc, char ** argv) {
                          "Usage: gungnir-serve --model MODEL.gguf [--host 127.0.0.1] [--port 8005] "
                          "[--ctx 8448] [--mode m3|m4] [--depth 3] [--dflash2 DRAFT.gguf] [--draft-vocab 0] [--kv-q8] "
                          "[--repack none|rq8|mq4-dense|mq4] [--parallel 1] [--max-batch-rows 16] "
-                         "[--prefill-chunk 256] [--speculative-slots 1] [--batch-cooperative] [--batch-stats]\n");
+                         "[--prefill-chunk 256] [--speculative-slots 1] [--batch-cooperative] [--batch-stats] "
+                         "[--request-stats]\n");
             return 2;
         }
         if (mode != "m3" && mode != "m4") {
@@ -696,6 +724,9 @@ int main(int argc, char ** argv) {
                 "--parallel and --max-batch-rows must be 1..16; --prefill-chunk and --ctx must be positive");
         }
         cfg.enable_mtp = (mode == "m4");
+        if (cfg.spec_stats && cfg.parallel != 1) {
+            throw std::invalid_argument("--request-stats requires --parallel 1; use --batch-stats for multiple slots");
+        }
         if (!cfg.dflash2_path.empty()) {
             if (!cfg.enable_mtp || cfg.parallel != 1 || depth < 4 || depth > 7) {
                 throw std::invalid_argument("--dflash2 requires --mode m4 --parallel 1 --depth 4..7");

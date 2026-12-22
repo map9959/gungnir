@@ -1,4 +1,4 @@
-#include "../../bench/memory_stats.hpp"
+#include "../../src/common/memory_stats.hpp"
 
 #include <sstream>
 
@@ -17,5 +17,20 @@ int main() {
     }
     std::ostringstream out;
     MemoryStats{ 10, 3, 16, {} }.write_delta(out, { 5, 3, 17, 0 });
-    return out.str() == R"(,"minor_faults":5,"major_faults":0,"read_bytes":null,"host_memory_full_us":null)" ? 0 : 3;
+    if (out.str() != R"(,"minor_faults":5,"major_faults":0,"read_bytes":null,"host_memory_full_us":null)") {
+        return 3;
+    }
+    const MemoryStats  start{ 1, 0, 0, 0 }, first{ 2, 1, 4096, 10 }, end{ 4, 1, 12288, 11 };
+    std::ostringstream split, unsplit;
+    end.write_phases(split, start, first);
+    end.write_phases(unsplit, start, {});
+    if (split.str() !=
+        R"([{"phase":"prefill","minor_faults":1,"major_faults":1,"read_bytes":4096,"host_memory_full_us":10},)"
+        R"({"phase":"decode","minor_faults":2,"major_faults":0,"read_bytes":8192,"host_memory_full_us":1}])") {
+        return 4;
+    }
+    return unsplit.str() ==
+                   R"([{"phase":"unsplit","minor_faults":3,"major_faults":1,"read_bytes":12288,"host_memory_full_us":11}])" ?
+               0 :
+               5;
 }
