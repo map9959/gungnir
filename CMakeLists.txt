@@ -169,6 +169,12 @@ target_link_libraries(gungnir-dflash2-gguf-test PRIVATE gungnir_gguf)
 add_test(NAME dflash2-gguf COMMAND gungnir-dflash2-gguf-test
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/dflash2_q8.header)
 
+add_executable(gungnir-qwen4-reference tests/qwen4_reference.cpp)
+target_link_libraries(gungnir-qwen4-reference PRIVATE gungnir_engine)
+
+add_executable(qwen4-reference-test tests/cpu/qwen4_reference_test.cpp)
+add_test(NAME qwen4-reference COMMAND qwen4-reference-test)
+
 # Standalone GPU unit/operator test suite
 function(gungnir_add_gpu_test name target source)
     add_executable(${target} ${source} ${ARGN})
