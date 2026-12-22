@@ -44,6 +44,22 @@ and replay on original and MQ4 weights. The mixed schedule exercised two
 and six rejected spans respectively, with zero subsequent AR KLD against
 isolated execution at the same chunk sizes.
 
+## Original-weight optimization checks
+
+The [four-head QSA prefill](phase9-qsa.md) also improved original weights.
+Comparing `7e9c8c1` (A) with `b4fcc3f` (B), `--mode m3 --prompt-tokens 8192
+--max-tokens 8 --warmup 1 --reps 2`, the A/B/B/A process medians were
+1,830.77 / 1,894.99 / 1,893.51 / 1,822.34 tok/s. Across four timed samples
+per build, median prefill rose from 1,826.49 to 1,894.36 tok/s (+3.7%).
+The GPU kernel test passed, all eight greedy tokens matched and both KLD
+and maximum absolute logit difference were zero. One B decode sample dropped
+to 36.40 tok/s; the other three were 47.96–48.05. These short generations
+measure prefill and cannot establish steady decode throughput.
+
+See also the [Q8 register prefetch](phase9-dense.md) and [batching and
+fusion](phase9-prefill.md) trials. Their effects overlap; measure the
+combined build separately.
+
 ## Regression baseline
 
 Original weights, M4 depth 3, 65,536 draft rows, 64 output tokens,
