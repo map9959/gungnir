@@ -64,6 +64,13 @@ struct PrefillSpan {
     bool            last     = false;
 };
 
+struct SpecRequest {
+    int slot     = 0;
+    int token    = 0;
+    int position = 0;
+    int rows     = 1;  // 1..4 (anchor + draft_depth)
+};
+
 using TokenCallback = std::function<bool(int32_t token_id)>;  // Return false to cancel
 
 class Engine {
@@ -98,6 +105,9 @@ class Engine {
                          float *     logits    = nullptr,
                          bool        prefer_m3 = false);
     int     batch_speculate(int slot, int token, int position, int rows, int * out);
+    // Shared batched speculative verification across multiple slots in one trunk pass.
+    // out_tokens has stride 4 per request (reqs[i] writes out_counts[i] tokens at out_tokens + 4*i).
+    void    batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts);
 
     GenerationResult generate_m3(const std::vector<int32_t> & prompt_tokens,
                                  int                          max_tokens,

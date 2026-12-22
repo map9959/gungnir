@@ -46,6 +46,7 @@ class Qwen4Engine {
     // After final prefill or speculation on this slot. Verify the pending token
     // plus rows - 1 drafts (0..3); return the number of predictions written.
     int     batch_speculate(int slot, int token, int position, int rows, int * out);
+    void    batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts);
 
     int batch_speculate(int token, int position, int rows, int * out) {
         return batch_speculate(0, token, position, rows, out);

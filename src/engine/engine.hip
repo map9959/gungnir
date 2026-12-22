@@ -109,7 +109,9 @@ struct Engine::Impl {
     float *          d_mtp_logits     = nullptr;  // [4, vocab]
     int *            d_mtp_argmax     = nullptr;  // [4]
     float *          d_trunk_hidden   = nullptr;  // [speculative_slots, 4, 2048]
+    float *          d_multi_hidden   = nullptr;  // [16, 2048] for shared multi-slot verify
     int *            d_trunk_argmax   = nullptr;  // [4]
+    int *            d_multi_argmax   = nullptr;  // [16]
     M4Verification * d_verify         = nullptr;
     int *            d_batch          = nullptr;
     int              consumed[16]{};
@@ -476,8 +478,12 @@ struct Engine::Impl {
         d_mtp_argmax     = alloc<int>(4);
         d_trunk_hidden   = alloc<float>(speculative_slots * 4 * dim);
         d_trunk_argmax   = alloc<int>(4);
-        d_verify         = alloc<M4Verification>(speculative_slots, true);
-        mtp_ready        = true;
+        if (speculative_slots > 1) {
+            d_multi_hidden = alloc<float>(16 * dim);
+            d_multi_argmax = alloc<int>(16);
+        }
+        d_verify  = alloc<M4Verification>(speculative_slots, true);
+        mtp_ready = true;
     }
 
     void reset_state() {
@@ -905,6 +911,161 @@ int Engine::batch_speculate(int slot, int token, int position, int rows, int * o
     std::copy_n(prev.emitted, prev.emitted_count, out);
     e.consumed[slot] = prev.next_position;
     return prev.emitted_count;
+}
+
+void Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts) {
+    auto & e = *impl_;
+    if (!reqs || !out_tokens || !out_counts || count < 1 || count > e.speculative_slots) {
+        throw std::invalid_argument("invalid multi-slot speculative request");
+    }
+    if (e.qwen4) {
+        e.qwen4->batch_speculate_multi(reqs, count, out_tokens, out_counts);
+        for (int i = 0; i < count; ++i) {
+            e.consumed[reqs[i].slot] += out_counts[i];
+        }
+        return;
+    }
+    if (count == 1 || e.cfg.batch_cooperative) {
+        for (int i = 0; i < count; ++i) {
+            out_counts[i] =
+                batch_speculate(reqs[i].slot, reqs[i].token, reqs[i].position, reqs[i].rows, out_tokens + i * 4);
+        }
+        return;
+    }
+    int           total_rows = 0;
+    unsigned      seen       = 0;
+    MK4VerifySlot spans[16]{};
+    int           flat_slots[16]{}, flat_pos[16]{};
+    for (int i = 0; i < count; ++i) {
+        const auto & r = reqs[i];
+        if (r.slot < 0 || r.slot >= e.speculative_slots || (seen & (1u << r.slot)) || !e.can_speculate[r.slot] ||
+            r.token < 0 || r.token >= vocab_size() || r.position != e.consumed[r.slot] || r.position < 1 ||
+            r.rows < 1 || r.rows > 4 || r.rows > e.cfg.capacity - r.position || total_rows + r.rows > 16) {
+            throw std::invalid_argument("invalid multi-slot speculative span");
+        }
+        seen |= (1u << r.slot);
+        const auto & prev = e.previous[r.slot];
+        if (prev.rows && r.token != prev.next_anchor) {
+            throw std::logic_error("unexpected multi-slot batch anchor");
+        }
+        spans[i] = { r.slot, total_rows, r.rows, r.position, prev.replay_rows };
+        for (int k = 0; k < r.rows; ++k) {
+            flat_slots[total_rows + k] = r.slot;
+            flat_pos[total_rows + k]   = r.position + k;
+        }
+        total_rows += r.rows;
+    }
+
+    // 1. Draft each slot via its independent MTP predictor and pack inputs into d_batch[0..total_rows).
+    for (int i = 0; i < count; ++i) {
+        const auto & r            = reqs[i];
+        const int    slot         = r.slot;
+        const int    rows         = r.rows;
+        const int    position     = r.position;
+        const auto & prev         = e.previous[slot];
+        auto *       verify       = e.d_verify + slot;
+        float *      trunk_hidden = e.d_trunk_hidden + size_t(slot) * 4 * e.dim;
+        int *        inputs       = verify->inputs;
+        mtp_select_slot(e.predictor, slot);
+        if (!prev.rows) {
+            if (!slot) {
+                mtp_reset(e.predictor, 1);
+                if (position > 1) {
+                    mtp_prefill_kv_cache(e.predictor, e.d_prompt_tokens + 1, 1, e.d_hidden_history, position - 1);
+                }
+            }
+            mk4_select_slot(e.trunk, slot);
+            mk4_reset(e.trunk, position);
+            hip_check(hipMemcpyAsync(inputs, &r.token, sizeof(int), hipMemcpyHostToDevice), "multi batch anchor");
+        }
+        float * hidden = e.d_mtp_hidden;
+        if (!prev.rows) {
+            const float * seed = slot ? trunk_hidden : e.d_hidden_history + size_t(position - 1) * e.dim;
+            if (rows == 1) {
+                mtp_prefill_kv_cache(e.predictor, inputs, position, seed, 1);
+            } else {
+                mtp_step_device(e.predictor, inputs, position, seed, hidden, e.d_mtp_logits, e.d_mtp_argmax);
+            }
+        } else {
+            const int a = prev.replay_rows;
+            mtp_rewind(e.predictor, prev.position + 1);
+            if (a) {
+                hip_check(
+                    hipMemcpyAsync(e.d_catchup_tokens, inputs + 1, size_t(a) * sizeof(int), hipMemcpyDeviceToDevice),
+                    "multi mtp catchup");
+            }
+            hip_check(
+                hipMemcpyAsync(e.d_catchup_tokens + a, &verify->next_anchor, sizeof(int), hipMemcpyDeviceToDevice),
+                "multi catchup anchor");
+            if (rows == 1) {
+                mtp_prefill_kv_cache(e.predictor, e.d_catchup_tokens, prev.position + 1, trunk_hidden, a + 1);
+            } else {
+                mtp_batch_device(e.predictor, e.d_catchup_tokens, prev.position + 1, trunk_hidden, a + 1,
+                                 e.d_mtp_hidden, e.d_mtp_logits, e.d_mtp_argmax, MTPHeadLast);
+            }
+            hidden += size_t(a) * e.dim;
+        }
+        for (int rank = 1; rank < rows; ++rank) {
+            if (rank > 1) {
+                mtp_step_device(e.predictor, inputs + rank - 1, position + rank - 1, hidden, e.d_mtp_hidden,
+                                e.d_mtp_logits, e.d_mtp_argmax);
+                hidden = e.d_mtp_hidden;
+            }
+            hip_check(hipMemcpyAsync(inputs + rank, e.d_mtp_argmax, sizeof(int), hipMemcpyDeviceToDevice),
+                      "multi draft");
+        }
+        if (prev.rows) {
+            hip_check(hipMemcpyAsync(inputs, &verify->next_anchor, sizeof(int), hipMemcpyDeviceToDevice),
+                      "multi next anchor");
+        }
+        hip_check(hipMemcpyAsync(e.d_batch + spans[i].row_offset, inputs, size_t(rows) * sizeof(int),
+                                 hipMemcpyDeviceToDevice),
+                  "multi pack tokens");
+    }
+
+    // 2. Single shared trunk verification pass across all slots!
+    hip_check(hipMemcpyAsync(e.d_batch + 16, flat_slots, size_t(total_rows) * sizeof(int), hipMemcpyHostToDevice),
+              "multi flat slots");
+    hip_check(hipMemcpyAsync(e.d_batch + 32, flat_pos, size_t(total_rows) * sizeof(int), hipMemcpyHostToDevice),
+              "multi flat pos");
+    mk4_verify_multi(e.trunk, e.d_batch, e.d_batch + 16, e.d_batch + 32, total_rows, spans, count, nullptr,
+                     e.d_multi_argmax, e.d_multi_hidden);
+
+    // 3. Unpack hidden states + run GPU greedy verification per slot, then single synchronized readback.
+    for (int i = 0; i < count; ++i) {
+        const auto & r            = reqs[i];
+        const int    slot         = r.slot;
+        const int    rows         = r.rows;
+        const int    off          = spans[i].row_offset;
+        auto *       verify       = e.d_verify + slot;
+        float *      trunk_hidden = e.d_trunk_hidden + size_t(slot) * 4 * e.dim;
+        hip_check(hipMemcpyAsync(trunk_hidden, e.d_multi_hidden + size_t(off) * e.dim,
+                                 size_t(rows) * e.dim * sizeof(float), hipMemcpyDeviceToDevice),
+                  "multi unpack hidden");
+        const int meta[5] = { rows, r.position, e.cfg.capacity, e.vocab, e.tok.eos_id() };
+        hip_check(hipMemcpyAsync(&verify->rows, meta, sizeof(meta), hipMemcpyHostToDevice), "multi verify meta");
+        hip_check(hipMemcpyAsync(verify->target_top, e.d_multi_argmax + off, size_t(rows) * sizeof(int),
+                                 hipMemcpyDeviceToDevice),
+                  "multi verify targets");
+        m4_verify_greedy(verify);
+    }
+    M4Verification results[16]{};
+    for (int i = 0; i < count; ++i) {
+        hip_check(hipMemcpyAsync(&results[i], e.d_verify + reqs[i].slot, sizeof(M4Verification), hipMemcpyDeviceToHost),
+                  "multi verify readback");
+    }
+    hip_check(hipStreamSynchronize(nullptr), "multi verify sync");
+    for (int i = 0; i < count; ++i) {
+        const auto & cur = results[i];
+        if (cur.error) {
+            throw std::runtime_error("M4 multi-slot GPU verification error: " + std::to_string(cur.error));
+        }
+        const int slot   = reqs[i].slot;
+        e.previous[slot] = cur;
+        std::copy_n(cur.emitted, cur.emitted_count, out_tokens + i * 4);
+        out_counts[i]    = cur.emitted_count;
+        e.consumed[slot] = cur.next_position;
+    }
 }
 
 std::vector<float> Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {

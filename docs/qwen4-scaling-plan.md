@@ -128,8 +128,16 @@
   - Qwen 4 M4 MQ4 (`max KLD 0`, `SNR inf dB`): `1/2/4/8/16` = `65.3 / 78.1 / 115.3 / 170.7 / 216.0` burst, **`216.5`** sustained (`+20.6 / +46.6 tok/s` vs ROCm; TTFT `449 / 443 ms`).
   - All 28/28 CTests and `gungnir-batch-test --wide --mtp --long --scheduler` gates passed.
 
-### Phase 5 — Batched Multi-Slot Speculation (Post-AR Parity)
-- Once pure AR exceeds upstream ROCm at 16 clients, benchmark shared batched speculative verification (2–8 clients contributing 1–2 draft tokens into one shared 16-row verification batch) to widen the 2–8 client lead without regressing 16-client AR.
+### Phase 5 — Batched Multi-Slot Speculation (`GUNG-256`, Complete)
+- **Files:** `src/decode/m4_trunk.hpp`, `src/decode/m4_trunk.hip`, `src/qwen4/qwen4_engine.hpp`, `src/qwen4/qwen4_engine.hip`, `src/engine/engine.hpp`, `src/engine/engine.hip`, `src/engine/batch.cpp`, `src/engine/server.cpp`
+- Added shared multi-slot speculative verification (`Engine::batch_speculate_multi`, `mk4_verify_multi` with 0-spill `float4` `replay_recur_gatednorm_quant_multi_2k` + `replay_conv_norm_multi_2k`, and `Qwen4Engine::batch_speculate_multi` with shared multi-slot snapshot pooling & `TileGraph` caching).
+- Updated `BatchScheduler` to pack `2..4` speculative slots into one shared verification pass (`multi_cap`: up to `2` drafts/slot at `n=2`, `1` draft/slot at `n=3..4`, zero overhead on `n=1` or pure AR at `n=8..16`) and defaulted `gungnir-serve --mode m4 --parallel > 1` to `--speculative-slots min(4, parallel)`.
+- **Measured (3-rep medians, `33 → 64`, `16 × 512`, `--speculative-slots 4`):**
+  - Qwen 3.6 `M4 none`: `n=2` `71.5 → 92.5` (`+29.4%`), `n=4` `130.3 → 141.5` (`+8.6%`), `n=16` `235.3 / 235.0` (unchanged).
+  - Qwen 3.6 `M4 mq4`: `n=1` `88.3`, `n=2` `96.3 → 115.0` (`+19.4%`, `2.23×` upstream ROCm), `n=4` `152.1 → 154.3` (`1.92×` upstream ROCm), `n=8` `199.1`, `n=16` `248.0 / 248.0` (unchanged).
+  - Qwen 4 `M4 none`: `n=1` `50.3`, `n=2` `69.8 → 73.4` (`+5.2%`), `n=4` `104.4 → 109.2` (`+4.6%`), `n=8` `155.7`, `n=16` `205.7 / 205.3` (unchanged).
+  - Qwen 4 `M4 mq4`: `n=1` `65.3`, `n=2` `78.1 → 87.7` (`+12.3%`, `1.28×` upstream ROCm), `n=4` `115.3 → 120.2` (`+4.2%`, `1.80×` upstream ROCm), `n=8` `169.5`, `n=16` `216.0 / 216.2` (unchanged).
+  - Parity gates: `gungnir-batch-test --wide --mtp --scheduler` passed on both Qwen 3.6 and Qwen 4 (`AR max KLD 0`, `transition KLD=0` on Qwen 4 and `<= 1.55e-4` on Qwen 3.6).
 
 ## 4. Verification Protocol
 - Build serialized via `scripts/run_build.sh -- cmake --build build -j8`.

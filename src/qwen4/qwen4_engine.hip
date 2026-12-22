@@ -491,14 +491,23 @@ struct Qwen4Slot {
     int                  draft_limit   = -1;
 };
 
+struct SpecSpan {
+    Qwen4Slot * seq        = nullptr;
+    int         row_offset = 0;
+    int         rows       = 1;
+    int         snap_base  = 0;
+};
+
 struct DecodeTile {
-    Qwen4Slot * sequences[kMaxARRows]{};
-    const int * positions = nullptr;
+    Qwen4Slot *      sequences[kMaxARRows]{};
+    const int *      positions    = nullptr;
+    const SpecSpan * spec_spans   = nullptr;
+    int              n_spec_spans = 0;
 };
 
 struct TileGraph {
     hipGraphExec_t exec = nullptr;
-    unsigned       key  = 0;
+    uint64_t       key  = 0;
     uint64_t       used = 0;
 };
 
@@ -643,15 +652,16 @@ struct Qwen4Engine::Impl {
     int32_t *                  d_argmax     = nullptr;  // [dec]
 
     hipStream_t    stream = nullptr;
-    TileGraph      tile_graphs[4]{};
+    TileGraph      tile_graphs[8]{};
     unsigned       last_dense_mask   = 0;
     uint64_t       graph_clock       = 0;
+    int            max_snaps         = 3;
     hipGraphExec_t graph_exec[4]     = {};
     hipGraphExec_t qsa_graph_exec[4] = {};
 
     // Captures bind history addresses. Canonical slot order makes a bit mask
     // sufficient for AR. Disjoint keys identify sequential verification spans.
-    TileGraph * graph_for(unsigned key) {
+    TileGraph * graph_for(uint64_t key) {
         auto * entry = &tile_graphs[0];
         for (auto & g : tile_graphs) {
             if (g.key == key) {
@@ -894,9 +904,10 @@ struct Qwen4Engine::Impl {
                     if (!cfg.enable_mtp) {
                         continue;
                     }
+                    max_snaps = (cfg.speculative_slots > 1) ? 4 : 3;
                     if (&seq == &slots.front()) {
-                        states[i].conv_hist_bak = alloc<float>(size_t(3) * 8192 * 3, true);
-                        states[i].gdn_state_bak = alloc<float>(size_t(3) * 32 * 128 * 128, true);
+                        states[i].conv_hist_bak = alloc<float>(size_t(max_snaps) * 8192 * 3, true);
+                        states[i].gdn_state_bak = alloc<float>(size_t(max_snaps) * 32 * 128 * 128, true);
                     } else {
                         // Verification and rollback complete synchronously before another slot starts.
                         states[i].conv_hist_bak = slots.front().states[i].conv_hist_bak;
@@ -921,7 +932,7 @@ struct Qwen4Engine::Impl {
                 memory.histories += size_t(9) * kHCDim * sizeof(float);
             }
             if (cfg.enable_mtp) {
-                ple_conv_hist_bak = alloc<float>(size_t(3) * 9 * kHCDim, true);
+                ple_conv_hist_bak = alloc<float>(size_t(max_snaps) * 9 * kHCDim, true);
             }
         }
 
@@ -1344,13 +1355,26 @@ struct Qwen4Engine::Impl {
         ple_gate_norm_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(d_ple_key, d_ple_val, d_res_hc, lw.ple_norm_key,
                                                                       lw.ple_norm_query, lw.ple_norm_conv, d_ple_gated,
                                                                       d_ple_normed, n_tokens, rms_eps);
-        for (int r = 0; r < (tile ? n_tokens : 1); ++r) {
-            auto &    seq = tile ? *tile->sequences[r] : slots[slot];
-            const int off = r * kHCDim;
-            ple_dilated_conv_add_kernel<<<kHCDim / 256, 256, 0, stream>>>(
-                d_ple_normed + off, d_ple_gated + off, lw.ple_conv1d, seq.ple_conv_hist,
-                (!tile && !is_prefill && n_tokens > 1) ? ple_conv_hist_bak : nullptr, d_res_hc + off,
-                tile ? 1 : n_tokens, update_hist);
+        if (tile && tile->spec_spans) {
+            for (int s = 0; s < tile->n_spec_spans; ++s) {
+                const auto & sp  = tile->spec_spans[s];
+                const int    off = sp.row_offset * kHCDim;
+                float *      bak = (sp.rows > 1 && ple_conv_hist_bak) ?
+                                       (ple_conv_hist_bak + size_t(sp.snap_base) * 9 * kHCDim) :
+                                       nullptr;
+                ple_dilated_conv_add_kernel<<<kHCDim / 256, 256, 0, stream>>>(d_ple_normed + off, d_ple_gated + off,
+                                                                              lw.ple_conv1d, sp.seq->ple_conv_hist, bak,
+                                                                              d_res_hc + off, sp.rows, update_hist);
+            }
+        } else {
+            for (int r = 0; r < (tile ? n_tokens : 1); ++r) {
+                auto &    seq = tile ? *tile->sequences[r] : slots[slot];
+                const int off = r * kHCDim;
+                ple_dilated_conv_add_kernel<<<kHCDim / 256, 256, 0, stream>>>(
+                    d_ple_normed + off, d_ple_gated + off, lw.ple_conv1d, seq.ple_conv_hist,
+                    (!tile && !is_prefill && n_tokens > 1) ? ple_conv_hist_bak : nullptr, d_res_hc + off,
+                    tile ? 1 : n_tokens, update_hist);
+            }
         }
         hip_check(hipGetLastError(), "run_ple");
     }
@@ -2037,7 +2061,26 @@ struct Qwen4Engine::Impl {
             if (!lw.is_attn) {
                 project_dense(lw.qkv_gate, d_mixed_q8, d_mixed_d, d_qkv_gate, n_tokens);
                 project_dense(lw.beta_alpha, d_mixed_q8, d_mixed_d, d_ba, n_tokens);
-                if (tile) {
+                if (tile && tile->spec_spans) {
+                    for (int s = 0; s < tile->n_spec_spans; ++s) {
+                        const auto & sp = tile->spec_spans[s];
+                        auto &       st = sp.seq->states[i];
+                        float *      cb = (sp.rows > 1 && st.conv_hist_bak) ?
+                                              (st.conv_hist_bak + size_t(sp.snap_base) * 3 * 8192) :
+                                              nullptr;
+                        float *      gb = (sp.rows > 1 && st.gdn_state_bak) ?
+                                              (st.gdn_state_bak + size_t(sp.snap_base) * 32 * 128 * 128) :
+                                              nullptr;
+                        qwen4_gdn_conv_norm_kernel<<<64, 128, 0, stream>>>(
+                            d_qkv_gate + size_t(sp.row_offset) * 12288, lw.conv_w, st.conv_hist, cb,
+                            d_qkv_split + size_t(sp.row_offset) * 8192, sp.rows, commit_state, rms_eps);
+                        qwen4_gdn_recur_sigmoid_quant_kernel<<<32, 512, 0, stream>>>(
+                            d_qkv_split + size_t(sp.row_offset) * 8192, d_qkv_gate + size_t(sp.row_offset) * 12288,
+                            d_ba + size_t(sp.row_offset) * 64, lw.dt_bias, lw.decay_a, lw.ssm_norm, st.gdn_state, gb,
+                            d_out4k_q8 + size_t(sp.row_offset) * 4096, d_out4k_d + size_t(sp.row_offset) * 128, sp.rows,
+                            commit_state, rms_eps);
+                    }
+                } else if (tile) {
                     GDNHistories conv{}, gdn{};
                     for (int r = 0; r < n_tokens; ++r) {
                         const auto & st = tile->sequences[r]->states[i];
@@ -2665,6 +2708,98 @@ int Qwen4Engine::batch_speculate(int slot, int token, int position, int rows, in
     std::copy_n(verified, committed, out);
     seq.mtp_token = out[committed - 1];
     return committed;
+}
+
+void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts) {
+    auto & e = *impl_;
+    if (!reqs || !out_tokens || !out_counts || count < 1) {
+        throw std::invalid_argument("invalid Qwen4 multi-slot speculative request");
+    }
+    int total_rows = 0, total_snaps = 0;
+    for (int i = 0; i < count; ++i) {
+        total_rows += reqs[i].rows;
+        total_snaps += std::max(0, reqs[i].rows - 1);
+    }
+    if (count == 1 || total_rows > kMaxARRows || total_snaps > e.max_snaps) {
+        for (int i = 0; i < count; ++i) {
+            out_counts[i] =
+                batch_speculate(reqs[i].slot, reqs[i].token, reqs[i].position, reqs[i].rows, out_tokens + i * 4);
+        }
+        return;
+    }
+
+    int32_t    flat_tokens[kMaxARRows]{};
+    int        flat_pos[kMaxARRows]{};
+    SpecSpan   spans[kMaxARRows]{};
+    DecodeTile tile{};
+    tile.positions    = flat_pos;
+    tile.spec_spans   = spans;
+    tile.n_spec_spans = count;
+
+    bool     dense     = true;
+    int      row_off   = 0;
+    int      snap_off  = 0;
+    uint64_t graph_key = (1ull << 60) | uint64_t(count);
+    for (int i = 0; i < count; ++i) {
+        const auto & r = reqs[i];
+        e.check_span(r.slot, &r.token, 1, r.position);
+        auto & seq = e.slots[r.slot];
+        if (!seq.mtp_h || r.token != seq.mtp_token || r.rows < 1 || r.rows > 4 ||
+            r.rows > e.cfg.capacity - r.position) {
+            throw std::invalid_argument("invalid Qwen4 multi-slot speculative span");
+        }
+        int       batch[4] = { r.token };
+        const int depth    = r.rows - 1;
+        if (depth > 0) {
+            e.run_mtp_chain(seq, r.token, seq.mtp_pos, depth, e.cfg.draft_vocab_limit, batch + 1);
+        }
+        seq.token_history.insert(seq.token_history.end(), batch, batch + r.rows);
+        spans[i] = { &seq, row_off, r.rows, snap_off };
+        for (int k = 0; k < r.rows; ++k) {
+            flat_tokens[row_off + k]    = batch[k];
+            flat_pos[row_off + k]       = r.position + k;
+            tile.sequences[row_off + k] = &seq;
+            dense &= (r.position + k) < kQSATopK + kQSARatio - 1;
+        }
+        graph_key = (graph_key << 8) ^ (uint64_t(r.slot) << 3) ^ uint64_t(r.rows);
+        row_off += r.rows;
+        snap_off += depth;
+    }
+
+    TileGraph * cache = dense ? e.graph_for(graph_key) : nullptr;
+    e.decode_batch(flat_tokens, 0, total_rows, true, true, reqs[0].slot, &tile, cache);
+    int verified[kMaxARRows]{};
+    e.read_tokens(verified, total_rows);
+
+    for (int i = 0; i < count; ++i) {
+        const auto & r         = reqs[i];
+        const auto & sp        = spans[i];
+        auto &       seq       = *sp.seq;
+        const int    depth     = r.rows - 1;
+        int          committed = 1;
+        while (committed < r.rows &&
+               verified[sp.row_offset + committed - 1] == flat_tokens[sp.row_offset + committed]) {
+            ++committed;
+        }
+        if (committed < r.rows) {
+            e.restore_snapshot(seq, sp.snap_base + committed - 1);
+            seq.token_history.resize(r.position + committed);
+            for (auto & state : seq.states) {
+                state.pooled_blks = std::min(state.pooled_blks, (r.position + committed) / kQSARatio);
+            }
+        }
+        if (committed == r.rows && depth > 0) {
+            e.save_mtp_hidden(seq, sp.row_offset + depth - 1);
+            e.run_mtp_kv_fill(seq, flat_tokens[sp.row_offset + depth], seq.mtp_pos + depth);
+        }
+        seq.mtp_pos += committed;
+        seq.mtp_state.pooled_blks = std::min(seq.mtp_state.pooled_blks, seq.mtp_pos / kQSARatio);
+        e.save_mtp_hidden(seq, sp.row_offset + committed - 1);
+        std::copy_n(verified + sp.row_offset, committed, out_tokens + i * 4);
+        out_counts[i] = committed;
+        seq.mtp_token = out_tokens[i * 4 + committed - 1];
+    }
+    hip_check(hipStreamSynchronize(e.stream), "commit Qwen4 multi speculative verification");
 }
 
 std::vector<float> Qwen4Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {
