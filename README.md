@@ -59,6 +59,14 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
+In the [combined Phase 9 prefill trial](docs/phase9.md#combined-prefill-and-decode),
+original-weight M4 prefill improved **2.9% / 7.5% / 10.7%** at 512 / 2,048 /
+4,096 input tokens versus `7e9c8c1`. All 192 greedy tokens matched M3.
+These synthetic workloads accepted every draft; decode stayed within 0.2%.
+On the separate printing-press essay, the [split-KV fix](docs/phase9-kv-parity.md)
+restored agreement with M3 from 60 to 300 tokens. The corrected continuation
+required more verification cycles and decoded 6.1% slower at 65,536 draft rows.
+
 ### Continuous Batching Performance
 
 Gungnir leads upstream `llama.cpp` ROCm and `strix-llama.cpp` Vulkan across
