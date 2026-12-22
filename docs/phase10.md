@@ -70,3 +70,20 @@ On the original target, the single-slot hybrid and M3 returned identical
 non-streaming choices, finish reasons and usage for prose, counting and
 a weather tool call (96-token cap, context 4,096). This checks the HTTP
 response after detokenization. The frozen token checks run separately.
+
+The server change in `51794e3` was also tested **before** the workspace
+change, with the Phase 9 engine. Four invalid configurations were rejected,
+four targeted CTests passed and the hybrid matched 300/300 essay tokens
+with zero initial top-64 KL and maximum logit difference. Short p4 ABBA
+at 100 W, fresh process per leg, separate warm-up before each sample:
+
+| Leg | Decode tok/s (two 300-token completions) | Server reads incl. warm-ups (GB) |
+|---|---|---:|
+| MTP | 53.27, 60.71 | 0.42 |
+| Hybrid | 53.29, 60.51 | 1.01 |
+| Hybrid | 43.27, 59.44 | 3.31 |
+| MTP | 54.13, 61.15 | 1.86 |
+
+Medians were 57.42 and 56.37 tok/s for MTP and hybrid respectively.
+The wide spread and variable reads preclude a speedup claim. Hybrid
+serving stays opt-in.
