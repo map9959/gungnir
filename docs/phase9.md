@@ -37,6 +37,17 @@ Use [external reference checks](qwen4-reference.md) and an unchanged
 baseline's `--dump-oracle` / candidate's `--check-oracle` before comparing
 timings. Repeat for Qwen3.6 when touching shared kernels.
 
+### Shortlist coverage on the printing press essay
+
+Using the command above with two timed repetitions on `2fd1349`, the
+65,536-row prefix measured 64.72 tok/s versus 56.77 for the full vocabulary.
+This is a diagnostic comparison, not an interleaved performance gate. The
+last prefix run had 140 verification cycles, 159 accepted drafts, and 81
+cycles with a mismatch. In 11 of those 81 the target ID was outside the
+prefix. Drafting took 397 ms and verification 4,215 ms. The full-vocabulary
+run needed 142 cycles and 891 ms of drafting. Expanding the shortlist
+alone did not improve acceptance on this prompt (52.82% versus 51.82%).
+
 ## Profiling
 
 ```sh
