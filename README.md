@@ -64,6 +64,9 @@ original-weight Gungnir at 100 W reached 51.49 tok/s on 2K decode and
 118.02 tok/s on four-stream overlap. Loom publishes 93.8 and 211.2 tok/s
 at 123 W. Original-weight 8K prefill reached 2,051 versus 4,067 tok/s.
 At 32K, first-text latency reached 192 seconds amid heavy storage reads.
+A [repeat with memory counters](docs/phase9.md#32k-memory-pressure-follow-up)
+recorded 151,817 server major faults and 49 seconds of host memory stalls
+across three original-weight prefill requests.
 The [16-client burst](docs/phase9.md#release-batching-regression) reached
 206.33 tok/s on Qwen4 and 235.48 tok/s on Qwen3.6.
 

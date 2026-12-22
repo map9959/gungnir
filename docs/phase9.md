@@ -63,6 +63,27 @@ These severe slowdowns are included. Process counters alone cannot
 attribute the delay to a file or distinguish kernel time from paging.
 None of the HTTP comparisons against historical runs are paired ABBA.
 
+### 32K memory pressure follow-up
+
+Repeat `pf32k` with original weights and `32k` with MQ4 on the same
+`d50ee95` binaries with `--ctx 33792`. Keep these repeats separate from
+the release panel. Snapshot the server's `/proc/PID/stat` field 12 and
+`/proc/PID/io` `read_bytes`, plus host `/proc/pressure/memory` `full total`
+and `/proc/vmstat` `pswpout`, at readiness and after the client exits.
+The deltas cover warm-ups and both timed requests together.
+
+| Workload | Timed TTFT (s) | Timed tok/s | Server major faults | Server reads (GB) | Host full memory stalls (s) | Pages swapped out |
+|---|---|---|---:|---:|---:|---:|
+| Original prefill | 28.68, 165.34 | 1,164.74, 202.06 | 151,817 | 14.43 | 49.25 | 106,665 |
+| MQ4 decode | 28.14, 95.27 | 51.88, 57.42 | 76,481 | 10.49 | 19.85 | 16,575 |
+
+The original prefill warm-up took 23.02 s. The timed median was 683.40
+tok/s. Both MQ4 decode requests completed 128 tokens. The earlier 4.44
+tok/s MQ4 decode result did not recur, but first-text latency remained
+highly variable. The counters confirm host memory pressure during the
+repeat. They cannot assign stalls to a particular request, mapping or
+kernel, or establish the cause of the earlier 4.44 tok/s result.
+
 ## Combined correctness checks
 
 The integration build with DFlash2 (`e69a338`), PLE upload events
