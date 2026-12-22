@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "memory_stats.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -37,6 +38,7 @@ struct Options {
     bool        ignore_eos   = true;
     bool        print_text   = false;
     bool        spec_stats   = false;
+    bool        memory_stats = false;
     bool        kv_q8        = false;
     std::string repack_mode  = "none";
     std::string dump_oracle;
@@ -69,6 +71,7 @@ void usage() {
                  "  --stop-eos            Stop on EOG token instead of fixed max-tokens\n"
                  "  --print-text          Print decoded output text to stderr\n"
                  "  --spec-stats          Report Qwen4 MTP wall times and rejections by depth per timed run\n"
+                 "  --memory-stats        Report faults, storage reads and host memory stalls per generation\n"
                  "  --dump-oracle FILE    Save frozen reference oracle (prompt IDs, top-64 logits, greedy tokens)\n"
                  "  --check-oracle FILE   Verify current engine against frozen oracle (KLD + greedy token match)\n");
 }
@@ -129,6 +132,8 @@ Options parse_args(int argc, char ** argv) {
             o.ignore_eos = false;
         } else if (a == "--print-text") {
             o.print_text = true;
+        } else if (a == "--memory-stats") {
+            o.memory_stats = true;
         } else if (a == "--spec-stats") {
             o.spec_stats = true;
         } else if (a == "--dump-oracle") {
@@ -408,8 +413,23 @@ int main(int argc, char ** argv) {
                                       engine.generate_m3(prompt_ids, o.max_tokens, o.ignore_eos);
         };
 
+        std::ostringstream memory;
+        auto               measured_run = [&](bool warmup, int rep) {
+            if (!o.memory_stats) {
+                return run_once();
+            }
+            const auto before = bench::MemoryStats::capture();
+            auto       result = run_once();
+            const auto after  = bench::MemoryStats::capture();
+            memory << (memory.tellp() > 0 ? "," : "") << "{\"warmup\":" << (warmup ? "true" : "false")
+                   << ",\"rep\":" << rep << ",\"ttft_ms\":" << result.ttft_ms << ",\"total_ms\":" << result.total_ms
+                   << ",\"output_tokens\":" << result.tokens.size();
+            after.write_delta(memory, before);
+            memory << "}";
+            return result;
+        };
         for (int w = 0; w < o.warmup; ++w) {
-            (void) run_once();
+            (void) measured_run(true, w);
         }
 
         std::vector<double> prefill_tps, decode_tps, ttft_ms, total_ms;
@@ -417,7 +437,7 @@ int main(int argc, char ** argv) {
         std::ostringstream  diagnostics;
         bool                first = true;
         for (int r = 0; r < o.reps; ++r) {
-            last = run_once();
+            last = measured_run(false, r);
             prefill_tps.push_back(last.prefill_tps);
             decode_tps.push_back(last.decode_tps);
             ttft_ms.push_back(last.ttft_ms);
@@ -468,13 +488,14 @@ int main(int argc, char ** argv) {
             "\"decode_tps_median\":%.3f,\"decode_tps_range\":[%.3f,%.3f],"
             "\"total_ms_median\":%.3f,"
             "\"spec_cycles\":%d,\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.4f"
-            "%s}\n",
+            "%s%s}\n",
             o.mode.c_str(), engine.tokenizer().info().tier, last.prompt_tokens, last.tokens.size(),
             o.mode == "m4" ? o.depth : 0, o.draft_vocab, o.reps,
             static_cast<double>(engine.gpu_allocated_bytes()) / double(1ull << 30), median(prefill_tps), p_min, p_max,
             median(ttft_ms), median(decode_tps), d_min, d_max, median(total_ms), last.spec_cycles, last.spec_drafted,
             last.spec_accepted, accept_rate,
-            o.spec_stats ? (",\"spec_by_depth\":[" + diagnostics.str() + "]").c_str() : "");
+            o.spec_stats ? (",\"spec_by_depth\":[" + diagnostics.str() + "]").c_str() : "",
+            o.memory_stats ? (",\"memory_by_run\":[" + memory.str() + "]").c_str() : "");
         return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "gungnir-bench error: %s\n", e.what());

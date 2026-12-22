@@ -181,6 +181,9 @@ target_link_libraries(gungnir-qwen4-reference PRIVATE gungnir_engine)
 add_executable(qwen4-reference-test tests/cpu/qwen4_reference_test.cpp)
 add_test(NAME qwen4-reference COMMAND qwen4-reference-test)
 
+add_executable(memory-stats-test tests/cpu/memory_stats_test.cpp)
+add_test(NAME memory-stats COMMAND memory-stats-test)
+
 # Standalone GPU unit/operator test suite
 function(gungnir_add_gpu_test name target source)
     add_executable(${target} ${source} ${ARGN})
