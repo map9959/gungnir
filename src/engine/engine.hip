@@ -289,12 +289,11 @@ struct Engine::Impl {
             }
         }
 
-        memory.histories = allocated_bytes - memory.weights;
+        memory.histories      = allocated_bytes - memory.weights;
         // Initialize M3 megakernel + standalone prefiller.
-        mk               = mk_create(cfg.capacity);
-        int       pb     = cfg.prefill_block_rows;
-        const int block_limit =
-            cfg.parallel > 1 ? std::min(cfg.capacity, std::max(128, cfg.prefill_chunk)) : cfg.capacity;
+        mk                    = mk_create(cfg.capacity);
+        int       pb          = cfg.prefill_block_rows;
+        const int block_limit = cfg.parallel > 1 ? std::max(cfg.prefill_chunk, 1024) : cfg.capacity;
         while (pb > block_limit && pb > 64) {
             pb >>= 1;
         }
@@ -733,6 +732,86 @@ int32_t Engine::batch_prefill(int slot, const int32_t * tokens, int count, int p
     e.consumed[slot] += count;
     e.can_speculate[slot] = last && has_mtp() && slot < e.speculative_slots;
     return seed;
+}
+
+void Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, int32_t * out_seeds) {
+    auto & e = *impl_;
+    if (e.cfg.parallel < 2 || !spans || n_spans < 1 || !out_seeds) {
+        throw std::invalid_argument("invalid multi-prefill batch");
+    }
+    if (n_spans == 1) {
+        out_seeds[0] = batch_prefill(spans[0].slot, spans[0].tokens, spans[0].count, spans[0].position, spans[0].last);
+        return;
+    }
+    unsigned seen = 0;
+    for (int k = 0; k < n_spans; ++k) {
+        const auto & s = spans[k];
+        if (s.slot < 0 || s.slot >= e.cfg.parallel || (seen & (1u << s.slot)) || !s.tokens ||
+            s.position != e.consumed[s.slot] || s.count < 1 || s.count > e.cfg.capacity - s.position) {
+            throw std::invalid_argument("invalid multi-prefill span");
+        }
+        seen |= (1u << s.slot);
+    }
+    if (e.qwen4) {
+        e.qwen4->batch_prefill_multi(spans, n_spans, out_seeds);
+    } else {
+        std::vector<PrefillSegment> segs(static_cast<size_t>(n_spans));
+        std::vector<int>            fin_idx;
+        int                         scratch_need = 0;
+        for (int k = 0; k < n_spans; ++k) {
+            const auto & s      = spans[k];
+            const bool   retain = e.mtp_ready && s.slot < e.speculative_slots;
+            if (retain && s.slot) {
+                scratch_need += s.count + (s.position ? 1 : 0);
+            }
+        }
+        float * scratch_cur = scratch_need ? e.alloc_scratch_hidden(scratch_need) : nullptr;
+        for (int k = 0; k < n_spans; ++k) {
+            const auto & s        = spans[k];
+            const bool   retain   = e.mtp_ready && s.slot < e.speculative_slots;
+            const bool   boundary = retain && s.slot && s.position;
+            float *      hidden   = nullptr;
+            if (retain && !s.slot) {
+                hidden = e.d_hidden_history + size_t(s.position) * e.dim;
+            } else if (retain && s.slot) {
+                hidden = scratch_cur + (boundary ? e.dim : 0);
+                scratch_cur += size_t(s.count + (boundary ? 1 : 0)) * e.dim;
+            }
+            segs[k]      = { s.slot, s.tokens, s.count, s.position, hidden, s.last };
+            out_seeds[k] = -1;
+            if (s.last) {
+                fin_idx.push_back(k);
+            }
+        }
+        prefill_run_multi(e.prefiller, segs.data(), n_spans, fin_idx.empty() ? nullptr : e.d_logits);
+        for (int k = 0; k < n_spans; ++k) {
+            const auto & s      = spans[k];
+            const bool   retain = e.mtp_ready && s.slot < e.speculative_slots;
+            if (retain && s.slot) {
+                e.prefill_predictor(s.slot, s.tokens, s.count, s.position, segs[k].hidden);
+            } else if (retain) {
+                hip_check(hipMemcpy(e.d_prompt_tokens + s.position, s.tokens, size_t(s.count) * sizeof(int),
+                                    hipMemcpyHostToDevice),
+                          "retain prompt");
+            }
+        }
+        if (!fin_idx.empty()) {
+            for (size_t f = 0; f < fin_idx.size(); ++f) {
+                argmax_f32_kernel<<<1, 256>>>(e.d_logits + f * e.vocab, e.vocab, e.d_argmax + f);
+            }
+            std::vector<int32_t> fin_seeds(fin_idx.size());
+            hip_check(hipMemcpy(fin_seeds.data(), e.d_argmax, fin_idx.size() * sizeof(int32_t), hipMemcpyDeviceToHost),
+                      "multi prefill seeds");
+            for (size_t f = 0; f < fin_idx.size(); ++f) {
+                out_seeds[fin_idx[f]] = fin_seeds[f];
+            }
+        }
+    }
+    for (int k = 0; k < n_spans; ++k) {
+        const auto & s = spans[k];
+        e.consumed[s.slot] += s.count;
+        e.can_speculate[s.slot] = s.last && has_mtp() && s.slot < e.speculative_slots;
+    }
 }
 
 void Engine::batch_decode(const int * slots,

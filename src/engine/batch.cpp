@@ -235,12 +235,13 @@ struct BatchScheduler::Impl {
                     }
                     advanced = true;
                 }
-                // Amortize decode rounds during bursts of short prompts. Bound
-                // the total token budget and never split a second prompt just
-                // to fill leftover space: chunk boundaries affect numerics.
-                int          budget     = cfg.prefill_chunk;
-                int          admissions = 0;
-                const size_t first      = next_prefill;
+                // Pack multiple waiting short prompts into one shared multi-sequence
+                // prefill batch (1 weight pass instead of N), while keeping long prompts
+                // chunked at cfg.prefill_chunk so active decoders keep bounded gaps.
+                const int                short_budget = std::max(cfg.prefill_chunk, 1024);
+                int                      budget       = short_budget;
+                std::vector<PrefillSpan> spans;
+                const size_t             first = next_prefill;
                 for (size_t k = 0; k < active.size(); ++k) {
                     const int s = (first + k) % active.size();
                     auto &    j = active[s];
@@ -249,29 +250,38 @@ struct BatchScheduler::Impl {
                     }
                     const int remaining = int(j->prompt.size()) - j->cursor;
                     const int n         = std::min(cfg.prefill_chunk, remaining);
-                    if (n > budget || (admissions && n > 64)) {
+                    if (!spans.empty() && (n > budget || n > 64)) {
                         break;
                     }
                     if (!j->cursor) {
                         engine.batch_reset(s);
                     }
-                    const double before = j->elapsed();
-                    const int    token =
-                        engine.batch_prefill(s, j->prompt.data() + j->cursor, n, j->cursor, n == remaining);
-                    j->result.prefill_ms += j->elapsed() - before;
-                    j->cursor += n;
-                    if (n == remaining) {
-                        j->speculative = depth > 0 && live < cfg.max_batch_rows && s < cfg.speculative_slots &&
-                                         live <= cfg.speculative_slots && j->cursor >= 2;
-                        j->draft_depth = depth;
-                        publish(j, token);
-                    }
+                    spans.push_back({ s, j->prompt.data() + j->cursor, n, j->cursor, n == remaining });
                     next_prefill = (s + 1) % active.size();
-                    advanced     = true;
                     budget -= n;
-                    if (++admissions == 3 || n > 64 || !budget) {
+                    if (n > 64 || budget <= 0) {
                         break;
                     }
+                }
+                if (!spans.empty()) {
+                    std::vector<int32_t> seeds(spans.size(), -1);
+                    const auto           t0 = Clock::now();
+                    engine.batch_prefill_multi(spans.data(), int(spans.size()), seeds.data());
+                    const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    for (size_t idx = 0; idx < spans.size(); ++idx) {
+                        const auto & sp = spans[idx];
+                        auto &       j  = active[sp.slot];
+                        j->result.prefill_ms += elapsed;
+                        j->cursor += sp.count;
+                        if (sp.last) {
+                            j->speculative = depth > 0 && live < cfg.max_batch_rows &&
+                                             sp.slot < cfg.speculative_slots && live <= cfg.speculative_slots &&
+                                             j->cursor >= 2;
+                            j->draft_depth = depth;
+                            publish(j, seeds[idx]);
+                        }
+                    }
+                    advanced = true;
                 }
                 if (!advanced) {
                     std::unique_lock lock(mu);

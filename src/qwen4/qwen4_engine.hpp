@@ -35,6 +35,7 @@ class Qwen4Engine {
     // Synchronous host API. Positions count committed inputs, excluding the pending token.
     void    batch_reset(int slot);
     int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
+    void    batch_prefill_multi(const PrefillSpan * spans, int n_spans, int32_t * out_seeds);
     // Optionally copy count x vocab_size() diagnostic logits to the host.
     void    batch_decode(const int * slots,
                          const int * tokens,

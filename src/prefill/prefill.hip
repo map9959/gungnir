@@ -448,9 +448,9 @@ struct FastBuffers {
         const size_t o_eo = plan(R * 16384 * 2);
         const size_t o_id = plan(R * 8 * 4);
         const size_t o_tk = plan(R * 4);
-        const size_t o_q  = plan(2048);
-        const size_t o_sc = plan(64 * 4);
-        const size_t o_sm = plan(64 * 4);
+        const size_t o_q  = plan(16 * 2048);
+        const size_t o_sc = plan(16 * 64 * 4);
+        const size_t o_sm = plan(16 * 64 * 4);
         const size_t o_mr = plan(sizeof(prefill_fast::MoERouting));
 
         check(hipMalloc(&slab, total));
@@ -941,6 +941,167 @@ void prefill_run(PrefillHandle * h,
     check(hipGetLastError());
     check(hipStreamSynchronize(nullptr));
     h->position = base + rows;
+    h->poisoned = false;
+}
+
+void prefill_run_multi(PrefillHandle * h, const PrefillSegment * segs, int n_segs, float * logits) {
+    using namespace prefill;
+    valid(h);
+    require(h->ready && !h->poisoned && segs && n_segs >= 1, "invalid multi-prefill arguments");
+    int total = 0;
+    for (int k = 0; k < n_segs; ++k) {
+        const auto & s = segs[k];
+        require(s.slot >= 0 && s.tokens && s.count > 0 && s.base >= 0 && s.count <= h->capacity - s.base,
+                "invalid multi-prefill segment");
+        for (int i = 0; i < s.count; ++i) {
+            require(s.tokens[i] >= 0 && s.tokens[i] < h->embedding.rows, "invalid multi-prefill token");
+        }
+        total += s.count;
+    }
+    if (!h->fb || n_segs == 1) {
+        int fin = 0;
+        for (int k = 0; k < n_segs; ++k) {
+            const auto & s = segs[k];
+            prefill_select_slot(h, s.slot, s.base);
+            float * seg_logits = (logits && s.want_logits) ? (logits + size_t(fin++) * h->head.rows) : nullptr;
+            float * seg_hidden = s.hidden ? s.hidden : (h->fb ? h->fb->norm : h->b->norm);
+            prefill_run(h, s.tokens, s.count, s.base, seg_hidden, seg_logits, nullptr);
+        }
+        return;
+    }
+    if (total > h->block_rows) {
+        int fin = 0;
+        for (int beg = 0; beg < n_segs;) {
+            int end = beg, sub = 0, sub_fin = 0;
+            while (end < n_segs && (end == beg || sub + segs[end].count <= h->block_rows)) {
+                sub += segs[end].count;
+                sub_fin += segs[end].want_logits ? 1 : 0;
+                ++end;
+            }
+            prefill_run_multi(h, segs + beg, end - beg, logits ? (logits + size_t(fin) * h->head.rows) : nullptr);
+            fin += sub_fin;
+            beg = end;
+        }
+        return;
+    }
+
+    h->poisoned         = true;
+    auto *           fb = h->fb.get();
+    std::vector<int> all_tokens;
+    std::vector<int> offsets(static_cast<size_t>(n_segs));
+    all_tokens.reserve(size_t(total));
+    for (int k = 0; k < n_segs; ++k) {
+        offsets[k] = int(all_tokens.size());
+        all_tokens.insert(all_tokens.end(), segs[k].tokens, segs[k].tokens + segs[k].count);
+    }
+
+    check(hipMemcpy(fb->tokens, all_tokens.data(), size_t(total) * sizeof(int), hipMemcpyHostToDevice));
+    embed<<<dim3(8, total), 256>>>(h->embedding, fb->tokens, fb->x);
+    const int tile_m = (total <= 512) ? 32 : 64;
+    const int max_tiles =
+        std::min(prefill_fast::MaxMoETiles, prefill_fast::MaxExperts + (total * prefill_fast::TopK) / tile_m);
+
+    for (int index = 0; index < 40; ++index) {
+        auto & l = h->layers[index];
+        auto   v = [&](int r) {
+            return static_cast<float *>(l.v[r]);
+        };
+        prefill_fast::norm_to_bf16(fb->x, v(AttnNorm), nullptr, fb->x_bf16, total);
+        if (l.attention) {
+            prefill_fast::dense_gemm_bf16(l.m[Q], fb->x_bf16, fb->qkv, total);
+            prefill_fast::dense_gemm_bf16(l.m[K], fb->x_bf16, fb->key, total);
+            prefill_fast::dense_gemm_bf16(l.m[V], fb->x_bf16, fb->value, total);
+            for (int k = 0; k < n_segs; ++k) {
+                const auto & s   = segs[k];
+                const size_t off = size_t(offsets[k]);
+                l.select_slot(size_t(s.slot), h->capacity, h->kv_q8);
+                if (h->attention_mode == 1) {
+                    auto fn = h->kv_q8 ? gungnir_flash_attention_bf16_kvq8 : gungnir_flash_attention_bf16;
+                    check(fn(fb->qkv + off * 8192, fb->key + off * 512, fb->value + off * 512, v(QueryNorm), v(KeyNorm),
+                             s.count, s.base, h->capacity, 16, 2, 256, 64, 10000000.f, l.v[KeyCache], l.v[ValueCache],
+                             fb->x_bf16 + off * 4096, fb->attention_normalized, size_t(fb->max_rows) * 4608, 1.e-6f,
+                             nullptr));
+                } else {
+                    for (int t = 0; t < s.count; t += 4) {
+                        m4::attention_batch(
+                            fb->qkv + (off + t) * 8192, fb->key + (off + t) * 512, fb->value + (off + t) * 512,
+                            v(QueryNorm), v(KeyNorm), std::min(4, s.count - t), s.base + t, h->capacity, l.v[KeyCache],
+                            l.v[ValueCache], fb->mixed + (off + t) * 4096, h->workspace, fb->attention_normalized);
+                    }
+                }
+            }
+        } else {
+            prefill_fast::dense_gemm_bf16(l.m[Qkv], fb->x_bf16, fb->qkv, total);
+            prefill_fast::dense_gemm_bf16(l.m[GateZ], fb->x_bf16, fb->z, total);
+            prefill_fast::dense_gemm_bf16(l.m[Alpha], fb->x_bf16, fb->alpha, total);
+            prefill_fast::dense_gemm_bf16(l.m[Beta], fb->x_bf16, fb->beta, total);
+            for (int k = 0; k < n_segs; ++k) {
+                const auto & s   = segs[k];
+                const size_t off = size_t(offsets[k]);
+                l.select_slot(size_t(s.slot), h->capacity, h->kv_q8);
+                if (h->gdn_mode == 1) {
+                    prefill_gdn_ordered({}, fb->qkv + off * 8192, fb->z + off * 4096, fb->alpha + off * 32,
+                                        fb->beta + off * 32, v(ConvWeight), v(Dt), v(Decay), v(SsmNorm), v(ConvHistory),
+                                        v(Recurrent), nullptr, h->workspace, h->workspace_floats, s.count, s.base,
+                                        h->capacity, 1.e-6f, nullptr, fb->x_bf16 + off * 4096);
+                } else {
+                    for (int t = 0; t < s.count; ++t) {
+                        gdn_step_hip({}, fb->qkv + (off + t) * 8192, fb->z + (off + t) * 4096,
+                                     fb->alpha + (off + t) * 32, fb->beta + (off + t) * 32, v(ConvWeight), v(Dt),
+                                     v(Decay), v(SsmNorm), v(ConvHistory), v(Recurrent), fb->mixed + (off + t) * 4096,
+                                     h->workspace, 1.e-6f);
+                    }
+                }
+            }
+        }
+        if ((l.attention && h->attention_mode != 1) || (!l.attention && h->gdn_mode != 1)) {
+            prefill_fast::cast_f32_to_bf16(fb->mixed, fb->x_bf16, total * 4096);
+        }
+        prefill_fast::dense_gemm_bf16<1>(l.m[l.attention ? O : SOut], fb->x_bf16, fb->x, total);
+        prefill_fast::norm_to_bf16(fb->x, v(PostNorm), nullptr, fb->x_bf16, total);
+        prefill_fast::dense_gemm_bf16(l.m[Router], fb->x_bf16, fb->router, total);
+        prefill_fast::dense_gemm_bf16(l.m[SharedRouter], fb->x_bf16, fb->gate, total);
+        prefill_fast::route_topk_batch_kernel<<<total, 32>>>(fb->router, fb->ids, fb->weights);
+        prefill_fast::moe_build_routing_kernel<<<1, 256>>>(fb->ids, total, fb->routing, tile_m);
+        prefill_fast::moe_gate_up_silu_bf16(l.m[ExpertGate], l.m[ExpertUp], fb->x_bf16, fb->ea_bf16, fb->routing,
+                                            max_tiles, tile_m);
+        prefill_fast::moe_down_to_bf16(l.m[ExpertDown], fb->ea_bf16, fb->eo_bf16, fb->routing, max_tiles, tile_m);
+        prefill_fast::dense_gemm_bf16(l.m[SharedGate], fb->x_bf16, fb->sg, total);
+        prefill_fast::dense_gemm_bf16(l.m[SharedUp], fb->x_bf16, fb->su, total);
+        prefill_fast::silu_mul_to_bf16(fb->sg, fb->su, fb->sa_bf16, total * 512);
+        prefill_fast::dense_gemm_bf16<2>(l.m[SharedDown], fb->sa_bf16, fb->x, total, fb->gate);
+        prefill_fast::combine_bf16_vec_kernel<<<dim3(1, total), 256>>>(fb->x, fb->eo_bf16, fb->weights, total);
+    }
+
+    norm_rows(fb->x, h->norm, fb->norm, total);
+    int n_fin = 0;
+    for (int k = 0; k < n_segs; ++k) {
+        const auto & s   = segs[k];
+        const size_t off = size_t(offsets[k]);
+        if (s.hidden) {
+            check(hipMemcpyAsync(s.hidden, fb->norm + off * 2048, size_t(s.count) * 2048 * sizeof(float),
+                                 hipMemcpyDeviceToDevice));
+        }
+        if (s.want_logits && logits) {
+            check(hipMemcpyAsync(fb->x + size_t(n_fin) * 2048, fb->norm + (off + s.count - 1) * 2048,
+                                 2048 * sizeof(float), hipMemcpyDeviceToDevice));
+            ++n_fin;
+        }
+    }
+    if (n_fin > 0 && logits) {
+        if (n_fin >= 4 && n_fin <= 16 && (h->head.type == 8 || h->head.type == 100 || h->head.type == 101)) {
+            quantize_q8_1_hip(fb->x, fb->quant, fb->scale, fb->sum, 2048, n_fin);
+            m4::project_wide(h->head, fb->quant, fb->scale, logits, n_fin, nullptr);
+        } else if (h->head.type == 100 || h->head.type == 101) {
+            prefill_fast::cast_f32_to_bf16(fb->x, fb->x_bf16, n_fin * 2048);
+            prefill_fast::dense_gemm_bf16(h->head, fb->x_bf16, logits, n_fin);
+        } else {
+            quantize_q8_1_hip(fb->x, fb->quant, fb->scale, fb->sum, 2048, n_fin);
+            prefill::project(h->head, fb->quant, fb->scale, logits, n_fin);
+        }
+    }
+    check(hipGetLastError());
+    check(hipStreamSynchronize(nullptr));
     h->poisoned = false;
 }
 

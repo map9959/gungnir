@@ -99,11 +99,16 @@
   - README prose MTP MQ4: `61.7 / 58.9 / 68.5 tok/s` (wall `1.347 / 2.123 / 3.129 s` — `360 ms` faster than Strix and `1.29 s` faster than upstream ROCm at 4K!).
   - Warm 16-client Qwen 4: native M3 `139.7 tok/s`, M4 MQ4 `170.1 tok/s` (`+11.1 tok/s` vs `main`).
 
-### Phase 3 — Multi-Sequence Batched Prefill
-- **Files:** `src/engine/batch.cpp`, `src/engine/engine.hip`, `src/engine/engine.hpp`, `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_engine.hpp`
-- Add `batch_prefill_multi(...)` concatenating multiple waiting short prompts (up to `prefill_chunk` / `512` tokens) into one shared dense/MoE prefill pass while keeping GDN and attention per-sequence.
-- Update `BatchScheduler` to batch waiting short prompts while keeping long prompts chunked for bounded decode gaps (`--agents --tool-tokens 8192`).
-- **Target:** 16-client TTFT p95 `≤ 650 ms` (Qwen 3.6) / `≤ 800 ms` (Qwen 4); `+20–25 tok/s` burst & sustained on both models.
+### Phase 3 — Multi-Sequence Batched Prefill (`GUNG-254`, Complete)
+- **Files:** `src/engine/engine.hpp`, `src/engine/engine.hip`, `src/engine/batch.cpp`, `src/prefill/prefill.hpp`, `src/prefill/prefill.hip`, `src/qwen4/qwen4_engine.hpp`, `src/qwen4/qwen4_engine.hip`
+- Added `PrefillSpan` + `batch_prefill_multi` across `Engine`, `PrefillHandle` (`prefill_run_multi`), and `Qwen4Engine` (`gather_ple_upload_multi` + shared dense/HC/MoE prefill with per-slot GDN/attention/PLE conv and batched final `head` projection).
+- Updated `BatchScheduler` to pack all waiting short prompts (`≤ 64` tokens, up to `1,024` tokens total) into one shared prefill pass while keeping long prompts chunked at `prefill_chunk`.
+- **Measured (16 clients, 33-token prompts, 64 output, 16 slots × 512 ctx):**
+  - Qwen 3.6 M3 native: `160.6 → 189.1` burst / `190.1` sustained (`+28.5 / +27.6 tok/s`, beats Strix `182.3`), TTFT p50/p95 **`341 / 343 ms`** (vs `717 / 1,384 ms` before, and `1.9×` faster than upstream ROCm `638 ms`).
+  - Qwen 3.6 M4 MQ4: `166.4 → 196.5` burst / `196.8` sustained, TTFT p50/p95 **`337 / 345 ms`**.
+  - Qwen 4 M3 native: `130.9 → 177.0` warm burst / **`177.5`** sustained (beats upstream ROCm sustained `169.9` on original weights!), TTFT p50/p95 **`457 / 458 ms`** (`2.8×` faster than upstream ROCm `1,278 ms`).
+  - Qwen 4 M4 MQ4: `159.0 → 204.3` warm burst / **`204.0`** sustained (beats upstream ROCm on both burst and sustained!), TTFT p50/p95 **`442 / 444 ms`**.
+  - `4` and `8` clients also jumped: Qwen 3.6 M3 `118.1 / 159.3`, M4 MQ4 `130.1 / 167.3`; Qwen 4 M3 `101.3 / 138.5`, M4 MQ4 `108.6 / 154.7`.
 
 ### Phase 4 — Steady-State 16-Row Decode Kernel Overhaul (Beat Upstream ROCm on Pure AR)
 - **Files:** `src/quantization/m4_wmma.hpp`, `src/quantization/m4_quant.hip`, `src/decode/m4_trunk.hip`, `src/qwen4/qwen4_engine.hip`, `src/qwen4/qwen4_kernels.hpp`

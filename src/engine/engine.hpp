@@ -56,6 +56,14 @@ struct GenerationResult {
     bool                 stopped_eog     = false;
 };
 
+struct PrefillSpan {
+    int             slot     = 0;
+    const int32_t * tokens   = nullptr;
+    int             count    = 0;
+    int             position = 0;
+    bool            last     = false;
+};
+
 using TokenCallback = std::function<bool(int32_t token_id)>;  // Return false to cancel
 
 class Engine {
@@ -81,6 +89,7 @@ class Engine {
     // before a slot can be reused. Positions count consumed tokens, not samples.
     void    batch_reset(int slot);
     int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
+    void    batch_prefill_multi(const PrefillSpan * spans, int n_spans, int32_t * out_seeds);
     void    batch_decode(const int * slots,
                          const int * tokens,
                          const int * positions,
