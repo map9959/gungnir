@@ -217,8 +217,13 @@ struct Stream : concurrent::Trace {
         if (status != 200 || rc != CURLE_OK || invalid || !done || !(length || stopped) ||
             (usage_seen && prompt <= 0) || tokens < 0 || tokens > limit ||
             (arrivals.empty() && !(stopped && tokens <= 1))) {
+            auto detail = status >= 400 ?
+                              " response=" + pending.substr(0, 300) :
+                              " events=" + std::to_string(arrivals.size()) + " prompt=" + std::to_string(prompt) +
+                                  " done=" + std::to_string(done) + " length=" + std::to_string(length) +
+                                  " stop=" + std::to_string(stopped) + " invalid=" + std::to_string(invalid);
             throw std::runtime_error("invalid stream: HTTP=" + std::to_string(status) +
-                                     " curl=" + curl_easy_strerror(rc) + " tokens=" + std::to_string(tokens));
+                                     " curl=" + curl_easy_strerror(rc) + " tokens=" + std::to_string(tokens) + detail);
         }
     }
 
@@ -255,10 +260,10 @@ template <class Wait> void run(const Options & opts, const Request & request, St
     if (curl && headers) {
         s.rc  = curl_easy_perform(curl);
         s.end = Clock::now();
-        if (s.loom && !s.pending.empty()) {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &s.status);
+        if (s.loom && s.status == 200 && !s.pending.empty()) {
             s.event(s.pending, s.end);
         }
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &s.status);
     }
     s.release_joiners();  // Also unblock on failed or empty anchor responses.
     curl_slist_free_all(headers);
@@ -579,7 +584,7 @@ bool loom_benchmark(const Options & opts) {
         fetch(opts, p.greeting, 8);
         double prev = 0;
         for (int i = 1; i <= opts.warmups; ++i) {
-            std::cout << "warmup=" << i;
+            std::cout << "warmup=" << i << ' ';
             double rate = c4_pass(opts, p.concurrent_essay);
             if (i >= 3 && std::abs(rate - prev) <= .10 * std::max(rate, prev)) {
                 break;

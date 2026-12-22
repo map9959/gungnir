@@ -67,6 +67,16 @@ int main() {
     s.cached = 0;
     s.start  = t;
     check(s.prefill_rate() == 10.);
+    s.status = 400;
+    check(!decode("test", 128, 0, [&](auto, int) { return s; }));
+    s.status  = 500;
+    s.pending = R"({"error":"prefill failed"})";
+    try {
+        s.finish_loom(300);
+        return 1;
+    } catch (const std::runtime_error & e) {
+        check(std::string_view(e.what()).find("prefill failed") != std::string_view::npos);
+    }
 
     Stream split;
     split.loom = true;
