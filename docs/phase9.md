@@ -4,6 +4,28 @@ Baseline: `7e9c8c1`, Qwen4-35B-A3B-UD-Q4_K_XL (two shards), `gfx1151`, 100 W.
 Keep the 32 GiB allocation cap and 2 GiB reserve. Measure original weights
 first. Report lossy MQ4 and Q8 KV separately.
 
+## Combined correctness checks
+
+The integration build with DFlash2 (`e69a338`), PLE upload events
+(`81ade7b`) and the draft transition correction (`d50ee95`), without
+experimental sparse replay, passed 35/35 CTests. The following checks
+matched 1,700/1,700 generated tokens. Each prompt's top-64 KLD and maximum
+logit difference were zero against its corresponding Gungnir M3 reference.
+
+| Original weights | Check | Greedy tokens |
+|---|---|---:|
+| Qwen4 and Qwen3.6 | M4, 65,536 draft rows, 512/2,048/4,096 inputs | 384/384 |
+| Qwen4 | M3, real 8,143-token input against serialized baseline | 32/32 |
+| Qwen4 | M4 essay, 256/16,384/65,536 draft rows | 900/900 |
+| Qwen4 | DFlash2 depth 7, numbers/prose/tool/2K boundary | 384/384 |
+
+`--mtp --long` passed both schedules with original and MQ4 weights,
+each with FP16 and Q8 KV. All nine pooled block rollbacks across the four
+configurations left subsequent AR KLD at zero. Both models passed the
+`--mtp --four` invocation. Qwen3.6's transition KL peaked at 0.0001341.
+The [independent CPU comparisons](qwen4-reference.md#cached-forced-replay)
+still fail the 0.001 full-vocabulary KL gate on all three inputs.
+
 ## Matched HTTP workloads
 
 Use the [pinned client inputs and commands](continuous-batching.md#loom-p4-and-c4-decode-workloads)
