@@ -375,6 +375,21 @@ struct Layer {
     Matrix m[MKMatrixCount];
     void * v[MKVectorCount]{};
     bool   set = false, attention = false;
+    // Keep the original borrowed pointers across repeated and out-of-order selections.
+    void * state_base[2]{};
+
+    void select_slot(size_t slot, int capacity, bool kv_q8) {
+        if (attention) {
+            const size_t offset = slot * capacity * 2 * (kv_q8 ? 272 : 512);
+            v[KeyCache]         = static_cast<uint8_t *>(state_base[0]) + offset;
+            v[ValueCache]       = static_cast<uint8_t *>(state_base[1]) + offset;
+        } else {
+            constexpr GDNConfig c{};
+            constexpr int       channels = (2 * c.key_heads + c.value_heads) * c.head_dim;
+            v[ConvHistory]               = static_cast<float *>(state_base[0]) + slot * channels * (c.conv_width - 1);
+            v[Recurrent] = static_cast<float *>(state_base[1]) + slot * c.value_heads * c.head_dim * c.head_dim;
+        }
+    }
 };
 
 struct Buffers {
@@ -624,6 +639,8 @@ void prefill_finalize(PrefillHandle * h, Matrix embedding, Matrix head, const fl
             require(l.v[ConvWeight] && l.v[Dt] && l.v[Decay] && l.v[SsmNorm] && l.v[ConvHistory] && l.v[Recurrent],
                     "missing prefill GDN buffers");
         }
+        l.state_base[0] = l.v[l.attention ? KeyCache : ConvHistory];
+        l.state_base[1] = l.v[l.attention ? ValueCache : Recurrent];
         shape(l.m[Router], 2048, 256, 1, 0);
         shape(l.m[SharedRouter], 2048, 1, 1, 0);
         shape(l.m[ExpertGate], 2048, 512, 256, i == 39 ? 13 : 12);
@@ -643,8 +660,23 @@ void prefill_reset(PrefillHandle * h, int p) {
     prefill::valid(h);
     prefill::require(p >= 0 && p <= h->capacity, "invalid prefill position");
     prefill::check(hipStreamSynchronize(nullptr));
+    if (h->ready) {
+        for (auto & layer : h->layers) {
+            layer.select_slot(0, h->capacity, h->kv_q8);
+        }
+    }
     h->position = p;
     h->poisoned = false;
+}
+
+void prefill_select_slot(PrefillHandle * h, int slot, int position) {
+    prefill::valid(h);
+    prefill::require(h->ready && !h->poisoned && slot >= 0 && position >= 0 && position <= h->capacity,
+                     "invalid prefill slot/position or handle state");
+    for (auto & layer : h->layers) {
+        layer.select_slot(slot, h->capacity, h->kv_q8);
+    }
+    h->position = position;
 }
 
 void prefill_run(PrefillHandle * h,

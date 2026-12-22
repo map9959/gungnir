@@ -36,6 +36,9 @@ struct MK4ReplayView {
 };
 
 MK4Handle * mk4_create(int capacity);
+MK4Handle * mk4_create_slots(int capacity, int verify_slots);
+// Select a serial verification history. Independent batch rows always use their own slot array.
+void        mk4_select_slot(MK4Handle *, int slot);
 void        mk4_set_layer(MK4Handle *, int layer, bool attention);
 void        mk4_set_matrix(MK4Handle *, int layer, int role, Matrix);
 void        mk4_set_vector(MK4Handle *, int layer, int role, void *);
@@ -59,6 +62,19 @@ void        mk4_verify(MK4Handle *,
                        float *     logits,
                        int *       argmax,
                        float *     hidden);
+// Default-stream decode: one committed token per independent row (1..4).
+// Device arrays in row order. Caller supplies distinct allocated slots, each
+// with its own initialized state and position in [0, capacity). Keep addresses
+// stable for graph reuse; contents may change between calls. Outputs optional.
+// Reset replay metadata before switching back to speculative verification.
+void        mk4_batch_step(MK4Handle *,
+                           const int * tokens,
+                           const int * slots,
+                           const int * positions,
+                           int         rows,
+                           float *     logits,
+                           int *       argmax,
+                           float *     hidden);
 void        mk4_sync(MK4Handle *);
 // Blocking default-stream readback of the retained GPU maps (31,040 bytes).
 // Include this cost in cycle benchmarks when called per cycle. No host routing.

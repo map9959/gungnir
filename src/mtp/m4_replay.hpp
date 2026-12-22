@@ -23,6 +23,14 @@ struct ReplayView {
     float * state       = nullptr;
     float * convhistory = nullptr;
     float * journal[2]  = { nullptr, nullptr };
+
+    __host__ __device__ ReplayView for_slot(int slot) const {
+        return {
+            state + slot * replay_state_floats,
+            convhistory + slot * replay_history_floats,
+            { journal[0] + slot * replay_journal_floats, journal[1] + slot * replay_journal_floats }
+        };
+    }
 };
 
 // old_bank identifies the PREVIOUS cycle's journal; new bank is old_bank ^ 1.
@@ -207,7 +215,7 @@ __device__ __forceinline__ void replay_recur_head_blocked(const ReplayView &  v,
     }
     for (int col = head * 128 + slot; col < head * 128 + 128; col += per_head) {
         float s[4];
-#        pragma unroll
+#    pragma unroll
         for (int j = 0; j < 4; ++j) {
             s[j] = v.state[col * 128 + lane + j * 32];
         }
@@ -224,7 +232,7 @@ __device__ __forceinline__ void replay_recur_head_blocked(const ReplayView &  v,
                 b = gate_b[step];
             }
             float pred = 0;
-#        pragma unroll
+#    pragma unroll
             for (int j = 0; j < 4; ++j) {
                 pred = fmaf(s[j], k[lane + j * 32], pred);
             }
@@ -232,7 +240,7 @@ __device__ __forceinline__ void replay_recur_head_blocked(const ReplayView &  v,
             const float value  = pending ? jr[journal_v + col] : in.qkv[step * replay_channels + 4096 + col];
             const float delta  = (value - g * pred) * b;
             float       result = 0;
-#        pragma unroll
+#    pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int idx = lane + j * 32;
                 s[j]          = fmaf(g, s[j], k[idx] * delta);

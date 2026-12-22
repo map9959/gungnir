@@ -57,6 +57,10 @@ void project(Matrix               w,
              bool                 separate      = false,
              unsigned long long * logical_bytes = nullptr,
              hipStream_t          stream        = nullptr);
+// Independent dense tokens, T=rows in [4,16]: q[T,K], scale[T,K/32], out[T,N].
+// K multiple of 32 for Q8_0, 256 for MQ4/RQ8. N need not be tile-aligned.
+void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
+
 // Private host-ready-row caller. Only explicit N512 builds specialize the
 // public K2048/N512/T4 case; all other shapes retain project(). No device readback.
 void project_n512_known_rows(Matrix               w,
@@ -281,7 +285,9 @@ template <> struct Fragment<14> {
 // participate. Grid-stride scheduling and phase barriers belong to the caller.
 // Weight load/decode is outside every token loop. Per-token arithmetic retains
 // hip_quant's integer partition, plane/block order and FP32 reduction tree.
-template <int Type, bool Count = false, int Consumers = 4>
+// Packed groups store absolute (token * 8 + rank) indices in entry->slot,
+// so a weight row can serve nonadjacent tokens across a wider batch.
+template <int Type, bool Count = false, int Consumers = 4, bool Packed = false>
 __device__ __forceinline__ void row_task(Matrix               w,
                                          const int8_t *       x,
                                          const float *        scale,
@@ -335,7 +341,9 @@ __device__ __forceinline__ void row_task(Matrix               w,
 #pragma unroll
             for (int t = 0; t < Consumers; ++t) {
                 if (t < tokens && (mask & (1u << t))) {
-                    const size_t base  = size_t(separate ? t * 8 + entry->slot[t] : t) * (w.cols / 32);
+                    const int    input = Packed ? (separate ? entry->slot[t] : entry->slot[t] / 8) :
+                                                  (separate ? t * 8 + entry->slot[t] : t);
+                    const size_t base  = size_t(input) * (w.cols / 32);
                     const size_t group = base + block * (F::block / 32) + g;
                     int          dot = 0, sum = 0;
 #pragma unroll
@@ -381,7 +389,8 @@ __device__ __forceinline__ void row_task(Matrix               w,
                 acc[t] += __shfl_xor(acc[t], delta, 32);
             }
             if (!lane) {
-                y[size_t(entry ? t * 8 + entry->slot[t] : t) * w.rows + row] = acc[t];
+                const int output                 = Packed ? entry->slot[t] : (entry ? t * 8 + entry->slot[t] : t);
+                y[size_t(output) * w.rows + row] = acc[t];
             }
         }
     }

@@ -119,6 +119,15 @@ Built dedicated native C++/HIP kernels and engine (`src/qwen4/qwen4_kernels.hpp`
 
 ---
 
+### Phase 7 — [Continuous batching for agent workloads](continuous-batching.md) (Implemented, opt-in)
+
+Both models support 1–16 independent slots, chunked prefill, streaming,
+cancellation and opt-in per-slot M4 predictors. Shared AR is the default at
+two or more clients. The 16-client short workload reached 166.5 tok/s on
+Qwen 3.6 and 158.9 tok/s on Qwen 4 with MQ4. Qwen 4 burst first-text p95
+was 1.512 s against a 1.5 s target. See the linked measurements for
+precision, tail latency, the unresolved frozen-oracle discrepancy and limits.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

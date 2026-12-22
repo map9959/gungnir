@@ -28,8 +28,27 @@ class Qwen4Engine {
     int                  capacity() const;
     bool                 has_mtp() const;
     size_t               gpu_allocated_bytes() const;
+    BatchMemory          batch_memory() const;
 
     void reset();
+
+    // Synchronous host API. Positions count committed inputs, excluding the pending token.
+    void    batch_reset(int slot);
+    int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
+    // Optionally copy count x vocab_size() diagnostic logits to the host.
+    void    batch_decode(const int * slots,
+                         const int * tokens,
+                         const int * positions,
+                         int         count,
+                         int *       out,
+                         float *     logits = nullptr);
+    // After final prefill or speculation on this slot. Verify the pending token
+    // plus rows - 1 drafts (0..3); return the number of predictions written.
+    int     batch_speculate(int slot, int token, int position, int rows, int * out);
+
+    int batch_speculate(int token, int position, int rows, int * out) {
+        return batch_speculate(0, token, position, rows, out);
+    }
 
     GenerationResult generate_ar(const std::vector<int32_t> & prompt_tokens,
                                  int                          max_tokens,

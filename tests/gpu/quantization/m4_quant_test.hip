@@ -206,6 +206,74 @@ void map_check(const m4::ExpertUnion & u, const std::vector<int> & ids, int toke
     }
 }
 
+void run_wide(int type, int rows, int cols) {
+    constexpr int         first = 4, last = 16, guard = 16;
+    constexpr float       sentinel    = -1.e30f;
+    const int             groups      = cols / 32;
+    const int             block_bytes = type == 8 ? 34 : type == 100 ? 144 : 272;
+    const int             scales      = type == 8 ? 1 : 8;
+    const int             stride      = last * rows + 2 * guard;
+    Buffer<unsigned char> w(size_t(rows) * groups / scales * block_bytes);
+    Buffer<int8_t>        q(last * cols);
+    Buffer<float>         d(last * groups), ref(last * rows), out((last - first + 1) * stride);
+    Buffer<m4::Control>   one(1);
+    Matrix                matrix{ w.p, type, cols, rows, 1, w.n };
+
+    // Random packed payloads with finite FP16 scales in each block header.
+    std::mt19937               random(73 + type + cols);
+    std::vector<unsigned char> weights(w.n);
+    for (auto & v : weights) {
+        v = random() & 255;
+    }
+    for (size_t offset = 0; offset < w.n; offset += block_bytes) {
+        for (int i = 0; i < scales; ++i) {
+            const uint16_t bits = 0x1800 + random() % 0x1000;
+            std::memcpy(weights.data() + offset + 2 * i, &bits, sizeof(bits));
+        }
+    }
+    std::vector<int8_t> input(q.n);
+    std::vector<float>  scale(d.n);
+    for (auto & v : input) {
+        v = int(random() % 255) - 127;
+    }
+    for (auto & v : scale) {
+        v = (1 + random() % 1000) * 0.00001f;
+    }
+    w.put(weights);
+    q.put(input);
+    d.put(scale);
+    one.put({ { 1 } });
+    out.put(std::vector<float>(out.n, sentinel));
+    for (int invalid : { first - 1, last + 1 }) {
+        bool rejected = false;
+        try {
+            m4::project_wide(matrix, q.p, d.p, out.p + guard, invalid, nullptr);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        require(rejected, "project_wide accepted invalid token count");
+    }
+    for (int t = 0; t < last; ++t) {
+        m4::project(matrix, q.p + t * cols, d.p + t * groups, ref.p + t * rows, one.p);
+    }
+    for (int tokens = first; tokens <= last; ++tokens) {
+        m4::project_wide(matrix, q.p, d.p, out.p + (tokens - first) * stride + guard, tokens, nullptr);
+    }
+    const auto expected = ref.get(), actual = out.get();
+    for (int tokens = first; tokens <= last; ++tokens) {
+        for (int i = -guard; i < last * rows + guard; ++i) {
+            const float want = i >= 0 && i < tokens * rows ? expected[i] : sentinel;
+            const float got  = actual[(tokens - first) * stride + guard + i];
+            if (!std::isfinite(got) || got != want) {
+                std::fprintf(stderr, "project_wide type=%d K=%d N=%d T=%d index=%d: %a != %a\n", type, cols, rows,
+                             tokens, i, got, want);
+                throw std::runtime_error("wide projection mismatch or guard overwrite");
+            }
+            ++checks;
+        }
+    }
+}
+
 void run_quant(int type, int rows, int cols, bool expert, bool down, bool benchmark) {
     const int               bytes = type == 8 ? 34 : type == 12 ? 144 : type == 13 ? 176 : 210;
     const int               block = type == 8 ? 32 : 256, experts = expert ? 256 : 1;
@@ -691,6 +759,10 @@ int main(int argc, char ** argv) {
         std::printf("device,%s,%s,CUs=%d,free=%zu,total=%zu,union_bytes=%zu\n", p.name, p.gcnArchName,
                     p.multiProcessorCount, free, total, sizeof(m4::ExpertUnion));
         m4::report_resources();
+        for (int type : { 8, 100, 101 }) {
+            run_wide(type, 7, type == 8 ? 288 : 256);
+            run_wide(type, 33, 2048);
+        }
         for (int type : { 8, 12, 13, 14 }) {
             schedule_test(type);
             run_quant(type, 7, 256, false, false, false);

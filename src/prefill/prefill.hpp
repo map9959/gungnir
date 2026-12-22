@@ -16,8 +16,12 @@ void            prefill_layer(PrefillHandle *, int layer, bool attention);
 void            prefill_matrix(PrefillHandle *, int layer, int role, Matrix);
 void            prefill_vector(PrefillHandle *, int layer, int role, void *);
 void            prefill_finalize(PrefillHandle *, Matrix embedding, Matrix head, const float * norm);
-// Metadata only: caller must clear/restore borrowed Model state before resetting.
+// Return to slot zero. Caller must clear/restore borrowed Model state before resetting.
 void            prefill_reset(PrefillHandle *, int next_position);
+// Select an existing prefix without clearing state. Caller validates slot < parallel
+// and owns positions. Per-layer state is slot-major. Pass position as base to
+// the next run; outputs are local to that chunk.
+void            prefill_select_slot(PrefillHandle *, int slot, int position);
 // Host token IDs are validated before any mutation. hidden is device [rows,2048]
 // output-normalized, logits is device [248320] for the LAST row only (optional).
 // trace is optional device [40,rows,2048] post-FFN residual for differential tests.

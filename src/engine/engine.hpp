@@ -24,21 +24,36 @@ struct EngineConfig {
     std::string repack_mode          = "none";  // "none" | "rq8" (lossless) | "mq4-dense" | "mq4" (4-bit dense+head)
     size_t      memory_cap_bytes     = size_t(32) << 30;
     size_t      memory_reserve_bytes = size_t(2) << 30;
+    int         parallel             = 1;  // Independent resident histories, not speculative depth.
+    int         speculative_slots    = 1;  // First N histories may use independent predictors.
+    int         max_batch_rows       = 16;
+    int         prefill_chunk        = 256;
+    bool        batch_cooperative    = false;
+    bool        batch_stats          = false;
+};
+
+struct BatchMemory {
+    size_t weights   = 0;  // GGUF device payload and repacks
+    size_t histories = 0;  // all resident trunk histories
+    size_t resident  = 0;  // includes workspaces and predictor storage
+    size_t deferred  = 0;
 };
 
 struct GenerationResult {
     std::vector<int32_t> tokens;
-    int                  prompt_tokens = 0;
-    double               prefill_ms    = 0.0;
-    double               ttft_ms       = 0.0;
-    double               decode_ms     = 0.0;  // First-to-last publication window
-    double               total_ms      = 0.0;
-    double               prefill_tps   = 0.0;
-    double               decode_tps    = 0.0;
-    int                  spec_cycles   = 0;
-    int                  spec_drafted  = 0;
-    int                  spec_accepted = 0;
-    bool                 stopped_eog   = false;
+    int                  prompt_tokens   = 0;
+    double               prefill_ms      = 0.0;
+    double               queue_ms        = 0.0;
+    double               ttft_ms         = 0.0;
+    double               decode_ms       = 0.0;  // First-to-last publication window
+    double               total_ms        = 0.0;
+    double               prefill_tps     = 0.0;
+    double               decode_tps      = 0.0;
+    int                  spec_cycles     = 0;
+    int                  spec_drafted    = 0;
+    int                  spec_accepted   = 0;
+    int                  peak_batch_rows = 0;
+    bool                 stopped_eog     = false;
 };
 
 using TokenCallback = std::function<bool(int32_t token_id)>;  // Return false to cancel
@@ -54,11 +69,26 @@ class Engine {
     const Tokenizer &    tokenizer() const;
     const EngineConfig & config() const;
     int                  vocab_size() const;
+    const char *         model_id() const;
     int                  capacity() const;
     bool                 has_mtp() const;
     size_t               gpu_allocated_bytes() const;
+    BatchMemory          batch_memory() const;
 
     void reset();
+
+    // Single GPU owner only. All pointers here are host pointers; a call completes
+    // before a slot can be reused. Positions count consumed tokens, not samples.
+    void    batch_reset(int slot);
+    int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
+    void    batch_decode(const int * slots,
+                         const int * tokens,
+                         const int * positions,
+                         int         count,
+                         int *       out,
+                         float *     logits    = nullptr,
+                         bool        prefer_m3 = false);
+    int     batch_speculate(int slot, int token, int position, int rows, int * out);
 
     GenerationResult generate_m3(const std::vector<int32_t> & prompt_tokens,
                                  int                          max_tokens,

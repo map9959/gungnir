@@ -5,6 +5,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -361,6 +362,70 @@ void test_ple_gate_dilated_conv() {
     (void) hipFree(d_hist);
 }
 
+void test_router() {
+    float input[4 * 256]{}, weights[32];
+    int   ids[32];
+    for (int i = 0; i < 256; ++i) {
+        input[256 + i] = i % 33 == 0 ? 100.f : -100.f;
+        input[512 + i] = 4.f * det(i);
+        input[768 + i] = i % 32 == 31 ? 10.f : 0.f;
+    }
+    float *x, *w;
+    int *  y;
+    check_hip(hipMalloc(&x, sizeof(input)), "router input");
+    check_hip(hipMalloc(&y, sizeof(ids)), "router IDs");
+    check_hip(hipMalloc(&w, sizeof(weights)), "router weights");
+    check_hip(hipMemcpy(x, input, sizeof(input), hipMemcpyHostToDevice), "router upload");
+    qwen4_route_kernel<<<4, 32>>>(x, y, w);
+    check_hip(hipMemcpy(ids, y, sizeof(ids), hipMemcpyDeviceToHost), "router IDs");
+    check_hip(hipMemcpy(weights, w, sizeof(weights), hipMemcpyDeviceToHost), "router weights");
+    for (int t = 0; t < 4; ++t) {
+        float *     row = input + 256 * t;
+        float       ref[8], sum = 0;
+        const float mx = *std::max_element(row, row + 256);
+        for (int k = 0; k < 8; ++k) {
+            auto * best = std::max_element(row, row + 256);
+            if (ids[t * 8 + k] != best - row) {
+                throw std::runtime_error("router top-8 or tie order");
+            }
+            ref[k] = std::exp(*best - mx);
+            sum += ref[k];
+            *best = -INFINITY;
+        }
+        for (int k = 0; k < 8; ++k) {
+            if (!(std::abs(weights[t * 8 + k] - ref[k] / sum) < 1e-6f)) {
+                throw std::runtime_error("router weight mismatch");
+            }
+        }
+    }
+    check_hip(hipFree(x), "release logits");
+    check_hip(hipFree(y), "release ids");
+    check_hip(hipFree(w), "release weights");
+}
+
+void test_gdn_layout() {
+    constexpr int      elements = 32 * 128 * 128;
+    std::vector<float> data(elements);
+    for (int i = 0; i < elements; ++i) {
+        data[i] = float(i);
+    }
+    float * state = nullptr;
+    check_hip(hipMalloc(&state, elements * sizeof(float)), "GDN state");
+    check_hip(hipMemcpy(state, data.data(), elements * sizeof(float), hipMemcpyHostToDevice), "GDN upload");
+    for (int pass = 0; pass < 2; ++pass) {
+        transpose_gdn_state<<<dim3(4, 4, 32), dim3(32, 8)>>>(state);
+        check_hip(hipMemcpy(data.data(), state, elements * sizeof(float), hipMemcpyDeviceToHost), "GDN transpose");
+        for (int i = 0; i < elements; ++i) {
+            const int offset   = i % (128 * 128);
+            const int expected = pass ? i : i - offset + (offset % 128) * 128 + offset / 128;
+            if (data[i] != float(expected)) {
+                throw std::runtime_error("GDN transpose changed state");
+            }
+        }
+    }
+    check_hip(hipFree(state), "GDN release");
+}
+
 void test_qsa_topk_selection() {
     // 2,403 tokens -> 600 complete blocks + 3 tail tokens; verify top-512 block selection returns 512*4 + 3 = 2051 exact indices!
     const int          n_kv   = 2403;
@@ -391,6 +456,18 @@ void test_qsa_topk_selection() {
     if (cnt != 2051 || min_tok < 352) {
         throw std::runtime_error("qsa_select_topk mismatch");
     }
+    // A tie at the cutoff must resolve the same way across graph launches.
+    std::fill(h_scores.begin(), h_scores.end(), 0.f);
+    h_scores.back() = 1.f;
+    check_hip(hipMemcpy(d_sc, h_scores.data(), h_scores.size() * 4, hipMemcpyHostToDevice), "tie scores");
+    qsa_select_topk_kernel<<<1, 256>>>(d_sc, d_sel, d_cnt, n_kv - 1, 1, n_blks);
+    check_hip(hipMemcpy(sel.data(), d_sel, sel.size() * 4, hipMemcpyDeviceToHost), "tie selection");
+    for (int i = 0; i < 2051; ++i) {
+        const int expected = i < 4 ? 2396 + i : (i < 2048 ? i - 4 : 2400 + i - 2048);
+        if (sel[i] != expected) {
+            throw std::runtime_error("unstable QSA tie or tail ordering");
+        }
+    }
     (void) hipFree(d_sc);
     (void) hipFree(d_sel);
     (void) hipFree(d_cnt);
@@ -402,6 +479,8 @@ int main() {
     test_iq4nl_embed_hc();
     test_hc_fused_mix_combine();
     test_ple_gate_dilated_conv();
+    test_gdn_layout();
+    test_router();
     test_qsa_topk_selection();
     std::printf("qwen4-kernels-test: PASS\n");
     return 0;

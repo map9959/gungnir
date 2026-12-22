@@ -126,7 +126,8 @@ target_compile_options(gungnir_qwen4 PRIVATE ${GUNGNIR_FLAGS})
 target_link_options(gungnir_qwen4 PRIVATE "LINKER:-Bsymbolic")
 
 # Standalone C++/HIP inference engine
-add_library(gungnir_engine SHARED src/engine/engine.hip)
+add_library(gungnir_engine SHARED src/engine/engine.hip src/engine/batch.cpp)
+target_link_libraries(gungnir_engine PRIVATE Threads::Threads)
 target_include_directories(gungnir_engine PUBLIC ${GUNGNIR_INCLUDE_DIRS})
 target_link_libraries(gungnir_engine PUBLIC gungnir_gguf PRIVATE
     gungnir_qwen4 gungnir_m2 gungnir_m4 gungnir_mtp gungnir_m4_trunk gungnir_prefill)
@@ -141,6 +142,20 @@ target_compile_options(gungnir-bench PRIVATE ${GUNGNIR_FLAGS})
 add_executable(gungnir-serve src/engine/server.cpp)
 target_link_libraries(gungnir-serve PRIVATE gungnir_engine Threads::Threads)
 target_compile_options(gungnir-serve PRIVATE ${GUNGNIR_FLAGS})
+
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(CB_CURL QUIET IMPORTED_TARGET libcurl)
+    if(CB_CURL_FOUND)
+        add_executable(gungnir-concurrent bench/gungnir_concurrent.cpp)
+        target_compile_features(gungnir-concurrent PRIVATE cxx_std_20)
+        target_link_libraries(gungnir-concurrent PRIVATE PkgConfig::CB_CURL Threads::Threads)
+    endif()
+endif()
+
+# Requires a real GGUF; run explicitly under scripts/run_gpu.sh.
+add_executable(gungnir-batch-test tests/batch_integration.cpp)
+target_link_libraries(gungnir-batch-test PRIVATE gungnir_engine Threads::Threads)
 
 # Standalone GPU unit/operator test suite
 enable_testing()
