@@ -2156,6 +2156,15 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    template <class Routes> void verify_down(Matrix w, const Routes * routes, int tokens) {
+        const dim3 grid(kDim / kDownStripe, tokens * 8);
+        if (w.type == 14) {
+            verify_expert_down<14><<<grid, 128, 0, stream>>>(w, d_ea_q8, d_ea_d, d_eo, routes, tokens);
+        } else {
+            verify_expert_down<13><<<grid, 128, 0, stream>>>(w, d_ea_q8, d_ea_d, d_eo, routes, tokens);
+        }
+    }
+
     void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens) {
         auto supported = [](Matrix w) {
             return w.type >= 12 && w.type <= 14;
@@ -2174,7 +2183,11 @@ struct Qwen4Engine::Impl {
                 qwen4_silu_mul_quant_kernel<<<n_tokens * 16, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
                                                                                n_tokens * 8 * 16);
             }
-            project_groups<true>(lw.exp_down, d_ea_q8, d_ea_d, d_eo);
+            if (lw.exp_down.type == 12) {
+                project_groups<true>(lw.exp_down, d_ea_q8, d_ea_d, d_eo);
+            } else {
+                verify_down(lw.exp_down, d_groups, n_tokens);
+            }
             qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
                 d_eo, d_top_w, d_so, d_sh_router, d_block_out, n_tokens);
         } else {
@@ -2261,7 +2274,11 @@ struct Qwen4Engine::Impl {
             qwen4_silu_mul_quant_kernel<<<(n_tokens * 8 * 16 + 7) / 8, 256, 0, stream>>>(d_eg, d_eu, d_ea_q8, d_ea_d,
                                                                                          n_tokens * 8 * 16);
         }
-        m4::project(lw.exp_down, d_ea_q8, d_ea_d, d_eo, ctrl, d_union, true, nullptr, stream);
+        if (n_tokens > 1 && (lw.exp_down.type == 13 || lw.exp_down.type == 14)) {
+            verify_down(lw.exp_down, d_union, n_tokens);
+        } else {
+            m4::project(lw.exp_down, d_ea_q8, d_ea_d, d_eo, ctrl, d_union, true, nullptr, stream);
+        }
 
         qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
             d_eo, d_top_w, d_so, d_sh_router, d_block_out + first * kDim, n_tokens);

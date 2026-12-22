@@ -2227,6 +2227,46 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
     }
 }
 
+// Keep one routing entry per CTA. Each wave processes four rows, sharing
+// each weight fragment among the active consumers before advancing.
+constexpr int kDownStripe = 16;
+
+template <int Type, class Routes>
+__global__ __launch_bounds__(128) void verify_expert_down(Matrix         w,
+                                                          const int8_t * q,
+                                                          const float *  scale,
+                                                          float *        out,
+                                                          const Routes * routes,
+                                                          int            tokens) {
+    if constexpr (std::is_same_v<Routes, m4::ExpertUnion>) {
+        if (routes->error) {
+            return;
+        }
+    }
+    if (int(blockIdx.y) >= routes->count) {
+        return;
+    }
+    w.cols           = 512;
+    w.rows           = kDim;
+    const auto entry = routes->entries[blockIdx.y];
+    const int  first = int(blockIdx.x) * kDownStripe + int(threadIdx.x) / 32;
+#pragma unroll 1
+    for (int r = first; r < first + kDownStripe; r += 4) {
+        if constexpr (std::is_same_v<Routes, m4::ExpertUnion>) {
+            m4::device::union_row_task<Type>(w, q, scale, out, tokens, &entry, true, r);
+        } else {
+            const int n = __popc(entry.token_mask);
+            if (n == 1) {
+                m4::device::row_task<Type, false, 1, true>(w, q, scale, out, 1, &entry, true, r);
+            } else if (n == 2) {
+                m4::device::row_task<Type, false, 2, true>(w, q, scale, out, 2, &entry, true, r);
+            } else {
+                m4::device::row_task<Type, false, 4, true>(w, q, scale, out, n, &entry, true, r);
+            }
+        }
+    }
+}
+
 // Fused T=1 Routed MoE Down (all 8 experts in deterministic rank order) + gated shared expert -> d_block_out!
 // Eliminates d_eo DRAM round-trip and qwen4_ffn_combine_decode_kernel at T=1.
 // Grid: kDim / 4 = 512, Block: 128 (4 waves = 4 output rows/CTA).
