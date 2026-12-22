@@ -19,16 +19,17 @@ Standalone prefill uses `llama-bench` (`-fa 1 -ngl 99`) and `gungnir-bench`
 (three reps). Single-stream HTTP rows use the same ChatML prompt, greedy
 sampling, and 64 streamed output tokens (one warmup and three timed requests per
 length; decode rate is 63 tokens divided by elapsed time from first text to HTTP
-completion, and total time includes prefill). MQ4 is a lossy Gungnir repack;
-compare the original-weight columns for equal weight precision.
+completion, and total time includes prefill). MQ4 is a lossy Gungnir repack; compare the original-weight columns for equal
+weight precision. In all tables below, bold marks the fastest original-weight
+result and the fastest overall result (when MQ4 improves on original weights).
 
 ### `Qwen3.6-35B-A3B-UD-Q4_K_XL` — Single-Stream Comparison
 
 | Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
 | :--- | ---: | ---: | ---: | ---: |
-| Prefill (tok/s) — 512 / 2,048 / 4,096 / 8,192 | 1,630 / 1,653 / 1,606 / 1,524 | 2,262 / 2,138 / 2,000 / 1,947 | 2,232 / **3,090 / 2,919 / 2,619** | **2,315** / 3,032 / 2,917 / **2,629** |
-| AR first text (ms) — 512 / 2,048 / 4,096 | 342 / 1,258 / 2,469 | 281 / 1,010 / 1,903 | **217 / 703** / 1,425 | 229 / 708 / **1,420** |
-| AR decode (tok/s) — 512 / 2,048 / 4,096 | 59.0 / 58.4 / 57.9 | 63.2 / 61.8 / 60.5 | **63.6** / 61.7 / 59.4 | **80.2 / 77.3 / 73.7** |
+| Prefill (tok/s) — 512 / 2,048 / 4,096 / 8,192 | 1,630 / 1,653 / 1,606 / 1,524 | **2,262** / 2,138 / 2,000 / 1,947 | 2,232 / **3,090 / 2,919 / 2,619** | **2,315** / 3,032 / 2,917 / **2,629** |
+| AR first text (ms) — 512 / 2,048 / 4,096 | 342 / 1,258 / 2,469 | 281 / 1,010 / 1,903 | **217 / 703 / 1,425** | 229 / 708 / **1,420** |
+| AR decode (tok/s) — 512 / 2,048 / 4,096 | 59.0 / 58.4 / 57.9 | 63.2 / **61.8 / 60.5** | **63.6** / 61.7 / 59.4 | **80.2 / 77.3 / 73.7** |
 | MTP decode (tok/s) — 512 / 2,048 / 4,096 | 66.7 / 73.2 / 64.5 | 61.3 / 66.9 / 56.2 | **86.5 / 77.4 / 72.9** | **99.5 / 109.1 / 89.9** |
 | AR total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.411 / 2.336 / 3.556 | 1.281 / 2.029 / 2.936 | **1.208 / 1.724 / 2.487** | **1.015 / 1.523 / 2.275** |
 | MTP total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.309 / 2.148 / 3.507 | 1.343 / 2.036 / 3.184 | **0.989 / 1.555 / 2.332** | **0.894 / 1.318 / 2.158** |
@@ -41,11 +42,11 @@ compare the original-weight columns for equal weight precision.
 
 | Metric | Upstream `llama.cpp` ROCm | `strix-llama.cpp` Vulkan | Gungnir original weights | Gungnir MQ4 |
 | :--- | ---: | ---: | ---: | ---: |
-| Prefill (tok/s) — 512 / 2,048 / 4,096 | 1,336 / 1,296 / 1,267 | 2,097 / 2,096 / 1,871 | 1,851 / **2,162 / 2,005** | 1,836 / 2,132 / 1,974 |
+| Prefill (tok/s) — 512 / 2,048 / 4,096 | 1,336 / 1,296 / 1,267 | **2,097** / 2,096 / 1,871 | 1,851 / **2,162 / 2,005** | 1,836 / 2,132 / 1,974 |
 | AR first text (ms) — 512 / 2,048 / 4,096 | 428 / 1,624 / 3,195 | 306 / 1,087 / 2,080 | **280 / 975 / 2,047** | **280** / 983 / 2,070 |
-| AR decode (tok/s) — 512 / 2,048 / 4,096 | 46.3 / 45.7 / 44.8 | 53.9 / 51.2 / 51.8 | 50.6 / 48.4 / 48.3 | **62.0 / 58.9 / 58.7** |
-| MTP decode (tok/s) — 512 / 2,048 / 4,096 | 62.1 / 61.2 / 50.0 | 67.6 / 47.6 / 52.7 | **67.8** / 59.0 / **60.1** | **69.8** / 59.5 / **61.6** |
-| AR total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.788 / 3.002 / 4.605 | 1.475 / 2.319 / 3.295 | 1.526 / **2.277** / 3.358 | **1.322 / 2.053 / 3.144** |
+| AR decode (tok/s) — 512 / 2,048 / 4,096 | 46.3 / 45.7 / 44.8 | **53.9 / 51.2 / 51.8** | 50.6 / 48.4 / 48.3 | **62.0 / 58.9 / 58.7** |
+| MTP decode (tok/s) — 512 / 2,048 / 4,096 | 62.1 / **61.2** / 50.0 | 67.6 / 47.6 / 52.7 | **67.8** / 59.0 / **60.1** | **69.8** / 59.5 / **61.6** |
+| AR total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.788 / 3.002 / 4.605 | **1.475** / 2.319 / **3.295** | 1.526 / **2.277** / 3.358 | **1.322 / 2.053 / 3.144** |
 | MTP total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.466 / 2.642 / 4.416 | 1.304 / 2.509 / 3.489 | **1.231 / 2.068 / 3.129** | **1.193 / 2.055** / 3.140 |
 
 - Standalone `gungnir-bench` high-acceptance MTP (`pp512 / pp2048`) reaches **107.8 / 102.4 tok/s** with original weights (**122.4 / 116.0 tok/s** with MQ4).
