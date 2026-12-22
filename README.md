@@ -59,9 +59,14 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
-The [Phase 10 comparison](docs/phase10.md) uses [Loom on this same machine](docs/phase10-loom.md).
-Loom needed smaller presets to fit. The two servers use the same HTTP
-client and source GGUF shards, with different templates and draft policies.
+In the [Phase 10 HTTP comparison](docs/phase10.md#same-machine-http-results),
+original-weight Gungnir reached **68.60 / 57.56 / 69.08 tok/s** on short /
+2K / 32K decode and **129.08 tok/s** in four-stream overlap. [Loom on
+the same machine](docs/phase10-loom.md) reached 97.94 / 101.35 / 92.08
+and 215.09 tok/s with smaller presets to fit memory. The servers used
+the same client and source GGUF shards, with different templates and draft
+policies. Paging affected the 2K comparison. Median 32K prefill TTFT
+was 18.92 s after a 53.41 s warm-up.
 Earlier MQ4 timings predate the [four-row verification fix](docs/phase10-mq4.md).
 
 In the [Phase 9 HTTP panel](docs/phase9.md#release-http-comparison),
