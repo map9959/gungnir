@@ -1,0 +1,136 @@
+#include "dflash2_kernels.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <numeric>
+#include <stdexcept>
+#include <vector>
+
+using namespace gungnir::qwen4::df2;
+
+namespace {
+void check(hipError_t err) {
+    if (err != hipSuccess) {
+        throw std::runtime_error(hipGetErrorString(err));
+    }
+}
+
+template <class T> struct Buffer {
+    std::vector<T> host;
+    T *            ptr;
+
+    explicit Buffer(int n) : host(n) { check(hipMalloc(&ptr, sizeof(T) * n)); }
+
+    ~Buffer() { (void) hipFree(ptr); }
+
+    void upload() { check(hipMemcpy(ptr, host.data(), host.size() * sizeof(T), hipMemcpyHostToDevice)); }
+
+    void read() { check(hipMemcpy(host.data(), ptr, host.size() * sizeof(T), hipMemcpyDeviceToHost)); }
+};
+
+void test_attention(int pos) {
+    Buffer<float>  q(8 * 2048), k(8 * 256), v(8 * 256), out(8 * 2048);
+    Buffer<__half> ring(2048 * 512);
+    int            seed = 0;
+    for (auto * b : { &q, &k, &v }) {
+        for (auto & x : b->host) {
+            x = std::sin(float(++seed) * 0.057f);
+        }
+        b->upload();
+    }
+    for (auto & x : ring.host) {
+        x = __float2half(std::cos(float(++seed) * 0.017f));
+    }
+    ring.upload();
+    attention<<<128, 256>>>(q.ptr, k.ptr, v.ptr, ring.ptr, out.ptr, pos);
+    out.read();
+    double energy = 0, error = 0, max_error = 0;
+    for (int h = 0; h < 128; ++h) {
+        const int end = pos + h / 16 + 1, kv = h % 16 / 8 * 128;
+        double    acc[128] = {}, sum = 0;
+        for (int p = std::max(0, end - 2048); p < end; ++p) {
+            auto at = [&](int d, bool value) {
+                if (p < pos) {
+                    return __half2float(ring.host[(p % 2048) * 512 + kv + d + (value ? 256 : 0)]);
+                }
+                return (value ? v : k).host[(p - pos) * 256 + kv + d];
+            };
+            double dot = 0;
+            for (int d = 0; d < 128; ++d) {
+                dot += q.host[h * 128 + d] * at(d, false);
+            }
+            const double prob = std::exp(dot / std::sqrt(128.));
+            sum += prob;
+            for (int d = 0; d < 128; ++d) {
+                acc[d] += prob * at(d, true);
+            }
+        }
+        for (int d = 0; d < 128; ++d) {
+            const double ref = acc[d] / sum, delta = ref - out.host[h * 128 + d];
+            energy += ref * ref;
+            error += delta * delta;
+            max_error = std::max(max_error, std::abs(delta));
+        }
+    }
+    const double snr = 10 * std::log10(energy / std::max(1.e-30, error));
+    std::printf("attention pos=%d snr=%.2f max_error=%.6g\n", pos, snr, max_error);
+    if (!std::isfinite(error) || snr < 75 || max_error > 1.e-4) {
+        throw std::runtime_error("attention mismatch");
+    }
+}
+
+void test_selector() {
+    constexpr int  n = 248320;
+    Buffer<float>  logits(n * 7), hidden(7 * 256);
+    Buffer<int>    partial(7 * 128 * 16), ids(7 * 16), tokens(8);
+    Buffer<int8_t> codes(n * 272);
+    for (int i = 0; i < 7 * n; ++i) {
+        logits.host[i] = float((unsigned(i) * 123457u) % 65536u) / 65536;
+    }
+    logits.upload();
+    top16<false><<<dim3(128, 7), 256>>>(logits.ptr, n, partial.ptr, ids.ptr);
+    top16<true><<<dim3(1, 7), 256>>>(logits.ptr, n, partial.ptr, ids.ptr);
+    ids.read();
+    std::vector<int> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    // The first token and each row's runner-up share a nonzero code.
+    // With a zero predecessor or a broken chain the unary winner would win.
+    auto mark = [&](int id) {
+        codes.host[id * 272 + 1] = 0x3c;
+        codes.host[id * 272 + 2] = 1;
+    };
+    mark(0);
+    for (int r = 0; r < 7; ++r) {
+        std::partial_sort(order.begin(), order.begin() + 16, order.end(), [&](int a, int b) {
+            float x = logits.host[r * n + a], y = logits.host[r * n + b];
+            return x == y ? a < b : x > y;
+        });
+        if (!std::equal(order.begin(), order.begin() + 16, ids.host.begin() + r * 16)) {
+            throw std::runtime_error("top16");
+        }
+        hidden.host[r * 256] = 2;
+        mark(order[1]);
+    }
+    hidden.upload();
+    codes.upload();
+    tokens.upload();
+    gungnir::qwen4::df2::select<<<1, 256>>>(logits.ptr, ids.ptr, hidden.ptr, codes.ptr, codes.ptr, tokens.ptr, n);
+    tokens.read();
+    for (int r = 0; r < 7; ++r) {
+        if (tokens.host[r + 1] != ids.host[r * 16 + 1]) {
+            throw std::runtime_error("selector mismatch");
+        }
+    }
+}
+}  // namespace
+
+int main() try {
+    test_attention(13);
+    test_attention(2053);
+    test_selector();
+    return 0;
+} catch (const std::exception & e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}

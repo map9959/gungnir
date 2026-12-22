@@ -213,6 +213,9 @@ struct Engine::Impl {
             tok = Tokenizer::from_gguf(gguf);
         }
 
+        if (!cfg.dflash2_path.empty() && (arch != "qwen4exp" || !cfg.enable_mtp)) {
+            throw std::invalid_argument("DFlash2 requires Qwen4 M4");
+        }
         if (arch == "qwen4exp") {
             if (cfg.batch_cooperative) {
                 throw std::invalid_argument("Qwen4 batching requires graph dispatch");

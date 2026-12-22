@@ -1311,7 +1311,7 @@ __global__ __launch_bounds__(256) void ple_gate_norm_kernel(const float * __rest
 }
 
 // Step B: Dilated causal depthwise conv1d (kernel=4, dilation=3, history=9) + SiLU + residual add into res_hc!
-// Optional `hist_snap` [3][9][8192] saves exact post-token histories for t=0,1,2 (zero-replay MTP rollback!).
+// Optional history snapshots [n_tokens-1][9][8192] for speculative rollback.
 __global__ __launch_bounds__(256) void ple_dilated_conv_add_kernel(const float * __restrict__ normed,
                                                                    const float * __restrict__ gated,
                                                                    const __half * __restrict__ w_conv,
@@ -1354,7 +1354,7 @@ __global__ __launch_bounds__(256) void ple_dilated_conv_add_kernel(const float *
         h[6] = h[7];
         h[7] = h[8];
         h[8] = cur;
-        if (ple_hist_snap && t < 3 && t + 1 < n_tokens) {
+        if (ple_hist_snap && t + 1 < n_tokens) {
             float * dst = ple_hist_snap + size_t(t) * 9 * kHCDim;
 #pragma unroll
             for (int i = 0; i < 9; ++i) {
@@ -1374,7 +1374,7 @@ __global__ __launch_bounds__(256) void ple_dilated_conv_add_kernel(const float *
 // 5. Qwen 4 GDN Decode (2-Kernel Fused with SIGMOID(z) Output Gate + O(1) Snapshots!)
 // ============================================================================
 // Kernel 1: Conv1d (width=4) + SiLU + L2-norm Q/K for T=1..4 tokens (reads from qkv_gate [T, 12288] rows 0..8191).
-// Optional `conv_snap` [3][8192*3] saves post-token conv history for t=0,1,2 (zero-replay MTP rollback!).
+// Optional `conv_snap` [n_tokens-1][8192*3] stores post-token convolution history.
 // Grid: 64 blocks (8192 / 128), Block: 128 threads.
 // A second grid dimension addresses independent histories. In this specialization
 // each CTA sees exactly one token and never writes a speculative snapshot.
@@ -1382,7 +1382,7 @@ struct GDNHistories {
     float * rows[kMaxARRows];
 };
 
-template <typename History>
+template <int Width = 4, typename History>
 __global__ __launch_bounds__(128) void qwen4_gdn_conv_norm_kernel(const float * __restrict__ qkv_gate,
                                                                   const float * __restrict__ conv_w,
                                                                   History history,
@@ -1414,7 +1414,7 @@ __global__ __launch_bounds__(128) void qwen4_gdn_conv_norm_kernel(const float * 
     float       h1 = conv_hist[size_t(ch) * 3 + 1];
     float       h2 = conv_hist[size_t(ch) * 3 + 2];
 
-    float vals[4];
+    float vals[Width];
     for (int t = 0; t < n_tokens; ++t) {
         const float x = qkv_gate[size_t(t) * 12288 + ch];
         float       c = fmaf(w0, h0, fmaf(w1, h1, fmaf(w2, h2, w3 * x)));
@@ -1422,7 +1422,7 @@ __global__ __launch_bounds__(128) void qwen4_gdn_conv_norm_kernel(const float * 
         h0            = h1;
         h1            = h2;
         h2            = x;
-        if (conv_snap && t < 3 && t + 1 < n_tokens) {
+        if (conv_snap && t + 1 < n_tokens) {
             float * sd = conv_snap + size_t(t) * 8192 * 3 + size_t(ch) * 3;
             sd[0]      = h0;
             sd[1]      = h1;
@@ -2284,7 +2284,7 @@ __global__ __launch_bounds__(128) void grouped_projection(Matrix               w
 // 32 blocks (1 per value head) x 512 threads (16 waves = 8 V-cols/wave, float4 s[8] = 32 VGPRs/lane).
 // Separates pure-read burst -> register compute -> pure-write burst to avoid LPDDR5X read/write turnarounds,
 // natively on [h, v, k] with 128-bit float4 loads/stores and zero register spills.
-template <typename History>
+template <int Width = 4, typename History>
 __global__ __launch_bounds__(512) void qwen4_gdn_recur_sigmoid_quant_kernel(const float * __restrict__ conv_out,
                                                                             const float * __restrict__ qkv_gate,
                                                                             const float * __restrict__ beta_alpha,
@@ -2299,7 +2299,7 @@ __global__ __launch_bounds__(512) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
                                                                             bool  update_state,
                                                                             float eps) {
     constexpr bool independent = std::is_same_v<History, GDNHistories>;
-    constexpr int  MaxT        = independent ? 1 : 4;
+    constexpr int  MaxT        = independent ? 1 : Width;
     float *        state;
     if constexpr (independent) {
         const int r = int(blockIdx.y);
@@ -2405,7 +2405,7 @@ __global__ __launch_bounds__(512) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
                     raw_s[t][col] = sq;
                 }
             }
-            if (state_snap && t < 3 && t + 1 < n_tokens) {
+            if (state_snap && t + 1 < n_tokens) {
                 float4 * sd =
                     reinterpret_cast<float4 *>(state_snap + size_t(t) * 32 * 128 * 128 + size_t(h) * 128 * 128);
 #pragma unroll
@@ -2748,7 +2748,7 @@ __global__ __launch_bounds__(256) void qsa_select_topk_kernel(const float * __re
 }
 
 // Device-parameterized QSA kernels for HIP Graph capture above 2,051 tokens (T=1..4 sequential decode).
-// Pool any block completed within [base_pos .. base_pos + n_tokens - 1] (at most 1 block for n_tokens <= 4).
+// Pool each block completed in this verification span (up to two for DFlash2).
 __global__ __launch_bounds__(128) void qsa_pool_norm_rope_dev_kernel(const __half * __restrict__ idx_k_cache,
                                                                      const float * __restrict__ k_norm,
                                                                      __half * __restrict__ k_blk_cache,

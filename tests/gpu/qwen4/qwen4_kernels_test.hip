@@ -335,9 +335,17 @@ void test_ple_gate_dilated_conv() {
     check_hip(hipMalloc(&d_hist, size_t(9) * kHCDim * 4), "ph");
     check_hip(hipMemset(d_hist, 0, size_t(9) * kHCDim * 4), "ph0");
 
-    // Chunk 1: tokens 0..6
-    ple_gate_norm_kernel<<<dim3(kHC, 7), 256>>>(d_key, d_val, d_res, d_nk, d_nq, d_nc, d_g, d_n, 7, 1e-6f);
-    ple_dilated_conv_add_kernel<<<kHCDim / 256, 256>>>(d_n, d_g, d_cw, d_hist, nullptr, d_res, 7, true);
+    // Verify eight rows and reject the last. Restore the seventh snapshot and
+    // the discarded residual before replaying token 7 in the next chunk.
+    constexpr size_t hist      = 9 * kHCDim;
+    float *          snapshots = nullptr;
+    check_hip(hipMalloc(&snapshots, 7 * hist * sizeof(float)), "PLE snapshots");
+    ple_gate_norm_kernel<<<dim3(kHC, 8), 256>>>(d_key, d_val, d_res, d_nk, d_nq, d_nc, d_g, d_n, 8, 1e-6f);
+    ple_dilated_conv_add_kernel<<<kHCDim / 256, 256>>>(d_n, d_g, d_cw, d_hist, snapshots, d_res, 8, true);
+    check_hip(hipMemcpy(d_hist, snapshots + 6 * hist, hist * sizeof(float), hipMemcpyDeviceToDevice), "PLE rollback");
+    check_hip(hipFree(snapshots), "free PLE snapshots");
+    check_hip(hipMemcpy(d_res + 7 * kHCDim, h_res.data() + 7 * kHCDim, kHCDim * sizeof(float), hipMemcpyHostToDevice),
+              "PLE replay input");
     // Chunk 2: tokens 7..11 (verifies dilated history carry!)
     ple_gate_norm_kernel<<<dim3(kHC, 5), 256>>>(d_key + 7 * kHCDim, d_val + 7 * kDim, d_res + 7 * kHCDim, d_nk, d_nq,
                                                 d_nc, d_g + 7 * kHCDim, d_n + 7 * kHCDim, 5, 1e-6f);
@@ -674,8 +682,8 @@ void test_mtp_prefill_and_snapshot() {
 }
 
 void test_gdn_512_and_qsa_splitkv() {
-    // 1. Verify 512-thread 0-spill GDN recurrence (T=2 with snapshot backup) against CPU FP32 reference.
-    constexpr int      T = 2, H = 32, D = 128;
+    // Check every possible DFlash2 rollback point against CPU FP32 recurrence.
+    constexpr int      T = 8, H = 32, D = 128;
     std::vector<float> h_conv(T * 8192), h_qg(T * 12288), h_ba(T * 64), h_dt(H), h_da(H), h_nw(D);
     std::vector<float> h_state(size_t(H) * D * D);
     for (size_t i = 0; i < h_conv.size(); ++i) {
@@ -698,7 +706,7 @@ void test_gdn_512_and_qsa_splitkv() {
         h_state[i] = 0.05f * det(int(i) + 83);
     }
     std::vector<float> ref_state = h_state;
-    std::vector<float> ref_snap(size_t(H) * D * D), ref_out(T * 4096);
+    std::vector<float> ref_snap(size_t(T - 1) * H * D * D), ref_out(T * 4096);
     for (int h = 0; h < H; ++h) {
         const int kh = h & 15;
         for (int t = 0; t < T; ++t) {
@@ -723,8 +731,8 @@ void test_gdn_512_and_qsa_splitkv() {
                 }
                 sq_v[v] = sq;
                 ss += double(sq) * sq;
-                if (t == 0) {
-                    std::memcpy(ref_snap.data() + (size_t(h) * D + v) * D, sr, D * sizeof(float));
+                if (t + 1 < T) {
+                    std::memcpy(ref_snap.data() + ((size_t(t) * H + h) * D + v) * D, sr, D * sizeof(float));
                 }
             }
             const float inv = 1.0f / std::sqrt(float(ss / D) + 1.e-6f);
@@ -744,7 +752,7 @@ void test_gdn_512_and_qsa_splitkv() {
     check_hip(hipMalloc(&d_da, h_da.size() * 4), "da");
     check_hip(hipMalloc(&d_nw, h_nw.size() * 4), "nw");
     check_hip(hipMalloc(&d_st, h_state.size() * 4), "st");
-    check_hip(hipMalloc(&d_snap, 3 * h_state.size() * 4), "snap");
+    check_hip(hipMalloc(&d_snap, ref_snap.size() * 4), "snap");
     check_hip(hipMalloc(&d_oq8, T * 4096), "oq8");
     check_hip(hipMalloc(&d_od, T * 128 * 4), "od");
     check_hip(hipMemcpy(d_conv, h_conv.data(), h_conv.size() * 4, hipMemcpyHostToDevice), "conv h2d");
@@ -754,9 +762,9 @@ void test_gdn_512_and_qsa_splitkv() {
     check_hip(hipMemcpy(d_da, h_da.data(), h_da.size() * 4, hipMemcpyHostToDevice), "da h2d");
     check_hip(hipMemcpy(d_nw, h_nw.data(), h_nw.size() * 4, hipMemcpyHostToDevice), "nw h2d");
     check_hip(hipMemcpy(d_st, h_state.data(), h_state.size() * 4, hipMemcpyHostToDevice), "st h2d");
-    qwen4_gdn_recur_sigmoid_quant_kernel<<<32, 512>>>(d_conv, d_qg, d_ba, d_dt, d_da, d_nw, d_st, d_snap, d_oq8, d_od,
-                                                      T, true, 1.e-6f);
-    std::vector<float>  got_st(h_state.size()), got_snap(h_state.size()), got_od(T * 128), got_out(T * 4096);
+    qwen4_gdn_recur_sigmoid_quant_kernel<8>
+        <<<32, 512>>>(d_conv, d_qg, d_ba, d_dt, d_da, d_nw, d_st, d_snap, d_oq8, d_od, T, true, 1.e-6f);
+    std::vector<float>  got_st(h_state.size()), got_snap(ref_snap.size()), got_od(T * 128), got_out(T * 4096);
     std::vector<int8_t> got_oq8(T * 4096);
     check_hip(hipMemcpy(got_st.data(), d_st, got_st.size() * 4, hipMemcpyDeviceToHost), "st d2h");
     check_hip(hipMemcpy(got_snap.data(), d_snap, got_snap.size() * 4, hipMemcpyDeviceToHost), "snap d2h");

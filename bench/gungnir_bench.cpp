@@ -20,14 +20,15 @@ using namespace gungnir;
 struct Options {
     std::string model;
     std::string tokenizer;
-    std::string mode         = "m3";  // m3 | m4
-    std::string prompt       = "Explain GPU megakernels in two concise sentences.";
-    bool        chat         = true;
-    bool        thinking     = false;
-    int         prompt_toks  = 0;  // If >0, synthesize deterministic token sequence of this exact length
-    int         max_tokens   = 128;
-    int         depth        = 3;
-    int         draft_vocab  = 0;
+    std::string mode        = "m3";  // m3 | m4
+    std::string prompt      = "Explain GPU megakernels in two concise sentences.";
+    bool        chat        = true;
+    bool        thinking    = false;
+    int         prompt_toks = 0;  // If >0, synthesize deterministic token sequence of this exact length
+    int         max_tokens  = 128;
+    int         depth       = 3;
+    int         draft_vocab = 0;
+    std::string dflash2;
     int         capacity     = 8448;
     int         warmup       = 1;
     int         reps         = 3;
@@ -54,7 +55,8 @@ void usage() {
                  "  --thinking            Enable thinking in ChatML template\n"
                  "  --prompt-tokens N     Build deterministic prompt of exact length N tokens\n"
                  "  --max-tokens N        Output tokens to generate (default: 128)\n"
-                 "  --depth 0..3          M4 speculative draft depth (default: 3)\n"
+                 "  --depth 0..7          MTP depth 0..3; DFlash2 depth 4..7\n"
+                 "  --dflash2 PATH        Qwen4 Q8_0 drafter for single-stream M4\n"
                  "  --draft-vocab N       MTP draft rows (0 = full vocabulary, default); Qwen4 single-stream\n"
                  "                        Q6_K uses contextual selection at 16384, otherwise a prefix\n"
                  "  --ctx N               Context capacity, multiple of 256 (default: 8448)\n"
@@ -105,6 +107,8 @@ Options parse_args(int argc, char ** argv) {
             o.max_tokens = std::stoi(need(i, "--max-tokens"));
         } else if (a == "--depth") {
             o.depth = std::stoi(need(i, "--depth"));
+        } else if (a == "--dflash2") {
+            o.dflash2 = need(i, "--dflash2");
         } else if (a == "--draft-vocab") {
             o.draft_vocab = std::stoi(need(i, "--draft-vocab"));
         } else if (a == "--ctx") {
@@ -332,13 +336,18 @@ int main(int argc, char ** argv) {
         cfg.kv_q8             = o.kv_q8;
         cfg.repack_mode       = o.repack_mode;
         cfg.spec_stats        = o.spec_stats;
+        cfg.dflash2_path      = o.dflash2;
+        if (o.depth < 0 || o.depth > (o.dflash2.empty() ? 3 : 7) ||
+            (!o.dflash2.empty() && (o.mode != "m4" || o.depth < 4))) {
+            throw std::invalid_argument("DFlash2 requires --mode m4 --depth 4..7; MTP supports 0..3");
+        }
 
         Engine               engine(cfg);
         std::vector<int32_t> prompt_ids;
 
         if (!o.check_oracle.empty()) {
-            const Oracle ref          = load_oracle(o.check_oracle, cfg.capacity, engine.vocab_size());
-            const auto   logits       = engine.eval_last_logits(ref.prompt);
+            const Oracle ref    = load_oracle(o.check_oracle, cfg.capacity, engine.vocab_size());
+            const auto   logits = engine.eval_last_logits(ref.prompt);
             check_logits(logits, engine.vocab_size());
             double       max_diff     = 0.0;
             const double kld          = topk_kl_divergence(ref.topk, logits, max_diff);
@@ -365,10 +374,10 @@ int main(int argc, char ** argv) {
             ora.prompt      = prompt_ids;
             const auto logs = engine.eval_last_logits(prompt_ids);
             check_logits(logs, engine.vocab_size());
-            ora.topk        = topk_logits(logs, 64);
-            const auto gen  = (o.mode == "m4") ? engine.generate_m4(prompt_ids, o.max_tokens, o.depth, true) :
-                                                 engine.generate_m3(prompt_ids, o.max_tokens, true);
-            ora.generated   = gen.tokens;
+            ora.topk       = topk_logits(logs, 64);
+            const auto gen = (o.mode == "m4") ? engine.generate_m4(prompt_ids, o.max_tokens, o.depth, true) :
+                                                engine.generate_m3(prompt_ids, o.max_tokens, true);
+            ora.generated  = gen.tokens;
             save_oracle(o.dump_oracle, ora);
             std::fprintf(stderr, "Saved oracle to %s (prompt=%zu, gen=%zu, top1=%d)\n", o.dump_oracle.c_str(),
                          ora.prompt.size(), ora.generated.size(), ora.topk.empty() ? -1 : ora.topk[0].first);
@@ -395,7 +404,7 @@ int main(int argc, char ** argv) {
             ttft_ms.push_back(last.ttft_ms);
             total_ms.push_back(last.total_ms);
             if (o.spec_stats) {
-                for (int depth = 0; depth <= 3; ++depth) {
+                for (int depth = 0; depth <= 7; ++depth) {
                     const auto & s = last.by_depth[depth];
                     if (!s.cycles) {
                         continue;

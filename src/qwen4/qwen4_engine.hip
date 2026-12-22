@@ -1,3 +1,5 @@
+#include "dflash2_gguf.hpp"
+#include "dflash2_kernels.hpp"
 #include "flash_attention.hpp"
 #include "m4_attention.hpp"
 #include "m4_megakernel.hpp"
@@ -525,6 +527,24 @@ struct TileGraph {
 };
 
 struct Qwen4Engine::Impl {
+    struct Draft {
+        GGUFFile  file;
+        uint8_t * bank = nullptr;
+        float *   features, *x, *norm, *conv, *dyn, *q, *k, *v, *attn, *out, *gate, *up, *scale, *logits, *selector;
+        int8_t *  quant;
+        int *     partial, *ids;
+        __half *  ring;
+
+        Matrix matrix(const std::string & name) const {
+            const auto & t = file.tensor(name);
+            return { bank + t.offset, 8, int(t.dims[0]), int(t.dims[1]) };
+        }
+
+        const float * weight(const std::string & name) const {
+            return reinterpret_cast<const float *>(bank + file.tensor(name).offset);
+        }
+    } draft{};
+
     BatchMemory  memory{};
     EngineConfig cfg;
     GGUFFile     gguf;
@@ -670,8 +690,8 @@ struct Qwen4Engine::Impl {
     unsigned       last_dense_mask   = 0;
     uint64_t       graph_clock       = 0;
     int            max_snaps         = 3;
-    hipGraphExec_t graph_exec[4]     = {};
-    hipGraphExec_t qsa_graph_exec[4] = {};
+    hipGraphExec_t graph_exec[8]     = {};
+    hipGraphExec_t qsa_graph_exec[8] = {};
 
     // Captures bind history addresses. Canonical slot order makes a bit mask
     // sufficient for AR. Disjoint keys identify sequential verification spans.
@@ -770,6 +790,10 @@ struct Qwen4Engine::Impl {
         if (cfg.parallel < 1 || cfg.parallel > kMaxARRows || cfg.max_batch_rows < 1 ||
             cfg.max_batch_rows > kMaxARRows || cfg.prefill_chunk < 1 || (cfg.enable_mtp && cfg.speculative_slots < 1)) {
             throw std::invalid_argument("invalid Qwen4 batch configuration");
+        }
+        if (!cfg.dflash2_path.empty() &&
+            (cfg.parallel != 1 || !cfg.enable_mtp || !gguf.has_tensor("blk.40.nextn.eh_proj.weight"))) {
+            throw std::invalid_argument("DFlash2 requires single-stream Qwen4 MTP");
         }
         slots.resize(cfg.parallel);
         hip_check(hipStreamCreate(&stream), "hipStreamCreate");
@@ -972,7 +996,8 @@ struct Qwen4Engine::Impl {
         const size_t ub         = static_cast<size_t>(prefill_ub);
         // Verification packs several rows per predictor, even with only two clients.
         const int    predictors = has_mtp_block ? std::min(cfg.parallel, cfg.speculative_slots) : 0;
-        const size_t dec        = std::max(4, std::min(std::max(cfg.parallel, 4 * predictors), cfg.max_batch_rows));
+        const size_t dec        = std::max(cfg.dflash2_path.empty() ? 4 : 8,
+                                    std::min(std::max(cfg.parallel, 4 * predictors), cfg.max_batch_rows));
         // Stream-ordered lifetimes: PLE, HC, GDN/attention and FFN never overlap.
         // Keep PLE embeddings, HC residuals and projected Q/K/V live across spans.
         const size_t attn_rows = std::min(ub, size_t(kQSATopK));
@@ -1088,6 +1113,9 @@ struct Qwen4Engine::Impl {
         if (has_mtp_block) {
             allocate_snapshots(predictors);
         }
+        if (!cfg.dflash2_path.empty()) {
+            allocate_draft();
+        }
     }
 
     // Size the shared pool after weights, histories and scratch. Each four-row
@@ -1096,7 +1124,9 @@ struct Qwen4Engine::Impl {
         constexpr size_t conv = 8192 * 3, gdn = 32 * 128 * 128, ple = 9 * kHCDim;
         const size_t     bytes = (30 * (conv + gdn) + (has_ple ? ple : 0)) * sizeof(float);
         max_snaps              = std::max(3, std::min(3 * predictors, 3 * cfg.max_batch_rows / 4));
-        if (max_snaps > 3) {
+        if (!cfg.dflash2_path.empty()) {
+            max_snaps = 7;
+        } else if (max_snaps > 3) {
             size_t free = 0, total = 0;
             hip_check(hipMemGetInfo(&free, &total), "snapshot budget");
             size_t room = free - std::min(free, cfg.memory_reserve_bytes);
@@ -1122,13 +1152,129 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    void allocate_draft() {
+        if (vocab != 248320 || (head.type != 14 && head.type != 8 && head.type != repack::TypeMQ4)) {
+            throw std::runtime_error("DFlash2 needs a 248320-row Qwen4 Q6_K, Q8_0 or MQ4 head");
+        }
+        auto & d           = draft;
+        d.file             = load_qwen4_dflash2(cfg.dflash2_path);
+        const size_t bytes = d.file.payload_span_bytes();
+        size_t       available, total;
+        hip_check(hipMemGetInfo(&available, &total), "DFlash2 memory");
+        // Include the prefill feature bank, F16 ring, block scratch and logits.
+        const size_t need   = bytes + size_t(prefill_ub) * 10240 * 4 + (size_t(24) << 20);
+        const size_t budget = cfg.memory_cap_bytes ? std::min(cfg.memory_cap_bytes, total) : total;
+        if (budget < cfg.memory_reserve_bytes || available < cfg.memory_reserve_bytes ||
+            allocated_bytes + need > budget - cfg.memory_reserve_bytes || need > available - cfg.memory_reserve_bytes) {
+            throw std::runtime_error("insufficient memory for DFlash2 plus reserve");
+        }
+        d.bank = alloc<uint8_t>(bytes);
+        hip_check(hipMemcpy(d.bank, d.file.mapped_data() + d.file.tensor_data_offset(), bytes, hipMemcpyHostToDevice),
+                  "upload DFlash2");
+        memory.weights += bytes;
+        d.features = alloc<float>(size_t(prefill_ub) * 10240);
+        d.ring     = alloc<__half>(5 * 2048 * 512);
+        memory.histories += 5 * 2048 * 512 * sizeof(__half);
+        d.x        = alloc<float>(16 * 2048);
+        d.norm     = alloc<float>(16 * 2048);
+        d.conv     = alloc<float>(8 * 2048);
+        d.dyn      = alloc<float>(8 * 512);
+        d.q        = alloc<float>(8 * 2048);
+        d.k        = alloc<float>(16 * 256);
+        d.v        = alloc<float>(16 * 256);
+        d.attn     = alloc<float>(8 * 2048);
+        d.out      = alloc<float>(8 * 2048);
+        d.gate     = alloc<float>(8 * 6144);
+        d.up       = alloc<float>(8 * 6144);
+        d.quant    = alloc<int8_t>(16 * 10240);
+        d.scale    = alloc<float>(16 * 320);
+        d.logits   = alloc<float>(8 * vocab);
+        d.selector = alloc<float>(8 * 256);
+        d.partial  = alloc<int>(7 * 128 * 16);
+        d.ids      = alloc<int>(7 * 16);
+    }
+
+    void draft_quant(const float * x, int rows, int cols) {
+        qwen4_quant_f32_kernel<<<rows * cols / 256, 256, 0, stream>>>(x, draft.quant, draft.scale, rows * cols / 32);
+    }
+
+    void draft_linear(const std::string & name, float * out, int rows) {
+        project_dense(draft.matrix(name), draft.quant, draft.scale, out, rows);
+    }
+
+    void warm_draft(int pos, int count) {
+        auto & d = draft;
+        for (int off = 0; off < count; off += 16) {
+            const int n = std::min(count - off, 16);
+            draft_quant(d.features + off * 10240, n, 10240);
+            draft_linear("fc.weight", d.x, n);
+            df2::norm<<<n, 256, 0, stream>>>(d.x, d.weight("enc.output_norm.weight"), d.norm);
+            draft_quant(d.norm, n, 2048);
+            for (int l = 0; l < 5; ++l) {
+                const auto p = "blk." + std::to_string(l) + ".attn_";
+                draft_linear(p + "k.weight", d.k, n);
+                draft_linear(p + "v.weight", d.v, n);
+                df2::rotate<<<n * 2, 32, 0, stream>>>(d.k, d.weight(p + "k_norm.weight"), 2, pos + off);
+                df2::store<<<n, 256, 0, stream>>>(d.k, d.v, d.ring + l * 2048 * 512, pos + off);
+            }
+        }
+        hip_check(hipGetLastError(), "DFlash2 warm");
+    }
+
+    void propose(int pos, int * batch) {
+        auto & d = draft;
+        std::fill(batch + 1, batch + 8, 248077);
+        hip_check(hipMemcpyAsync(d_tokens, batch, 8 * sizeof(int), hipMemcpyHostToDevice, stream), "DFlash2 anchor");
+        embed_init_kernel<false><<<dim3(8, 8), 256, 0, stream>>>(embedding, d_tokens, d.x, 8);
+        for (int l = 0; l < 5; ++l) {
+            const auto p = "blk." + std::to_string(l) + ".";
+            for (bool ffn : { false, true }) {
+                const auto b = p + (ffn ? "ffn_" : "attn_");
+                df2::norm<<<8, 256, 0, stream>>>(d.x, d.weight(b + "norm.weight"), d.norm);
+                draft_quant(d.norm, 8, 2048);
+                draft_linear(b + "conv_proj.weight", d.dyn, 8);
+                df2::conv<false><<<64, 256, 0, stream>>>(d.norm, d.dyn, d.weight(b + "conv_base"), d.conv);
+                draft_quant(d.conv, 8, 2048);
+                if (ffn) {
+                    draft_linear(b + "gate.weight", d.gate, 8);
+                    draft_linear(b + "up.weight", d.up, 8);
+                    qwen4_silu_mul_quant_kernel<<<192, 256, 0, stream>>>(d.gate, d.up, d.quant, d.scale, 8 * 192);
+                    draft_linear(b + "down.weight", d.out, 8);
+                } else {
+                    draft_linear(b + "q.weight", d.q, 8);
+                    draft_linear(b + "k.weight", d.k, 8);
+                    draft_linear(b + "v.weight", d.v, 8);
+                    df2::rotate<<<128, 32, 0, stream>>>(d.q, d.weight(b + "q_norm.weight"), 16, pos);
+                    df2::rotate<<<16, 32, 0, stream>>>(d.k, d.weight(b + "k_norm.weight"), 2, pos);
+                    df2::attention<<<128, 256, 0, stream>>>(d.q, d.k, d.v, d.ring + l * 2048 * 512, d.attn, pos);
+                    draft_quant(d.attn, 8, 2048);
+                    draft_linear(b + "output.weight", d.out, 8);
+                }
+                df2::conv<true><<<64, 256, 0, stream>>>(d.out, d.dyn, d.weight(b + "conv_base"), d.x);
+            }
+        }
+        df2::norm<<<7, 256, 0, stream>>>(d.x + 2048, d.weight("output_norm.weight"), d.norm);
+        draft_quant(d.norm, 7, 2048);
+        draft_linear("selector_hidden.weight", d.selector, 7);
+        project_dense(head, d.quant, d.scale, d.logits, 7);
+        df2::top16<false><<<dim3(128, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
+        df2::top16<true><<<dim3(1, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
+        df2::select<<<1, 256, 0, stream>>>(
+            d.logits, d.ids, d.selector, static_cast<const int8_t *>(d.matrix("selector_predecessor.weight").data),
+            static_cast<const int8_t *>(d.matrix("selector_successor.weight").data), d_tokens, vocab);
+        hip_check(hipGetLastError(), "DFlash2 propose");
+        hip_check(hipMemcpyAsync(batch + 1, d_tokens + 1, 7 * sizeof(int), hipMemcpyDeviceToHost, stream),
+                  "DFlash2 ids");
+        hip_check(hipStreamSynchronize(stream), "DFlash2 sync");
+    }
+
     ~Impl() {
         for (auto & g : tile_graphs) {
             if (g.exec) {
                 (void) hipGraphExecDestroy(g.exec);
             }
         }
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             if (graph_exec[i]) {
                 (void) hipGraphExecDestroy(graph_exec[i]);
                 graph_exec[i] = nullptr;
@@ -1475,7 +1621,7 @@ struct Qwen4Engine::Impl {
             return;
         }
         if ((rows > 4 && (w.type == 8 || w.type == repack::TypeRQ8)) ||
-            (cfg.parallel > 1 && rows >= 4 && w.type == repack::TypeMQ4)) {
+            ((rows > 4 || (cfg.parallel > 1 && rows == 4)) && w.type == repack::TypeMQ4)) {
             m4::project_wide(w, q, scale, out, rows, stream);
             return;
         }
@@ -1561,10 +1707,12 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        if (tile && !sparse && n_tokens > 1) {
+        if (!is_prefill && !sparse && ((tile && n_tokens > 1) || n_tokens > 4)) {
+            // Wide sequential verification shares a cache across rows. KV
+            // preparation precedes attention and each row has its own causal end.
             m4::AttentionCaches caches{};
             for (int r = 0; r < n_tokens; ++r) {
-                auto & state    = row_state(r);
+                auto & state    = tile ? row_state(r) : st;
                 caches.key[r]   = state.kc;
                 caches.value[r] = state.vc;
             }
@@ -1654,8 +1802,8 @@ struct Qwen4Engine::Impl {
             qwen4_attn_prep_kv_dev_kernel<<<dim3(18, n_tokens), 256, 0, stream>>>(
                 d_qkv_split + row * 8192, d_attn_k + row * 512, d_attn_v + row * 512, lw.q_norm, lw.k_norm, d_attn_q,
                 st.kc, st.vc, d_pos, cfg.capacity, n_tokens, cfg.kv_q8, freq_base, rms_eps);
-            qsa_pool_norm_rope_dev_kernel<<<1, kIdxDim, 0, stream>>>(st.idx_k_cache, lw.idx_k_norm, st.idx_k_blk, d_pos,
-                                                                     n_tokens, freq_base, rms_eps);
+            qsa_pool_norm_rope_dev_kernel<<<(n_tokens + 3) / 4, kIdxDim, 0, stream>>>(
+                st.idx_k_cache, lw.idx_k_norm, st.idx_k_blk, d_pos, n_tokens, freq_base, rms_eps);
             auto * idx_q = d_idx_q + row * kIdxHeads * kIdxDim;
             qsa_norm_rope_q_dev_kernel<<<dim3(kIdxHeads, n_tokens), kIdxDim, 0, stream>>>(idx_q, lw.idx_q_norm, d_pos,
                                                                                           n_tokens, freq_base, rms_eps);
@@ -2094,6 +2242,9 @@ struct Qwen4Engine::Impl {
             const bool already_normed = (i > 0 && !lw.has_ple);
             run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, n_tokens, nullptr,
                                already_normed);
+            if (draft.bank && i >= 20 && i <= 36 && i % 4 == 0) {
+                df2::tap<<<n_tokens * 8, 256, 0, stream>>>(d_mixed_bf16, draft.features, (i - 20) / 4);
+            }
             if (!lw.is_attn) {
                 dispatch_dense_bf16(lw.qkv_gate, d_mixed_bf16, d_qkv_gate, nullptr, n_tokens, 0, stream);
                 dispatch_dense_bf16(lw.beta_alpha, d_mixed_bf16, d_ba, nullptr, n_tokens, 0, stream);
@@ -2158,6 +2309,9 @@ struct Qwen4Engine::Impl {
             }
             const bool already_normed = (i > 0 && !lw.has_ple);
             run_hc_mix_decode(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, already_normed, n_tokens);
+            if (draft.bank && i >= 20 && i <= 36 && i % 4 == 0) {
+                df2::tap<<<n_tokens * 8, 256, 0, stream>>>(d_mixed, draft.features, (i - 20) / 4);
+            }
 
             if (!lw.is_attn) {
                 project_dense(lw.qkv_gate, d_mixed_q8, d_mixed_d, d_qkv_gate, n_tokens);
@@ -2193,6 +2347,13 @@ struct Qwen4Engine::Impl {
                     qwen4_gdn_recur_sigmoid_quant_kernel<<<dim3(32, n_tokens), 512, 0, stream>>>(
                         d_qkv_split, d_qkv_gate, d_ba, lw.dt_bias, lw.decay_a, lw.ssm_norm, gdn, nullptr, d_out4k_q8,
                         d_out4k_d, 1, true, rms_eps);
+                } else if (n_tokens > 4) {
+                    qwen4_gdn_conv_norm_kernel<8><<<64, 128, 0, stream>>>(d_qkv_gate, lw.conv_w, states[i].conv_hist,
+                                                                          states[i].conv_hist_bak, d_qkv_split,
+                                                                          n_tokens, commit_state, rms_eps);
+                    qwen4_gdn_recur_sigmoid_quant_kernel<8><<<32, 512, 0, stream>>>(
+                        d_qkv_split, d_qkv_gate, d_ba, lw.dt_bias, lw.decay_a, lw.ssm_norm, states[i].gdn_state,
+                        states[i].gdn_state_bak, d_out4k_q8, d_out4k_d, n_tokens, commit_state, rms_eps);
                 } else {
                     qwen4_gdn_conv_norm_kernel<<<64, 128, 0, stream>>>(
                         d_qkv_gate, lw.conv_w, states[i].conv_hist, (n_tokens > 1) ? states[i].conv_hist_bak : nullptr,
@@ -2236,7 +2397,7 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    // Decode up to four sequential tokens or up to sixteen independent AR rows.
+    // Decode up to eight sequential tokens or up to sixteen independent AR rows.
     void decode_batch(const int32_t *    tokens,
                       int                base_pos,
                       int                n_tokens,
@@ -2248,7 +2409,16 @@ struct Qwen4Engine::Impl {
         m4::Control ctrl{};
         ctrl.tokens = (n_tokens - 1) % 4 + 1;
         hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl h2d");
-        hip_check(hipMemcpyAsync(d_attn_base, tile ? tile->positions : &base_pos, sizeof(int) * (tile ? n_tokens : 1),
+        int positions[8];
+        if (!tile) {
+            if (n_tokens > 4 && (!draft.bank || n_tokens > 8)) {
+                throw std::invalid_argument("invalid verification width");
+            }
+            for (int r = 0; r < n_tokens; ++r) {
+                positions[r] = base_pos + r;
+            }
+        }
+        hip_check(hipMemcpyAsync(d_attn_base, tile ? tile->positions : positions, sizeof(int) * n_tokens,
                                  hipMemcpyHostToDevice, stream),
                   "base h2d");
         hip_check(hipMemcpyAsync(d_tokens, tokens, size_t(n_tokens) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
@@ -2268,7 +2438,7 @@ struct Qwen4Engine::Impl {
         }
 
         const bool graphable =
-            want_logits && commit_state && n_tokens >= 1 && n_tokens <= (tile ? kMaxARRows : 4) && (!tile || cached);
+            want_logits && commit_state && n_tokens >= 1 && n_tokens <= (tile ? kMaxARRows : 8) && (!tile || cached);
         if (graphable) {
             if (!tile && slot) {
                 cached = graph_for((is_sparse ? (1u << 17) : (1u << 16)) | (slot << 3) | n_tokens);
@@ -2513,7 +2683,10 @@ struct Qwen4Engine::Impl {
         hip_check(hipStreamSynchronize(stream), "shared draft sync");
     }
 
-    int32_t run_prefill_all(const std::vector<int32_t> & prompt, bool fill_mtp = false, int * last_row_out = nullptr) {
+    int32_t run_prefill_all(const std::vector<int32_t> & prompt,
+                            bool                         fill_mtp     = false,
+                            int *                        last_row_out = nullptr,
+                            bool                         fill_draft   = false) {
         reset();
         const int n = int(prompt.size());
         if (n <= 0 || n >= cfg.capacity) {
@@ -2524,6 +2697,9 @@ struct Qwen4Engine::Impl {
         for (int off = 0; off < n; off += prefill_ub) {
             const int cnt = std::min(prefill_ub, n - off);
             prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
+            if (fill_draft && off + cnt > n - 2048) {
+                warm_draft(off, cnt);
+            }
             last_cnt = cnt;
         }
         const int row = (last_cnt <= 4) ? (last_cnt - 1) : 0;
@@ -3079,10 +3255,13 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                                            int                          draft_depth,
                                            bool                         ignore_eos,
                                            const TokenCallback &        on_token) {
+    if (draft_depth < 0 || draft_depth > (impl_->draft.bank ? 7 : 3) || (impl_->draft.bank && draft_depth < 4)) {
+        throw std::invalid_argument("Expected MTP depth 0..3 or DFlash2 depth 4..7");
+    }
     if (!impl_->has_mtp_block || draft_depth <= 0) {
         return generate_ar(prompt_tokens, max_tokens, ignore_eos, on_token);
     }
-    draft_depth = std::min(draft_depth, 3);
+    bool use_block = impl_->draft.bank && prompt_tokens.size() < 8192;
 
     GenerationResult res{};
     res.prompt_tokens = int(prompt_tokens.size());
@@ -3091,7 +3270,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     }
     const auto t0        = Clock::now();
     int        logit_row = 0;
-    int32_t    token     = impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row);
+    int32_t    token     = impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row, use_block);
     const auto t_first   = Clock::now();
     res.prefill_ms       = elapsed_ms(t0, t_first);
     res.ttft_ms          = res.prefill_ms;
@@ -3106,26 +3285,28 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
 
     int        pos = res.prompt_tokens;
     auto &     seq = impl_->slots[0];
-    DraftDepth policy(draft_depth);
+    DraftDepth policy(std::min(3, draft_depth));
 
     if (!res.stopped_eog && !cancelled) {
         while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
-            const int rem = std::min(max_tokens - int(res.tokens.size()), impl_->cfg.capacity - pos);
-            const int depth =
-                std::min({ policy.depth(), std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
+            const int  rem    = std::min(max_tokens - int(res.tokens.size()), impl_->cfg.capacity - pos);
+            const int  depth  = std::min({ use_block ? draft_depth : policy.depth(), std::max(0, rem - 1),
+                                           std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
             const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
             const bool warm   = (sparse ? impl_->qsa_graph_exec : impl_->graph_exec)[depth] != nullptr;
             const auto start  = Clock::now();
 
-            // 1. Draft `depth` tokens in a chained GPU graph pass (single end-of-chain sync).
-            const bool trace    = impl_->cfg.spec_stats && depth >= 0 && depth < 4;
-            int32_t    batch[4] = { token, 0, 0, 0 };
-            if (depth > 0) {
+            const bool trace       = impl_->cfg.spec_stats && depth >= 0 && depth < 8;
+            int32_t    batch[8]    = { token };
+            const bool block_cycle = use_block;
+            if (use_block && depth > 0) {
+                impl_->propose(pos, batch);
+            } else if (depth > 0) {
                 impl_->run_mtp_chain(seq, token, seq.mtp_pos, depth, impl_->cfg.draft_vocab_limit, batch + 1,
                                      logit_row);
             }
 
-            // 2. Verify all `rows` tokens in one trunk pass (snapshots t=0,1,2 in-kernel).
+            // 2. Verify all `rows` tokens in one trunk pass (snapshots for each rejectable prefix in-kernel).
             const auto   verify_start = trace ? Clock::now() : Clock::time_point{};
             const int    rows         = 1 + depth;
             const size_t hist_sz      = seq.token_history.size();
@@ -3133,13 +3314,13 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 seq.token_history.push_back(batch[r]);
             }
             impl_->decode_batch(batch, pos, rows, true, true, 0);
-            int32_t verified[4] = {};
+            int verified[8];
             impl_->read_tokens(verified, rows);
             const auto commit_start = trace ? Clock::now() : Clock::time_point{};
 
             // 3. Greedy speculative acceptance check.
             int accepted = 0;
-            while (accepted < depth && verified[accepted] == batch[1 + accepted]) {
+            while (accepted < depth && verified[accepted] == batch[accepted + 1]) {
                 ++accepted;
             }
             const int32_t next_tok = verified[accepted];
@@ -3152,10 +3333,14 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 for (auto & state : seq.states) {
                     state.pooled_blks = std::min(state.pooled_blks, (pos + accepted + 1) / kQSARatio);
                 }
-            } else if (depth > 0) {
+            }
+            if (use_block) {
+                impl_->warm_draft(pos, accepted + 1);
+                impl_->prefill_mtp_kv(seq, impl_->d_trunk_last, pos, accepted + 1);
+            } else if (accepted == depth && depth > 0) {
                 impl_->save_mtp_hidden(seq, depth - 1);
                 impl_->run_mtp_kv_fill(seq, batch[depth], seq.mtp_pos + depth);
-            } else if (rem > 1) {
+            } else if (depth == 0 && rem > 1) {
                 // AR pause: pair this token with the previous trunk hidden
                 // before save_mtp_hidden overwrites it. Keep blk.40 ready to probe.
                 impl_->run_mtp_kv_fill(seq, token, seq.mtp_pos);
@@ -3165,11 +3350,17 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             res.spec_drafted += depth;
             res.spec_accepted += accepted;
             pos += (accepted + 1);
-            seq.mtp_pos += (accepted + 1);
-            seq.mtp_state.pooled_blks = std::min(seq.mtp_state.pooled_blks, seq.mtp_pos / kQSARatio);
-            impl_->save_mtp_hidden(seq, accepted);
+            if (use_block) {
+                if ((res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles) || pos >= 8192) {
+                    use_block = false;
+                }
+            } else {
+                seq.mtp_pos += (accepted + 1);
+                seq.mtp_state.pooled_blks = std::min(seq.mtp_state.pooled_blks, seq.mtp_pos / kQSARatio);
+                impl_->save_mtp_hidden(seq, accepted);
+            }
             const auto finish = Clock::now();
-            if (depth == policy.depth()) {
+            if (!block_cycle && depth == policy.depth()) {
                 policy.observe(accepted, warm ? elapsed_ms(start, finish) : 0.0);
             }
             if (trace) {
@@ -3181,7 +3372,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 if (accepted < depth) {
                     ++s.rejected;
                     const int limit = impl_->cfg.draft_vocab_limit;
-                    s.above_prefix += limit > 0 && next_tok >= limit;
+                    s.above_prefix += !block_cycle && limit > 0 && next_tok >= limit;
                 }
                 s.draft_ms += elapsed_ms(start, verify_start);
                 s.verify_ms += elapsed_ms(verify_start, commit_start);
