@@ -50,6 +50,13 @@ the same KLD and maximum difference as the fused build. These checks
 use the benchmark's repeated synthetic prompt and do not establish exact
 equivalence on arbitrary prompts.
 
+The [real-text copy controls](phase9-prefill-batching.md) found that the
+baseline could record different prompt predictions on its two oracle passes.
+Serializing copies restored exact 32-token agreement at both batch sizes.
+`81ade7b` records an event after each PLE upload and waits before reusing
+that bank. `gungnir-bench` now rejects a GNOR file when its first generated
+token does not share the highest stored prompt logit, on both save and load.
+
 ## Warm ABBA
 
 `gungnir-bench --mode m3 --max-tokens 2 --reps 1 --warmup 1`, with one

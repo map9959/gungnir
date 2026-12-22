@@ -169,7 +169,25 @@ struct Oracle {
     std::vector<std::pair<int32_t, float>> topk;
 };
 
+// Logit capture and greedy generation run separate prefills. A mismatch
+// between those passes makes the reference unusable, even with zero KL.
+void check_oracle_seed(const Oracle & o) {
+    if (o.generated.empty() || o.topk.empty()) {
+        throw std::runtime_error("missing oracle prediction");
+    }
+    const auto best = std::max_element(o.topk.begin(), o.topk.end(),
+                                       [](const auto & a, const auto & b) { return a.second < b.second; });
+    for (const auto & [id, logit] : o.topk) {
+        if (id == o.generated.front() && logit == best->second) {
+            return;
+        }
+    }
+    throw std::runtime_error("oracle first token " + std::to_string(o.generated.front()) +
+                             " disagrees with prompt argmax " + std::to_string(best->first));
+}
+
 void save_oracle(const std::string & path, const Oracle & o) {
+    check_oracle_seed(o);
     std::ofstream f(path, std::ios::binary);
     if (!f) {
         throw std::runtime_error("cannot open oracle for write: " + path);
@@ -240,6 +258,7 @@ Oracle load_oracle(const std::string & path, int capacity, int vocab) {
     if (f.peek() != std::istream::traits_type::eof() || f.bad()) {
         throw std::runtime_error("unexpected trailing oracle data: " + path);
     }
+    check_oracle_seed(o);
     return o;
 }
 
