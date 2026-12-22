@@ -3211,10 +3211,10 @@ __global__ __launch_bounds__(256) void qsa_group_union_kernel(const int32_t * __
     }
 }
 
-// Block-grouped RDNA3.5 FP16 WMMA QSA Sparse GQA Prefill (16 query tokens x 2 Q heads sharing 1 KV head!).
-// Grid: dim3(8, (T+15)/16), Block: 128 (4 waves). Mirrors wmma_flash_d256: 30.3 KiB LDS (2 CTAs/CU), 100% exact QSA!
+// Block-grouped RDNA3.5 FP16 WMMA QSA Sparse GQA Prefill (16 query tokens x 4 Q heads sharing 1 KV head!).
+// Grid: dim3(4, (T+15)/16), Block: 256 (8 waves). Each CTA stages K/V once for all four heads.
 template <bool KvQ8>
-__global__ __launch_bounds__(128) void qsa_sparse_grouped_wmma_prefill(const float * __restrict__ q_all,
+__global__ __launch_bounds__(256) void qsa_sparse_grouped_wmma_prefill(const float * __restrict__ q_all,
                                                                        const float * __restrict__ qgate,
                                                                        const void * __restrict__ kc,
                                                                        const void * __restrict__ vc,
@@ -3235,35 +3235,35 @@ __global__ __launch_bounds__(128) void qsa_sparse_grouped_wmma_prefill(const flo
         return v;
     };
 
-    __shared__ _Float16 q_s[32][264];
+    __shared__ _Float16 q_s[64][264];
 
     __shared__ union {
         _Float16 k[32][136];
         _Float16 vt[128][40];
-        float    sf[32][32];
+        float    sf[64][32];
     } scratch;
 
-    __shared__ _Float16 p_h[32][40];
+    __shared__ _Float16 p_h[64][40];
     __shared__ int      s_pos[32];
     __shared__ uint32_t s_msk[32];
-    __shared__ float    m_s[32], d_s[32], corr_s[32];
+    __shared__ float    m_s[64], d_s[64], corr_s[64];
 
-    const int pair = int(blockIdx.x);  // 0..7 (each pair = 2 Q heads sharing 1 KV head)
-    const int g    = int(blockIdx.y);  // query group of 16 tokens
-    const int q0   = g * 16;
+    const int quartet = int(blockIdx.x);
+    const int g       = int(blockIdx.y);  // query group of 16 tokens
+    const int q0      = g * 16;
     if (q0 >= n_tokens) {
         return;
     }
-    const int kvh  = pair >> 2;  // 0..1
-    const int h0   = pair * 2;   // 0, 2, ..., 14
+    const int kvh  = quartet >> 1;  // 0..1
+    const int h0   = quartet * 4;
     const int tid  = int(threadIdx.x);
-    const int wave = tid >> 5;   // 0..3
+    const int wave = tid >> 5;   // 0..7
     const int lane = tid & 31;
-    const int wq   = wave >> 1;  // 0..1 (selects Q head h0 + wq)
+    const int wq   = wave >> 1;  // 0..3 (selects Q head h0 + wq)
     const int wh   = wave & 1;   // 0..1 (selects KV cols 0..15 vs 16..31, or D halves)
 
-    // Load 2 Q heads x 16 query tokens into q_s[0..31][0..255] (pre-scaled by 0.0625).
-    for (int idx = tid; idx < 32 * 64; idx += 128) {
+    // Load 4 Q heads x 16 query tokens into q_s[0..63][0..255] (pre-scaled by 0.0625).
+    for (int idx = tid; idx < 64 * 64; idx += 256) {
         const int lr = idx >> 6;
         const int d4 = (idx & 63) << 2;
         const int qh = h0 + (lr >> 4);
@@ -3281,7 +3281,7 @@ __global__ __launch_bounds__(128) void qsa_sparse_grouped_wmma_prefill(const flo
             q_s[lr][d4 + 3] = 0;
         }
     }
-    if (tid < 32) {
+    if (tid < 64) {
         m_s[tid] = -INFINITY;
         d_s[tid] = 0.0f;
     }
@@ -3315,7 +3315,7 @@ __global__ __launch_bounds__(128) void qsa_sparse_grouped_wmma_prefill(const flo
 #pragma unroll
         for (int dh = 0; dh < 2; ++dh) {
             const int d_off = dh * 128;
-            for (int idx = tid; idx < 32 * 16; idx += 128) {
+            for (int idx = tid; idx < 32 * 16; idx += 256) {
                 const int lk  = idx >> 4;
                 const int d8  = (idx & 15) << 3;
                 const int pos = s_pos[lk];
@@ -3365,7 +3365,7 @@ __global__ __launch_bounds__(128) void qsa_sparse_grouped_wmma_prefill(const flo
         }
         __syncthreads();
 
-        // Online softmax: 4 waves x 8 rows = 32 rows, 32 lanes = 32 KV cols.
+        // Online softmax: 8 waves x 8 rows = 64 rows, 32 lanes = 32 KV cols.
         const int      pos_l = s_pos[lane];
         const uint32_t msk_l = s_msk[lane];
 #pragma unroll
@@ -3403,7 +3403,7 @@ __global__ __launch_bounds__(128) void qsa_sparse_grouped_wmma_prefill(const flo
 #pragma unroll
         for (int dh = 0; dh < 2; ++dh) {
             const int d_off = dh * 128;
-            for (int idx = tid; idx < 32 * 16; idx += 128) {
+            for (int idx = tid; idx < 32 * 16; idx += 256) {
                 const int lk  = idx >> 4;
                 const int d8  = (idx & 15) << 3;
                 const int pos = s_pos[lk];

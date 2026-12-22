@@ -928,7 +928,7 @@ void test_gdn_512_and_qsa_splitkv() {
     qwen4_attn_gate_quant_kernel<<<dim3(16, TG), 256>>>(dg_ao, dg_g, nullptr, nullptr, dg_b1, TG);
     qsa_group_union_kernel<<<g_groups, 256>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
     qsa_sparse_grouped_wmma_prefill<false>
-        <<<dim3(8, g_groups), 128>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base, cap, TG, g_blks);
+        <<<dim3(4, g_groups), 256>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base, cap, TG, g_blks);
     std::vector<uint16_t> gb1(TG * 4096), gb2(TG * 4096);
     std::vector<float>    gf1(TG * 4096), gf2(TG * 4096);
     check_hip(hipMemcpy(gb1.data(), dg_b1, gb1.size() * 2, hipMemcpyDeviceToHost), "gb1");
