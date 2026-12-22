@@ -35,6 +35,7 @@ struct Options {
     int         prefill_gdn  = 1;  // 1=ordered, 0=step
     bool        ignore_eos   = true;
     bool        print_text   = false;
+    bool        spec_stats   = false;
     bool        kv_q8        = false;
     std::string repack_mode  = "none";
     std::string dump_oracle;
@@ -63,6 +64,7 @@ void usage() {
                  "  --repack MODE         Load-time weight repacking: none|rq8|mq4-dense|mq4 (default: none)\n"
                  "  --stop-eos            Stop on EOG token instead of fixed max-tokens\n"
                  "  --print-text          Print decoded output text to stderr\n"
+                 "  --spec-stats          Report Qwen4 MTP wall times and rejections by depth per timed run\n"
                  "  --dump-oracle FILE    Save frozen reference oracle (prompt IDs, top-64 logits, greedy tokens)\n"
                  "  --check-oracle FILE   Verify current engine against frozen oracle (KLD + greedy token match)\n");
 }
@@ -115,6 +117,8 @@ Options parse_args(int argc, char ** argv) {
             o.ignore_eos = false;
         } else if (a == "--print-text") {
             o.print_text = true;
+        } else if (a == "--spec-stats") {
+            o.spec_stats = true;
         } else if (a == "--dump-oracle") {
             o.dump_oracle = need(i, "--dump-oracle");
         } else if (a == "--check-oracle") {
@@ -130,6 +134,9 @@ Options parse_args(int argc, char ** argv) {
     }
     if (o.model.empty()) {
         throw std::invalid_argument("--model is required");
+    }
+    if (o.reps < 1 || o.warmup < 0) {
+        throw std::invalid_argument("require --reps >= 1 and --warmup >= 0");
     }
     return o;
 }
@@ -289,6 +296,7 @@ int main(int argc, char ** argv) {
         cfg.draft_vocab_limit = o.draft_vocab;
         cfg.kv_q8             = o.kv_q8;
         cfg.repack_mode       = o.repack_mode;
+        cfg.spec_stats        = o.spec_stats;
 
         Engine               engine(cfg);
         std::vector<int32_t> prompt_ids;
@@ -341,12 +349,28 @@ int main(int argc, char ** argv) {
 
         std::vector<double> prefill_tps, decode_tps, ttft_ms, total_ms;
         GenerationResult    last;
+        std::ostringstream  diagnostics;
+        bool                first = true;
         for (int r = 0; r < o.reps; ++r) {
             last = run_once();
             prefill_tps.push_back(last.prefill_tps);
             decode_tps.push_back(last.decode_tps);
             ttft_ms.push_back(last.ttft_ms);
             total_ms.push_back(last.total_ms);
+            if (o.spec_stats) {
+                for (int depth = 0; depth <= 3; ++depth) {
+                    const auto & s = last.by_depth[depth];
+                    if (!s.cycles) {
+                        continue;
+                    }
+                    diagnostics << (first ? "" : ",") << "{\"rep\":" << r << ",\"depth\":" << depth
+                                << ",\"cycles\":" << s.cycles << ",\"accepted\":" << s.accepted
+                                << ",\"rejected_cycles\":" << s.rejected << ",\"above_prefix\":" << s.above_prefix
+                                << ",\"draft_ms\":" << s.draft_ms << ",\"verify_ms\":" << s.verify_ms
+                                << ",\"commit_submit_ms\":" << s.commit_ms << "}";
+                    first = false;
+                }
+            }
         }
 
         if (o.print_text) {
@@ -379,12 +403,13 @@ int main(int argc, char ** argv) {
             "\"decode_tps_median\":%.3f,\"decode_tps_range\":[%.3f,%.3f],"
             "\"total_ms_median\":%.3f,"
             "\"spec_cycles\":%d,\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.4f"
-            "}\n",
+            "%s}\n",
             o.mode.c_str(), engine.tokenizer().info().tier, last.prompt_tokens, last.tokens.size(),
             o.mode == "m4" ? o.depth : 0, o.draft_vocab, o.reps,
             static_cast<double>(engine.gpu_allocated_bytes()) / double(1ull << 30), median(prefill_tps), p_min, p_max,
             median(ttft_ms), median(decode_tps), d_min, d_max, median(total_ms), last.spec_cycles, last.spec_drafted,
-            last.spec_accepted, accept_rate);
+            last.spec_accepted, accept_rate,
+            o.spec_stats ? (",\"spec_by_depth\":[" + diagnostics.str() + "]").c_str() : "");
         return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "gungnir-bench error: %s\n", e.what());

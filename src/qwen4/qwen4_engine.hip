@@ -2932,12 +2932,15 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 std::min({ cur_depth, std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
 
             // 1. Draft `depth` tokens in a chained GPU graph pass (single end-of-chain sync).
+            const bool trace = impl_->cfg.spec_stats && depth >= 0 && depth < 4;
+            const auto draft_start = trace ? Clock::now() : Clock::time_point{};
             int32_t batch[4] = { token, 0, 0, 0 };
             if (depth > 0) {
                 impl_->run_mtp_chain(seq, token, seq.mtp_pos, depth, impl_->cfg.draft_vocab_limit, batch + 1);
             }
 
             // 2. Verify all `rows` tokens in one trunk pass (snapshots t=0,1,2 in-kernel).
+            const auto verify_start = trace ? Clock::now() : Clock::time_point{};
             const int    rows    = 1 + depth;
             const size_t hist_sz = seq.token_history.size();
             for (int r = 0; r < rows; ++r) {
@@ -2946,6 +2949,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             impl_->decode_batch(batch, pos, rows, true, true, 0);
             int32_t verified[4] = {};
             impl_->read_tokens(verified, rows);
+            const auto commit_start = trace ? Clock::now() : Clock::time_point{};
 
             // 3. Greedy speculative acceptance check.
             int accepted = 0;
@@ -2982,6 +2986,21 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             seq.mtp_pos += (accepted + 1);
             seq.mtp_state.pooled_blks = std::min(seq.mtp_state.pooled_blks, seq.mtp_pos / kQSARatio);
             impl_->save_mtp_hidden(seq, accepted);
+            if (trace) {
+                // Wall time between existing synchronization points. Deferred GPU work
+                // from commit can be charged to the next draft; never fence for stats.
+                auto & s = res.by_depth[depth];
+                ++s.cycles;
+                s.accepted += accepted;
+                if (accepted < depth) {
+                    ++s.rejected;
+                    const int limit = impl_->cfg.draft_vocab_limit;
+                    s.above_prefix += limit > 0 && next_tok >= limit;
+                }
+                s.draft_ms += elapsed_ms(draft_start, verify_start);
+                s.verify_ms += elapsed_ms(verify_start, commit_start);
+                s.commit_ms += elapsed_ms(commit_start, Clock::now());
+            }
 
             // Publish accepted drafts + bonus verified token
             for (int a = 0; a < accepted; ++a) {

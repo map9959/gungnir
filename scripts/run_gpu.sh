@@ -21,6 +21,7 @@ WAIT_SEC="${GUNGNIR_LOCK_WAIT:-3600}"
 NO_WAIT=0
 EXCLUSIVE_BUILD=0
 PROFILE_DIR=""
+PMC=""
 SHOW_STATUS=0
 
 usage() {
@@ -36,6 +37,7 @@ Options:
   --bench            Quiet-machine mode: also acquire build lock (alias: --exclusive)
   --exclusive        Alias for --bench
   --profile OUT_DIR  Wrap command with rocprofv3 --kernel-trace --stats (implies --exclusive)
+  --pmc NAME[,NAME]  Collect a compatible counter set in one pass (requires --profile)
   --status           Print current GPU and build lock status and exit
 EOF
 }
@@ -90,8 +92,12 @@ while [[ $# -gt 0 ]]; do
         --bench|--exclusive)
             EXCLUSIVE_BUILD=1; shift ;;
         --profile)
-            [[ $# -ge 2 ]] || { echo "Error: --profile requires a directory" >&2; exit 2; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "Error: --profile requires a directory" >&2; exit 2; }
             PROFILE_DIR="$2"; EXCLUSIVE_BUILD=1; shift 2 ;;
+        --pmc)
+            [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$ ]] ||
+                { echo "Error: --pmc requires comma-separated counter names" >&2; exit 2; }
+            PMC="$2"; shift 2 ;;
         --status)
             SHOW_STATUS=1; shift ;;
         -h|--help)
@@ -120,9 +126,17 @@ if [[ "$EXCLUSIVE_BUILD" -eq 1 ]]; then
 fi
 
 run_cmd=("$@")
+if [[ -n "$PMC" && -z "$PROFILE_DIR" ]]; then
+    echo "Error: --pmc requires --profile" >&2
+    exit 2
+fi
 if [[ -n "$PROFILE_DIR" ]]; then
     mkdir -p "$PROFILE_DIR"
-    run_cmd=(rocprofv3 --kernel-trace --stats -d "$PROFILE_DIR" -- "${run_cmd[@]}")
+    profiler=(rocprofv3 --kernel-trace --stats -d "$PROFILE_DIR")
+    if [[ -n "$PMC" ]]; then
+        profiler+=(--pmc "$PMC")
+    fi
+    run_cmd=("${profiler[@]}" -- "${run_cmd[@]}")
 fi
 
 ROLE="gpu"

@@ -30,6 +30,7 @@ struct EngineConfig {
     int         prefill_chunk        = 256;
     bool        batch_cooperative    = false;
     bool        batch_stats          = false;
+    bool        spec_stats           = false;  // Standalone Qwen4 MTP cycle diagnostics.
 };
 
 struct BatchMemory {
@@ -37,6 +38,16 @@ struct BatchMemory {
     size_t histories = 0;  // all resident trunk histories
     size_t resident  = 0;  // includes workspaces and predictor storage
     size_t deferred  = 0;
+};
+
+struct SpecCycleStats {
+    int    cycles       = 0;
+    int    accepted     = 0;
+    int    rejected     = 0;
+    int    above_prefix = 0;
+    double draft_ms     = 0;
+    double verify_ms    = 0;
+    double commit_ms    = 0;
 };
 
 struct GenerationResult {
@@ -54,6 +65,7 @@ struct GenerationResult {
     int                  spec_accepted   = 0;
     int                  peak_batch_rows = 0;
     bool                 stopped_eog     = false;
+    SpecCycleStats       by_depth[4]{};
 };
 
 struct PrefillSpan {
