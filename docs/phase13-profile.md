@@ -32,6 +32,13 @@ All 14 warm repetitions had zero major faults and storage reads. System
 full memory pressure still increased 12.63 ms during the slower eight-row
 sample and 17.12 / 34.32 ms at twelve. Keep those samples in the range.
 
+A second process reproduced every commit sequence, also with zero major
+faults and reads in all 14 warm samples. In table order, the pairs in
+tokens/ms were .04451/.05365, .07094/.07093, .07598/.07666,
+.06949/.06995, .15319/.15427, .14646/.14769 and .13671/.13713.
+At eight rows the four-sample median was .15328, vs .13742 at twelve
+and .13692 at sixteen. Keep eight as the four-slot control.
+
 For W rows and G mean four-entry groups per layer, fill is `8W/(4G)`;
 `G/(8W)` measures the fraction of grid Y with work. At eight rows the
 32.21 groups average 1.99 useful rows, just 12.4% of a 16-row tile if
@@ -51,3 +58,84 @@ at one row, 22.79 MB at three and 60.78 MB at eight. Even if the grouped
 down buffer entirely missed cache, removing both transfers at eight rows
 would save only 0.18–0.20 ms at the assumed streaming rates. Dispatch
 counts alone cannot establish off-chip traffic.
+
+The archived ID stream also gives the group-size distribution directly.
+For each expert with `c` assignments count `floor(c/4)` full groups and
+one tail if `c % 4` is nonzero. Over 1,920 layer observations at width
+eight, mean counts for one through four live entries were 15.37, 7.68,
+3.35 and 5.80. At width three they were 10.05, 3.46, 2.34 and zero.
+
+## Resource limits
+
+Rechecking the Phase 12 300-token essay trace gives 151 timed targets:
+1/33/77/40 at widths 1/2/3/4. Width three took 26.44 ms summed kernels
+(9.72 routed, 7.18 dense outside shared, 3.11 HC, 1.80 head). In the
+same release's untraced `mode-mtp` run, all three timed repetitions had
+zero major faults and storage reads, 69.37–69.41 tok/s. The first timed
+repetition spent 1,997.07 ms verifying 77 width-three passes, **25.94 ms
+per target including gaps**. The trace's 24.49 ms median gap cannot be
+treated as available launch savings.
+
+Width-three dispatch metadata and static disassembly of that release:
+
+| Kernel | Calls | Threads | VGPR | LDS bytes | Global/buffer load sites | VM wait sites |
+|---|---:|---:|---:|---:|---:|---:|
+| Q4_K gate/up | 24 | 256 | 88 | 512 | 72 | 68 |
+| Q5_K gate/up | 16 | 256 | 96 | 512 | 76 | 74 |
+| Q5_K down | 16 | 128 | 72 | 0 | 54 | 60 |
+| Q6_K down | 24 | 128 | 88 | 0 | 78 | 68 |
+| Q8 GEMV including shared | 170 | 128 | 40 | 0 | 9 | 8 |
+| Q6_K head | 1 | 128 | 56 | 0 | 17 | 10 |
+
+Count `s_waitcnt` with `vmcnt` and load instructions in `llvm-objdump
+-d --demangle` on the extracted gfx1151 image. Static sites say nothing
+about cycles stalled. These six specializations contain no `v_wmma` or
+scratch loads/stores. All 814 dispatches report zero scratch. Using
+64 KiB/CU and 32 wave32 slots, LDS alone permits 128 gate/up blocks,
+whereas wave slots permit only four before register constraints. The
+512-thread GDN recurrence uses 8,704 bytes (seven by LDS, two by waves);
+the 256-thread split-KV first pass uses 16,384 (four by either limit).
+At 40 CUs the recurrence's 32 blocks cannot cover every CU simultaneously.
+
+## Integrated traces
+
+Use `scripts/run_gpu.sh --bench -- rocprofv3 --hip-trace --kernel-trace
+--stats --output-format csv -d "$OUT" -- ...` with separate directories.
+The default runtime produced no AR CSV; select the ROCm 7.2.1 HIP/HSA
+libraries. For HTTP add `--disable-signal-handlers true` and use the
+[four-stream protocol](phase12-controls.md#four-stream-trace) with the
+Phase 12 server and client. Native `gungnir-bench` uses one warm-up,
+`--memory-stats --spec-stats --warmup 1 --reps 1` and either M3 or M4
+(depth 3, draft vocab 65536). Use the printing-press essay with 64
+outputs for short runs. The four-predictor control is the batch driver;
+native runs exercise the single-stream policy.
+
+Sort dispatches by start time. After the last prompt, start at target
+`embed_init_kernel<true>` (grid Y = live rows), require 40 router
+projections and end at the batched stage-two argmax. Join correlation
+IDs to `hipGraphLaunch` in the HIP CSV. The wider interval from the
+first target start to last target end includes intervening drafts and
+rollback but omits initial proposals and final cleanup.
+
+| Workload | Width:pass count | Rows | Target dispatches / graph launches | Wider interval: dispatches / in graphs / graphs |
+|---|---|---:|---:|---:|
+| MTP | 1:1, 2:9, 3:18, 4:7 | 101 | 28,450 / 35 | 31,433 / 31,038 / 80 |
+| C4 | 1:1, 4:6, 7:1, 8:235, 9:1 | 1,921 | 279,799 / 244 | 307,894 / 288,546 / 878 |
+
+Every target dispatch mapped to a graph, one replay per pass. Median
+milliseconds per target by width (independent medians; gap = span minus
+dispatch sum, includes profiler overhead):
+
+| Workload / rows | Calls | Sum | Gap | Routed | Dense | Shared | Router | HC | GDN | Head |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| MTP 2 | 814 | 23.38 | 26.29 | 7.21 | 7.22 | 1.47 | 1.16 | 2.93 | .69 | 1.79 |
+| MTP 3 | 814 | 26.42 | 24.48 | 9.69 | 7.15 | 1.64 | 1.18 | 3.12 | .84 | 1.80 |
+| MTP 4 | 814 | 29.01 | 22.92 | 11.59 | 7.29 | 1.77 | 1.18 | 3.30 | 1.01 | 1.82 |
+| C4 8 | 1,158 | 43.92 | 26.58 | 20.90 | 7.93 | 1.82 | 1.56 | 4.13 | 2.63 | 3.26 |
+
+At eight rows 250 wide Q8 kernels, 81 HC up kernels and the head use
+WMMA (14.80 ms combined median, 34% of summed time). Q8 and head use
+96 VGPRs and 8 KiB LDS; HC up uses 72 and 10 KiB. The target reports
+zero scratch. The 240 GDN dispatches already share one target replay.
+Prioritize routed gate/up over reducing host launch count; a GDN change
+must save device work or improve occupancy to warrant another trial.
