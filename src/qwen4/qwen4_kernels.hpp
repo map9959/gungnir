@@ -1606,10 +1606,9 @@ __global__ void transpose_gdn_state(float * state) {
 
 // One wave per router row. Keep the two sums in their original order so
 // parallel selection cannot perturb expert weights at a quantization boundary.
-__global__ void qwen4_route_kernel(const float * logits, int * ids, float * weights) {
-    const int        lane = threadIdx.x, row = blockIdx.x;
-    __shared__ float p[256];
-    float            values[8], mx = -INFINITY;
+__device__ __forceinline__ void route_wave(const float * logits, int * ids, float * weights, float * p, int row) {
+    const int lane = threadIdx.x % 32;
+    float     values[8], mx = -INFINITY;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         values[i] = logits[row * 256 + 32 * i + lane];
@@ -1672,6 +1671,11 @@ __global__ void qwen4_route_kernel(const float * logits, int * ids, float * weig
     }
 }
 
+__global__ void qwen4_route_kernel(const float * logits, int * ids, float * weights) {
+    __shared__ float p[256];
+    route_wave(logits, ids, weights, p, blockIdx.x);
+}
+
 struct ExpertGroups {
     int            count;
     m4::UnionEntry entries[kMaxARRows * 8];
@@ -1686,10 +1690,12 @@ __global__ void router_projection(Matrix w, const float * x, float * out, int ro
 // Group up to four assignments to an expert across the full batch. The
 // atomic order affects only scheduling: each result goes to its original
 // (token, rank) and the final weighted sum retains rank order.
-__global__ void group_experts(const int * ids, int rows, ExpertGroups * groups) {
+__device__ __forceinline__ void group_rows(const int * ids, int rows, ExpertGroups * groups) {
     __shared__ int counts[256], indices[256][4], total;
     const int      i = threadIdx.x;
-    counts[i]        = 0;
+    for (int j = i; j < 256; j += blockDim.x) {
+        counts[j] = 0;
+    }
     if (!i) {
         total = 0;
     }
@@ -1713,6 +1719,23 @@ __global__ void group_experts(const int * ids, int rows, ExpertGroups * groups) 
         }
         entry.slot[rank % 4] = i;
     }
+}
+
+__global__ void group_experts(const int * ids, int rows, ExpertGroups * groups) {
+    group_rows(ids, rows, groups);
+}
+
+// One wave per row. All waves participate in both selection and grouping.
+__global__ void route_and_group(const float * logits, int * ids, float * weights, ExpertGroups * groups) {
+    __shared__ float p[8][256];
+    __shared__ int   selected[8 * 8];
+    const int        row = threadIdx.x / 32;
+    route_wave(logits, selected, weights, p[row], row);
+    __syncthreads();
+    if (threadIdx.x < blockDim.x / 4) {
+        ids[threadIdx.x] = selected[threadIdx.x];
+    }
+    group_rows(selected, blockDim.x / 32, groups);
 }
 
 // GPU IQ4_NL dequant for PLE embeddings: [n_rows, head_dim] from raw packed IQ4_NL bytes (7x smaller H2D DMA!).

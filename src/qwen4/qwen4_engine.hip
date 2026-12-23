@@ -2250,8 +2250,12 @@ struct Qwen4Engine::Impl {
         const bool grouped = n_tokens > 1 && supported(lw.exp_gate) && supported(lw.exp_up) && supported(lw.exp_down);
         if (grouped) {
             run_ffn_tile(lw, 0, n_tokens, true);
-            qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
-            group_experts<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_groups);
+            if (n_tokens <= 8) {
+                route_and_group<<<1, n_tokens * 32, 0, stream>>>(d_router, d_top_ids, d_top_w, d_groups);
+            } else {
+                qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
+                group_experts<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_groups);
+            }
             if (lw.exp_gate.type == lw.exp_up.type) {
                 dispatch_moe_gu_fused<2>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens,
                                          std::min(128, n_tokens * 8));

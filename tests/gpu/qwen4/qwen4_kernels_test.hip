@@ -455,8 +455,8 @@ void test_ple_gate_dilated_conv() {
 }
 
 void test_router() {
-    float input[4 * 256]{}, weights[32];
-    int   ids[32];
+    float input[8 * 256]{}, weights[64];
+    int   ids[64];
     for (int i = 0; i < 256; ++i) {
         input[256 + i] = i % 33 == 0 ? 100.f : -100.f;
         input[512 + i] = 4.f * det(i);
@@ -468,10 +468,41 @@ void test_router() {
     check_hip(hipMalloc(&y, sizeof(ids)), "router IDs");
     check_hip(hipMalloc(&w, sizeof(weights)), "router weights");
     check_hip(hipMemcpy(x, input, sizeof(input), hipMemcpyHostToDevice), "router upload");
-    qwen4_route_kernel<<<4, 32>>>(x, y, w);
+    qwen4_route_kernel<<<8, 32>>>(x, y, w);
     check_hip(hipMemcpy(ids, y, sizeof(ids), hipMemcpyDeviceToHost), "router IDs");
     check_hip(hipMemcpy(weights, w, sizeof(weights), hipMemcpyDeviceToHost), "router weights");
-    for (int t = 0; t < 4; ++t) {
+    ExpertGroups * groups;
+    check_hip(hipMalloc(&groups, sizeof(ExpertGroups)), "router groups");
+    for (int rows = 2; rows <= 8; ++rows) {
+        ExpertGroups host;
+        float        actual[64];
+        int          routed[64];
+        bool         seen[64]{};
+        route_and_group<<<1, rows * 32>>>(x, y, w, groups);
+        check_hip(hipMemcpy(&host, groups, sizeof(host), hipMemcpyDeviceToHost), "expert groups");
+        check_hip(hipMemcpy(actual, w, sizeof(actual), hipMemcpyDeviceToHost), "group weights");
+        check_hip(hipMemcpy(routed, y, sizeof(routed), hipMemcpyDeviceToHost), "group ids");
+        if (host.count < 8 || host.count > rows * 8) {
+            throw std::runtime_error("invalid expert group count");
+        }
+        for (int j = 0; j < host.count; ++j) {
+            const auto & entry = host.entries[j];
+            for (int k = 0; k < 4 && (entry.token_mask & (1u << k)); ++k) {
+                const int i = entry.slot[k];
+                if (i < 0 || i >= rows * 8 || seen[i] || ids[i] != entry.id) {
+                    throw std::runtime_error("invalid expert slot");
+                }
+                seen[i] = true;
+            }
+        }
+        for (int i = 0; i < rows * 8; ++i) {
+            if (!seen[i] || ids[i] != routed[i] || weights[i] != actual[i]) {
+                throw std::runtime_error("fused router mismatch");
+            }
+        }
+    }
+    check_hip(hipFree(groups), "release groups");
+    for (int t = 0; t < 8; ++t) {
         float *     row = input + 256 * t;
         float       ref[8], sum = 0;
         const float mx = *std::max_element(row, row + 256);
