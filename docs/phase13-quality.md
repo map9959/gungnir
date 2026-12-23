@@ -175,3 +175,33 @@ b3775a4f33b32f6d3ac78fd4ad4ea16ac0c296f1b23a31b445d68686e9c5cdc6  source.ids
 560edf5c80782dcb198320ceac6b10f9a13b259f61c185f2a17e56e77c08a8f9  ledger.ids
 1a19662603a775ca48d82f1dafae80418f47368463d948eb40b87b1a103422df  ledger.f32
 ```
+
+## Phase 12 against corrected FP32
+
+`check-cached` with one active slot, no drafts. For the last three rows
+use the exact mean, p95 and forced count below as the per-workload
+baseline. `Over` counts KL >0.001 for diagnosis. Exit 1 here reflects
+the absolute checker; the relative rule above is a separate comparison.
+
+| Case | Mean | p95 | Max (step) | Over | Forced | Free prefix |
+|---|---:|---:|---:|---:|---:|---:|
+| Prose | .016780 | .084826 | .084826 (7) | 7 | 8/8 | 8/8 |
+| Code | .001372 | .004664 | .004664 (2) | 3 | 8/8 | 8/8 |
+| Long | .000185 | .001466 | .001466 (0) | 1 | 8/8 | 8/8 |
+| Story | .0045673871059822646 | .024818406205719137 | .220875 (623) | 226 | 690/704 | 20/704 |
+| Source | .0016323968095503566 | .006448043927769799 | .234305 (552) | 120 | 700/704 | 367/704 |
+| Ledger | .0054935062191955883 | .01593479679602397 | .330756 (239) | 92 | 700/704 | 242/704 |
+
+Worst story and ledger rows retained IDs 513 and 1118. At source
+step 552 the reference preferred 248044 over 464 by 1.58248 logits;
+Phase 12 preferred 464 by 0.52612. These are output observations;
+the dense replay does not capture router decisions. Inspect routes
+separately for arithmetic changes. Full step logs: `plain/*.phase12`.
+
+```sh
+REF=$HOME/gung-p13-320/plain
+case_name=story  # repeat for source and ledger
+(cd "$REF" && sha256sum -c "$case_name.sha256")
+scripts/run_gpu.sh -- build/gungnir-qwen4-reference check-cached \
+    "$REF/$case_name.ids" "$REF/$case_name.f32" "$MODEL" 0.001
+```
