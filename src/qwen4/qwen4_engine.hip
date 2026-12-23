@@ -2519,8 +2519,33 @@ struct Qwen4Engine::Impl {
             }
 
             if (!lw.is_attn) {
-                project_dense(lw.qkv_gate, d_mixed_q8, d_mixed_d, d_qkv_gate, n_tokens);
-                project_dense(lw.beta_alpha, d_mixed_q8, d_mixed_d, d_ba, n_tokens);
+                if (lw.qkv_gate.type != 8 || lw.beta_alpha.type != 8 || n_tokens > 16) {
+                    project_dense(lw.qkv_gate, d_mixed_q8, d_mixed_d, d_qkv_gate, n_tokens);
+                    project_dense(lw.beta_alpha, d_mixed_q8, d_mixed_d, d_ba, n_tokens);
+                } else if (n_tokens > 4) {
+                    m4::project_gdn(lw.qkv_gate, lw.beta_alpha, d_mixed_q8, d_mixed_d, d_qkv_gate, d_ba, n_tokens,
+                                    stream);
+                } else {
+                    auto launch = [&](auto width) {
+                        constexpr int T = decltype(width)::value;
+                        qwen4_q8_gemv_kernel<T, true><<<(12288 + 64) / 4, 128, 0, stream>>>(
+                            lw.qkv_gate, d_mixed_q8, d_mixed_d, d_qkv_gate, lw.beta_alpha, d_ba);
+                    };
+                    switch (n_tokens) {
+                        case 1:
+                            launch(std::integral_constant<int, 1>{});
+                            break;
+                        case 2:
+                            launch(std::integral_constant<int, 2>{});
+                            break;
+                        case 3:
+                            launch(std::integral_constant<int, 3>{});
+                            break;
+                        case 4:
+                            launch(std::integral_constant<int, 4>{});
+                            break;
+                    }
+                }
                 if (tile && tile->spec_spans) {
                     for (int s = 0; s < tile->n_spec_spans; ++s) {
                         const auto & sp = tile->spec_spans[s];

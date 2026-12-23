@@ -240,6 +240,18 @@ Matrix detail::validate_project(Matrix              w,
     return w;
 }
 
+void project_gdn(Matrix         w,
+                 Matrix         ba,
+                 const int8_t * q,
+                 const float *  scale,
+                 float *        out,
+                 float *        aux,
+                 int            rows,
+                 hipStream_t    stream) {
+    wmma_wide_kernel<8, true><<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, rows, ba, aux);
+    check();
+}
+
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream) {
     const bool repacked = w.type == 100 || w.type == 101;
     if (rows < 4 || rows > 16 || !w.data || !q || !scale || !out || w.experts != 1 || w.rows <= 0 ||
