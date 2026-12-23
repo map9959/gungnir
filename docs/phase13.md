@@ -7,6 +7,68 @@ quality. Independently test how much a resident grid can save by carrying
 work across dispatch boundaries. Keep both changes independently selectable
 during evaluation.
 
+## Integrated qualification (GUNG-329)
+
+Build `c4480aa`, Release, ROCm Clang 22.0.0 on gfx1151. All 17 changed
+source, test and fixture hashes matched the build input. Two fusions
+survived: [top-eight routing and grouping](phase13-fusion.md) and the
+[two GDN input projections](phase13-gdn.md). These remove 40 and 30
+dispatches respectively on an eligible grouped pass. Both preserve target
+arithmetic. The full target vocabulary, draft policy and rollback
+capacity remain unchanged.
+
+Reprofile the essay with `scripts/run_gpu.sh --profile`, one warm-up and
+one measured generation. Count from target embedding through stage-two
+argmax, requiring 40 router projections. Across 151 measured cycles per
+arm, median dispatches fell from **814 to 744** and median summed GPU
+time from 26.49 to 26.24 ms. Routed projections remained the largest
+cost (9.76/9.95 ms). The [baseline profile](phase13-profile.md) shows
+that graph replay already covers sparse 32K as well as short targets.
+
+### Warm native comparison
+
+Repeat the [Phase 12 protocol](phase12.md#integrated-qualification-gung-318)
+in ABBA then BAAB order, with Phase 12 as A and both changes as B. One
+warm-up and three timed calls per leg, twelve observations per build.
+
+| Workload | Phase 12 median [range] | Phase 13 median [range] |
+|---|---:|---:|
+| Essay, 300 tokens | 69.30 [58.14–69.46] | 69.91 [62.44–69.96] |
+| Document, 8,143 tokens | 2,429.80 [2,095.67–2,433.48] | 2,429.45 [2,397.18–2,439.88] |
+
+Essay decode improved 0.87%. Each candidate leg median (69.90–69.93)
+beat every control leg median (69.07–69.40), with 151 speculative cycles.
+Removing timed calls with reads or major faults leaves essay medians
+69.24/69.91 (10/12 calls) and document medians 2,429.88/2,429.32 (11
+calls each). The slowest essay runs had no recorded reads or major faults.
+Prefill is flat. Separate candidate essay medians: AR 54.10, MTP 69.95,
+hybrid 68.91 and MTP with Q8 KV 70.78 tok/s.
+
+### Correctness
+
+36/36 CTests and 29/29 frozen comparisons passed, including 4,188/4,188
+greedy tokens with zero prompt top-64 KL and maximum logit error.
+Nine pooled sparse rollbacks passed. Both models passed stalled-reader,
+cancellation and slot-reuse tests. The separate Qwen4 wide long-context
+test passed eight predictors and 16 verification rows with three rejected
+spans, zero sparse-transition KL and zero subsequent AR KL. Different
+chunk boundaries still give 0/9 on Qwen4 A and 4/5 on Qwen3.6 B.
+
+The three [corrected held-out FP32](phase13-quality.md) score logs
+matched Phase 12 byte-for-byte: 2,090/2,112 forced matches, mean KL
+0.003898 nats. The original cached CPU checks still fail 0.001 on 51/64
+prose, 20/64 code and 1/4 long rows. These differences persist despite
+the internal regression checks passing.
+
+### Experiments excluded from the release
+
+| Trial | Decision |
+|---|---|
+| [FP16 routed experts](phase13-routed.md) | Staging cut Q4_K gate/up time at width eight, but Q5_K and Q6_K costs outweighed it. Three/eight-row cycles slowed 14.1%/6.4%. |
+| [Cooperative HC](phase13-hc.md) | Both grid sizes passed operator checks. The 130-block trial slowed essay decode in both orders. The 65-block grid lost at all four isolated widths. |
+| [Dense BF16 and split scales](phase13-dense.md) | BF16 improved pooled held-out mean KL by 10.5% but missed story mean and ledger agreement. The isolated projection with conversion was slower; split scales alone regressed essay throughput. |
+| [Full BF16 head](phase13-head.md) | Width eight saved 0.49 ms, but widths one through four cost an extra 0.54–0.64 ms. |
+
 ## Scorecard
 
 Use the original Qwen4-35B-A3B-UD-Q4_K_XL shards, FP16 KV, full 248,320-row

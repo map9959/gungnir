@@ -59,6 +59,14 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
+[Phase 13](docs/phase13.md#integrated-qualification-gung-329) fused
+expert selection with grouping and combined the GDN input projections.
+Median target dispatches fell from 814 to 744 on the warm essay. Decode
+rose from 69.30 to **69.91 tok/s** versus Phase 12; native 8K prefill
+remained near **2,430 tok/s**. The existing integer arithmetic remains
+the default. See [matched FP32 checks](docs/phase13-quality.md) for the
+independent reference and held-out results.
+
 In [Phase 12](docs/phase12.md#integrated-qualification-gung-318), warm
 native essay decode rose from 68.78 to **69.41 tok/s** and 8K prefill
 from 2,361 to **2,430 tok/s** versus Phase 11. The [HTTP measurements](docs/phase12.md#http-measurements)
@@ -95,7 +103,7 @@ On the separate printing-press essay, the [split-KV fix](docs/phase9-kv-parity.m
 restored agreement with M3 from 60 to 300 tokens. The corrected continuation
 required more verification cycles and decoded 6.1% slower at 65,536 draft rows.
 
-**External accuracy limitation:** [Phase 12](docs/phase12.md#correctness)
+**External accuracy limitation:** [Phase 13](docs/phase13.md#correctness)
 still fails the [independent CPU
 reference](docs/qwen4-reference.md) full-vocabulary KL limit of 0.001 on
 prose, code and long input. Greedy prefixes matched 34/64, 64/64 and 4/4

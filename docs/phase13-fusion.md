@@ -71,8 +71,30 @@ HTTP C4, three valid trials per fresh server, steady tok/s by leg:
 
 The median of leg medians rose from 125.19 to 128.30. Every session
 read 1.52–1.86 GB including warm-up. The slow A4 and paging make the
-effect size uncertain. Keep the fusion for its repeatable essay gain
-and check the combined build with fault-free width replay.
+effect size uncertain. Keep the fusion for its repeatable essay gain.
+
+## Combined fixed-prompt comparison
+
+Compare Phase 12 with `c4480aa` (router + GDN) via `gungnir-verify-width
+"$MODEL" 24`, ABBA then BAAB. Each leg runs a warm-up and two timed
+repetitions per width. All 112 timed observations had zero major faults
+and zero storage reads. The commit sequence at each width was identical
+across both builds. Medians include proposal, verification and rollback.
+
+| Rows | Phase 12 ms/cycle | Phase 13 ms/cycle | Commits per 24 cycles | Phase 13 tok/s |
+|---:|---:|---:|---:|---:|
+| 1 | 18.622 | 18.586 | 24 | 53.80 |
+| 2 | 24.042 | 23.801 | 42 | 73.53 |
+| 3 | 28.385 | 28.170 | 48 | 71.00 |
+| 4 | 32.554 | 32.340 | 52 | 67.00 |
+| 8 | 42.758 | 42.345 | 167 | 164.33 |
+| 12 | 54.446 | 54.094 | 198 | 152.51 |
+| 16 | 65.840 | 65.528 | 227 | 144.34 |
+
+Eight rows improved by 0.97% in cycle time and still led the wider
+policies in committed tokens per second. Keep four predictors with the
+existing draft cap. Fixed-prompt throughput excludes HTTP, initial
+prefill and first-token delivery; the C4 milestone uses HTTP only.
 
 ## Down projection and weighted combine
 
