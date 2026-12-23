@@ -1,7 +1,189 @@
 # Phase 12: reducing target verification and prefill time
 
 Baseline: [Phase 11](phase11.md), `050f239`, original Qwen4-35B-A3B-UD-Q4_K_XL,
-FP16 KV, full target vocabulary. This is a plan and profiling study.
+FP16 KV, full target vocabulary.
+
+## Integrated qualification (GUNG-318)
+
+**Warm native throughput improved 0.92% on essay decode and 2.94% on
+8K prefill.** The CPU accuracy gate still fails. The HTTP panel also
+exposed long stalls, including a timeout on the original 2K workload.
+
+Release build `fae8f02`, gfx1151, ROCm Clang 22, nominal 100 W profile,
+32 GiB limit and 2 GiB reserve. Checked the four changed production files
+and unchanged scheduler against the tested sources by SHA-256.
+Follow the [Phase 11 protocol](phase11.md#integrated-qualification).
+For native ABBA use one warm-up and three timed calls per leg, original
+weights, MTP depth three, 65,536 draft rows, FP16 KV and `--memory-stats`.
+Run the 300-token essay and then one output on the 8,143-token document
+at context 9,216 on each leg. Pool six timed observations per build.
+
+| Native tok/s | Phase 11 median (range) | Phase 12 median (range) |
+|---|---:|---:|
+| Essay | 68.78 (67.68–68.85) | 69.41 (69.27–69.44) |
+| 8K prefill | 2,361 (2,251–2,368) | 2,430 (2,382–2,433) |
+
+Excluding all runs with major faults or storage reads leaves four
+control essays (68.79 median), five control documents (2,362) and
+every candidate run. The separate native essay comparison reached
+53.95 tok/s AR, 69.39 MTP, 68.14 hybrid and 70.19 MTP with Q8 KV.
+Those modes allocated 23.83, 23.85, 24.42 and 23.76 GiB respectively.
+
+### Correctness
+
+36/36 CTests passed. All 29 frozen comparisons matched 4,188/4,188
+greedy tokens, with zero prompt top-64 KL and maximum logit difference.
+The checks included Qwen3.6, original and MQ4 layouts, draft vocabulary
+sizes and hybrid verification. Nine sparse pooled rollbacks passed
+across original/MQ4 and FP16/Q8 KV. Matched-schedule isolation passed;
+Qwen3.6 depth-three transition KL was 0.00013409 with a greedy match.
+The different-boundary diagnostics remain Qwen4 A 0/9 and Qwen3.6 B 4/5.
+
+The independent CPU reference still exceeds **0.001** on all three
+texts. These results match [Phase 11](phase11-parity.md).
+
+| Input | Max full KL | Steps above limit | Forced matches | Free greedy prefix |
+|---|---:|---:|---:|---:|
+| Prose | 0.165742 | 51/64 | 60/64 | 34/64 |
+| Code | 0.017095 | 20/64 | 64/64 | 64/64 |
+| Long | 0.002388 | 1/4 | 4/4 | 4/4 |
+
+### Concurrency
+
+Both models passed the four-slot MTP `--scheduler` stalled-reader,
+cancellation and slot-reuse tests. All 344 timed burst and sustained
+requests completed. Aggregate tok/s
+for 1/2/4/8/16 clients and three turns with 16 clients:
+
+| Model | 1 | 2 | 4 | 8 | 16 | Sustained |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 | 53.75 | 79.60 | 126.26 | 168.64 | 226.49 | 229.22 |
+| Qwen3.6 | 80.93 | 93.30 | 142.80 | 181.70 | 235.09 | 234.90 |
+
+### HTTP measurements
+
+The first original-weight 2K panel timed out after 40 tokens on its
+second stream. The first 32K decode took 145.56 s to first token, then
+15.24 and 15.39 s on repeats. Across that session the server incurred
+77,691 major faults and 10,900 MiB of reads; host full memory pressure
+increased 41.65 s. Median power was 34 W for that session versus 85 W
+on C4 and the 16K/32K prefill panels. At 8K the three timed prefill
+rates were 1,953, 2,036 and 2,424 tok/s with 5,289 MiB read across the
+session. These measurements include paging and request variation.
+
+First panel medians in tok/s. Use the median of three per-pass rates,
+with four samples per 2K decode pass. MQ4 changes target weights;
+hybrid uses the separate DFlash2 draft and original target. The client
+SHA-256 was `adfbbde837823c066cfbdcacb0777cbc49d191568de405803290e83eb4dfc412`.
+
+| Workload | Original | MQ4 | Hybrid | Local Loom |
+|---|---:|---:|---:|---:|
+| Short decode | 65.45 | 74.63 | 68.29 | 98.11 |
+| 2K decode | timeout | 78.50 | 69.51 | 101.42 |
+| 32K decode | 69.76 | 65.74 | 69.57 | 92.35 |
+| Four streams | 124.34 | 143.42 | — | 217.68 |
+| 1K prefill | 2,227 | 1,933 | — | 3,287 |
+| 2K prefill | 2,584 | 2,032 | — | 3,127 |
+| 8K prefill | 2,036 | 1,995 | — | 3,453 |
+| 16K prefill | 2,291 | 1,909 | — | 3,379 |
+| 32K prefill | 2,162 | 1,824 | — | 3,075 |
+
+MQ4 first 32K decode took 168.68 s (15,280 MiB read and 81,541
+major faults across the session). Hybrid took 28.17 s (9,863 MiB,
+84,994 faults). Different residency and memory pressure prevent
+attributing the first-use difference to the draft method.
+
+Repeat the affected original-weight rows in new processes. A is Phase 11
+and B is Phase 12. Each cell is the median of three rates in tok/s.
+At 32K only one pair was run. Keep the first panel above separate.
+
+| HTTP repeat | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| 2K decode | 58.39 | 60.84 | 68.25 | 65.90 |
+| 8K prefill | 2,366 | 2,430 | 2,443 | 2,307 |
+| Four streams | 126.50 | 126.94 | 128.34 | 128.30 |
+| Short decode | 68.66 | 69.38 | 69.35 | 67.54 |
+| 32K decode | 69.24 | 68.57 | — | — |
+
+All 48 repeat 2K requests finished. Maximum TTFT by leg was
+70.76/29.73/4.83/10.81 s. First 32K TTFT was 163.09 s on A1 and
+80.02 s on B1. The 8K trial legs read 0.09 and 1.74 GB versus 3.19
+and 4.00 GB on the controls. The native results provide a cleaner
+estimate of compute gains. Four-stream rates overlapped; the first
+panel's decrease from the prior 130 tok/s was not reproduced as a
+consistent regression in the paired comparison.
+
+**Outcome:** none of the four throughput milestones was met. First-use
+latency and independent CPU accuracy also remain open. Prioritize
+reducing routed verification time and investigating storage stalls
+before increasing draft depth. Preserve the matched-schedule checks
+and the independent 0.001 threshold.
+
+### Combined profile
+
+The timed essay still used 151 verifications, with the same width
+histogram as the original profile. Median target GPU time fell from
+26.60 to 26.49 ms. HC fell from 3.42 to 3.12 ms while routed
+projections rose from 9.59 to 9.76 ms. The profiled generation incurred
+64 major faults and 203 MB of reads. Use native ABBA for throughput.
+
+The first combined 8K profile recorded reads in all three timed runs.
+Repeat with two warm-ups. All three timed calls then had zero major
+faults and zero storage reads. Summed GPU times were 3,306/3,489/3,304
+ms; GDN accounted for 268/466/268 ms. The slow call coincided with
+40 ms of system full memory pressure. Compare the median-total call
+with the [initial profile](#real-8k-prefill) using identical categories.
+
+| 8K GPU ms | Phase 11 | Phase 12 | Screening goal |
+|---|---:|---:|---:|
+| Routed | 930 | 909 | 800 |
+| HC | 619 | 626 | 520 |
+| Attention and selection | 383 | 349 | 300 |
+| GDN | 299 | 268 | 230 |
+| Dense Q8 | 797 | 805 | — |
+| Remaining | 349 | 349 | — |
+| **Total** | **3,377** | **3,306** | — |
+
+Routed projections remain the largest individual category. The retained
+HC change targets narrow decode; wide prefill HC remains expensive.
+
+## Kernel decisions
+
+The combined build is `fae8f02`. Four changes survived isolated tests.
+The small gains below are individual comparisons with Phase 11; use
+the integrated measurements for total improvement.
+
+| Experiment | Decision and evidence |
+|---|---|
+| [Verification controls](phase12-controls.md) | Keep the manual width benchmark. All 2,119,680 captured IDs replayed exactly. The clean C4 profile confirmed 43.80 ms of GPU work at eight rows. |
+| [Routed verification](phase12-expert.md) | Revert split gate/up waves. Essay and C4 slowed by 1.86% and 1.91%. |
+| [Hyperconnections](phase12-hc.md) | Keep narrow normalization replay and grouped reduction. HC took 3.11 ms versus 3.42; all four prompts favored the trial in both rounds. |
+| [Wide Q8](phase12-wide.md) | Revert. Large 16-row projections took 423 µs versus 135. |
+| [Routed prefill](phase12-moe.md) | Keep disjoint weight loads. 8K gained 0.80% and 0.89% in opposite timing orders. |
+| [Sparse attention](phase12-qsa.md) | Keep query reuse, paired V staging and metadata prefetch. 32K gained 3.33%; the longer 2K repeat lost 0.20%. |
+| [GDN](phase12-gdn.md) | Keep ordered decay products and register-based solve. 8K TTFT fell 25.64 ms, with no overlap across six runs per build. |
+| [PLE residency](phase12-ple.md) | Revert both caches. The device trial improved the first-use median but missed the 30 s goal and worsened the slowest repeat. |
+| [Scheduling](phase12-schedule.md) | Revert both wider policies. Keep four predictors, 16 available rows and 12 snapshots. |
+| [Exact head](phase12-head.md) | Revert. Faster isolated projection did not consistently improve C4. Retain full target verification. |
+
+## Same-hardware Loom repeat (GUNG-318)
+
+Use the [Phase 11 presets](phase11.md#local-loom-control), installed
+Loom 0.3.0 and the same client (`adfbbde8…`). All three sessions passed
+the smoke request. Session median device power was 84.99–85.00 W;
+peak sampled VRAM plus GTT was 29.38 GiB. The 32K decode requests had
+33,400 prompt tokens and 128 outputs each. The first reused zero tokens
+and reached 86.21 tok/s with 10.89 s TTFT; the next two reused 1,024
+each and reached 92.47 and 92.35 tok/s. Four-stream timed rates were
+217.68, 218.84 and 215.10 tok/s; all twelve completions reached 400.
+Template, cache and draft policy differences remain relevant.
+
+| Local Loom | Short | 1K | 2K | 8K | 16K | 32K | Four streams |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Decode tok/s | 98.11 | — | 101.42 | — | — | 92.35 | 217.68 |
+| Prefill tok/s | — | 3,287 | 3,127 | 3,453 | 3,379 | 3,075 | — |
+
+## Initial priorities
 
 **Start with routed experts and hyperconnections.** In the MTP essay
 comparison Loom verified just five fewer groups, but its median target

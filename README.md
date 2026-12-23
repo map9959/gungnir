@@ -59,6 +59,13 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
+In [Phase 12](docs/phase12.md#integrated-qualification-gung-318), warm
+native essay decode rose from 68.78 to **69.41 tok/s** and 8K prefill
+from 2,361 to **2,430 tok/s** versus Phase 11. The [HTTP measurements](docs/phase12.md#http-measurements)
+include a 2K timeout and a 145.56 s first 32K decode TTFT under memory
+pressure. See the [verification sweep](docs/phase12-controls.md) for
+expert reuse and the cost of verifying up to 16 rows.
+
 In the [Phase 10 HTTP comparison](docs/phase10.md#same-machine-http-results),
 original-weight Gungnir reached **68.60 / 57.56 / 69.08 tok/s** on short /
 2K / 32K decode and **129.08 tok/s** in four-stream overlap. [Loom on
@@ -88,7 +95,7 @@ On the separate printing-press essay, the [split-KV fix](docs/phase9-kv-parity.m
 restored agreement with M3 from 60 to 300 tokens. The corrected continuation
 required more verification cycles and decoded 6.1% slower at 65,536 draft rows.
 
-**External accuracy limitation:** [Phase 10](docs/phase10.md#integrated-correctness-gung-294)
+**External accuracy limitation:** [Phase 12](docs/phase12.md#correctness)
 still fails the [independent CPU
 reference](docs/qwen4-reference.md) full-vocabulary KL limit of 0.001 on
 prose, code and long input. Greedy prefixes matched 34/64, 64/64 and 4/4
