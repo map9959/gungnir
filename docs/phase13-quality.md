@@ -132,9 +132,24 @@ limits are specific to the captured magnitudes.
 
 ## FP32 trace SHA-256
 
+The [checked-in IDs](../tests/fixtures/phase13/) use the same decimal
+tokens, rewrapped without trailing spaces. Hashes below cover the original
+external files. All six dense traces passed `freeze` validation (size,
+finite rows, ID bounds and per-row argmax). Prompt/prediction lengths:
+prose 5/8, code 15/8, long 2464/8, story 20/704, source 48/704 and
+ledger 2495/704. The final three total **2,112 held-out rows**.
+
 ```text
 ca1ee50027390826e1e30d4008eb24724e7f32e31a6f215dd4c4d943858b627b  smoke/prose.ids
 4acc7cb7e5965fe9da96dfc8abd28b768e6f5cfd8ff89a8931cb585549750aaf  smoke/prose.f32
 b094fac9d43698909f37e69acd92da7a3ea54f7c43e167c3141d817da3a18167  code.ids
 48444f61755f00ddac45c2d351ba36bd5bd86ec9be9bdfb443cb286cae9a28e9  code.f32
+3f3088bf47165172387332639c1c6577c134d338b72302848afe817a723cb03c  long.ids
+6dcfa514749e190e25277a8dc8fa83315a73df3ef2bc8358c7fac436422bbe5a  long.f32
+f6176679b0e0255b15f28e2681c324ad2b5a4c81b841c58745b3d9c7b04a63f8  story.ids
+a39ff664cc95340a2d8aa3cd5e4918998464b031bdc7a479b1127d54dd8bbfe6  story.f32
+6d07f9078cfea7dc6aac15e8e3b65c1a0393579100a5682ba071e1c568c53026  source.ids
+460d8017cf2b769ab6505e4426d1046f75abf32b66b10906ab2fe21de572aede  source.f32
+df879857c24f0b679591b0a4b8b2eac0d8da1a62dd83cdb5e5603085aa38fef2  ledger.ids
+8c0431df1c8438f901527380e0477e68be3e28bdc72cfabed133d3a31d270479  ledger.f32
 ```
