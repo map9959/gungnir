@@ -27,3 +27,77 @@ tune on these sets. No automatic promotion: require operator, rollback and
 schedule checks in [Phase 13](phase13.md) and explicit review of CPU
 failures. CPU still requires every row ≤0.001 and exact forced and free
 greedy agreement on both full and cached replays.
+
+## Reference provenance
+
+Archive on map9959: `~/gung-p13-320/` (FP32), `~/gung-p9-ref/` (CPU).
+Keep them separate even where case names coincide. Rehashed both original
+shards, the three CPU dense traces and the original `libllama.so`; all six
+match [Phase 9](qwen4-reference.md). CPU `.f32` denotes the storage format;
+the original K-quant projections use Q8_K activations. CPU ID file SHA-256:
+
+```text
+30384511b5c86ec244e4baa31eca17617e3e7e001939f3e27f7384b29a3e4b7b  prose.ids
+6879532dda2eab31ea1b64f49e11a45bfcba7f0a2ac3bfff55b574a9bb806282  code.ids
+6f74e2352160ef3d5340ee26aba3dedcfb6acfa6994ea2aeb427c016e4101b4f  long.ids
+```
+
+For the second reference, start with the same external revision
+`3d945ca5dfb54a7ba332aece425646ee7706e50d`. In a private source archive,
+change the CPU dot traits for Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and BF16:
+set `vec_dot_type` to F32 and replace `vec_dot` with a single-row function
+which calls the type's `to_float` into thread-local scratch and then
+`ggml_vec_dot_f32` on that row and the unquantized activation. Both dense
+and indexed matrix products use those traits. Build Release, GCC 16.2.1
+native, `GGML_CPU_REPACK`, `GGML_LLAMAFILE` and `GGML_BLAS` off. Preload
+the private CPU backend for external capture only. Check dynamic library
+resolution including the base library. No external libraries enter the
+Gungnir build.
+
+Use the Phase 9 driver protocol (`capture` in `tests/qwen4_reference.hpp`)
+with extra buffer types and flash attention disabled, CPU only, 12 threads,
+context/batch 4096, microbatch 512. FP32 describes decoded projection
+weights, activation operands and dot products. Preserve FP16 KV and model
+mask storage. Each `.ids` records the exact prompt and every forced step;
+`.f32` is the complete little-endian logit matrix. SHA-256 of external
+artifacts and the read-only Phase 12 (`fae8f02`) libraries:
+
+```text
+ad0981bd9c404bcfdf7738435889ca7041649322dbf068eaf55837841e1f210e  external/ggml/src/ggml-cpu/ggml-cpu.c
+145cb48b06045ada05fd3ad5da2ff44bac42869c24780a9d0b1c120f2ff3763e  private/bin/libggml-cpu.so
+90c90fee5f9fc95516f09770cfad22de1323b5a8573a0061e7039f72c6cd5d9c  private/bin/libggml-base.so
+61e4ca91895bd0483c0a66a6f3d75053cb2f3d0f219c11423f4c014105524ab0  libggml.so
+25cb86e816a6eaf735e3373096ac852b840182a6c2b4f7246823daa9610d0a50  driver.cc
+4806f53fe91dcd3bd958ed0887109eb25385a6a249f2adb3859460f21ccca4d8  prompts.inc
+0472099786f11233b98379cb7c1e5bb85905a93102828f812d4b7147d024025d  capture-fp32
+6ee5a9d56cf7e9fdba99e30ebba8247d70eba92b8ad757a2c01f84318df2d4a7  libgungnir_engine.so
+e64fabc1de58526fb32f87f3e46f60bb182c4fd63f792df8aa62f20aeffa74a6  libgungnir_qwen4.so
+```
+
+Loom 0.3.0 (`e2c41a7`) remains unscored. The available HTTP captures
+include templating and `logprobs:null`. I found no equivalent forced-ID
+raw full-logit export in the local server or benchmark options.
+
+## Matched operand audit
+
+Use the [Phase 11](phase11-parity.md) five-token CPU captures at step 0:
+layer 0 `final_output`, second `hc_mixed` with all 40 ordered expert
+IDs, `ffn_moe_swiglu`, and final `result_norm`. The external audit
+`operands.cc` reads original rows, requires FP32 dot operands in the
+private backend, compares every decoded weight to
+[`weight`](../tests/qwen4_operands.hpp), and compares that backend's
+actual FP32 dot to a double sum using the independent scalar decode.
+No input rounding here. All results finite; maximum decoded weight
+difference **zero** across all five projections.
+
+| Projection | Dots | Relative L2 | SNR dB | Max absolute |
+|---|---:|---:|---:|---:|
+| Q8_0 SSM out | 10,240 | 1.22e-7 | 138.26 | 5.41e-7 |
+| Q4_K gate | 20,480 | 1.07e-7 | 139.39 | 3.62e-7 |
+| Q4_K up | 20,480 | 1.15e-7 | 138.76 | 3.43e-7 |
+| Q5_K down | 81,920 | 7.91e-8 | 142.03 | 1.33e-7 |
+| Q6_K head | 248,320 | 1.27e-7 | 137.90 | 2.67e-6 |
+
+This sample validates these projection formats on matching inputs.
+It does not exhaustively test the embeddings, all layers or the
+recurrent and attention implementations.
