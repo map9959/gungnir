@@ -21,6 +21,15 @@ template <class F> void rejects(F run) {
 }
 
 int main() {
+    Summary summary;
+    rejects([&] { summary.p95(); });
+    for (int i = 20; i >= 1; --i) {
+        summary.add({ i, i * 0.001, double(i) }, 1, 0.001);
+    }
+    require(summary.matches == 1 && summary.over_limit == 19 && summary.worst_step == 0);
+    require(summary.p95() == 19 * 0.001 && summary.max_abs == 20);
+    summary.add({ 1, 1, 0 }, 1, 0.001);
+    require(summary.p95() == 20 * 0.001 && summary.worst_step == 20);
     for (auto text : { "0 1 0", "1 1 -1 0", "1 1 248320 0", "1 1 7", "1 1 7 8 extra", "8448 1" }) {
         rejects([&] {
             std::istringstream in(text);

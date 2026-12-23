@@ -57,9 +57,8 @@ int main(int argc, char ** argv) try {
     if (engine.vocab_size() != vocab) {
         throw std::runtime_error("wrong model vocabulary");
     }
-    size_t matches = 0, over_limit = 0;
-    double sum_kld = 0, max_kld = 0, max_abs = 0;
-    std::cout << std::setprecision(10);
+    Summary summary;
+    std::cout << std::setprecision(17);
     replay(t, data, [&](size_t i, const Tokens & prefix, const Row & ref) {
         Row candidate;
         if (!cached || i == 0) {
@@ -83,21 +82,15 @@ int main(int argc, char ** argv) try {
         if (s.token != t.greedy[i]) {
             std::cout << " reference_gap=" << ref[t.greedy[i]] - ref[s.token]
                       << " candidate_gap=" << candidate[s.token] - candidate[t.greedy[i]];
-        } else {
-            ++matches;
         }
         std::cout << '\n';
-        over_limit += s.kld > limit;
-        sum_kld += s.kld;
-        max_kld = std::max(max_kld, s.kld);
-        max_abs = std::max(max_abs, s.max_abs);
+        summary.add(s, t.greedy[i], limit);
     });
-    std::cout << "forced_matches=" << matches << "/" << t.greedy.size() << " over_limit=" << over_limit
-              << " mean_kld=" << sum_kld / t.greedy.size() << " max_kld=" << max_kld << " max_abs=" << max_abs << '\n';
+    std::cout << summary << '\n';
     const auto generated = engine.generate_m3(t.prompt, int(t.greedy.size()), true).tokens;
     const auto mismatch  = std::mismatch(t.greedy.begin(), t.greedy.end(), generated.begin(), generated.end());
     std::cout << "m3_greedy_prefix=" << (mismatch.first - t.greedy.begin()) << "/" << t.greedy.size() << '\n';
-    return matches == t.greedy.size() && !over_limit && generated == t.greedy ? 0 : 1;
+    return summary.matches == t.greedy.size() && !summary.over_limit && generated == t.greedy ? 0 : 1;
 } catch (const std::exception & e) {
     std::cerr << e.what() << '\n';
     return 2;
