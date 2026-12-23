@@ -1,6 +1,6 @@
 # Phase 13: Qwen4 cooperative megakernels and floating-point WMMA
 
-**GUNG-319 · Planned.** Start at [Phase 12](phase12.md) `6a29c53`
+**GUNG-319 · In progress.** Start at [Phase 12](phase12.md) `6a29c53`
 (production build `fae8f02`). The first decision is whether FP16 matrix
 instructions can reduce routed verification time while preserving target
 quality. Independently test how much a resident grid can save by carrying
@@ -16,10 +16,10 @@ target head, MTP depth three and 65,536 draft rows. Hold four predictors,
 | Workload | Phase 12 | Phase 13 milestone | Local Loom 0.3.0 |
 |---|---:|---:|---:|
 | Warm native essay, tok/s | 69.41 | 78 | — |
-| HTTP short decode, tok/s | 69.35–69.38 | 78 | 98.11 |
-| HTTP four streams (C4), aggregate tok/s | 126.94–128.34 | 155 | 217.68 |
-| HTTP 8K prefill, tok/s | 2,430–2,443 | 2,700 | 3,453 |
-| HTTP 32K prefill, tok/s | 2,162 | 2,350 | 3,075 |
+| HTTP short decode, tok/s | 69.35–69.38 | 78 | 98.00 |
+| HTTP four streams (C4), aggregate tok/s | 126.94–128.34 | 155 | 218.77 |
+| HTTP 8K prefill, tok/s | 2,430–2,443 | 2,700 | 3,463 |
+| HTTP 32K prefill, tok/s | 2,162 | 2,350 | 3,080 |
 | Unrelated 32K first text, seconds | 145.56 first panel; 80.02 repeat panel | ≤30 each | — |
 
 Decode is primary. Carry forward the missed prefill milestones and measure
@@ -27,6 +27,18 @@ shared-kernel effects; defer dedicated attention and scan rewrites. At fixed
 acceptance the essay needs about 11% less time per token and C4 needs 17–18%.
 Loom rates provide context; templates, cache hits and draft policies differ.
 There is no matched Loom versus Gungnir accuracy ranking yet.
+
+### Local Loom repeat (GUNG-329)
+
+The Loom column uses fresh runs of the [same presets](phase11.md#local-loom-control)
+and client SHA-256 `adfbbde837823c066cfbdcacb0777cbc49d191568de405803290e83eb4dfc412`.
+All three sessions passed the smoke check, with median sampled device power
+84.985–84.997 W and maximum sampled VRAM plus GTT 29.38 GiB. Three trials
+per row gave 101.28 tok/s for 2K decode and 3,262/3,125/3,397 tok/s for
+1K/2K/16K prefill. The 32K decode workload had 33,400 prompt tokens and
+128 outputs. With no prefix reuse the first request achieved 88.47 tok/s
+and 10.92 s TTFT. The two repeats reused 1,024 tokens each and delivered
+92.11/92.20 tok/s with 10.57 s TTFT. All three C4 passes were valid.
 
 ## First decisions: run these controls in parallel
 
