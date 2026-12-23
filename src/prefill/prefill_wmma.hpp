@@ -569,6 +569,44 @@ __global__ __launch_bounds__(128) void dense_bf16_wmma_64x64(Matrix w,
         }
 }
 
+// Adjacent lanes take disjoint 16-byte halves of a packed K=64 slice.
+// Each expands both nibble planes into corresponding 16-value WMMA fragments.
+template <int Type>
+__device__ __forceinline__ void routed_k64_fragments(const unsigned char * p,
+                                                     int                   sub,
+                                                     int                   half,
+                                                     float                 d,
+                                                     float                 dm,
+                                                     uint32_t              s0,
+                                                     uint32_t              s1,
+                                                     uint32_t              s2,
+                                                     uint16_t *            row) {
+    const uint4 l = reinterpret_cast<const uint4 *>(p + (Type == 12 ? 16 : 48) + sub * 32)[half];
+    uint4       h = {};
+    if constexpr (Type == 13) {
+        h = reinterpret_cast<const uint4 *>(p + 16)[half];
+    }
+    const uint32_t lo[] = { l.x, l.y, l.z, l.w }, hi[] = { h.x, h.y, h.z, h.w };
+#pragma unroll
+    for (int plane = 0; plane < 2; ++plane) {
+        const int      g     = 2 * sub + plane;
+        const int      shift = (g & 3) * 8;
+        const uint32_t a = s0 >> shift, b = s1 >> shift, c = s2 >> shift;
+        const float    ds  = d * float(g < 4 ? a & 63u : (c & 15u) | ((a >> 2) & 48u));
+        const float    mm  = -(dm * float(g < 4 ? b & 63u : ((c >> 4) & 15u) | ((b >> 2) & 48u)));
+        uint32_t *     dst = reinterpret_cast<uint32_t *>(row + 32 * plane + 16 * half);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t q = (lo[i] >> (plane * 4)) & 0x0f0f0f0fu;
+            if constexpr (Type == 13) {
+                q |= ((hi[i] >> g) & 0x01010101u) << 4;
+            }
+            dst[2 * i]     = pack_bf16x2_rne(fmaf(ds, float(q & 255u), mm), fmaf(ds, float((q >> 8) & 255u), mm));
+            dst[2 * i + 1] = pack_bf16x2_rne(fmaf(ds, float((q >> 16) & 255u), mm), fmaf(ds, float(q >> 24), mm));
+        }
+    }
+}
+
 // Split-wave fused Routed MoE Gate + Up + SiLU*Mul -> BF16 (BN=64, BM=32/64, BK=64, 256 threads = 8 waves).
 //   - Waves 0..3 (tid 0..127) load Gate W[64][64] into u.w.wg and accumulate acc_g[MTiles][2] (16-32 VGPRs)
 //   - Waves 4..7 (tid 128..255) load Up W[64][64] into u.w.wu and accumulate acc_u[MTiles][2] (16-32 VGPRs)
@@ -682,50 +720,8 @@ __global__ __launch_bounds__(256, 2) void moe_gate_up_silu_bf16_64(Matrix w_gate
                 const int  g   = sub * 2 + g2;
                 uint32_t * dst = reinterpret_cast<uint32_t *>(&(is_up ? u.w.wu : u.w.wg)[r64][g2 * 32]);
                 if (row < w_gate.rows) {
-                    if constexpr (Type == 12) {
-                        const uint32_t sc =
-                            (g < 4) ? ((s0 >> (g * 8)) & 63u) :
-                                      (((s2 >> ((g - 4) * 8)) & 15u) | (((s0 >> ((g - 4) * 8 + 6)) & 3u) << 4));
-                        const uint32_t mn =
-                            (g < 4) ? ((s1 >> (g * 8)) & 63u) :
-                                      (((s2 >> ((g - 4) * 8 + 4)) & 15u) | (((s1 >> ((g - 4) * 8 + 6)) & 3u) << 4));
-                        const float    ds = d * float(sc), mm = -(dm * float(mn));
-                        const int      sh = g2 * 4;
-                        const uint4 *  qp = reinterpret_cast<const uint4 *>(p + 16 + sub * 32);
-                        const uint4    q0 = qp[0], q1 = qp[1];
-                        const uint32_t qv[8] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w };
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            const uint32_t v = qv[i];
-                            dst[2 * i + 0]   = pack_bf16x2_rne(fmaf(ds, float((v >> sh) & 15u), mm),
-                                                               fmaf(ds, float((v >> (8 + sh)) & 15u), mm));
-                            dst[2 * i + 1]   = pack_bf16x2_rne(fmaf(ds, float((v >> (16 + sh)) & 15u), mm),
-                                                               fmaf(ds, float((v >> (24 + sh)) & 15u), mm));
-                        }
-                    } else if constexpr (Type == 13) {
-                        const uint32_t sc =
-                            (g < 4) ? ((s0 >> (g * 8)) & 63u) :
-                                      (((s2 >> ((g - 4) * 8)) & 15u) | (((s0 >> ((g - 4) * 8 + 6)) & 3u) << 4));
-                        const uint32_t mn =
-                            (g < 4) ? ((s1 >> (g * 8)) & 63u) :
-                                      (((s2 >> ((g - 4) * 8 + 4)) & 15u) | (((s1 >> ((g - 4) * 8 + 6)) & 3u) << 4));
-                        const float    ds = d * float(sc), mm = -(dm * float(mn));
-                        const int      sh = g2 * 4;
-                        const uint4 *  lp = reinterpret_cast<const uint4 *>(p + 48 + sub * 32);
-                        const uint4 *  hp = reinterpret_cast<const uint4 *>(p + 16);
-                        const uint4    l0 = lp[0], l1 = lp[1], h0 = hp[0], h1 = hp[1];
-                        const uint32_t lo[8] = { l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w };
-                        const uint32_t hi[8] = { h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w };
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            const uint32_t l = lo[i], h = hi[i];
-                            const int      q0 = int((l >> sh) & 15u) | (int((h >> g) & 1u) << 4);
-                            const int      q1 = int((l >> (8 + sh)) & 15u) | (int((h >> (8 + g)) & 1u) << 4);
-                            const int      q2 = int((l >> (16 + sh)) & 15u) | (int((h >> (16 + g)) & 1u) << 4);
-                            const int      q3 = int((l >> (24 + sh)) & 15u) | (int((h >> (24 + g)) & 1u) << 4);
-                            dst[2 * i + 0]    = pack_bf16x2_rne(fmaf(ds, float(q0), mm), fmaf(ds, float(q1), mm));
-                            dst[2 * i + 1]    = pack_bf16x2_rne(fmaf(ds, float(q2), mm), fmaf(ds, float(q3), mm));
-                        }
+                    if constexpr (Type == 12 || Type == 13) {
+                        routed_k64_fragments<Type>(p, sub, g2, d, dm, s0, s1, s2, (is_up ? u.w.wu : u.w.wg)[r64]);
                     } else {
                         const int      hblk = g >> 2, plane = g & 3;
                         const int8_t * scs = reinterpret_cast<const int8_t *>(p + 192);
@@ -910,50 +906,8 @@ __global__ __launch_bounds__(256, 2) void moe_down_bf16_128_bk64(Matrix w,
                 const int  g   = sub * 2 + g2;
                 uint32_t * dst = reinterpret_cast<uint32_t *>(&w_s[r128][g2 * 32]);
                 if (row < w.rows) {
-                    if constexpr (Type == 12) {
-                        const uint32_t sc =
-                            (g < 4) ? ((s0 >> (g * 8)) & 63u) :
-                                      (((s2 >> ((g - 4) * 8)) & 15u) | (((s0 >> ((g - 4) * 8 + 6)) & 3u) << 4));
-                        const uint32_t mn =
-                            (g < 4) ? ((s1 >> (g * 8)) & 63u) :
-                                      (((s2 >> ((g - 4) * 8 + 4)) & 15u) | (((s1 >> ((g - 4) * 8 + 6)) & 3u) << 4));
-                        const float    ds = d * float(sc), mm = -(dm * float(mn));
-                        const int      sh = g2 * 4;
-                        const uint4 *  qp = reinterpret_cast<const uint4 *>(p + 16 + sub * 32);
-                        const uint4    q0 = qp[0], q1 = qp[1];
-                        const uint32_t u[8] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w };
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            const uint32_t v = u[i];
-                            dst[2 * i + 0]   = pack_bf16x2_rne(fmaf(ds, float((v >> sh) & 15u), mm),
-                                                               fmaf(ds, float((v >> (8 + sh)) & 15u), mm));
-                            dst[2 * i + 1]   = pack_bf16x2_rne(fmaf(ds, float((v >> (16 + sh)) & 15u), mm),
-                                                               fmaf(ds, float((v >> (24 + sh)) & 15u), mm));
-                        }
-                    } else if constexpr (Type == 13) {
-                        const uint32_t sc =
-                            (g < 4) ? ((s0 >> (g * 8)) & 63u) :
-                                      (((s2 >> ((g - 4) * 8)) & 15u) | (((s0 >> ((g - 4) * 8 + 6)) & 3u) << 4));
-                        const uint32_t mn =
-                            (g < 4) ? ((s1 >> (g * 8)) & 63u) :
-                                      (((s2 >> ((g - 4) * 8 + 4)) & 15u) | (((s1 >> ((g - 4) * 8 + 6)) & 3u) << 4));
-                        const float    ds = d * float(sc), mm = -(dm * float(mn));
-                        const int      sh = g2 * 4;
-                        const uint4 *  lp = reinterpret_cast<const uint4 *>(p + 48 + sub * 32);
-                        const uint4 *  hp = reinterpret_cast<const uint4 *>(p + 16);
-                        const uint4    l0 = lp[0], l1 = lp[1], h0 = hp[0], h1 = hp[1];
-                        const uint32_t lo[8] = { l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w };
-                        const uint32_t hi[8] = { h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w };
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            const uint32_t l = lo[i], h = hi[i];
-                            const int      q0 = int((l >> sh) & 15u) | (int((h >> g) & 1u) << 4);
-                            const int      q1 = int((l >> (8 + sh)) & 15u) | (int((h >> (8 + g)) & 1u) << 4);
-                            const int      q2 = int((l >> (16 + sh)) & 15u) | (int((h >> (16 + g)) & 1u) << 4);
-                            const int      q3 = int((l >> (24 + sh)) & 15u) | (int((h >> (24 + g)) & 1u) << 4);
-                            dst[2 * i + 0]    = pack_bf16x2_rne(fmaf(ds, float(q0), mm), fmaf(ds, float(q1), mm));
-                            dst[2 * i + 1]    = pack_bf16x2_rne(fmaf(ds, float(q2), mm), fmaf(ds, float(q3), mm));
-                        }
+                    if constexpr (Type == 12 || Type == 13) {
+                        routed_k64_fragments<Type>(p, sub, g2, d, dm, s0, s1, s2, w_s[r128]);
                     } else {
                         const int      hblk = g >> 2, plane = g & 3;
                         const int8_t * scs = reinterpret_cast<const int8_t *>(p + 192);
