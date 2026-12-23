@@ -63,7 +63,9 @@ even after changing the traits to F32. Tiling starts at eight rows.
 The five-token smoke test missed
 the problem; the 15-token code prompt started with 99753 and the held-out
 source repeated ID 95988 for 703 steps. All rows were finite and matched
-the exported argmax. File validation alone cannot establish provenance.
+the exported argmax. With flash attention still disabled, switching off
+tiling alone restored all eight expected code predictions, starting at
+328. The matched operand audit also reproduced after rebuilding.
 
 Use the Phase 9 driver protocol (`capture` in `tests/qwen4_reference.hpp`)
 with extra buffer types disabled and flash attention enabled, CPU only, 12 threads,
@@ -75,6 +77,9 @@ artifacts and the read-only Phase 12 (`fae8f02`) libraries:
 
 ```text
 bf06e7a0d41153bfef3d9a27906c5850d53410f25be9f17bbabc54bfb3426ca9  external/ggml/src/ggml-cpu/ggml-cpu.c
+6293bd73c75a0308b0d2117bbbfd8292f7c698679bd636e747db60720793d86c  private/bin/libggml-cpu.so
+b81b521b4997ac3b7b6ba2affaa21cf0382c41ad64c0efd0bf24f17733b925d9  flash/capture
+c4c45d103d92590ab31194c154e5d5b8107cc237f3d1444e4fce8ff30e9a297a  flash.cc
 90c90fee5f9fc95516f09770cfad22de1323b5a8573a0061e7039f72c6cd5d9c  private/bin/libggml-base.so
 61e4ca91895bd0483c0a66a6f3d75053cb2f3d0f219c11423f4c014105524ab0  libggml.so
 4806f53fe91dcd3bd958ed0887109eb25385a6a249f2adb3859460f21ccca4d8  prompts.inc
@@ -146,5 +151,27 @@ for KL >0.001 use each unrounded row. Worst steps are zero-based.
 | Long full | .000598 | .002388 | .002388 (0) | 1 | 4/4 | 4/4 |
 | Long cached | .000598 | .002388 | .002388 (0) | 1 | 4/4 | 4/4 |
 
-The independent FP32 gate remains blocked pending recapture and rescoring
-with both tiled paths disabled.
+## Corrected FP32 trace SHA-256
+
+The [checked-in IDs](../tests/fixtures/phase13/) use the same decimal
+tokens, rewrapped without trailing spaces. Hashes below cover the original
+external files in `plain/`. All six dense traces passed `freeze` validation
+(size, finite rows, ID bounds and per-row argmax). Two separate code
+captures reproduced byte-for-byte. Prompt/prediction lengths:
+prose 5/8, code 15/8, long 2464/8, story 20/704, source 48/704 and
+ledger 2495/704. The final three total **2,112 held-out rows**.
+
+```text
+ca1ee50027390826e1e30d4008eb24724e7f32e31a6f215dd4c4d943858b627b  prose.ids
+e402d9403599f46ea902fab3e960ae6e634bc136ead4149beff50b0efa0f1075  prose.f32
+d30b09ffb81392c288fbfc67da61a8f6f2405643ecd04c26ec7022241931141c  code.ids
+87f91232a8f22303f637618114a4456c3ffc02861046f4bd1f1c509bfc4be551  code.f32
+e5d1d78e49b2c410840513586f5c2cf5a6c39ea3b20d8fff9da1ff288302d9e5  long.ids
+12336c7d43ef03e9ee875eb331cbbbd22de3799237ad247194ce5d7b7395ed51  long.f32
+163c5064055cf1c90bba0ffcaac01c17a8a357f346b0454b2da61a13d6b630b4  story.ids
+8421152d0530914e3bbc8e8390e3101de58d4a9ba3675e2af0e810d822593a25  story.f32
+b3775a4f33b32f6d3ac78fd4ad4ea16ac0c296f1b23a31b445d68686e9c5cdc6  source.ids
+0b85be27f0c6616d410271c41cdfcb443a615be951f7951af3f7ed3136dea115  source.f32
+560edf5c80782dcb198320ceac6b10f9a13b259f61c185f2a17e56e77c08a8f9  ledger.ids
+1a19662603a775ca48d82f1dafae80418f47368463d948eb40b87b1a103422df  ledger.f32
+```
