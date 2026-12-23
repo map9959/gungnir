@@ -139,3 +139,50 @@ WMMA (14.80 ms combined median, 34% of summed time). Q8 and head use
 zero scratch. The 240 GDN dispatches already share one target replay.
 Prioritize routed gate/up over reducing host launch count; a GDN change
 must save device work or improve occupancy to warrant another trial.
+
+## Counter cross-check
+
+Use matching ROCm 7.2.1 AQL with the profiling runtime. Run the same M4
+essay shortened to eight outputs once per `--pmc` set: `FETCH_SIZE`,
+`WRITE_SIZE`, `OccupancyPercent`, `SQ_WAVES,SQ_INSTS_VALU`. Join on
+dispatch ID, discard warm-up, keep zeros. All four runs executed widths
+3, 2, 3, 1. Decimal MB per target (counter KiB × 1,024):
+
+| Width | Fetch | Write | GDN recurrence write | Grouped gate/up + down fetch |
+|---:|---:|---:|---:|---:|
+| 3 | 1,969.81 | 78.88 | 71.28 | 696.70 |
+| 2 | 1,764.04 | 44.55 | 39.70 | 499.92 |
+| 3 | 1,939.88 | 78.85 | 71.29 | 666.45 |
+| 1 | 1,588.53 | 9.57 | 8.07 | fused |
+
+GDN dominates reported writes. Each extra rejectable prefix logically
+stores `30 × 32 × 128 × 128 × 4` = 62.91 MB of FP32 state. Four slots
+of two rows already require 251.66 MB of snapshots per eight-row pass.
+Sharing a projection grid leaves that cost intact. Counter writes rise
+by only ~31.6 MB per prefix. The 417.18 MB head also reports ~210 MB
+fetched. At 26.42 ms the two width-three traffic sums imply ~77 GB/s
+at the counter boundary versus ~136 GB/s for the modeled weights alone.
+Neither is a calibrated DRAM rate; see the [counter caveat](phase10-profile.md#measurement-boundaries).
+
+The two width-three passes averaged 122,880 waves for gate/up and 491,520
+for down, with 2,380 and 344 VALU instructions per wave respectively.
+Q8 GEMV averaged 449 and the head 734. Mean per-dispatch `OccupancyPercent`
+was 108.3/102.2/59.6/94.9% respectively. Values above 100% invalidate
+absolute occupancy comparisons; use the resource bounds above. This
+gfx1151 `rocprofv3 --list-avail` exposes neither a VMEM stall-cycle nor
+a WMMA utilization counter. The instruction sites and WMMA kernel time
+share cannot measure those hardware quantities.
+
+## Profiler cost
+
+The short MTP essay ran at 33.14 tok/s traced and 65.19–65.35 untraced
+(two repetitions with the same HIP runtime). Both paths took 35 cycles
+and recorded zero timed major faults and storage reads.
+
+C4 reached 81.90 traced and 125.79 tok/s untraced. Both runs delivered
+400/400 events on each stream through three warm-ups and one timed panel.
+The untraced run used the system runtime and median sampled power was
+85.03 W. Across warm-ups plus timing, traced/untraced server major fault
+deltas were 70,373/69,361, reads 1.733/1.583 GB, and system full memory
+pressure 559/75 ms. HTTP prompts vary by nonce. Use these as indicative
+rates only; the fixed-width runs isolate fault-free verification.
