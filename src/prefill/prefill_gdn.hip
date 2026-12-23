@@ -478,33 +478,25 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
         }
         __syncthreads();
 
-        if (wave == 0) {
+        if (wave < 2) {
+            // Each lane advances two rows at a time in the same column.
+            // Extend the product in token order without dividing prefixes.
+            float rel = 1.f;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int t = 2 * e + v_half, j = k_lane;
-                float     l = 0.f;
-                if (t < cnt && j < t) {
-                    float rel = 1.f;
-                    for (int r = j + 1; r <= t; ++r) {
-                        rel *= g_s[r];
-                    }
-                    l = b_s[t] * rel * aux_acc[e];
+                if (j + 1 < t) {
+                    rel *= g_s[t - 1];
                 }
-                u.solve.inv[t][j] = (t == j) ? 1.f : -l;
-            }
-        } else if (wave == 1) {
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int t = 2 * e + v_half, j = k_lane;
-                float     p = 0.f;
-                if (t < cnt && j <= t) {
-                    float rel = 1.f;
-                    for (int r = j + 1; r <= t; ++r) {
-                        rel *= g_s[r];
-                    }
-                    p = rel * aux_acc[e] * scale;
+                if (j < t) {
+                    rel *= g_s[t];
                 }
-                u.solve.pmat[t][j] = p;
+                if (wave == 0) {
+                    const float l     = t < cnt && j < t ? b_s[t] * rel * aux_acc[e] : 0.f;
+                    u.solve.inv[t][j] = (t == j) ? 1.f : -l;
+                } else {
+                    u.solve.pmat[t][j] = t < cnt && j <= t ? rel * aux_acc[e] * scale : 0.f;
+                }
             }
         }
         for (int idx = tid; idx < 128 * C; idx += 512) {
@@ -528,15 +520,28 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
         }
         __syncthreads();
 
-        if (wave == 0 && lane < C) {
-#pragma nounroll
+        if (wave == 0) {
+            // Each half-wave holds the same 16 columns. Broadcast the pivot
+            // column before updating earlier columns in the original FMA order.
+            float col[C];
+#pragma unroll
+            for (int t = 1; t < C; ++t) {
+                col[t] = u.solve.inv[t][k_lane];
+            }
+#pragma unroll
             for (int piv = 1; piv < C - 1; ++piv) {
-                const float rpiv = u.solve.inv[piv][lane];
-                if (lane < piv) {
-#pragma nounroll
-                    for (int t = piv + 1; t < C; ++t) {
-                        u.solve.inv[t][lane] = fmaf(u.solve.inv[t][piv], rpiv, u.solve.inv[t][lane]);
+#pragma unroll
+                for (int t = piv + 1; t < C; ++t) {
+                    const float a = __shfl(col[t], piv, C);
+                    if (k_lane < piv) {
+                        col[t] = fmaf(a, col[piv], col[t]);
                     }
+                }
+            }
+            if (lane < C) {
+#pragma unroll
+                for (int t = 2; t < C; ++t) {
+                    u.solve.inv[t][lane] = col[t];
                 }
             }
         }
