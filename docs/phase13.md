@@ -1,6 +1,6 @@
 # Phase 13: Qwen4 cooperative megakernels and floating-point WMMA
 
-**GUNG-319 · In progress.** Start at [Phase 12](phase12.md) `6a29c53`
+**GUNG-319 · Complete.** Baseline: [Phase 12](phase12.md) `6a29c53`
 (production build `fae8f02`). The first decision is whether FP16 matrix
 instructions can reduce routed verification time while preserving target
 quality. Independently test how much a resident grid can save by carrying
@@ -68,27 +68,55 @@ the internal regression checks passing.
 | [Cooperative HC](phase13-hc.md) | Both grid sizes passed operator checks. The 130-block trial slowed essay decode in both orders. The 65-block grid lost at all four isolated widths. |
 | [Dense BF16 and split scales](phase13-dense.md) | BF16 improved pooled held-out mean KL by 10.5% but missed story mean and ledger agreement. The isolated projection with conversion was slower; split scales alone regressed essay throughput. |
 | [Full BF16 head](phase13-head.md) | Width eight saved 0.49 ms, but widths one through four cost an extra 0.54–0.64 ms. |
+| [Asynchronous PLE staging](phase13-ple.md) | The slowest completed candidate first encounter took 85.72 s with 11.11 GB read and 42.08 s of full memory pressure. One candidate and two control processes timed out. Preloading the next chunk did not resolve the stall. |
 
-## Scorecard
+## HTTP scorecard
 
 Use the original Qwen4-35B-A3B-UD-Q4_K_XL shards, FP16 KV, full 248,320-row
 target head, MTP depth three and 65,536 draft rows. Hold four predictors,
 16 available verification rows and 12 snapshots fixed for kernel comparisons.
 
-| Workload | Phase 12 | Phase 13 milestone | Local Loom 0.3.0 |
-|---|---:|---:|---:|
-| Warm native essay, tok/s | 69.41 | 78 | — |
-| HTTP short decode, tok/s | 69.35–69.38 | 78 | 98.00 |
-| HTTP four streams (C4), aggregate tok/s | 126.94–128.34 | 155 | 218.77 |
-| HTTP 8K prefill, tok/s | 2,430–2,443 | 2,700 | 3,463 |
-| HTTP 32K prefill, tok/s | 2,162 | 2,350 | 3,080 |
-| Unrelated 32K first text, seconds | 145.56 first panel; 80.02 repeat panel | ≤30 each | — |
+| Workload (tok/s) | Phase 12 | Phase 13 first panel | Milestone | Local Loom 0.3.0 |
+|---|---:|---:|---:|---:|
+| Short decode | 69.35–69.38 | 62.19 | 78 | 98.00 |
+| 2K decode | 60.84–68.25 | 69.12 | — | 101.28 |
+| 32K decode | 68.57–69.76 | 70.20 | — | 92.11 |
+| Four streams (C4), aggregate | 126.94–128.34 | 127.43 | 155 | 218.77 |
+| 8K prefill | 2,430–2,443 | 2,440 | 2,700 | 3,463 |
+| 32K prefill | 2,162 | 2,166 | 2,350 | 3,080 |
 
-Decode is primary. Carry forward the missed prefill milestones and measure
-shared-kernel effects; defer dedicated attention and scan rewrites. At fixed
-acceptance the essay needs about 11% less time per token and C4 needs 17–18%.
-Loom rates provide context; templates, cache hits and draft policies differ.
-There is no matched Loom versus Gungnir accuracy ranking yet.
+Phase 12 includes repeat sessions. All Phase 13 first-panel rows completed
+with three timed passes. Original short decode ran at 57.12, 62.19 and
+69.97 tok/s with 2,227 MiB of session reads. At 32K, first text took
+18.60, 15.93 and 15.32 seconds, with decode at 58.55, 70.28 and 70.20
+tok/s. The server recorded 84,601 major faults and 8,710 MiB read,
+including warm-up. The [unrelated-prompt panel](phase13-ple.md) still
+missed the 30 s reliability target. Median sampled power was about 85 W
+for decode. Session reads and pressure confound between-server comparisons.
+
+Original 1K/2K/16K prefill delivered 2,315/2,540/2,289 tok/s. MQ4
+short/C4/8K measured 73.96/120.88/1,975 tok/s; original hybrid short
+decode reached 68.65. All 344 timed burst and multi-turn requests
+completed across both models. At 1/2/4/8/16 clients Qwen4 reached
+55.48/80.89/127.06/169.86/231.14 tok/s, then 229.06 over three turns.
+Qwen3.6 reached 80.89/94.10/144.37/181.58/234.66, then 235.12 tok/s.
+These bursts include prefill and differ from the C4 steady-state panel.
+
+Repeat with fresh servers per row, Phase 12 A and integrated Phase 13 B:
+
+| Workload | ABBA leg rates (3 trials each) | BAAB leg rates (5 trials each) |
+|---|---|---|
+| Short | 66.60 / 69.74 / 68.90 / 68.92 | 70.01 / 68.95 / 69.24 / 69.57 |
+| C4 | 124.29 / 90.77 / 129.04 / 113.54 | 129.25 / 126.26 / 128.62 / 130.11 |
+
+Both longer B legs beat both A legs on each row. The initial C4
+comparison included a valid 90.77 tok/s B leg, and every session incurred
+storage reads. The HTTP results cannot establish a reliable speedup.
+Keep the two changes on the strength of the paired native essay and
+[fixed-width results](phase13-fusion.md#combined-fixed-prompt-comparison).
+None of the four throughput milestones was met. Loom rates provide
+context; templates, cache hits and draft policies differ. There is no
+matched Loom versus Gungnir accuracy ranking yet.
 
 ### Local Loom repeat (GUNG-329)
 
