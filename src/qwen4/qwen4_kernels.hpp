@@ -250,7 +250,8 @@ __global__ __launch_bounds__(256) void hc_combine_norm_quant_kernel(float * __re
                                                                     uint16_t * __restrict__ xn_bf16,
                                                                     int   n_tokens,
                                                                     float eps,
-                                                                    bool  packed = false) {
+                                                                    bool  packed                 = false,
+                                                                    float * __restrict__ inv_rms = nullptr) {
     __shared__ float smem[8];
     const int        s = int(blockIdx.x);
     const int        t = int(blockIdx.y);
@@ -364,6 +365,10 @@ __global__ __launch_bounds__(256) void hc_combine_norm_quant_kernel(float * __re
     __syncthreads();
     const float   inv = smem[0];
     const float * wp  = w_norm + size_t(s) * kDim;
+    // Narrow Q8 verification replays the two multiplies during collapse.
+    if (inv_rms && tid == 0) {
+        inv_rms[t * kHC + s] = inv;
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int    g   = wave * 8 + i;
@@ -509,10 +514,12 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
                                                             const float * lo,
                                                             int           stride,
                                                             float *       inject,
-                                                            const float * xn,
+                                                            const float * xn_or_res,
                                                             float *       mixed,
                                                             int8_t *      mixed_q8,
-                                                            float *       mixed_d) {
+                                                            float *       mixed_d,
+                                                            const float * w_norm  = nullptr,
+                                                            const float * inv_rms = nullptr) {
 #pragma clang fp contract(off)
     __shared__ int8_t q[Rows][kHCLowRank];
     __shared__ float  scales[Rows][8];
@@ -534,12 +541,17 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
         }
     }
     __syncthreads();
-    const int g = lane / 4, off = 8 * (lane % 4);
-    for (int i = 0; i < 4; ++i) {
-        const int col = wave + 8 * i;
+    // Four columns per wave. Fold the XOR-16 and XOR-8 stages of q4_wave_sum
+    // locally, leaving only intra-octet shuffles. Preserve FP32 rounding at
+    // every tree node, including the separate scale and dot products.
+    const int col = wave * 4 + lane / 8;
+    const int off = 8 * (lane % 4);
+    for (int s = 0; s < kHC; ++s) {
+        const int row = s * kDim + base + col;
+        float     partial[Rows][4];
 #pragma unroll
-        for (int s = 0; s < kHC; ++s) {
-            const int      row = s * kDim + base + col;
+        for (int i = 0; i < 4; ++i) {
+            const int      g   = (lane / 4) % 2 + 2 * i;
             const auto *   p   = static_cast<const unsigned char *>(up.data) + (row * 8 + g) * 34;
             const float    dw  = q4_half_at(p);
             const unsigned a = q4_packed_at(p + 2 + off), b = q4_packed_at(p + 6 + off);
@@ -548,25 +560,41 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
                 const auto * v   = &q[t][g * 32 + off];
                 int          dot = __builtin_amdgcn_sudot4(true, a, true, q4_packed_at(v), 0, false);
                 dot              = __builtin_amdgcn_sudot4(true, b, true, q4_packed_at(v + 4), dot, false);
-                const float gate = q4_wave_sum((dw * scales[t][g]) * float(dot));
-                if (lane == 0) {
-                    gates[t][s][col] = gate;
-                }
+                partial[t][i]    = (dw * scales[t][g]) * float(dot);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            const auto & p    = partial[t];
+            float        gate = (p[0] + p[2]) + (p[1] + p[3]);
+#pragma unroll
+            for (int mask = 4; mask; mask >>= 1) {
+                gate += __shfl_xor(gate, mask, 32);
+            }
+            if (lane % 8 == 0) {
+                gates[t][s][col] = gate;
             }
         }
     }
     __syncthreads();
-    // Transpose from one dot per wave to one output per lane for coalesced xn reads.
+    // One lane per output for coalesced residual reads and mixed Q8 groups.
     if (wave < Rows) {
         float sum = 0.0f;
 #pragma unroll
         for (int s = 0; s < kHC; ++s) {
             const float sig = 1.0f / (1.0f + expf(-gates[wave][s][lane]));
-            sum             = fmaf(xn[wave * kHCDim + s * kDim + base + lane], sig, sum);
+            const int   idx = s * kDim + base + lane;
+            float       x   = xn_or_res[wave * kHCDim + idx];
+            if (w_norm) {
+                x = (x * inv_rms[wave * kHC + s]) * w_norm[idx];
+            }
+            sum = fmaf(x, sig, sum);
         }
         const int   idx = wave * kDim + base + lane;
         const float v   = 0.25f * sum;
-        mixed[idx]      = v;
+        if (mixed) {
+            mixed[idx] = v;
+        }
         const float mx  = q4_wave_max(fabsf(v));
         const float d   = mx / 127.0f;
         mixed_q8[idx]   = mx == 0.0f ? 0 : int8_t(roundf(v / d));

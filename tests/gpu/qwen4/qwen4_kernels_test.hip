@@ -97,8 +97,7 @@ void test_iq4nl_embed_hc() {
     (void) hipFree(d_o);
 }
 
-void test_hc_fused_mix_combine() {
-    const int          T = 4;
+template <int T> void test_hc_fused_mix_combine() {
     std::vector<float> h_res(size_t(T) * kHCDim), h_wnorm(kHCDim), h_bo(size_t(T) * kDim), h_inj(size_t(T) * kHC);
     for (size_t i = 0; i < h_res.size(); ++i) {
         h_res[i] = det(int(i) * 3 + 1) * 0.5f;
@@ -199,8 +198,22 @@ void test_hc_fused_mix_combine() {
     check_hip(hipMalloc(&d_wup, h_wup_q8.size()), "wup");
     check_hip(hipMemcpy(d_wup, h_wup_q8.data(), h_wup_q8.size(), hipMemcpyHostToDevice), "wup h2d");
 
-    hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d_res, d_bo, d_inj, d_wn, d_xn, nullptr, nullptr, nullptr, T,
-                                                        1e-6f);
+    int8_t * xn_q = nullptr;
+    float *  xn_d = nullptr;
+    check_hip(hipMalloc(&xn_q, T * kHCDim), "xn q8");
+    check_hip(hipMalloc(&xn_d, T * kHCDim / 32 * sizeof(float)), "xn scales");
+    if constexpr (T == 4) {
+        hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d_res, d_bo, d_inj, d_wn, d_xn, nullptr, nullptr, nullptr,
+                                                            T, 1e-6f);
+        std::vector<float> normalized(h_res.size());
+        check_hip(hipMemcpy(normalized.data(), d_xn, h_res.size() * sizeof(float), hipMemcpyDeviceToHost), "HC norm");
+        float err = 0;
+        if (!(snr_db(ref_xn, normalized, err) >= 100.0)) {
+            throw std::runtime_error("HC prefill normalization mismatch");
+        }
+        check_hip(hipMemcpy(d_res, h_res.data(), h_res.size() * sizeof(float), hipMemcpyHostToDevice), "reset HC");
+    }
+    hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d_res, d_bo, d_inj, d_wn, d_xn, xn_q, xn_d, nullptr, T, 1e-6f);
     hc_down_post_kernel<<<T, 256>>>(d_lo_in, d_lo_q8, d_lo_d, nullptr, d_inj_out, kHCDownRows, T);
 
     Matrix m_q8{ d_wup, 8, kHCLowRank, kHCDim, 1, h_wup_q8.size() };
@@ -229,6 +242,9 @@ void test_hc_fused_mix_combine() {
             const auto expected_q   = read(q, T * kDim);
             const auto expected_d   = read(scales, T * kDim / 32 * sizeof(float));
             const auto expected_inj = read(d_inj_out, T * kHC * sizeof(float));
+            const auto expected_res = read(d_res, T * kHCDim * sizeof(float));
+            const auto expected_xq  = read(xn_q, T * kHCDim);
+            const auto expected_xd  = read(xn_d, T * kHCDim / 32 * sizeof(float));
             check_hip(hipMemset(d_inj_out, 0, expected_inj.size()), "clear inject");
             check_hip(hipMemset(q, 0, expected_q.size()), "clear mixed q8");
             check_hip(hipMemset(scales, 0, expected_d.size()), "clear mixed scales");
@@ -244,6 +260,37 @@ void test_hc_fused_mix_combine() {
                 read(scales, expected_d.size()) != expected_d || read(d_inj_out, expected_inj.size()) != expected_inj) {
                 throw std::runtime_error("fused HC post/up mismatch");
             }
+            // Replay the actual narrow decode producer. Check both inputs to the
+            // down projection and all outputs consumed by the next block/tap.
+            float * inv = nullptr;
+            check_hip(hipMalloc(&inv, T * kHC * sizeof(float)), "HC inverse RMS");
+            check_hip(hipMemcpy(d_res, h_res.data(), expected_res.size(), hipMemcpyHostToDevice), "reset residual");
+            check_hip(hipMemset(inv, 0xff, T * kHC * sizeof(float)), "poison inverse RMS");
+            check_hip(hipMemset(xn_q, 0xff, expected_xq.size()), "poison xn q8");
+            check_hip(hipMemset(xn_d, 0xff, expected_xd.size()), "poison xn scales");
+            check_hip(hipMemset(d_mix, 0xff, expected.size()), "poison mixed");
+            check_hip(hipMemset(q, 0xff, expected_q.size()), "poison mixed q8");
+            check_hip(hipMemset(scales, 0xff, expected_d.size()), "poison mixed scales");
+            check_hip(hipMemset(d_inj_out, 0xff, expected_inj.size()), "poison inject");
+            hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d_res, d_bo, d_inj, d_wn, nullptr, xn_q, xn_d, nullptr,
+                                                                T, 1e-6f, false, inv);
+            hc_post_up_q8_kernel<T>
+                <<<kDim / 32, 256>>>(mat, d_lo_in, kHCDownRows, d_inj_out, d_res, d_mix, q, scales, d_wn, inv);
+            check_hip(hipMemcpy(fused.data(), d_mix, expected.size(), hipMemcpyDeviceToHost), "replayed HC");
+            if (fused != split || read(d_res, expected_res.size()) != expected_res ||
+                read(xn_q, expected_xq.size()) != expected_xq || read(xn_d, expected_xd.size()) != expected_xd ||
+                read(q, expected_q.size()) != expected_q || read(scales, expected_d.size()) != expected_d ||
+                read(d_inj_out, expected_inj.size()) != expected_inj) {
+                throw std::runtime_error("HC normalization replay mismatch at width " + std::to_string(T));
+            }
+            check_hip(hipMemset(q, 0xff, expected_q.size()), "poison GDN q8");
+            check_hip(hipMemset(scales, 0xff, expected_d.size()), "poison GDN scales");
+            hc_post_up_q8_kernel<T>
+                <<<kDim / 32, 256>>>(mat, d_lo_in, kHCDownRows, d_inj_out, d_res, nullptr, q, scales, d_wn, inv);
+            if (read(q, expected_q.size()) != expected_q || read(scales, expected_d.size()) != expected_d) {
+                throw std::runtime_error("HC Q8-only GDN mismatch");
+            }
+            (void) hipFree(inv);
             (void) hipFree(q);
             (void) hipFree(scales);
         } else if (mat.type == 101) {
@@ -259,7 +306,7 @@ void test_hc_fused_mix_combine() {
         float  err = 0.0f;
         double snr = snr_db(ref_mixed, got, err);
         std::printf("hc_fused[%s]: snr=%.2f dB max_err=%.5f\n", name, snr, err);
-        if (snr < min_snr) {
+        if (!(snr >= min_snr)) {
             throw std::runtime_error(std::string("hc_fused accuracy failure for ") + name);
         }
     }
@@ -269,6 +316,8 @@ void test_hc_fused_mix_combine() {
     (void) hipFree(d_bo);
     (void) hipFree(d_inj);
     (void) hipFree(d_xn);
+    (void) hipFree(xn_q);
+    (void) hipFree(xn_d);
     (void) hipFree(d_lo_in);
     (void) hipFree(d_lo_q8);
     (void) hipFree(d_lo_d);
@@ -1494,7 +1543,10 @@ void test_gated_prefill() {
 int main() {
     test_gated_prefill();
     test_iq4nl_embed_hc();
-    test_hc_fused_mix_combine();
+    test_hc_fused_mix_combine<1>();
+    test_hc_fused_mix_combine<2>();
+    test_hc_fused_mix_combine<3>();
+    test_hc_fused_mix_combine<4>();
     test_ple_gate_dilated_conv();
     test_gdn_layout();
     test_router();

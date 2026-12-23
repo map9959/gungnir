@@ -2057,14 +2057,21 @@ struct Qwen4Engine::Impl {
                                                                                   n_tokens);
     }
 
-    // HC split-K and fused collapse both use four-token accumulators.
+    // Keep the residual producer and collapse consumer on the same layout.
+    // For narrow Q8, reuse the front of d_xn for [row, stream] inverse RMS.
     void run_hc_mix_decode(const float * w_norm,
                            Matrix        w_down,
                            Matrix        w_up,
                            bool          has_inject,
-                           bool          already_normed,
-                           int           n_tokens) {
-        if (!already_normed) {
+                           bool          combine,
+                           int           n_tokens,
+                           bool          keep_mixed = true) {
+        const bool replay_norm = combine && w_up.type == 8 && n_tokens <= 4;
+        if (combine) {
+            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, w_norm, replay_norm ? nullptr : d_xn, d_xn_q8, d_xn_d, nullptr,
+                n_tokens, rms_eps, false, replay_norm ? d_xn : nullptr);
+        } else {
             hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(d_res_hc, w_norm, d_xn, d_xn_q8,
                                                                                   d_xn_d, nullptr, n_tokens, rms_eps);
         }
@@ -2072,7 +2079,9 @@ struct Qwen4Engine::Impl {
         if (w_up.type == 8 && n_tokens <= 4) {
             auto launch = [&](auto rows) {
                 hc_post_up_q8_kernel<decltype(rows)::value><<<kDim / 32, 256, 0, stream>>>(
-                    w_up, d_lo_inj, w_down.rows, has_inject ? d_inject : nullptr, d_xn, d_mixed, d_mixed_q8, d_mixed_d);
+                    w_up, d_lo_inj, w_down.rows, has_inject ? d_inject : nullptr, replay_norm ? d_res_hc : d_xn,
+                    keep_mixed ? d_mixed : nullptr, d_mixed_q8, d_mixed_d, replay_norm ? w_norm : nullptr,
+                    replay_norm ? d_xn : nullptr);
             };
             switch (n_tokens) {
                 case 1:
@@ -2500,9 +2509,12 @@ struct Qwen4Engine::Impl {
             if (lw.has_ple) {
                 run_ple(lw, n_tokens, false, commit_state, slot, tile);
             }
-            const bool already_normed = (i > 0 && !lw.has_ple);
-            run_hc_mix_decode(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, already_normed, n_tokens);
-            if (draft.bank && i >= 20 && i <= 36 && i % 4 == 0) {
+            const bool combine = (i > 0 && !lw.has_ple);
+            // GDN projections use only Q8. Keep FP32 for attention and every live draft tap.
+            const bool tap     = draft.bank && i >= 20 && i <= 36 && i % 4 == 0;
+            run_hc_mix_decode(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, combine, n_tokens,
+                              lw.is_attn || tap);
+            if (tap) {
                 df2::tap<<<n_tokens * 8, 256, 0, stream>>>(d_mixed, draft.features, (i - 20) / 4);
             }
 
@@ -2561,18 +2573,14 @@ struct Qwen4Engine::Impl {
                 run_attention(lw, states[i], base_pos, n_tokens, false, tile, i);
             }
 
-            // Fused HC combine + next FFN grouped RMSNorm + Q8_1!
-            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, d_xn, d_xn_q8, d_xn_d, nullptr, n_tokens, rms_eps);
             run_hc_mix_decode(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, true, n_tokens);
             run_ffn_decode(lw, n_tokens);
 
-            // Fused HC combine + next layer's attn grouped norm (unless next layer is blk.1 PLE or end of trunk!)
-            const bool fuse_next = (i + 1 < n_layers) && !layers[i + 1].has_ple;
-            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, fuse_next ? layers[i + 1].hc_attn_norm : nullptr,
-                fuse_next ? d_xn : nullptr, fuse_next ? d_xn_q8 : nullptr, fuse_next ? d_xn_d : nullptr, nullptr,
-                n_tokens, rms_eps);
+            // PLE and the trunk snapshot need the raw update before the next mix.
+            if (i + 1 == n_layers || layers[i + 1].has_ple) {
+                hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
+                    d_res_hc, d_block_out, d_inject, nullptr, nullptr, nullptr, nullptr, nullptr, n_tokens, rms_eps);
+            }
         }
 
         hip_check(hipMemcpyAsync(d_trunk_last, d_res_hc, size_t(n_tokens) * kHCDim * sizeof(float),
@@ -2750,8 +2758,6 @@ struct Qwen4Engine::Impl {
             run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true, false,
                               1);
             run_attention(mtp_layer, seq.mtp_state, host_pos, 1, false, nullptr, 0, d_attn_base + d);
-            hc_combine_norm_quant_kernel<<<dim3(kHC, 1), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, mtp_layer.hc_ffn_norm, d_xn, d_xn_q8, d_xn_d, nullptr, 1, rms_eps);
             run_hc_mix_decode(mtp_layer.hc_ffn_norm, mtp_layer.hc_ffn_down_inject, mtp_layer.hc_ffn_up, true, true, 1);
             run_ffn_decode(mtp_layer, 1);
             hc_combine_norm_quant_kernel<<<dim3(kHC, 1), 256, 0, stream>>>(
@@ -2875,8 +2881,6 @@ struct Qwen4Engine::Impl {
             run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true, false,
                               n);
             run_attention(mtp_layer, tile.sequences[0]->mtp_state, 0, n, false, &tile);
-            hc_combine_norm_quant_kernel<<<dim3(kHC, n), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, mtp_layer.hc_ffn_norm, d_xn, d_xn_q8, d_xn_d, nullptr, n, rms_eps);
             run_hc_mix_decode(mtp_layer.hc_ffn_norm, mtp_layer.hc_ffn_down_inject, mtp_layer.hc_ffn_up, true, true, n);
             run_ffn_decode(mtp_layer, n);
             hc_combine_norm_quant_kernel<<<dim3(kHC, n), 256, 0, stream>>>(
