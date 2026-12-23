@@ -2672,45 +2672,43 @@ __global__ __launch_bounds__(128) void qsa_norm_rope_q_kernel(float * __restrict
     qp[d] = out;
 }
 
-// Score all complete causal blocks b < (pos+1)/4: score[t, b] = sum_{h=0..3} max(0, dot(q[t, h], k_blk[b])).
-// Grid: dim3((n_blks + 3) / 4, T), Block: 128 (4 waves = 4 blocks/CTA).
+template <bool Max> __device__ __forceinline__ float qsa_reduce(float x);
+
+// Four waves per CTA, each reusing its four Q vectors across four complete blocks.
 __global__ __launch_bounds__(128) void qsa_score_blocks_kernel(const float * __restrict__ idx_q,
                                                                const __half * __restrict__ k_blk_cache,
                                                                float * __restrict__ scores,
                                                                int base_pos,
                                                                int n_tokens,
                                                                int n_blks) {
-    const int b    = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
-    const int t    = int(blockIdx.y);
-    const int lane = int(threadIdx.x) & 31;
-    if (t >= n_tokens || b >= n_blks) {
+    const int b        = int(blockIdx.x) * 16 + (int(threadIdx.x) >> 5) * 4;
+    const int t        = int(blockIdx.y);
+    const int lane     = int(threadIdx.x) & 31;
+    const int complete = min(n_blks, (base_pos + t + 1) / kQSARatio);
+    // Selection consumes only complete scores, and none for a dense prefix.
+    if (t >= n_tokens || complete <= kQSAMaxBlks || b >= complete) {
         return;
     }
-    const int pos = base_pos + t;
-    if ((b + 1) * kQSARatio > pos + 1) {
-        if (lane == 0) {
-            scores[size_t(t) * n_blks + b] = -INFINITY;
-        }
-        return;
-    }
-    const __half * kb = k_blk_cache + size_t(b) * kIdxDim;
-    float          k4[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        k4[i] = __half2float(kb[lane * 4 + i]);
-    }
-    float total = 0.0f;
+    float4 q[kIdxHeads];
 #pragma unroll
     for (int h = 0; h < kIdxHeads; ++h) {
-        const float4 qv = *reinterpret_cast<const float4 *>(idx_q + (size_t(t) * kIdxHeads + h) * kIdxDim + lane * 4);
-        float        d  = fmaf(qv.x, k4[0], fmaf(qv.y, k4[1], fmaf(qv.z, k4[2], qv.w * k4[3])));
-        d               = q4_wave_sum(d);
-        if (lane == 0) {
-            total += fmaxf(d, 0.0f);
-        }
+        q[h] = *reinterpret_cast<const float4 *>(idx_q + (size_t(t) * kIdxHeads + h) * kIdxDim + lane * 4);
     }
-    if (lane == 0) {
-        scores[size_t(t) * n_blks + b] = total;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half * kb    = k_blk_cache + size_t(min(b + j, complete - 1)) * kIdxDim + lane * 4;
+        float          total = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+            const float4 v = q[h];
+            const float  d =
+                fmaf(v.x, __half2float(kb[0]),
+                     fmaf(v.y, __half2float(kb[1]), fmaf(v.z, __half2float(kb[2]), v.w * __half2float(kb[3]))));
+            total += fmaxf(qsa_reduce<false>(d), 0.0f);
+        }
+        if (lane == 0 && b + j < complete) {
+            scores[size_t(t) * n_blks + b + j] = total;
+        }
     }
 }
 
@@ -3386,26 +3384,30 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const float * __res
         den[tid] = 0;
     }
     F8 out[8] = {};
+    if (tid < 32) {
+        const int b = tid >> 2;
+        pos[tid]    = b < n ? blks[b] * 4 + (tid & 3) : -1;
+        mask[tid]   = b < n ? masks[b] : 0;
+    }
+    __syncthreads();
     for (int start = 0; start < n; start += 8) {
-        if (tid < 32) {
-            const int b = start + (tid >> 2);
-            pos[tid]    = b < n ? blks[b] * 4 + (tid & 3) : -1;
-            mask[tid]   = b < n ? masks[b] : 0;
-        }
-        __syncthreads();
+        uint4 values[2];
 #pragma unroll
         for (int part = 0; part < 2; part++) {
-            const int    t = wave + part * 16, s = pos[t];
+            const int    t = wave * 2 + part, s = pos[t];
             const int    d     = lane * 8;
             const bool   valid = s >= 0 && s < capacity;
             const size_t off   = size_t(s) * 256 + d;
             const uint4  key   = valid ? *reinterpret_cast<const uint4 *>(k + off) : make_uint4(0, 0, 0, 0);
-            const uint4  val   = valid ? *reinterpret_cast<const uint4 *>(v + off) : make_uint4(0, 0, 0, 0);
+            values[part]       = valid ? *reinterpret_cast<const uint4 *>(v + off) : make_uint4(0, 0, 0, 0);
             *reinterpret_cast<uint4 *>(&tile.k[t][d]) = key;
+        }
+        using Pair = _Float16 __attribute__((ext_vector_type(2)));
 #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                vt[lane][i * 40 + t] = reinterpret_cast<const _Float16 *>(&val)[i];
-            }
+        for (int i = 0; i < 8; i++) {
+            *reinterpret_cast<Pair *>(&vt[lane][i * 40 + wave * 2]) =
+                Pair{ reinterpret_cast<const _Float16 *>(&values[0])[i],
+                      reinterpret_cast<const _Float16 *>(&values[1])[i] };
         }
         __syncthreads();
         F8 score = {};
@@ -3423,7 +3425,11 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const float * __res
         const int      s    = pos[lane];
         // For softmax the two waves split query rows (0..7, 8..15),
         // each reducing all 32 original KV columns in one wave.
-        const uint32_t bits = mask[lane] >> (half * 8);
+        const uint32_t bits       = mask[lane] >> (half * 8);
+        const int      next_block = start + 8 + (tid >> 2);
+        const bool     fetch      = tid < 32 && next_block < n;
+        const int      next_pos   = fetch ? blks[next_block] * 4 + (tid & 3) : -1;
+        const uint32_t next_mask  = fetch ? masks[next_block] : 0;
 #pragma unroll 2
         for (int i = 0; i < 8; i++) {
             const int   r      = wave * 8 + i;
@@ -3442,6 +3448,11 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const float * __res
             }
         }
         __syncthreads();
+        // The PV barrier publishes the next tile after all softmax readers finish.
+        if (tid < 32) {
+            pos[tid]  = next_pos;
+            mask[tid] = next_mask;
+        }
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             const float c = corr[head * 16 + 2 * i + (lane >> 4)];

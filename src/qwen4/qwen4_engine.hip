@@ -1984,7 +1984,7 @@ struct Qwen4Engine::Impl {
         }
         qsa_norm_rope_q_kernel<<<dim3(kIdxHeads, n_tokens), kIdxDim, 0, stream>>>(idx_q, lw.idx_q_norm, base_pos,
                                                                                   n_tokens, freq_base, rms_eps);
-        qsa_score_blocks_kernel<<<dim3((complete_blks + 3) / 4, n_tokens), 128, 0, stream>>>(
+        qsa_score_blocks_kernel<<<dim3((complete_blks + 15) / 16, n_tokens), 128, 0, stream>>>(
             idx_q, st.idx_k_blk, d_qsa_scores, base_pos, n_tokens, complete_blks);
         qsa_select_topk_kernel<<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, base_pos, n_tokens,
                                                              complete_blks);

@@ -469,6 +469,48 @@ void test_gdn_layout() {
     check_hip(hipFree(state), "GDN release");
 }
 
+void test_qsa_prefill_scores() {
+    // Cross the dense cutoff and exercise every partial four-block wave.
+    constexpr int       base = kQSATopK, rows = 23, stride = (base + rows) / kQSARatio;
+    std::vector<float>  q(rows * kIdxHeads * kIdxDim), scores(rows * stride), ref(rows * stride);
+    std::vector<__half> k(stride * kIdxDim);
+    for (int i = 0; i < int(q.size()); ++i) {
+        q[i] = det(i);
+    }
+    for (int i = 0; i < int(k.size()); ++i) {
+        k[i] = __float2half_rn(det(i + 173));
+    }
+    float *  dq, *ds;
+    __half * dk;
+    int *    db;
+    check_hip(hipMalloc(&dq, q.size() * sizeof(float)), "score Q");
+    check_hip(hipMalloc(&dk, k.size() * sizeof(__half)), "score K");
+    check_hip(hipMalloc(&ds, scores.size() * sizeof(float)), "scores");
+    check_hip(hipMalloc(&db, sizeof(base)), "score base");
+    check_hip(hipMemcpy(dq, q.data(), q.size() * sizeof(float), hipMemcpyHostToDevice), "score Q upload");
+    check_hip(hipMemcpy(dk, k.data(), k.size() * sizeof(__half), hipMemcpyHostToDevice), "score K upload");
+    check_hip(hipMemcpy(db, &base, sizeof(base), hipMemcpyHostToDevice), "score base upload");
+    qsa_score_blocks_dev_kernel<<<dim3(64, rows), 128>>>(dq, dk, ds, db, rows, stride);
+    check_hip(hipMemcpy(ref.data(), ds, ref.size() * sizeof(float), hipMemcpyDeviceToHost), "decode scores");
+    check_hip(hipMemset(ds, 0xff, scores.size() * sizeof(float)), "poison scores");
+    qsa_score_blocks_kernel<<<dim3((stride + 15) / 16, rows), 128>>>(dq, dk, ds, base, rows, stride);
+    check_hip(hipMemcpy(scores.data(), ds, scores.size() * sizeof(float), hipMemcpyDeviceToHost), "prefill scores");
+    for (int t = 0; t < rows; ++t) {
+        const int complete = (base + t + 1) / kQSARatio;
+        for (int b = 0; b < stride; ++b) {
+            const int  i    = t * stride + b;
+            const bool used = complete > kQSAMaxBlks && b < complete;
+            if (used ? (!std::isfinite(scores[i]) || scores[i] != ref[i]) : !std::isnan(scores[i])) {
+                throw std::runtime_error("QSA prefill score mismatch");
+            }
+        }
+    }
+    (void) hipFree(dq);
+    (void) hipFree(dk);
+    (void) hipFree(ds);
+    (void) hipFree(db);
+}
+
 void test_qsa_topk_selection() {
     // 2,403 tokens -> 600 complete blocks + 3 tail tokens; verify top-512 block selection returns 512*4 + 3 = 2051 exact indices!
     const int          n_kv   = 2403;
@@ -1456,6 +1498,7 @@ int main() {
     test_ple_gate_dilated_conv();
     test_gdn_layout();
     test_router();
+    test_qsa_prefill_scores();
     test_qsa_topk_selection();
     test_mtp_prefill_and_snapshot();
     test_gdn_512_and_qsa_splitkv();
