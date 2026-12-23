@@ -255,16 +255,26 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
 
 // Each wave computes a 16-token x 16-output tile for every eighth K group.
 // Keep the four T1 sublane dots separate through scaling and accumulation.
-template <int Type>
+template <int Type, bool GDN = false>
 __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
                                                         const int8_t * x,
                                                         const float *  dx,
                                                         float *        y,
-                                                        int            tokens) {
+                                                        int            tokens,
+                                                        Matrix         ba  = {},
+                                                        float *        aux = nullptr) {
     static_assert(Type == 8 || Type == 100 || Type == 101);
     const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
     const int col = lane % 16, plane = lane / 16;
-    const int row = int(blockIdx.x) * 16 + col, groups = w.cols / 32;
+    int       row = int(blockIdx.x) * 16 + col;
+    if constexpr (GDN) {
+        if (row >= 12288) {
+            row -= 12288;
+            w = ba;
+            y = aux;
+        }
+    }
+    const int groups    = w.cols / 32;
     float     acc[4][8] = {};
     for (int g = wave; g < groups; g += 8) {
         WmmaI4   weight = {}, input = {};

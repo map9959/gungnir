@@ -2032,14 +2032,23 @@ __global__ __launch_bounds__(256) void qwen4_q6k_wmma_kernel(Matrix w,
 
 // Fast Q8_0 GEMV for T=1..3 decode: 0 LDS, ~24 VGPRs, 64-bit global_load_dwordx2 + sdot4.
 // Grid: (w.rows + 3) / 4, Block: 128 (4 waves = 4 output rows/CTA).
-template <int T>
+template <int T, bool GDN = false>
 __global__ __launch_bounds__(128) void qwen4_q8_gemv_kernel(Matrix w,
                                                             const int8_t * __restrict__ x_q8,
                                                             const float * __restrict__ x_d,
-                                                            float * __restrict__ out) {
+                                                            float * out,
+                                                            Matrix  ba  = {},
+                                                            float * aux = nullptr) {
     const int wave = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
-    const int row  = int(blockIdx.x) * 4 + wave;
+    int       row  = int(blockIdx.x) * 4 + wave;
+    if constexpr (GDN) {
+        if (row >= 12288) {
+            row -= 12288;
+            w   = ba;
+            out = aux;
+        }
+    }
     if (row >= w.rows) {
         return;
     }

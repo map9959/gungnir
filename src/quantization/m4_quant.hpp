@@ -60,6 +60,14 @@ void project(Matrix               w,
 // Independent dense tokens, T=rows in [4,16]: q[T,K], scale[T,K/32], out[T,N].
 // K multiple of 32 for Q8_0, 256 for MQ4/RQ8. N need not be tile-aligned.
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
+void project_gdn(Matrix         w,
+                 Matrix         ba,
+                 const int8_t * q,
+                 const float *  scale,
+                 float *        out,
+                 float *        aux,
+                 int            rows,
+                 hipStream_t    stream);
 
 // Private host-ready-row caller. Only explicit N512 builds specialize the
 // public K2048/N512/T4 case; all other shapes retain project(). No device readback.
