@@ -30,7 +30,7 @@ greedy agreement on both full and cached replays.
 
 ## Reference provenance
 
-Archive on map9959: `~/gung-p13-320/` (FP32), `~/gung-p9-ref/` (CPU).
+Archive on map9959: `~/gung-p13-320/plain/` (FP32), `~/gung-p9-ref/` (CPU).
 Keep them separate even where case names coincide. Rehashed both original
 shards, the three CPU dense traces and the original `libllama.so`; all six
 match [Phase 9](qwen4-reference.md). CPU `.f32` denotes the storage format;
@@ -47,21 +47,26 @@ For the second reference, start with the same external revision
 change the CPU dot traits for Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and BF16:
 set `vec_dot_type` to F32 and replace `vec_dot` with a single-row function
 which calls the type's `to_float` into thread-local scratch and then
-`ggml_vec_dot_f32` on that row and the unquantized activation. Both dense
-and indexed matrix products use those traits. Build Release, GCC 16.2.1
+`ggml_vec_dot_f32` on that row and the unquantized activation. Disable
+both `ggml_compute_forward_mul_mat_tiled` and
+`ggml_compute_forward_mul_mat_id_tiled` dispatches so dense and indexed
+matrix products use those traits. Build Release, GCC 16.2.1
 native, `GGML_CPU_REPACK`, `GGML_LLAMAFILE` and `GGML_BLAS` off. Preload
 the private CPU backend for external capture only. Check dynamic library
 resolution including the base library. No external libraries enter the
 Gungnir build.
 
-An independent eight-row prose smoke capture had identical IDs to the
-first eight original CPU predictions. Even with prefixes matched exactly,
-KL(FP32 || original CPU) averaged 0.0348035 nats, peaked at 0.174252
-(step 7), and exceeded 0.001 on seven rows. This measures the combined
-change of backend options and arithmetic; it cannot isolate one kernel.
+**Discard the preliminary traces in the parent directory and IDs in
+`08a59f9`.** An initial implementation changed the dot traits but missed
+the tiled paths. `tiled.cpp` interprets activation rows as `block_q8_K`
+even after changing the traits to F32. Tiling starts at eight rows.
+The five-token smoke test missed
+the problem; the 15-token code prompt started with 99753 and the held-out
+source repeated ID 95988 for 703 steps. All rows were finite and matched
+the exported argmax. File validation alone cannot establish provenance.
 
 Use the Phase 9 driver protocol (`capture` in `tests/qwen4_reference.hpp`)
-with extra buffer types and flash attention disabled, CPU only, 12 threads,
+with extra buffer types disabled and flash attention enabled, CPU only, 12 threads,
 context/batch 4096, microbatch 512. FP32 describes decoded projection
 weights, activation operands and dot products. Preserve FP16 KV and model
 mask storage. Each `.ids` records the exact prompt and every forced step;
@@ -69,13 +74,10 @@ mask storage. Each `.ids` records the exact prompt and every forced step;
 artifacts and the read-only Phase 12 (`fae8f02`) libraries:
 
 ```text
-ad0981bd9c404bcfdf7738435889ca7041649322dbf068eaf55837841e1f210e  external/ggml/src/ggml-cpu/ggml-cpu.c
-145cb48b06045ada05fd3ad5da2ff44bac42869c24780a9d0b1c120f2ff3763e  private/bin/libggml-cpu.so
+bf06e7a0d41153bfef3d9a27906c5850d53410f25be9f17bbabc54bfb3426ca9  external/ggml/src/ggml-cpu/ggml-cpu.c
 90c90fee5f9fc95516f09770cfad22de1323b5a8573a0061e7039f72c6cd5d9c  private/bin/libggml-base.so
 61e4ca91895bd0483c0a66a6f3d75053cb2f3d0f219c11423f4c014105524ab0  libggml.so
-25cb86e816a6eaf735e3373096ac852b840182a6c2b4f7246823daa9610d0a50  driver.cc
 4806f53fe91dcd3bd958ed0887109eb25385a6a249f2adb3859460f21ccca4d8  prompts.inc
-0472099786f11233b98379cb7c1e5bb85905a93102828f812d4b7147d024025d  capture-fp32
 6ee5a9d56cf7e9fdba99e30ebba8247d70eba92b8ad757a2c01f84318df2d4a7  libgungnir_engine.so
 e64fabc1de58526fb32f87f3e46f60bb182c4fd63f792df8aa62f20aeffa74a6  libgungnir_qwen4.so
 ```
@@ -130,26 +132,19 @@ limits are specific to the captured magnitudes.
 | Down | 2.39e-4 / .000336 | .00196 / .00316 | 8.2e-7 | 121 | 2.1e-6 |
 | Head | 2.86e-4 / .00475 | .00318 / .04743 | 1.6e-6 | 115 | 5e-5 |
 
-## FP32 trace SHA-256
+## Phase 12 against the original CPU traces
 
-The [checked-in IDs](../tests/fixtures/phase13/) use the same decimal
-tokens, rewrapped without trailing spaces. Hashes below cover the original
-external files. All six dense traces passed `freeze` validation (size,
-finite rows, ID bounds and per-row argmax). Prompt/prediction lengths:
-prose 5/8, code 15/8, long 2464/8, story 20/704, source 48/704 and
-ledger 2495/704. The final three total **2,112 held-out rows**.
+All six checks failed. Both modes use the same free greedy run; counts
+for KL >0.001 use each unrounded row. Worst steps are zero-based.
 
-```text
-ca1ee50027390826e1e30d4008eb24724e7f32e31a6f215dd4c4d943858b627b  smoke/prose.ids
-4acc7cb7e5965fe9da96dfc8abd28b768e6f5cfd8ff89a8931cb585549750aaf  smoke/prose.f32
-b094fac9d43698909f37e69acd92da7a3ea54f7c43e167c3141d817da3a18167  code.ids
-48444f61755f00ddac45c2d351ba36bd5bd86ec9be9bdfb443cb286cae9a28e9  code.f32
-3f3088bf47165172387332639c1c6577c134d338b72302848afe817a723cb03c  long.ids
-6dcfa514749e190e25277a8dc8fa83315a73df3ef2bc8358c7fac436422bbe5a  long.f32
-f6176679b0e0255b15f28e2681c324ad2b5a4c81b841c58745b3d9c7b04a63f8  story.ids
-a39ff664cc95340a2d8aa3cd5e4918998464b031bdc7a479b1127d54dd8bbfe6  story.f32
-6d07f9078cfea7dc6aac15e8e3b65c1a0393579100a5682ba071e1c568c53026  source.ids
-460d8017cf2b769ab6505e4426d1046f75abf32b66b10906ab2fe21de572aede  source.f32
-df879857c24f0b679591b0a4b8b2eac0d8da1a62dd83cdb5e5603085aa38fef2  ledger.ids
-8c0431df1c8438f901527380e0477e68be3e28bdc72cfabed133d3a31d270479  ledger.f32
-```
+| Case / mode | Mean | p95 | Max (step) | Over | Forced | Free prefix |
+|---|---:|---:|---:|---:|---:|---:|
+| Prose full | .025785 | .102082 | .154227 (19) | 50 | 60/64 | 34/64 |
+| Prose cached | .026727 | .129471 | .165742 (7) | 51 | 60/64 | 34/64 |
+| Code full | .001881 | .009996 | .025445 (19) | 18 | 64/64 | 64/64 |
+| Code cached | .001364 | .007165 | .017095 (19) | 20 | 64/64 | 64/64 |
+| Long full | .000598 | .002388 | .002388 (0) | 1 | 4/4 | 4/4 |
+| Long cached | .000598 | .002388 | .002388 (0) | 1 | 4/4 | 4/4 |
+
+The independent FP32 gate remains blocked pending recapture and rescoring
+with both tiled paths disabled.
