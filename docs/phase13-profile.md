@@ -119,8 +119,10 @@ rollback but omits initial proposals and final cleanup.
 
 | Workload | Width:pass count | Rows | Target dispatches / graph launches | Wider interval: dispatches / in graphs / graphs |
 |---|---|---:|---:|---:|
+| AR | 1:63 | 63 | 48,762 / 63 | 49,134 / 48,762 / 63 |
 | MTP | 1:1, 2:9, 3:18, 4:7 | 101 | 28,450 / 35 | 31,433 / 31,038 / 80 |
 | C4 | 1:1, 4:6, 7:1, 8:235, 9:1 | 1,921 | 279,799 / 244 | 307,894 / 288,546 / 878 |
+| Sparse MTP | 2:4, 3:7, 4:1 | 33 | 10,368 / 12 | 11,381 / 11,250 / 28 |
 
 Every target dispatch mapped to a graph, one replay per pass. Median
 milliseconds per target by width (independent medians; gap = span minus
@@ -128,10 +130,21 @@ dispatch sum, includes profiler overhead):
 
 | Workload / rows | Calls | Sum | Gap | Routed | Dense | Shared | Router | HC | GDN | Head |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| AR 1 | 774 | 19.19 | 27.86 | 4.10 | 7.25 | .90 | 1.08 | 2.79 | .56 | 1.77 |
 | MTP 2 | 814 | 23.38 | 26.29 | 7.21 | 7.22 | 1.47 | 1.16 | 2.93 | .69 | 1.79 |
 | MTP 3 | 814 | 26.42 | 24.48 | 9.69 | 7.15 | 1.64 | 1.18 | 3.12 | .84 | 1.80 |
 | MTP 4 | 814 | 29.01 | 22.92 | 11.59 | 7.29 | 1.77 | 1.18 | 3.30 | 1.01 | 1.82 |
 | C4 8 | 1,158 | 43.92 | 26.58 | 20.90 | 7.93 | 1.82 | 1.56 | 4.13 | 2.63 | 3.26 |
+| Sparse 2 | 864 | 24.97 | 26.26 | 7.18 | 7.20 | 1.41 | 1.16 | 2.90 | .70 | 1.79 |
+| Sparse 3 | 864 | 27.99 | 24.59 | 9.55 | 7.18 | 1.54 | 1.16 | 3.06 | .81 | 1.80 |
+
+Sparse M4 used `--prompt-file doc_32000.txt --ctx 33792 --max-tokens 24`
+(33,370 prompt tokens). Width three adds 50 dispatches over short MTP.
+Across ten attention layers, median selection was .714 ms, sparse split-KV
+first pass .687 ms, scoring .264 ms and reduction .081 ms. The first pass
+uses 64 VGPRs and 16 KiB LDS, selection 24 and 1,536 bytes. Neither spills
+according to scratch metadata. Selection and the consumer deserve comparable
+attention in a future sparse decode experiment.
 
 At eight rows 250 wide Q8 kernels, 81 HC up kernels and the head use
 WMMA (14.80 ms combined median, 34% of summed time). Q8 and head use
@@ -175,6 +188,10 @@ share cannot measure those hardware quantities.
 
 ## Profiler cost
 
+AR reached 21.22 tok/s traced versus 54.269–54.272 untraced. The timed
+trace read 16 KiB without major faults. Both untraced repetitions had
+zero major faults and storage reads.
+
 The short MTP essay ran at 33.14 tok/s traced and 65.19–65.35 untraced
 (two repetitions with the same HIP runtime). Both paths took 35 cycles
 and recorded zero timed major faults and storage reads.
@@ -186,3 +203,16 @@ The untraced run used the system runtime and median sampled power was
 deltas were 70,373/69,361, reads 1.733/1.583 GB, and system full memory
 pressure 559/75 ms. HTTP prompts vary by nonce. Use these as indicative
 rates only; the fixed-width runs isolate fault-free verification.
+
+The sparse trace reached 34.16 decode tok/s and 2,194 prefill tok/s.
+Warm-up TTFT was 213.16 s (62,360 major faults, 9.33 GB reads, 29.62 s
+full memory pressure). Timed TTFT was 15.21 s (844 major faults, 5.92 MB
+reads). The warm-up demonstrates that the long first-request stall persists
+under tracing; keep prefill and decode results separate.
+
+With profiling disabled the same sparse workload reached 65.87–66.01
+decode tok/s, again with 12 cycles, and 1,969–2,185 prefill tok/s.
+Warm-up TTFT was 18.33 s (15,263 major faults, 4.03 GB reads), then
+16.94 and 15.27 s with zero major faults but 2.05 and 1.41 MB read.
+The large difference in warm-up reads prevents attributing the first
+request delta to profiler overhead alone.
