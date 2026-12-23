@@ -135,9 +135,23 @@ FP32. SwiGLU rounds to FP16, down to BF16. Gungnir uses Q8 activations
 and packed integer dots, requantizes SwiGLU by 32-value maximum and
 publishes FP32 grouped down. `0ulp` supplies no cross-engine guarantee.
 
-First verify the asymmetric half-wave operands on gfx1151 with distinct
-channel sentinels, 1–8 uses and a scalar reference. Inspect emitted WMMA
-and permutation counts before timing. Then replay real routes for both
+### Hardware check
+
+The standalone [gfx1151 probe](../tests/gpu/qwen4/half_wave_probe.hip)
+tested 32 distinct channels, 1–8 uses, K=64 and 33 inputs (one sentinel
+and 32 pseudorandom integer-valued FP16 cases). Maximum absolute error
+against scalar FP32 was 0.00012207 over 38,016 outputs. The generated
+kernel had four `v_wmma_f32_16x16x16_f16` and no `ds_bpermute` instructions.
+This confirms the mapping on the tested GPU. Other architectures and
+compiler lowerings need separate checks.
+
+```sh
+scripts/run_build.sh -- hipcc --offload-arch=gfx1151 -O3 \
+  tests/gpu/qwen4/half_wave_probe.hip -o build/half-wave-probe -lamdhip64
+scripts/run_gpu.sh -- build/half-wave-probe
+```
+
+Next replay real routes for both
 gate formats, including the cost of producing compatible down inputs.
 Keep a separate check for 9–16 uses. Run numerical and full-model gates
 before ABBA. Merely widening groups cannot help at three rows; at eight
