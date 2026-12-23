@@ -60,6 +60,8 @@ void project(Matrix               w,
 // Independent dense tokens, T=rows in [4,16]: q[T,K], scale[T,K/32], out[T,N].
 // K multiple of 32 for Q8_0, 256 for MQ4/RQ8. N need not be tile-aligned.
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
+
+// Qwen4 GDN: project the same 5–16 inputs into QKV/gate and beta/alpha in one grid.
 void project_gdn(Matrix         w,
                  Matrix         ba,
                  const int8_t * q,

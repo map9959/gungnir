@@ -248,6 +248,15 @@ void project_gdn(Matrix         w,
                  float *        aux,
                  int            rows,
                  hipStream_t    stream) {
+    auto valid = [](Matrix m, int n) {
+        return m.data && m.type == 8 && m.experts == 1 && m.cols == 2048 && m.rows == n &&
+               reinterpret_cast<uintptr_t>(m.data) % 2 == 0 &&
+               (!m.expert_stride || m.expert_stride >= size_t(n) * 64 * 34);
+    };
+    if (rows < 5 || rows > 16 || !valid(w, 12288) || !valid(ba, 64) || !q || !scale || !out || !aux ||
+        reinterpret_cast<uintptr_t>(q) % 16) {
+        throw std::invalid_argument("invalid Qwen4 GDN projection arguments");
+    }
     wmma_wide_kernel<8, true><<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, rows, ba, aux);
     check();
 }

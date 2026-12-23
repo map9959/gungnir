@@ -206,6 +206,33 @@ void map_check(const m4::ExpertUnion & u, const std::vector<int> & ids, int toke
     }
 }
 
+void run_gdn() {
+    constexpr int         cols = 2048, main_rows = 12288, aux_rows = 64, tokens = 16;
+    constexpr size_t      pitch = cols / 32 * 34;
+    Buffer<unsigned char> w(main_rows * pitch), ba(aux_rows * pitch);
+    Buffer<int8_t>        q(tokens * cols);
+    Buffer<float>         d(tokens * cols / 32), out(tokens * (main_rows + aux_rows)), ref(out.n);
+    generate<<<160, 256>>>(w.p, w.n / 34, 8);
+    generate<<<160, 256>>>(ba.p, ba.n / 34, 8);
+    Matrix              main{ w.p, 8, cols, main_rows, 1, w.n }, aux{ ba.p, 8, cols, aux_rows, 1, ba.n };
+    std::mt19937        rng(324);
+    std::vector<int8_t> x(q.n);
+    for (auto & v : x) {
+        v = int(rng() % 255) - 127;
+    }
+    q.put(x);
+    d.put(std::vector<float>(d.n, 0.01f));
+    for (int t : { 5, 8, 16 }) {
+        const std::vector<float> sentinel(out.n, -1.e30f);
+        ref.put(sentinel);
+        out.put(sentinel);
+        m4::project_wide(main, q.p, d.p, ref.p, t, nullptr);
+        m4::project_wide(aux, q.p, d.p, ref.p + tokens * main_rows, t, nullptr);
+        m4::project_gdn(main, aux, q.p, d.p, out.p, out.p + tokens * main_rows, t, nullptr);
+        require(out.get() == ref.get(), "GDN projection mismatch or tail overwrite");
+    }
+}
+
 void run_wide(int type, int rows, int cols) {
     constexpr int         first = 4, last = 16, guard = 16;
     constexpr float       sentinel    = -1.e30f;
@@ -760,6 +787,9 @@ int main(int argc, char ** argv) {
                     p.multiProcessorCount, free, total, sizeof(m4::ExpertUnion));
         m4::report_resources();
         for (int type : { 8, 100, 101 }) {
+            if (type == 8) {
+                run_gdn();
+            }
             run_wide(type, 7, type == 8 ? 288 : 256);
             run_wide(type, 33, 2048);
             if (type == 100) {
