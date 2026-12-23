@@ -128,6 +128,12 @@ Qwen 3.6 and 158.9 tok/s on Qwen 4 with MQ4. Qwen 4 burst first-text p95
 was 1.512 s against a 1.5 s target. See the linked measurements for
 precision, tail latency, the unresolved frozen-oracle discrepancy and limits.
 
+### Phase 13 — [Qwen4 cooperative megakernels and floating-point WMMA](phase13.md) (Planned)
+
+Start from the [Phase 12 release](phase12.md). Measure routed verification,
+cooperative hyperconnections and batched recurrent updates independently.
+Keep the existing decode path as the control while qualifying new arithmetic.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
