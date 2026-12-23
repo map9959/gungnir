@@ -140,6 +140,11 @@ add_executable(gungnir-bench bench/gungnir_bench.cpp)
 target_link_libraries(gungnir-bench PRIVATE gungnir_engine)
 target_compile_options(gungnir-bench PRIVATE ${GUNGNIR_FLAGS})
 
+# Manual Qwen4 verification sweep; requires the original model and four slots.
+add_executable(gungnir-verify-width EXCLUDE_FROM_ALL bench/verify_width.cpp)
+target_link_libraries(gungnir-verify-width PRIVATE gungnir_engine)
+target_compile_options(gungnir-verify-width PRIVATE ${GUNGNIR_FLAGS})
+
 add_executable(gungnir-serve src/engine/server.cpp)
 target_link_libraries(gungnir-serve PRIVATE gungnir_engine Threads::Threads)
 target_compile_options(gungnir-serve PRIVATE ${GUNGNIR_FLAGS})
