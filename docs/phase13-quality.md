@@ -54,6 +54,12 @@ the private CPU backend for external capture only. Check dynamic library
 resolution including the base library. No external libraries enter the
 Gungnir build.
 
+An independent eight-row prose smoke capture had identical IDs to the
+first eight original CPU predictions. Even with prefixes matched exactly,
+KL(FP32 || original CPU) averaged 0.0348035 nats, peaked at 0.174252
+(step 7), and exceeded 0.001 on seven rows. This measures the combined
+change of backend options and arithmetic; it cannot isolate one kernel.
+
 Use the Phase 9 driver protocol (`capture` in `tests/qwen4_reference.hpp`)
 with extra buffer types and flash attention disabled, CPU only, 12 threads,
 context/batch 4096, microbatch 512. FP32 describes decoded projection
@@ -101,3 +107,34 @@ difference **zero** across all five projections.
 This sample validates these projection formats on matching inputs.
 It does not exhaustively test the embeddings, all layers or the
 recurrent and attention implementations.
+
+### Frozen projection checks for these inputs
+
+`rounding.cc` independently rounds both decoded operands to FP16 or
+nearest-even BF16. Input error below compares double sums before and
+after rounding, normalized by the norm **after** rounding. Separately,
+compare single-precision `fmaf` in column order with the corresponding
+double sum, for unrounded, FP16 and BF16 inputs. Freeze accumulator
+limits at twice the largest measured errors across the three paths,
+rounded up. SNR floors are rounded down from `-20 log10(relative limit)`.
+Apply all three limits to finite, pre-store FP32 projection results
+on these captures. For code/scale factorizations, reconstruct the actual
+rounded operands and scaling order in double first. These absolute
+limits are specific to the captured magnitudes.
+
+| Projection | FP16 input rel / max | BF16 input rel / max | Accumulator rel ≤ | SNR ≥ dB | Max ≤ |
+|---|---:|---:|---:|---:|---:|
+| SSM out | 2.36e-4 / .00166 | .00164 / .00543 | 2.2e-6 | 113 | 1.3e-5 |
+| Gate | 2.54e-4 / .000448 | .00200 / .00322 | 1.6e-6 | 115 | 7e-6 |
+| Up | 2.72e-4 / .000361 | .00219 / .00387 | 1.7e-6 | 115 | 9.1e-6 |
+| Down | 2.39e-4 / .000336 | .00196 / .00316 | 8.2e-7 | 121 | 2.1e-6 |
+| Head | 2.86e-4 / .00475 | .00318 / .04743 | 1.6e-6 | 115 | 5e-5 |
+
+## FP32 trace SHA-256
+
+```text
+ca1ee50027390826e1e30d4008eb24724e7f32e31a6f215dd4c4d943858b627b  smoke/prose.ids
+4acc7cb7e5965fe9da96dfc8abd28b768e6f5cfd8ff89a8931cb585549750aaf  smoke/prose.f32
+b094fac9d43698909f37e69acd92da7a3ea54f7c43e167c3141d817da3a18167  code.ids
+48444f61755f00ddac45c2d351ba36bd5bd86ec9be9bdfb443cb286cae9a28e9  code.f32
+```
