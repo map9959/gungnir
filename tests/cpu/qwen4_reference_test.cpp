@@ -1,5 +1,7 @@
 #include "../qwen4_reference.hpp"
 
+#include "../qwen4_operands.hpp"
+
 #include <limits>
 #include <sstream>
 
@@ -21,6 +23,25 @@ template <class F> void rejects(F run) {
 }
 
 int main() {
+    uint8_t row[420] = {};
+    rejects([&] { weight(row, 0, 0); });
+    row[35] = 0x3c;  // second Q8_0 block, scale 1
+    row[67] = 0x80;
+    require(weight(row, 8, 63) == -128);
+    row[1]   = 0x3c;
+    row[3]   = 0x38;  // minimum multiplier 0.5
+    row[7]   = 0x82;
+    row[11]  = 0x41;
+    row[15]  = 0x32;
+    row[143] = row[175] = 0xa0;
+    row[47]             = 0x80;
+    require(weight(row, 12, 255) == 34 * 10 - 19 * 0.5);
+    require(weight(row, 13, 255) == 34 * 26 - 19 * 0.5);
+    row[210 + 127] = 0x50;
+    row[210 + 191] = 0x40;
+    row[210 + 207] = 0xfe;
+    row[210 + 209] = 0x3c;
+    require(weight(row, 14, 511) == -2 * (5 + 16 - 32));
     Summary summary;
     rejects([&] { summary.p95(); });
     for (int i = 20; i >= 1; --i) {
