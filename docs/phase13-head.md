@@ -51,6 +51,13 @@ statistics below count each of the 17 distinct inputs once.
 | 248,320 × 2,048 | input rounding | 0.00147596 | 56.618 | 0.0263944 |
 | 248,320 × 2,048 | accumulation | 9.47e-8 | 140.472 | 2.98e-6 |
 
+The separate M=1 probe passed the `7ba5158` head accumulator limits.
+It fed the frozen Phase 11 step-zero `result_norm` FP32 vector directly
+to the candidate cast and projection using the original `output.weight`.
+Against all 248,320 scalar double sums using independently decoded
+weights and BF16-rounded inputs, relative L2 was 1.13523e-7, SNR
+138.898 dB and maximum absolute error 2.75934e-6. Both chose ID 11751.
+
 ## Isolated screen
 
 Temporary HIP probe, same shape and seed as the full synthetic test,
