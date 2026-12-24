@@ -69,3 +69,48 @@ mean of leg medians, and widths three and four improved. Width two
 regressed in every warm sample by more than the drift on unchanged
 paths. A separate width-three/four dispatch would need independent
 qualification; the results here cover only the combined candidate.
+
+## Follow-up: isolate widths three and four
+
+`ebee15d` adds separate streaming Q4_K and Q5_K instantiations for
+exactly three or four grouped rows. Compare with `95e2c5c` on the same
+model and toolchain. After removing symbol annotations, `llvm-objdump`
+showed identical instruction encodings for all 11 pre-existing fused
+gate/up kernels (17,801 instructions). This includes AR, width two and
+the staged wide path. Widths five through seven also retain their
+original dispatch.
+
+`qwen4-kernels` passed streaming and staged comparisons against union
+for both formats at fanouts 1–4. The frozen essay again matched 300/300
+tokens with zero top-k KLD and maximum logit error. Wide MTP passed
+16 verification rows and three rejected spans with zero maximum AR KLD.
+The follow-up used these targeted gates without repeating FP32 replay.
+
+Warm ABBA under one `--bench` lock, same essay settings as above.
+All legs produced 300 tokens in 149 cycles with 150/301 drafts accepted.
+
+| Leg | Median tok/s | Min–max |
+|---|---:|---:|
+| A1 baseline | 78.171 | 78.167–78.277 |
+| B1 selective | 78.908 | 78.871–79.090 |
+| B2 selective | 78.842 | 78.829–79.022 |
+| A2 baseline | 78.165 | 78.141–78.318 |
+
+In each leg, run `verify_width.cpp` restricted to widths 2–4 for
+32 cycles, one warmup and two timed repetitions. Median [min–max]
+ms/cycle across four warm samples per arm:
+
+| Width | Baseline | Selective | Δ time |
+|---:|---:|---:|---:|
+| 2 | 21.912 [21.900–21.936] | 21.914 [21.903–21.924] | +0.01% |
+| 3 | 25.359 [25.285–25.484] | 25.191 [25.174–25.246] | −0.66% |
+| 4 | 29.098 [29.091–29.113] | 28.574 [28.551–28.589] | −1.80% |
+
+Per-step commit counts matched. Both benchmarks recorded zero timed
+major faults and storage reads.
+
+**Keep the selective dispatch.** Essay throughput rose 0.90% by mean
+of leg medians. Every timed essay run and every width-three and
+width-four sample beat the corresponding baseline range. Width two's
+range fell inside baseline variation. Widths one and eight or more
+were checked by instruction comparison only in this follow-up.
