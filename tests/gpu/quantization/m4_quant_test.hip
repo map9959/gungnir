@@ -221,8 +221,12 @@ void run_gdn() {
         v = int(rng() % 255) - 127;
     }
     q.put(x);
-    d.put(std::vector<float>(d.n, 0.01f));
-    for (int t : { 5, 8, 16 }) {
+    std::vector<float> scales(d.n);
+    for (auto & v : scales) {
+        v = float(rng() % 1024) / 32768.0f;
+    }
+    d.put(scales);
+    for (int t : { 5, 6, 7, 8, 9, 16 }) {
         const std::vector<float> sentinel(out.n, -1.e30f);
         ref.put(sentinel);
         out.put(sentinel);

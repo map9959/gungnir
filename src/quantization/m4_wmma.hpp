@@ -255,7 +255,9 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
 
 // Each wave computes a 16-token x 16-output tile for every eighth K group.
 // Keep the four T1 sublane dots separate through scaling and accumulation.
-template <int Type, bool GDN = false>
+// Each lane holds every other token, so dispatch requires tokens <= 2*Live.
+// Stage planes together to amortize barriers without combining their dots.
+template <int Type, bool GDN = false, int Live = 8, int Stage = 1>
 __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
                                                         const int8_t * x,
                                                         const float *  dx,
@@ -274,8 +276,9 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
             y = aux;
         }
     }
-    const int groups    = w.cols / 32;
-    float     acc[4][8] = {};
+    const int groups = w.cols / 32;
+    static_assert((Live == 4 || Live == 8) && (Stage == 1 || Stage == 2 || Stage == 4));
+    float acc[4][Live] = {};
     for (int g = wave; g < groups; g += 8) {
         WmmaI4   weight = {}, input = {};
         unsigned dh = 0;
@@ -315,9 +318,9 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
             }
         }
         const float dw = __half2float(__ushort_as_half(__shfl(dh, col, 32)));
-        float       scale[8];
+        float       scale[Live];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < Live; ++i) {
             scale[i] = dw * __shfl(sx, 2 * i + plane, 32);
         }
 #pragma unroll
@@ -341,30 +344,37 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
             }
             const WmmaI8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, WmmaI8{}, false);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < Live; ++i) {
                 acc[h][i] += scale[i] * float(dot[i]);
             }
         }
     }
 
-    __shared__ float partial[8][8][32];
+    __shared__ float partial[Stage][8][Live][32];
     const int        token = 2 * wave + plane;
     float            sum[4];
 #pragma unroll
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < 4; h += Stage) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            partial[wave][i][lane] = acc[h][i];
+        for (int j = 0; j < Stage; ++j) {
+#pragma unroll
+            for (int i = 0; i < Live; ++i) {
+                partial[j][wave][i][lane] = acc[h + j][i];
+            }
         }
         __syncthreads();
         if (token < tokens && row < w.rows) {
-            const float p0 = partial[0][wave][lane] + partial[4][wave][lane];
-            const float p1 = partial[1][wave][lane] + partial[5][wave][lane];
-            const float p2 = partial[2][wave][lane] + partial[6][wave][lane];
-            const float p3 = partial[3][wave][lane] + partial[7][wave][lane];
-            sum[h]         = (p0 + p2) + (p1 + p3);
+#pragma unroll
+            for (int j = 0; j < Stage; ++j) {
+                const auto & p  = partial[j];
+                const float  p0 = p[0][wave][lane] + p[4][wave][lane];
+                const float  p1 = p[1][wave][lane] + p[5][wave][lane];
+                const float  p2 = p[2][wave][lane] + p[6][wave][lane];
+                const float  p3 = p[3][wave][lane] + p[7][wave][lane];
+                sum[h + j]      = (p0 + p2) + (p1 + p3);
+            }
         }
-        if (h < 3) {
+        if (h + Stage < 4) {
             __syncthreads();
         }
     }
