@@ -589,6 +589,59 @@ void prefill_bounds(Engine & engine, bool fallback) {
                 cfg.prefill_block_rows, int(cfg.enable_mtp));
 }
 
+void check_dispatch(Engine & engine) {
+    if (std::string(engine.model_id()) != "gungnir-qwen3.6" || (engine.config().enable_mtp && !engine.has_mtp())) {
+        throw std::invalid_argument("--check-dispatch requires Qwen3.6 and the requested predictor");
+    }
+    auto reject = [](auto generate) {
+        try {
+            generate();
+        } catch (const std::invalid_argument &) {
+            return;
+        }
+        throw std::runtime_error("invalid generation request accepted");
+    };
+    const std::vector<int32_t> prompt{ 1, 2, 3, 4, 5 };
+    reject([&] { engine.generate_m3(prompt, std::numeric_limits<int>::max()); });
+    if (engine.has_mtp()) {
+        reject([&] { engine.generate_m4(prompt, std::numeric_limits<int>::max()); });
+        reject([&] { engine.generate_m4({ 1, engine.vocab_size() }, 2); });
+    }
+    const auto before = engine.gpu_allocated_bytes();
+    const auto logits = engine.eval_last_logits(prompt);
+    const int  seed   = int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    if (engine.generate_m3(prompt, 1).tokens.at(0) != seed || engine.gpu_allocated_bytes() != before) {
+        throw std::runtime_error("unexpected prefill seed or allocation");
+    }
+    if (!engine.has_mtp()) {
+        std::puts("PASS: standalone logits and seed without hidden scratch");
+        return;
+    }
+    const int            pos = int(prompt.size());
+    gungnir::SpecRequest req[2]{};
+    for (int s = 0; s < 2; ++s) {
+        engine.batch_reset(s);
+        req[s] = { s, engine.batch_prefill(s, prompt.data(), pos, 0, true), pos, 1 };
+    }
+    int        out[8]{}, counts[2]{}, widths[2]{};
+    const auto second = req[1];
+    req[1]            = req[0];
+    try {
+        engine.batch_speculate_multi(req, 2, out, counts, widths);
+        throw std::runtime_error("accepted duplicate slot");
+    } catch (const std::invalid_argument &) {
+    }
+    if (counts[0] || widths[0]) {
+        throw std::runtime_error("rejected request published partial results");
+    }
+    req[1] = second;
+    engine.batch_speculate_multi(req, 2, out, counts, widths);
+    if (counts[0] != 1 || counts[1] != 1 || widths[0] != 1 || widths[1] != 1 || out[0] != out[4]) {
+        throw std::runtime_error("slot state changed after rejection");
+    }
+    std::puts("PASS: invalid speculative batch rejected before dispatch and valid retry succeeded");
+}
+
 void long_context(Engine & engine) {
     Request a("long", 0, 2050, 9), b("short", 1, 59, 9);
     isolate(engine, a);
@@ -619,7 +672,8 @@ int main(int argc, char ** argv) try {
     if (argc < 2 || std::string(argv[1]) == "--help") {
         std::fprintf(stderr,
                      "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--four|--wide] "
-                     "[--mtp] [--long] [--scheduler] [--check-reserve] [--prefill-bounds|--prefill-fallback]\n",
+                     "[--mtp] [--long] [--scheduler] [--check-reserve] [--check-dispatch] "
+                     "[--prefill-bounds|--prefill-fallback]\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
     }
@@ -631,6 +685,7 @@ int main(int argc, char ** argv) try {
     cfg.prefill_chunk      = 32;
     bool extended          = false;
     bool stress            = false;
+    bool dispatch          = false;
     bool bounds = false, fallback = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -647,6 +702,8 @@ int main(int argc, char ** argv) try {
                 return 0;
             }
             throw std::runtime_error("admitted impossible single-stream reserve");
+        } else if (arg == "--check-dispatch") {
+            dispatch = true;
         } else if (arg == "--prefill-bounds") {
             bounds = true;
         } else if (arg == "--prefill-fallback") {
@@ -695,7 +752,14 @@ int main(int argc, char ** argv) try {
     if (cfg.enable_mtp) {
         cfg.speculative_slots = std::min(cfg.parallel, 8);
     }
+    if (dispatch && !cfg.enable_mtp) {
+        cfg.parallel = 1;
+    }
     Engine engine(cfg);
+    if (dispatch) {
+        check_dispatch(engine);
+        return 0;
+    }
     if (bounds) {
         prefill_bounds(engine, false);
         return 0;

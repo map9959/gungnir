@@ -424,7 +424,9 @@ struct Engine::Impl {
         d_argmax = alloc<int>(cfg.parallel);
         if (cfg.parallel > 1) {
             d_batch = alloc<int>(3 * 16);
-            alloc_scratch_hidden(1);
+            if (want_mtp && speculative_slots > 1) {
+                alloc_scratch_hidden(1);
+            }
         }
 
         if (want_mtp) {
@@ -503,27 +505,25 @@ struct Engine::Impl {
         }
     }
 
-    // Run standalone prefill over tokens[0..n-1] and compute argmax of last token's logits.
-    int32_t run_prefill_with_seed(const std::vector<int32_t> & tokens, float * out_hidden) {
+    void run_prefill(const std::vector<int32_t> & tokens, int32_t * seed) {
         const int n = static_cast<int>(tokens.size());
         if (n <= 0 || n > cfg.capacity) {
             throw std::invalid_argument("prompt length out of capacity");
         }
         if (n == 1) {
             mk_step(mk, tokens[0], 0, d_logits, d_argmax);
-            if (out_hidden) {
-                mk_copy_hidden(mk, out_hidden);
-            }
         } else {
-            // Standalone prefiller processes full prompt and produces last-row logits.
-            float * hidden_dst = out_hidden ? out_hidden : alloc_scratch_hidden(n);
-            prefill_run(prefiller, tokens.data(), n, 0, hidden_dst, d_logits, nullptr);
-            argmax_f32_kernel<<<1, 256>>>(d_logits, vocab, d_argmax);
-            hip_check(hipGetLastError(), "prefill argmax");
+            // The single-segment path accepts a discarded hidden history.
+            const PrefillSegment segment{ 0, tokens.data(), n, 0, nullptr, true };
+            prefill_run_multi(prefiller, &segment, 1, d_logits);
+            if (seed) {
+                argmax_f32_kernel<<<1, 256>>>(d_logits, vocab, d_argmax);
+                hip_check(hipGetLastError(), "prefill argmax");
+            }
         }
-        int32_t seed = 0;
-        hip_check(hipMemcpy(&seed, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost), "seed readback");
-        return seed;
+        if (seed) {
+            hip_check(hipMemcpy(seed, d_argmax, sizeof(*seed), hipMemcpyDeviceToHost), "seed readback");
+        }
     }
 
     float * scratch_hidden_     = nullptr;
@@ -727,10 +727,13 @@ int32_t Engine::batch_prefill(int slot, const int32_t * tokens, int count, int p
     } else {
         const bool retain   = e.mtp_ready && slot < e.speculative_slots;
         const bool boundary = retain && slot && position;
-        float *    hidden   = retain && !slot ? e.d_hidden_history + size_t(position) * e.dim :
-                                                e.alloc_scratch_hidden(count + boundary) + (boundary ? e.dim : 0);
-        prefill_select_slot(e.prefiller, slot, position);
-        prefill_run(e.prefiller, tokens, count, position, hidden, last ? e.d_logits : nullptr, nullptr);
+        float *    hidden   = nullptr;
+        if (retain) {
+            hidden = slot ? e.alloc_scratch_hidden(count + boundary) + (boundary ? e.dim : 0) :
+                            e.d_hidden_history + size_t(position) * e.dim;
+        }
+        const PrefillSegment segment{ slot, tokens, count, position, hidden, last };
+        prefill_run_multi(e.prefiller, &segment, 1, last ? e.d_logits : nullptr);
         if (retain && slot) {
             e.prefill_predictor(slot, tokens, count, position, hidden);
         } else if (retain) {
@@ -953,18 +956,8 @@ void Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * ou
         }
         return;
     }
-    if (verified_rows) {
-        for (int i = 0; i < count; ++i) {
-            verified_rows[i] = reqs[i].rows;
-        }
-    }
-    if (count == 1 || e.cfg.batch_cooperative) {
-        for (int i = 0; i < count; ++i) {
-            out_counts[i] =
-                batch_speculate(reqs[i].slot, reqs[i].token, reqs[i].position, reqs[i].rows, out_tokens + i * 4);
-        }
-        return;
-    }
+    // Validate the entire request before even a serial fallback advances a slot.
+    const bool    serial     = count == 1 || e.cfg.batch_cooperative;
     int           total_rows = 0;
     unsigned      seen       = 0;
     MK4VerifySlot spans[16]{};
@@ -973,7 +966,7 @@ void Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * ou
         const auto & r = reqs[i];
         if (r.slot < 0 || r.slot >= e.speculative_slots || (seen & (1u << r.slot)) || !e.can_speculate[r.slot] ||
             r.token < 0 || r.token >= vocab_size() || r.position != e.consumed[r.slot] || r.position < 1 ||
-            r.rows < 1 || r.rows > 4 || r.rows > e.cfg.capacity - r.position || total_rows + r.rows > 16) {
+            r.rows < 1 || r.rows > 4 || r.rows > e.cfg.capacity - r.position || (!serial && total_rows + r.rows > 16)) {
             throw std::invalid_argument("invalid multi-slot speculative span");
         }
         seen |= (1u << r.slot);
@@ -981,12 +974,28 @@ void Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * ou
         if (prev.rows && r.token != prev.next_anchor) {
             throw std::logic_error("unexpected multi-slot batch anchor");
         }
+        if (serial) {
+            continue;
+        }
         spans[i] = { r.slot, total_rows, r.rows, r.position, prev.replay_rows };
         for (int k = 0; k < r.rows; ++k) {
             flat_slots[total_rows + k] = r.slot;
             flat_pos[total_rows + k]   = r.position + k;
         }
         total_rows += r.rows;
+    }
+    if (serial) {
+        for (int i = 0; i < count; ++i) {
+            const auto & r = reqs[i];
+            out_counts[i]  = batch_speculate(r.slot, r.token, r.position, r.rows, out_tokens + i * 4,
+                                            verified_rows ? verified_rows + i : nullptr);
+        }
+        return;
+    }
+    if (verified_rows) {
+        for (int i = 0; i < count; ++i) {
+            verified_rows[i] = reqs[i].rows;
+        }
     }
 
     // 1. Draft each slot via its independent MTP predictor and pack inputs into d_batch[0..total_rows).
@@ -1106,7 +1115,7 @@ std::vector<float> Engine::eval_last_logits(const std::vector<int32_t> & prompt_
         return impl_->qwen4->eval_last_logits(prompt_tokens);
     }
     impl_->reset_state();
-    (void) impl_->run_prefill_with_seed(prompt_tokens, nullptr);
+    impl_->run_prefill(prompt_tokens, nullptr);
     std::vector<float> out(static_cast<size_t>(impl_->vocab));
     hip_check(hipMemcpy(out.data(), impl_->d_logits, out.size() * sizeof(float), hipMemcpyDeviceToHost),
               "eval_last_logits readback");
@@ -1123,10 +1132,11 @@ GenerationResult Engine::generate_m3(const std::vector<int32_t> & prompt_tokens,
     if (prompt_tokens.empty()) {
         throw std::invalid_argument("prompt_tokens must be nonempty");
     }
-    const int n_prompt = static_cast<int>(prompt_tokens.size());
-    if (max_tokens < 0 || n_prompt + max_tokens > impl_->cfg.capacity) {
+    if (max_tokens < 0 || max_tokens > impl_->cfg.capacity ||
+        prompt_tokens.size() > size_t(impl_->cfg.capacity - max_tokens)) {
         throw std::invalid_argument("prompt + max_tokens exceeds capacity");
     }
+    const int n_prompt = static_cast<int>(prompt_tokens.size());
 
     GenerationResult res;
     res.prompt_tokens = n_prompt;
@@ -1137,7 +1147,8 @@ GenerationResult Engine::generate_m3(const std::vector<int32_t> & prompt_tokens,
     const auto t_start = Clock::now();
     impl_->reset_state();
 
-    int32_t    token   = impl_->run_prefill_with_seed(prompt_tokens, nullptr);
+    int32_t token;
+    impl_->run_prefill(prompt_tokens, &token);
     const auto t_first = Clock::now();
     res.prefill_ms     = elapsed_ms(t_start, t_first);
     res.ttft_ms        = res.prefill_ms;
@@ -1195,12 +1206,17 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
     if (prompt_tokens.empty() || draft_depth < 0 || draft_depth > 3) {
         throw std::invalid_argument("invalid M4 prompt or draft_depth (0..3)");
     }
-    const int n_prompt = static_cast<int>(prompt_tokens.size());
-    if (max_tokens < 0 || n_prompt + max_tokens > impl_->cfg.capacity) {
+    if (max_tokens < 0 || max_tokens > impl_->cfg.capacity ||
+        prompt_tokens.size() > size_t(impl_->cfg.capacity - max_tokens)) {
         throw std::invalid_argument("prompt + max_tokens exceeds capacity");
     }
+    const int n_prompt = static_cast<int>(prompt_tokens.size());
     if (draft_depth == 0 || max_tokens <= 1 || n_prompt < 2) {
         return generate_m3(prompt_tokens, max_tokens, ignore_eos, on_token);
+    }
+    // The prefiller validates only the prefix. The last token goes straight to the predictor.
+    if (prompt_tokens.back() < 0 || prompt_tokens.back() >= impl_->vocab) {
+        throw std::invalid_argument("invalid M4 prompt anchor");
     }
 
     GenerationResult res;
