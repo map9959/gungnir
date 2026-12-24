@@ -3297,7 +3297,7 @@ __device__ __forceinline__ void routed_staged_dot(Matrix              w,
 // Fused Routed MoE Gate + Up + SiLU*mul + Q8_1 Quantize (eliminates d_eg, d_eu DRAM & silu launch!).
 // Mode 0: solo; Mode 1: ExpertUnion fallback; Mode 2: packed ExpertGroups (T=2..16).
 // Grid: dim3(16, max_entries), Block: 256 (8 waves x 4 rows = 32 rows = 1 exact Q8_1 group!).
-template <int Type, int Mode, bool Stage = false>
+template <int Type, int Mode, bool Stage = false, bool Stream = false>
 __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_gate,
                                                                       Matrix w_up,
                                                                       const int8_t * __restrict__ x_q8,
@@ -3361,6 +3361,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
     const int r0   = grp * 32;
 
     static_assert(!Stage || (Packed && (Type == 12 || Type == 13)));
+    static_assert(!Stream || (!Stage && Packed && (Type == 12 || Type == 13)));
     if constexpr (Stage) {
         // Each packed entry has a contiguous prefix of live slots. Transpose
         // into wave order once for all 32 rows and both projections.
@@ -3387,6 +3388,77 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
 #pragma unroll
                     for (int t = 0; t < N; ++t)
                         sm_val[t][r] = (g[t] / (1.0f + expf(-g[t]))) * u[t];
+                }
+            }
+        };
+        if (tok_lim == 1) {
+            project(std::integral_constant<int, 1>{});
+        } else if (tok_lim == 2) {
+            project(std::integral_constant<int, 2>{});
+        } else if (tok_lim == 3) {
+            project(std::integral_constant<int, 3>{});
+        } else {
+            project(std::integral_constant<int, 4>{});
+        }
+    } else if constexpr (Stream) {
+        // Stream one K slice through all four rows and both projections.
+        // Keep the two plane sums separate until the block scale is applied.
+        auto project = [&](auto count) {
+            constexpr int N        = decltype(count)::value;
+            using F                = m4::device::Format<Type>;
+            const int sub          = lane & 15;
+            float     acc[2][4][N] = {};
+#pragma unroll 1
+            for (int b = 0; b < 4; ++b) {
+                const int   block = 2 * b + lane / 16;
+                RoutedInput inputs[2][N];
+#pragma unroll
+                for (int plane = 0; plane < 2; ++plane) {
+#pragma unroll
+                    for (int t = 0; t < N; ++t) {
+                        const int    index = (slots[t] / 8) * 64 + block * 8 + 2 * (sub / 4) + plane;
+                        const auto * x     = reinterpret_cast<const unsigned *>(x_q8) + index * 8 + sub % 4;
+                        int          sum   = __builtin_amdgcn_sudot4(false, 0x01010101, true, x[0], 0, false);
+                        sum                = __builtin_amdgcn_sudot4(false, 0x01010101, true, x[4], sum, false);
+                        inputs[plane][t]   = { x[0], x[4], sum, x_d[index] };
+                    }
+                }
+#pragma unroll
+                for (int proj = 0; proj < 2; ++proj) {
+                    const auto & w = proj ? w_up : w_gate;
+                    const auto * p = static_cast<const unsigned char *>(w.data) + size_t(expert_id) * w.expert_stride;
+#pragma unroll
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const int                        row = r0 + wave + ri * 8;
+                        const m4::device::Fragment<Type> f(p + (row * 8 + block) * F::bytes, sub);
+                        float                            sd[N] = {}, sm[N] = {};
+#pragma unroll
+                        for (int plane = 0; plane < 2; ++plane) {
+                            const int      g  = 2 * (sub / 4) + plane;
+                            const unsigned lo = f.packed(g, 0), hi = f.packed(g, 1);
+#pragma unroll
+                            for (int t = 0; t < N; ++t) {
+                                const auto v   = inputs[plane][t];
+                                int        dot = __builtin_amdgcn_sudot4(false, lo, true, v.lo, 0, false);
+                                dot            = __builtin_amdgcn_sudot4(false, hi, true, v.hi, dot, false);
+                                sd[t] += v.scale * float(dot * f.sc(g));
+                                sm[t] += v.scale * float(v.sum * f.mn(g));
+                            }
+                        }
+#pragma unroll
+                        for (int t = 0; t < N; ++t)
+                            acc[proj][ri][t] += f.scale(0) * sd[t] - f.scale(2) * sm[t];
+                    }
+                }
+            }
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+#pragma unroll
+                for (int t = 0; t < N; ++t) {
+                    const float g = q4_wave_sum(acc[0][ri][t]);
+                    const float u = q4_wave_sum(acc[1][ri][t]);
+                    if (lane == 0)
+                        sm_val[t][wave + ri * 8] = (g / (1.0f + expf(-g))) * u;
                 }
             }
         };

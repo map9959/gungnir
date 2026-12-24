@@ -456,7 +456,7 @@ void test_ple_gate_dilated_conv() {
 }
 
 // Compare each packed fanout against the independent sparse union path.
-template <int Type> void test_routed_gu() {
+template <int Type, bool Stage> void test_routed_gu() {
     constexpr int              bytes  = m4::device::Format<Type>::bytes;
     constexpr int              stride = 512 * 8 * bytes;
     std::vector<unsigned char> weights(2 * stride);
@@ -502,7 +502,7 @@ template <int Type> void test_routed_gu() {
         auto *              dy = upload(y.data(), y.size());
         auto *              ds = upload(s.data(), s.size() * sizeof(float));
         qwen4_moe_gu_silu_quant_kernel<Type, 1><<<16, 256>>>(gate, up, q, scale, nullptr, du, nullptr, dy, ds, 4);
-        qwen4_moe_gu_silu_quant_kernel<Type, 2, true>
+        qwen4_moe_gu_silu_quant_kernel<Type, 2, Stage, !Stage>
             <<<16, 256>>>(gate, up, q, scale, nullptr, nullptr, dg, dy + 32 * 512, ds + 32 * 16, 4);
         check_hip(hipMemcpy(y.data(), dy, y.size(), hipMemcpyDeviceToHost), "routed q");
         check_hip(hipMemcpy(s.data(), ds, s.size() * sizeof(float), hipMemcpyDeviceToHost), "routed scales");
@@ -3068,8 +3068,10 @@ void test_compact_mtp_q4_0_head() {
 }  // namespace
 
 int main() {
-    test_routed_gu<12>();
-    test_routed_gu<13>();
+    test_routed_gu<12, false>();
+    test_routed_gu<13, false>();
+    test_routed_gu<12, true>();
+    test_routed_gu<13, true>();
     test_bf16_splitk8_projections();
     test_gated_prefill();
     test_iq4nl_embed_hc();
