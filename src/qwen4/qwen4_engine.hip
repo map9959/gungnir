@@ -623,6 +623,7 @@ struct Qwen4Engine::Impl {
             }
         }
     };
+
     std::vector<PleSet> ple_cache;
 
     // GPU allocations
@@ -721,15 +722,16 @@ struct Qwen4Engine::Impl {
     float *                    d_so         = nullptr;  // [dec, 2048]
     int8_t *                   d_sa_q8      = nullptr;  // [dec, 512]
     float *                    d_sa_d       = nullptr;  // [dec, 16]
-    m4::Control *              d_ctrl       = nullptr;
-    m4::Control *              d_ctrl1      = nullptr;
-    m4::Control *              d_ctrl4      = nullptr;
-    m4::ExpertUnion *          d_union      = nullptr;
-    ExpertGroups *             d_groups     = nullptr;
+    int *                      d_sh_done   = nullptr;  // [16] self-resetting arrival counters for shared_gu_silu_128cta
+    m4::Control *              d_ctrl      = nullptr;
+    m4::Control *              d_ctrl1     = nullptr;
+    m4::Control *              d_ctrl4     = nullptr;
+    m4::ExpertUnion *          d_union     = nullptr;
+    ExpertGroups *             d_groups    = nullptr;
     // MTP scratch
-    float *                    d_mtp_emb    = nullptr;  // [2048]
-    int8_t *                   d_mtp_eh_q8  = nullptr;  // [4, 4096]
-    float *                    d_mtp_eh_d   = nullptr;  // [4, 128]
+    float *                    d_mtp_emb   = nullptr;   // [2048]
+    int8_t *                   d_mtp_eh_q8 = nullptr;   // [4, 4096]
+    float *                    d_mtp_eh_d  = nullptr;   // [4, 128]
     float *                    d_trunk_last = nullptr;  // [dec, 8192] saved trunk res_hc for MTP
     // Logits & argmax
     float *                    d_logits     = nullptr;  // [dec, vocab]
@@ -1086,9 +1088,11 @@ struct Qwen4Engine::Impl {
         d_so        = alloc<float>(dec * kDim);
         d_sa_q8     = alloc<int8_t>(dec * 512);
         d_sa_d      = alloc<float>(dec * 16);
-        d_ctrl      = alloc<m4::Control>(1);
-        d_ctrl1     = alloc<m4::Control>(1);
-        d_ctrl4     = alloc<m4::Control>(1);
+        d_sh_done   = alloc<int>(16);
+        hip_check(hipMemset(d_sh_done, 0, 16 * sizeof(int)), "init d_sh_done");
+        d_ctrl  = alloc<m4::Control>(1);
+        d_ctrl1 = alloc<m4::Control>(1);
+        d_ctrl4 = alloc<m4::Control>(1);
         {
             m4::Control c1{}, c4{};
             c1.tokens = 1;
@@ -2304,28 +2308,18 @@ struct Qwen4Engine::Impl {
         }
 
         // Shared expert gate + up + silu + Q8_1:
-        // T=1 uses 128-CTA full-CU-saturation kernel; T=2..4 uses fused 16-CTA; T>4 uses single-read wide WMMA!
-        if (n_tokens == 1 && lw.sh_gate.type == lw.sh_up.type &&
+        // 128-CTA full-CU-saturation kernel with atomic-epilogue Q8_1 quantization for T=1..16 (0-ULP exact).
+        if (n_tokens >= 1 && n_tokens <= 16 && lw.sh_gate.type == lw.sh_up.type &&
             (lw.sh_gate.type == 8 || lw.sh_gate.type == 100 || lw.sh_gate.type == 101)) {
             if (lw.sh_gate.type == 100) {
-                qwen4_shared_gu_silu_t1_kernel<100><<<128, 128, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sg);
+                launch_shared_gu_silu_128cta<100>(lw.sh_gate, lw.sh_up, q, scale, d_sg, d_sa_q8, d_sa_d, d_sh_done,
+                                                  n_tokens, stream);
             } else if (lw.sh_gate.type == 101) {
-                qwen4_shared_gu_silu_t1_kernel<101><<<128, 128, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sg);
+                launch_shared_gu_silu_128cta<101>(lw.sh_gate, lw.sh_up, q, scale, d_sg, d_sa_q8, d_sa_d, d_sh_done,
+                                                  n_tokens, stream);
             } else {
-                qwen4_shared_gu_silu_t1_kernel<8><<<128, 128, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sg);
-            }
-            qwen4_quant_f32_kernel<<<2, 256, 0, stream>>>(d_sg, d_sa_q8, d_sa_d, 16);
-        } else if (n_tokens <= 4 && lw.sh_gate.type == lw.sh_up.type &&
-                   (lw.sh_gate.type == 8 || lw.sh_gate.type == 100 || lw.sh_gate.type == 101)) {
-            if (lw.sh_gate.type == 100) {
-                qwen4_shared_gu_silu_quant_kernel<100>
-                    <<<dim3(16, tiles), 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
-            } else if (lw.sh_gate.type == 101) {
-                qwen4_shared_gu_silu_quant_kernel<101>
-                    <<<dim3(16, tiles), 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
-            } else {
-                qwen4_shared_gu_silu_quant_kernel<8>
-                    <<<dim3(16, tiles), 256, 0, stream>>>(lw.sh_gate, lw.sh_up, q, scale, d_sa_q8, d_sa_d, n_tokens);
+                launch_shared_gu_silu_128cta<8>(lw.sh_gate, lw.sh_up, q, scale, d_sg, d_sa_q8, d_sa_d, d_sh_done,
+                                                n_tokens, stream);
             }
         } else {
             project_dense(lw.sh_gate, q, scale, d_sg, n_tokens);
@@ -3094,7 +3088,7 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
     }
 
     Impl::PrefillWorkspace workspace(e);
-    std::vector<int32_t> all_tokens;
+    std::vector<int32_t>   all_tokens;
     all_tokens.reserve(size_t(total));
     for (int k = 0; k < n_spans; ++k) {
         auto & hist = e.slots[spans[k].slot].token_history;

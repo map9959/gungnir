@@ -1396,13 +1396,13 @@ void test_ple_router_q6k() {
     }
     // Distinct winners per row with tied maxima across reduction partitions.
     {
-        constexpr int n = 773, parts = 3;
+        constexpr int      n = 773, parts = 3;
         std::vector<float> scores(kMaxARRows * n, -3.f);
         for (int t = 0; t < kMaxARRows; ++t) {
             scores[t * n + 511 - t] = scores[t * n + 769] = -1.f;
         }
-        float * logits = nullptr, *values = nullptr;
-        int * ids = nullptr, *out = nullptr;
+        float *logits = nullptr, *values = nullptr;
+        int *  ids = nullptr, *out = nullptr;
         check_hip(hipMalloc(&logits, scores.size() * sizeof(float)), "logits");
         check_hip(hipMalloc(&values, kMaxARRows * parts * sizeof(float)), "partial values");
         check_hip(hipMalloc(&ids, kMaxARRows * parts * sizeof(int)), "partial ids");
@@ -1569,6 +1569,170 @@ void test_gated_prefill() {
     }
 }
 
+void test_shared_gu_silu_128cta() {
+    constexpr int        kMaxT = 16;
+    std::vector<uint8_t> hwg(size_t(512) * 64 * 34), hwu(size_t(512) * 64 * 34);
+    for (int r = 0; r < 512; ++r) {
+        for (int g = 0; g < 64; ++g) {
+            uint8_t * pg = hwg.data() + (size_t(r) * 64 + g) * 34;
+            uint8_t * pu = hwu.data() + (size_t(r) * 64 + g) * 34;
+            uint16_t  h1 = __half_as_ushort(__float2half_rn(0.01f * (1 + (r * 3 + g * 5) % 7)));
+            uint16_t  h2 = __half_as_ushort(__float2half_rn(0.01f * (1 + (r * 5 + g * 7) % 7)));
+            std::memcpy(pg, &h1, 2);
+            std::memcpy(pu, &h2, 2);
+            for (int b = 2; b < 34; ++b) {
+                pg[b] = uint8_t(int8_t(((r * 17 + g * 31 + b * 7) % 200) - 100));
+                pu[b] = uint8_t(int8_t(((r * 23 + g * 13 + b * 11) % 200) - 100));
+            }
+        }
+    }
+    std::vector<int8_t> hxq(kMaxT * kDim);
+    std::vector<float>  hxd(kMaxT * 64);
+    for (int t = 0; t < kMaxT; ++t) {
+        for (int i = 0; i < kDim; ++i) {
+            hxq[t * kDim + i] = (t == 5 && i < 64) ? int8_t(0) : int8_t(((t * 53 + i * 41) % 200) - 100);
+        }
+        for (int g = 0; g < 64; ++g) {
+            hxd[t * 64 + g] = 0.02f * (1 + (t * 3 + g) % 5);
+        }
+    }
+    // Include an all-zero token (t=14) to verify mx == 0.0f handling.
+    std::fill_n(hxq.data() + 14 * kDim, kDim, int8_t(0));
+    std::fill_n(hxd.data() + 14 * 64, 64, 0.0f);
+
+    uint8_t *dwg = nullptr, *dwu = nullptr;
+    int8_t * dxq = nullptr, *doq_ref = nullptr, *doq_got = nullptr;
+    float *  dxd = nullptr, *dod_ref = nullptr, *dod_got = nullptr, *dsg = nullptr;
+    int *    ddone = nullptr;
+    check_hip(hipMalloc(&dwg, hwg.size()), "sh128 wg");
+    check_hip(hipMalloc(&dwu, hwu.size()), "sh128 wu");
+    check_hip(hipMalloc(&dxq, hxq.size()), "sh128 xq");
+    check_hip(hipMalloc(&dxd, hxd.size() * 4), "sh128 xd");
+    check_hip(hipMalloc(&doq_ref, kMaxT * 512), "sh128 oq ref");
+    check_hip(hipMalloc(&doq_got, kMaxT * 512), "sh128 oq got");
+    check_hip(hipMalloc(&dod_ref, kMaxT * 16 * 4), "sh128 od ref");
+    check_hip(hipMalloc(&dod_got, kMaxT * 16 * 4), "sh128 od got");
+    check_hip(hipMalloc(&dsg, kMaxT * 512 * 4), "sh128 sg");
+    check_hip(hipMalloc(&ddone, 16 * sizeof(int)), "sh128 done");
+    check_hip(hipMemcpy(dwg, hwg.data(), hwg.size(), hipMemcpyHostToDevice), "sh128 wg h2d");
+    check_hip(hipMemcpy(dwu, hwu.data(), hwu.size(), hipMemcpyHostToDevice), "sh128 wu h2d");
+    check_hip(hipMemcpy(dxq, hxq.data(), hxq.size(), hipMemcpyHostToDevice), "sh128 xq h2d");
+    check_hip(hipMemcpy(dxd, hxd.data(), hxd.size() * 4, hipMemcpyHostToDevice), "sh128 xd h2d");
+    check_hip(hipMemset(ddone, 0, 16 * sizeof(int)), "sh128 done zero");
+
+    Matrix mg_q8{ dwg, 8, kDim, 512, 1, hwg.size() };
+    Matrix mu_q8{ dwu, 8, kDim, 512, 1, hwu.size() };
+    void * dg_rq8 = nullptr, *du_rq8 = nullptr, *dg_mq4 = nullptr, *du_mq4 = nullptr;
+    size_t bg_rq8 = 0, bu_rq8 = 0, bg_mq4 = 0, bu_mq4 = 0;
+    Matrix mg_rq8 = repack::repack_q8_matrix(mg_q8, repack::TypeRQ8, dg_rq8, bg_rq8);
+    Matrix mu_rq8 = repack::repack_q8_matrix(mu_q8, repack::TypeRQ8, du_rq8, bu_rq8);
+    Matrix mg_mq4 = repack::repack_q8_matrix(mg_q8, repack::TypeMQ4, dg_mq4, bg_mq4);
+    Matrix mu_mq4 = repack::repack_q8_matrix(mu_q8, repack::TypeMQ4, du_mq4, bu_mq4);
+
+    auto check_format = [&](const char * name, auto type_tag, Matrix mg, Matrix mu) {
+        constexpr int Type = decltype(type_tag)::value;
+        for (int T = 1; T <= kMaxT; ++T) {
+            check_hip(hipMemset(doq_ref, 0x5A, T * 512), "poison ref q");
+            check_hip(hipMemset(doq_got, 0xA5, T * 512), "poison got q");
+            check_hip(hipMemset(dod_ref, 0, T * 16 * 4), "zero ref d");
+            check_hip(hipMemset(dod_got, 0, T * 16 * 4), "zero got d");
+            // Reference: existing 16-CTA quant kernel tiled by 4 tokens.
+            const int tiles = (T + 3) / 4;
+            qwen4_shared_gu_silu_quant_kernel<Type><<<dim3(16, tiles), 256>>>(mg, mu, dxq, dxd, doq_ref, dod_ref, T);
+            // Candidate: 128-CTA atomic-epilogue kernel.
+            launch_shared_gu_silu_128cta<Type>(mg, mu, dxq, dxd, dsg, doq_got, dod_got, ddone, T, nullptr);
+            check_hip(hipDeviceSynchronize(), "sh128 sync");
+
+            std::vector<int8_t> rq(T * 512), gq(T * 512);
+            std::vector<float>  rd(T * 16), gd(T * 16);
+            check_hip(hipMemcpy(rq.data(), doq_ref, T * 512, hipMemcpyDeviceToHost), "rq d2h");
+            check_hip(hipMemcpy(gq.data(), doq_got, T * 512, hipMemcpyDeviceToHost), "gq d2h");
+            check_hip(hipMemcpy(rd.data(), dod_ref, T * 16 * 4, hipMemcpyDeviceToHost), "rd d2h");
+            check_hip(hipMemcpy(gd.data(), dod_got, T * 16 * 4, hipMemcpyDeviceToHost), "gd d2h");
+
+            if (rq != gq || rd != gd) {
+                throw std::runtime_error(std::string("shared_gu_silu_128cta ") + name + " T=" + std::to_string(T) +
+                                         " bit-exact mismatch");
+            }
+            std::vector<int> done_host(16, -1);
+            check_hip(hipMemcpy(done_host.data(), ddone, 16 * sizeof(int), hipMemcpyDeviceToHost), "done d2h");
+            for (int v : done_host) {
+                if (v != 0) {
+                    throw std::runtime_error("shared_gu_silu_128cta counter failed to reset to 0");
+                }
+            }
+        }
+        std::printf("shared_gu_silu_128cta (%s): T=1..16 bit-exact (0-ULP)\n", name);
+    };
+
+    check_format("Q8_0", std::integral_constant<int, 8>{}, mg_q8, mu_q8);
+    check_format("RQ8", std::integral_constant<int, 101>{}, mg_rq8, mu_rq8);
+    check_format("MQ4", std::integral_constant<int, 100>{}, mg_mq4, mu_mq4);
+
+    // Back-to-back 40-launch stress test with alternating gate/up matrices to catch any stale L0 / counter race.
+    for (int iter = 0; iter < 40; ++iter) {
+        const Matrix a = (iter & 1) ? mu_q8 : mg_q8;
+        const Matrix b = (iter & 1) ? mg_q8 : mu_q8;
+        launch_shared_gu_silu_128cta<8>(a, b, dxq, dxd, dsg, doq_got, dod_got, ddone, 8, nullptr);
+    }
+    qwen4_shared_gu_silu_quant_kernel<8><<<dim3(16, 2), 256>>>(mu_q8, mg_q8, dxq, dxd, doq_ref, dod_ref, 8);
+    check_hip(hipDeviceSynchronize(), "sh128 stress sync");
+    std::vector<int8_t> rq(8 * 512), gq(8 * 512);
+    std::vector<float>  rd(8 * 16), gd(8 * 16);
+    check_hip(hipMemcpy(rq.data(), doq_ref, rq.size(), hipMemcpyDeviceToHost), "stress rq");
+    check_hip(hipMemcpy(gq.data(), doq_got, gq.size(), hipMemcpyDeviceToHost), "stress gq");
+    check_hip(hipMemcpy(rd.data(), dod_ref, rd.size() * 4, hipMemcpyDeviceToHost), "stress rd");
+    check_hip(hipMemcpy(gd.data(), dod_got, gd.size() * 4, hipMemcpyDeviceToHost), "stress gd");
+    if (rq != gq || rd != gd) {
+        throw std::runtime_error("shared_gu_silu_128cta 40-launch back-to-back mismatch");
+    }
+
+    // Also verify Q8_0 F32 SiLU*mul output vs unfused m4::project_wide at T=8, 12, 16 (>= 140 dB SNR).
+    float *d_wg_out = nullptr, *d_wu_out = nullptr;
+    check_hip(hipMalloc(&d_wg_out, kMaxT * 512 * 4), "wide wg");
+    check_hip(hipMalloc(&d_wu_out, kMaxT * 512 * 4), "wide wu");
+    for (int T : { 8, 12, 16 }) {
+        m4::project_wide(mg_q8, dxq, dxd, d_wg_out, T, nullptr);
+        m4::project_wide(mu_q8, dxq, dxd, d_wu_out, T, nullptr);
+        launch_shared_gu_silu_128cta<8>(mg_q8, mu_q8, dxq, dxd, dsg, doq_got, dod_got, ddone, T, nullptr);
+        check_hip(hipDeviceSynchronize(), "wide cmp sync");
+        std::vector<float> hg(T * 512), hu(T * 512), href(T * 512), hgot(T * 512);
+        check_hip(hipMemcpy(hg.data(), d_wg_out, T * 512 * 4, hipMemcpyDeviceToHost), "wide hg");
+        check_hip(hipMemcpy(hu.data(), d_wu_out, T * 512 * 4, hipMemcpyDeviceToHost), "wide hu");
+        check_hip(hipMemcpy(hgot.data(), dsg, T * 512 * 4, hipMemcpyDeviceToHost), "wide got");
+        double sig = 0.0, noise = 0.0;
+        float  me = 0.0f;
+        for (int i = 0; i < T * 512; ++i) {
+            href[i]       = (hg[i] / (1.0f + std::exp(-hg[i]))) * hu[i];
+            const float d = std::fabs(href[i] - hgot[i]);
+            me            = std::max(me, d);
+            sig += double(href[i]) * double(href[i]);
+            noise += double(d) * double(d);
+        }
+        const double snr = (noise == 0.0) ? 200.0 : 10.0 * std::log10(sig / noise);
+        std::printf("shared_gu_silu_128cta vs wide WMMA (T=%d): SNR=%.1f dB max_err=%.2e\n", T, snr, me);
+        if (snr < 140.0) {
+            throw std::runtime_error("shared_gu_silu_128cta wide WMMA SNR < 140 dB");
+        }
+    }
+    check_hip(hipFree(d_wg_out), "free wide wg");
+    check_hip(hipFree(d_wu_out), "free wide wu");
+    check_hip(hipFree(dg_rq8), "free dg_rq8");
+    check_hip(hipFree(du_rq8), "free du_rq8");
+    check_hip(hipFree(dg_mq4), "free dg_mq4");
+    check_hip(hipFree(du_mq4), "free du_mq4");
+    check_hip(hipFree(dwg), "free dwg");
+    check_hip(hipFree(dwu), "free dwu");
+    check_hip(hipFree(dxq), "free dxq");
+    check_hip(hipFree(dxd), "free dxd");
+    check_hip(hipFree(doq_ref), "free doq_ref");
+    check_hip(hipFree(doq_got), "free doq_got");
+    check_hip(hipFree(dod_ref), "free dod_ref");
+    check_hip(hipFree(dod_got), "free dod_got");
+    check_hip(hipFree(dsg), "free dsg");
+    check_hip(hipFree(ddone), "free ddone");
+}
+
 }  // namespace
 
 int main() {
@@ -1586,6 +1750,7 @@ int main() {
     test_mtp_prefill_and_snapshot();
     test_gdn_512_and_qsa_splitkv();
     test_ple_router_q6k();
+    test_shared_gu_silu_128cta();
     std::printf("qwen4-kernels-test: PASS\n");
     return 0;
 }

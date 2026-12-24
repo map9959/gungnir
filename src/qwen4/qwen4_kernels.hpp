@@ -520,13 +520,13 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
                                                             float *       mixed_d,
                                                             const float * w_norm  = nullptr,
                                                             const float * inv_rms = nullptr) {
-#pragma clang fp contract(off)
+#pragma clang fp                       contract(off)
     __shared__ int8_t q[Rows][kHCLowRank];
     __shared__ float  scales[Rows][8];
     __shared__ float  gates[Rows][kHC][32];
     const int         tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
     const int         base = blockIdx.x * 32;
-#pragma unroll
+                      #pragma unroll
     for (int t = 0; t < Rows; ++t) {
         const float x  = 0.25f * lo[t * stride + tid];
         const float v  = x / (1.0f + expf(-x));
@@ -551,9 +551,9 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
         float     partial[Rows][4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int      g   = (lane / 4) % 2 + 2 * i;
-            const auto *   p   = static_cast<const unsigned char *>(up.data) + (row * 8 + g) * 34;
-            const float    dw  = q4_half_at(p);
+            const int      g  = (lane / 4) % 2 + 2 * i;
+            const auto *   p  = static_cast<const unsigned char *>(up.data) + (row * 8 + g) * 34;
+            const float    dw = q4_half_at(p);
             const unsigned a = q4_packed_at(p + 2 + off), b = q4_packed_at(p + 6 + off);
 #pragma unroll
             for (int t = 0; t < Rows; ++t) {
@@ -595,9 +595,9 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
         if (mixed) {
             mixed[idx] = v;
         }
-        const float mx  = q4_wave_max(fabsf(v));
-        const float d   = mx / 127.0f;
-        mixed_q8[idx]   = mx == 0.0f ? 0 : int8_t(roundf(v / d));
+        const float mx = q4_wave_max(fabsf(v));
+        const float d  = mx / 127.0f;
+        mixed_q8[idx]  = mx == 0.0f ? 0 : int8_t(roundf(v / d));
         if (lane == 0) {
             mixed_d[idx / 32] = __half2float(__float2half_rn(d));
         }
@@ -1258,6 +1258,245 @@ __global__ __launch_bounds__(256) void qwen4_shared_gu_silu_quant_kernel(Matrix 
     }
 }
 
+// High-occupancy 128-CTA SharedGate + SharedUp + SiLU*Mul + atomic-epilogue Q8_1 quant (K=2048, N=512, T=1..16).
+// Grid: 128 CTAs x 128 threads (4 waves/CTA = 4 rows/CTA -> 3.2 CTAs/CU on 40-CU gfx1151, eliminating
+// 16-CTA CU starvation at T=2..4 and 3-launch 32-CTA overhead at T=5..16).
+// Each CTA writes its 4 F32 rows to `d_sg[t * 512 + row]`, releases to GL2, and atomically increments
+// `d_done[grp]` (one counter per 32-row Q8_1 group, 8 CTAs/group). The 8th CTA resets `d_done[grp] = 0`
+// and quantizes the 32 L2-hot values directly to `(out_q8, out_d)` in the same launch (0-ULP exact).
+template <int Type, int MaxT, bool ExactT = true, int ChunkT = (MaxT > 12 ? 8 : MaxT)>
+__global__ __launch_bounds__(128) void qwen4_shared_gu_silu_128cta_kernel(Matrix wg,
+                                                                          Matrix wu,
+                                                                          const int8_t * __restrict__ x_q8,
+                                                                          const float * __restrict__ x_d,
+                                                                          float * __restrict__ d_sg,
+                                                                          int8_t * __restrict__ out_q8,
+                                                                          float * __restrict__ out_d,
+                                                                          int * __restrict__ d_done,
+                                                                          int n_tokens) {
+    const int wave = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int row  = int(blockIdx.x) * 4 + wave;
+    const int g    = lane >> 2;
+    const int sub  = lane & 3;
+    const int nt   = ExactT ? MaxT : n_tokens;
+
+    float ga[MaxT] = {};
+    float ua[MaxT] = {};
+
+    auto run_chunks = [&](auto && eval_token) {
+        constexpr int FirstCount = (MaxT > ChunkT) ? ChunkT : MaxT;
+#pragma unroll
+        for (int t = 0; t < FirstCount; ++t) {
+            if (ExactT || t < nt) {
+                eval_token(t);
+            }
+        }
+        if constexpr (MaxT > ChunkT) {
+            if (ExactT || ChunkT < nt) {
+                __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                for (int t = ChunkT; t < MaxT; ++t) {
+                    if (ExactT || t < nt) {
+                        eval_token(t);
+                    }
+                }
+            }
+        }
+    };
+
+    if constexpr (Type == 100) {
+        const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * 8 * 144;
+        const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * 8 * 144;
+#pragma unroll 1
+        for (int sb = 0; sb < 8; ++sb) {
+            const unsigned char * gp  = gr + size_t(sb) * 144;
+            const unsigned char * up  = ur + size_t(sb) * 144;
+            const unsigned        ghd = (lane < 4) ? reinterpret_cast<const unsigned *>(gp)[lane] : 0u;
+            const unsigned        uhd = (lane < 4) ? reinterpret_cast<const unsigned *>(up)[lane] : 0u;
+            const unsigned        gs2 = __shfl(ghd, g >> 1, 32);
+            const unsigned        us2 = __shfl(uhd, g >> 1, 32);
+            const float    dg  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (gs2 >> 16) : (gs2 & 0xFFFFu))));
+            const float    du  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (us2 >> 16) : (us2 & 0xFFFFu))));
+            const unsigned gw  = reinterpret_cast<const unsigned *>(gp + 16)[lane];
+            const unsigned uw  = reinterpret_cast<const unsigned *>(up + 16)[lane];
+            const unsigned glo = (((gw & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned ghi = ((((gw >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned ulo = (((uw & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const unsigned uhi = ((((uw >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            const int      blk = sb * 8 + g;
+            run_chunks([&](int t) {
+                const size_t   grp   = size_t(t) * 64 + blk;
+                const unsigned xv_lo = q4_packed_at(x_q8 + grp * 32 + 4 * sub);
+                const unsigned xv_hi = q4_packed_at(x_q8 + grp * 32 + 16 + 4 * sub);
+                int            dotg  = __builtin_amdgcn_sudot4(true, glo, true, xv_lo, 0, false);
+                dotg                 = __builtin_amdgcn_sudot4(true, ghi, true, xv_hi, dotg, false);
+                int dotu             = __builtin_amdgcn_sudot4(true, ulo, true, xv_lo, 0, false);
+                dotu                 = __builtin_amdgcn_sudot4(true, uhi, true, xv_hi, dotu, false);
+                const float dx       = x_d[grp];
+                ga[t] += (dg * dx) * float(dotg);
+                ua[t] += (du * dx) * float(dotu);
+            });
+        }
+    } else if constexpr (Type == 101) {
+        const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * 8 * 272;
+        const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * 8 * 272;
+#pragma unroll 1
+        for (int sb = 0; sb < 8; ++sb) {
+            const unsigned char * gp  = gr + size_t(sb) * 272;
+            const unsigned char * up  = ur + size_t(sb) * 272;
+            const unsigned        ghd = (lane < 4) ? reinterpret_cast<const unsigned *>(gp)[lane] : 0u;
+            const unsigned        uhd = (lane < 4) ? reinterpret_cast<const unsigned *>(up)[lane] : 0u;
+            const unsigned        gs2 = __shfl(ghd, g >> 1, 32);
+            const unsigned        us2 = __shfl(uhd, g >> 1, 32);
+            const float dg  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (gs2 >> 16) : (gs2 & 0xFFFFu))));
+            const float du  = __half2float(__ushort_as_half(uint16_t((g & 1) ? (us2 >> 16) : (us2 & 0xFFFFu))));
+            const uint2 gq  = reinterpret_cast<const uint2 *>(gp + 16)[lane];
+            const uint2 uq  = reinterpret_cast<const uint2 *>(up + 16)[lane];
+            const int   blk = sb * 8 + g;
+            run_chunks([&](int t) {
+                const size_t   grp  = size_t(t) * 64 + blk;
+                const uint64_t xv   = *reinterpret_cast<const uint64_t *>(x_q8 + grp * 32 + 8 * sub);
+                const unsigned xv0  = unsigned(xv);
+                const unsigned xv1  = unsigned(xv >> 32);
+                int            dotg = __builtin_amdgcn_sudot4(true, gq.x, true, xv0, 0, false);
+                dotg                = __builtin_amdgcn_sudot4(true, gq.y, true, xv1, dotg, false);
+                int dotu            = __builtin_amdgcn_sudot4(true, uq.x, true, xv0, 0, false);
+                dotu                = __builtin_amdgcn_sudot4(true, uq.y, true, xv1, dotu, false);
+                const float dx      = x_d[grp];
+                ga[t] += (dg * dx) * float(dotg);
+                ua[t] += (du * dx) * float(dotu);
+            });
+        }
+    } else {
+        const unsigned char * gr = static_cast<const unsigned char *>(wg.data) + size_t(row) * 64 * 34;
+        const unsigned char * ur = static_cast<const unsigned char *>(wu.data) + size_t(row) * 64 * 34;
+#pragma unroll 1
+        for (int blk = g; blk < 64; blk += 8) {
+            const unsigned char * gp = gr + size_t(blk) * 34;
+            const unsigned char * up = ur + size_t(blk) * 34;
+            const float           dg = q4_half_at(gp);
+            const float           du = q4_half_at(up);
+            const unsigned        g0 = q4_packed_at(gp + 2 + 8 * sub);
+            const unsigned        g1 = q4_packed_at(gp + 2 + 8 * sub + 4);
+            const unsigned        u0 = q4_packed_at(up + 2 + 8 * sub);
+            const unsigned        u1 = q4_packed_at(up + 2 + 8 * sub + 4);
+            run_chunks([&](int t) {
+                const size_t   grp  = size_t(t) * 64 + blk;
+                const uint64_t xv   = *reinterpret_cast<const uint64_t *>(x_q8 + grp * 32 + 8 * sub);
+                const unsigned xv0  = unsigned(xv);
+                const unsigned xv1  = unsigned(xv >> 32);
+                int            dotg = __builtin_amdgcn_sudot4(true, g0, true, xv0, 0, false);
+                dotg                = __builtin_amdgcn_sudot4(true, g1, true, xv1, dotg, false);
+                int dotu            = __builtin_amdgcn_sudot4(true, u0, true, xv0, 0, false);
+                dotu                = __builtin_amdgcn_sudot4(true, u1, true, xv1, dotu, false);
+                const float dx      = x_d[grp];
+                ga[t] += (dg * dx) * float(dotg);
+                ua[t] += (du * dx) * float(dotu);
+            });
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) {
+        if (ExactT || t < nt) {
+            const float gv = q4_wave_sum(ga[t]);
+            const float uv = q4_wave_sum(ua[t]);
+            if (lane == 0) {
+                d_sg[size_t(t) * 512 + row] = (gv / (1.0f + expf(-gv))) * uv;
+            }
+        }
+    }
+
+    const int grp = row >> 5;
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __shared__ int s_last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int old = __hip_atomic_fetch_add(&d_done[grp], 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last        = (old == 7);
+        if (s_last) {
+            __hip_atomic_store(&d_done[grp], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+    __syncthreads();
+    if (s_last) {
+        for (int t = wave; t < nt; t += 4) {
+            const size_t   pos  = size_t(t) * 512 + grp * 32 + lane;
+            const uint32_t bits = __hip_atomic_load(reinterpret_cast<const uint32_t *>(d_sg + pos), __ATOMIC_RELAXED,
+                                                    __HIP_MEMORY_SCOPE_AGENT);
+            const float    v    = __uint_as_float(bits);
+            const float    mx   = q4_wave_max(fabsf(v));
+            const float    d    = mx / 127.0f;
+            out_q8[pos]         = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / d));
+            if (lane == 0) {
+                out_d[size_t(t) * 16 + grp] = __half2float(__float2half_rn(d));
+            }
+        }
+    }
+}
+
+template <int Type>
+inline void launch_shared_gu_silu_128cta(Matrix         wg,
+                                         Matrix         wu,
+                                         const int8_t * x_q8,
+                                         const float *  x_d,
+                                         float *        d_sg,
+                                         int8_t *       out_q8,
+                                         float *        out_d,
+                                         int *          d_done,
+                                         int            n_tokens,
+                                         hipStream_t    stream) {
+    switch (n_tokens) {
+        case 1:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 1, true>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, 1);
+            break;
+        case 2:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 2, true>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, 2);
+            break;
+        case 3:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 3, true>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, 3);
+            break;
+        case 4:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 4, true>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, 4);
+            break;
+        case 5:
+        case 6:
+        case 7:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 8, false>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, n_tokens);
+            break;
+        case 8:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 8, true>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, 8);
+            break;
+        case 9:
+        case 10:
+        case 11:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 12, false>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, n_tokens);
+            break;
+        case 12:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 12, true>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, 12);
+            break;
+        case 13:
+        case 14:
+        case 15:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 16, false>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, n_tokens);
+            break;
+        default:
+            qwen4_shared_gu_silu_128cta_kernel<Type, 16, true>
+                <<<128, 128, 0, stream>>>(wg, wu, x_q8, x_d, d_sg, out_q8, out_d, d_done, 16);
+            break;
+    }
+}
+
 // ============================================================================
 // 3. BF16 Matrix-Vector Projection (four tokens per grid.y tile for PLE and QSA)
 // ============================================================================
@@ -1864,7 +2103,7 @@ __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
 
     float acc[T] = {};
     for (int blk = 0; blk < n_blocks; ++blk) {
-        const unsigned char * p  = row_ptr + size_t(blk) * 210;
+        const unsigned char * p = row_ptr + size_t(blk) * 210;
         // Each lane owns the same low word for both planes. Adjacent
         // groups of eight lanes share high bits; let the coalescer handle
         // duplicate addresses instead of shuffling across the wave.
@@ -3482,7 +3721,7 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const float * __res
             tile.score[head * 16 + 2 * i + (lane >> 4)][half * 16 + row] = score[i];
         }
         __syncthreads();
-        const int      s    = pos[lane];
+        const int      s          = pos[lane];
         // For softmax the two waves split query rows (0..7, 8..15),
         // each reducing all 32 original KV columns in one wave.
         const uint32_t bits       = mask[lane] >> (half * 8);
