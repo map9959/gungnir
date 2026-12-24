@@ -1305,6 +1305,43 @@ static __global__ __launch_bounds__(256) void shared_router_dot_kernel(const flo
     }
 }
 
+// Fast 1-wave-per-token dot product for BF16-exact SharedRouter (N=1, K=2048, BF16 weights x BF16 activations).
+// Bit-exact with shared_router_dot_kernel when F32 weights have zero low 16 bits, at half the weight traffic.
+static __global__ __launch_bounds__(256) void shared_router_dot_bf16_kernel(const uint16_t * __restrict__ w,
+                                                                            const uint16_t * __restrict__ x_bf16,
+                                                                            float * __restrict__ out,
+                                                                            int tokens) {
+    const int tok  = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int lane = int(threadIdx.x) & 31;
+    if (tok >= tokens) {
+        return;
+    }
+    const uint4 * xp  = reinterpret_cast<const uint4 *>(x_bf16 + size_t(tok) * 2048);
+    const uint4 * wp  = reinterpret_cast<const uint4 *>(w);
+    float         acc = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int   idx = it * 32 + lane;
+        const uint4 xv  = xp[idx];
+        const uint4 wv  = wp[idx];
+        acc             = fmaf(__uint_as_float((xv.x & 0xFFFFu) << 16), __uint_as_float(wv.x << 16), acc);
+        acc             = fmaf(__uint_as_float(xv.x & 0xFFFF0000u), __uint_as_float(wv.x & 0xFFFF0000u), acc);
+        acc             = fmaf(__uint_as_float((xv.y & 0xFFFFu) << 16), __uint_as_float(wv.y << 16), acc);
+        acc             = fmaf(__uint_as_float(xv.y & 0xFFFF0000u), __uint_as_float(wv.y & 0xFFFF0000u), acc);
+        acc             = fmaf(__uint_as_float((xv.z & 0xFFFFu) << 16), __uint_as_float(wv.z << 16), acc);
+        acc             = fmaf(__uint_as_float(xv.z & 0xFFFF0000u), __uint_as_float(wv.z & 0xFFFF0000u), acc);
+        acc             = fmaf(__uint_as_float((xv.w & 0xFFFFu) << 16), __uint_as_float(wv.w << 16), acc);
+        acc             = fmaf(__uint_as_float(xv.w & 0xFFFF0000u), __uint_as_float(wv.w & 0xFFFF0000u), acc);
+    }
+#pragma unroll
+    for (int m = 16; m; m >>= 1) {
+        acc += __shfl_xor(acc, m, 32);
+    }
+    if (lane == 0) {
+        out[tok] = acc;
+    }
+}
+
 [[maybe_unused]] static __global__ void moe_build_routing_kernel(const int *  ids,
                                                                  int          rows,
                                                                  MoERouting * r,
@@ -1392,6 +1429,11 @@ inline void dense_gemm_bf16(Matrix           w,
         if (w.type == 0 && w.rows == 1 && w.cols == 2048) {
             shared_router_dot_kernel<<<(tokens + 7) / 8, 256, 0, stream>>>(static_cast<const float *>(w.data), x_bf16,
                                                                            y, tokens);
+            return;
+        }
+        if (w.type == 30 && w.rows == 1 && w.cols == 2048) {
+            shared_router_dot_bf16_kernel<<<(tokens + 7) / 8, 256, 0, stream>>>(static_cast<const uint16_t *>(w.data),
+                                                                                x_bf16, y, tokens);
             return;
         }
     }

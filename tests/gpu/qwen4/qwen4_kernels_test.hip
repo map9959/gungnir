@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
@@ -1246,7 +1247,356 @@ void test_ple_router_q6k() {
     check_hip(hipFree(d_x), "free x");
     check_hip(hipFree(d_or), "free or");
     check_hip(hipFree(d_os), "free os");
+}
 
+void test_router_bf16_fused() {
+    auto to_bf16_exact_f32 = [](float v) -> float {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        u &= 0xFFFF0000u;
+        float out = 0.0f;
+        std::memcpy(&out, &u, 4);
+        return out;
+    };
+
+    constexpr size_t   kRouterN = size_t(256) * kDim;
+    constexpr size_t   kSharedN = size_t(kDim);
+    std::vector<float> h_wr_f32(kRouterN), h_ws_f32(kSharedN);
+    for (size_t i = 0; i < kRouterN; ++i) {
+        h_wr_f32[i] = to_bf16_exact_f32(0.25f * det(int(i) + 13));
+    }
+    for (size_t i = 0; i < kSharedN; ++i) {
+        h_ws_f32[i] = to_bf16_exact_f32(0.25f * det(int(i) + 1009));
+    }
+    // Keep full FP32 precision (non-zero low 16 bits) in activations x.
+    std::vector<float> h_x1(kMaxARRows * kDim), h_x2(kMaxARRows * kDim);
+    for (size_t i = 0; i < h_x1.size(); ++i) {
+        h_x1[i] = 0.5f * det(int(i) + 37) + 1.234567e-3f * float((i % 17) - 8);
+        h_x2[i] = -0.35f * det(int(i) + 73) + 2.345678e-3f * float((i % 19) - 9);
+    }
+
+    float *        d_wr_ref = nullptr, *d_ws_ref = nullptr;
+    float *        d_wr_pack = nullptr, *d_ws_pack = nullptr;
+    float *        d_x1 = nullptr, *d_x2 = nullptr;
+    float *        d_or_ref = nullptr, *d_os_ref = nullptr, *d_w_ref = nullptr;
+    float *        d_or_got = nullptr, *d_os_got = nullptr, *d_w_got = nullptr;
+    int *          d_id_ref = nullptr, *d_id_got = nullptr;
+    ExpertGroups * d_grp_got = nullptr;
+    uint32_t *     d_done    = nullptr;
+
+    check_hip(hipMalloc(&d_wr_ref, kRouterN * 4), "wr ref");
+    check_hip(hipMalloc(&d_ws_ref, kSharedN * 4), "ws ref");
+    check_hip(hipMalloc(&d_wr_pack, kRouterN * 4), "wr pack");
+    check_hip(hipMalloc(&d_ws_pack, kSharedN * 4), "ws pack");
+    check_hip(hipMalloc(&d_x1, h_x1.size() * 4), "x1");
+    check_hip(hipMalloc(&d_x2, h_x2.size() * 4), "x2");
+    check_hip(hipMalloc(&d_or_ref, kMaxARRows * 256 * 4), "or ref");
+    check_hip(hipMalloc(&d_os_ref, kMaxARRows * 4), "os ref");
+    check_hip(hipMalloc(&d_w_ref, kMaxARRows * 8 * 4), "w ref");
+    check_hip(hipMalloc(&d_id_ref, kMaxARRows * 8 * 4), "id ref");
+    check_hip(hipMalloc(&d_or_got, kMaxARRows * 256 * 4), "or got");
+    check_hip(hipMalloc(&d_os_got, kMaxARRows * 4), "os got");
+    check_hip(hipMalloc(&d_w_got, kMaxARRows * 8 * 4), "w got");
+    check_hip(hipMalloc(&d_id_got, kMaxARRows * 8 * 4), "id got");
+    check_hip(hipMalloc(&d_grp_got, sizeof(ExpertGroups)), "grp got");
+    check_hip(hipMalloc(&d_done, sizeof(uint32_t)), "done");
+    check_hip(hipMemset(d_done, 0, sizeof(uint32_t)), "zero done");
+
+    check_hip(hipMemcpy(d_wr_ref, h_wr_f32.data(), kRouterN * 4, hipMemcpyHostToDevice), "wr ref h2d");
+    check_hip(hipMemcpy(d_ws_ref, h_ws_f32.data(), kSharedN * 4, hipMemcpyHostToDevice), "ws ref h2d");
+    check_hip(hipMemcpy(d_wr_pack, h_wr_f32.data(), kRouterN * 4, hipMemcpyHostToDevice), "wr pack h2d");
+    check_hip(hipMemcpy(d_ws_pack, h_ws_f32.data(), kSharedN * 4, hipMemcpyHostToDevice), "ws pack h2d");
+    check_hip(hipMemcpy(d_x1, h_x1.data(), h_x1.size() * 4, hipMemcpyHostToDevice), "x1 h2d");
+    check_hip(hipMemcpy(d_x2, h_x2.data(), h_x2.size() * 4, hipMemcpyHostToDevice), "x2 h2d");
+
+    // 1. Non-BF16-exact fallback checks: a single non-zero low bit in either tensor must refuse packing!
+    {
+        std::vector<float> bad_wr = h_wr_f32;
+        uint32_t           u      = 0;
+        std::memcpy(&u, &bad_wr[12345], 4);
+        u |= 0x0001u;
+        std::memcpy(&bad_wr[12345], &u, 4);
+        Matrix mr{ d_wr_pack, 0, kDim, 256, 1, kRouterN * 4 };
+        Matrix ms{ d_ws_pack, 0, kDim, 1, 1, kSharedN * 4 };
+        if (qwen4_try_pack_router_bf16_inplace(mr, bad_wr.data(), ms, h_ws_f32.data())) {
+            throw std::runtime_error("packed non-BF16-exact router weight");
+        }
+        if (mr.type != 0 || ms.type != 0) {
+            throw std::runtime_error("mutated type on router fallback");
+        }
+
+        std::vector<float> bad_ws = h_ws_f32;
+        std::memcpy(&u, &bad_ws[777], 4);
+        u |= 0x8000u;
+        std::memcpy(&bad_ws[777], &u, 4);
+        if (qwen4_try_pack_router_bf16_inplace(mr, h_wr_f32.data(), ms, bad_ws.data())) {
+            throw std::runtime_error("packed non-BF16-exact shared router weight");
+        }
+        if (mr.type != 0 || ms.type != 0) {
+            throw std::runtime_error("mutated type on shared fallback");
+        }
+
+        // Verify device buffer was not modified and F32 fallback runs cleanly.
+        std::vector<float> check_wr(kRouterN);
+        check_hip(hipMemcpy(check_wr.data(), d_wr_pack, kRouterN * 4, hipMemcpyDeviceToHost), "fallback d2h");
+        if (std::memcmp(check_wr.data(), h_wr_f32.data(), kRouterN * 4) != 0) {
+            throw std::runtime_error("device weights modified during rejected pack");
+        }
+    }
+
+    // 2. Pack BF16-exact router + shared router in place.
+    Matrix m_r_ref{ d_wr_ref, 0, kDim, 256, 1, kRouterN * 4 };
+    Matrix m_r_bf16{ d_wr_pack, 0, kDim, 256, 1, kRouterN * 4 };
+    Matrix m_s_bf16{ d_ws_pack, 0, kDim, 1, 1, kSharedN * 4 };
+    if (!qwen4_try_pack_router_bf16_inplace(m_r_bf16, h_wr_f32.data(), m_s_bf16, h_ws_f32.data())) {
+        throw std::runtime_error("failed to pack BF16-exact router weights");
+    }
+    if (m_r_bf16.type != 30 || m_s_bf16.type != 30) {
+        throw std::runtime_error("packed router type != BF16 (30)");
+    }
+
+    // 3. Verify 0-ULP bit-exact logits, shared gate, IDs, weights, and valid ExpertGroups for widths 1..16.
+    //    Also test back-to-back launches with alternating inputs (x1 then x2) to validate atomic counter reset
+    //    and cross-CU GL0/L2 coherency across consecutive layers.
+    std::vector<float> ref_r(kMaxARRows * 256), got_r(kMaxARRows * 256);
+    std::vector<float> ref_s(kMaxARRows), got_s(kMaxARRows);
+    std::vector<float> ref_w(kMaxARRows * 8), got_w(kMaxARRows * 8);
+    std::vector<int>   ref_id(kMaxARRows * 8), got_id(kMaxARRows * 8);
+
+    for (int width = 1; width <= kMaxARRows; ++width) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const float * d_x = (pass == 0) ? d_x1 : d_x2;
+            // F32 control (matching exact engine dispatch for each width)
+            if (width == 1) {
+                qwen4_router_shared_f32_kernel<1><<<dim3(257, 1), 128>>>(m_r_ref, d_ws_ref, d_x, d_or_ref, d_os_ref, 1);
+            } else if (width > 4) {
+                qwen4_router_shared_f32_kernel<16>
+                    <<<dim3(257, 1), 128>>>(m_r_ref, d_ws_ref, d_x, d_or_ref, d_os_ref, width);
+            } else {
+                qwen4_router_shared_f32_kernel<4>
+                    <<<dim3(257, 1), 128>>>(m_r_ref, d_ws_ref, d_x, d_or_ref, d_os_ref, width);
+            }
+            qwen4_route_kernel<<<width, 32>>>(d_or_ref, d_id_ref, d_w_ref);
+
+            check_hip(hipMemcpy(ref_r.data(), d_or_ref, size_t(width) * 256 * 4, hipMemcpyDeviceToHost), "ref r");
+            check_hip(hipMemcpy(ref_s.data(), d_os_ref, size_t(width) * 4, hipMemcpyDeviceToHost), "ref s");
+            check_hip(hipMemcpy(ref_id.data(), d_id_ref, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "ref id");
+            check_hip(hipMemcpy(ref_w.data(), d_w_ref, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "ref w");
+
+            // Test both DoGroup=false and (for width >= 2) DoGroup=true
+            for (int do_grp = 0; do_grp <= (width >= 2 ? 1 : 0); ++do_grp) {
+                check_hip(hipMemset(d_or_got, 0xFF, size_t(width) * 256 * 4), "poison r");
+                check_hip(hipMemset(d_os_got, 0xFF, size_t(width) * 4), "poison s");
+                check_hip(hipMemset(d_id_got, 0xFF, size_t(width) * 8 * 4), "poison id");
+                check_hip(hipMemset(d_w_got, 0xFF, size_t(width) * 8 * 4), "poison w");
+                if (do_grp) {
+                    check_hip(hipMemset(d_grp_got, 0xFF, sizeof(ExpertGroups)), "poison grp");
+                    launch_qwen4_router_bf16_fused<true>(m_r_bf16, m_s_bf16, d_x, d_or_got, d_os_got, d_id_got, d_w_got,
+                                                         d_grp_got, d_done, width, nullptr);
+                } else {
+                    launch_qwen4_router_bf16_fused<false>(m_r_bf16, m_s_bf16, d_x, d_or_got, d_os_got, d_id_got,
+                                                          d_w_got, nullptr, d_done, width, nullptr);
+                }
+                check_hip(hipGetLastError(), "fused router launch");
+
+                uint32_t done_val = 999u;
+                check_hip(hipMemcpy(&done_val, d_done, sizeof(uint32_t), hipMemcpyDeviceToHost), "done d2h");
+                if (done_val != 0u) {
+                    throw std::runtime_error("fused router did not reset done counter");
+                }
+                check_hip(hipMemcpy(got_r.data(), d_or_got, size_t(width) * 256 * 4, hipMemcpyDeviceToHost), "got r");
+                check_hip(hipMemcpy(got_s.data(), d_os_got, size_t(width) * 4, hipMemcpyDeviceToHost), "got s");
+                check_hip(hipMemcpy(got_id.data(), d_id_got, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "got id");
+                check_hip(hipMemcpy(got_w.data(), d_w_got, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "got w");
+
+                if (std::memcmp(ref_r.data(), got_r.data(), size_t(width) * 256 * 4) != 0) {
+                    throw std::runtime_error("fused BF16 router logits not 0-ULP exact at width " +
+                                             std::to_string(width));
+                }
+                if (std::memcmp(ref_s.data(), got_s.data(), size_t(width) * 4) != 0) {
+                    throw std::runtime_error("fused BF16 shared gate not 0-ULP exact at width " +
+                                             std::to_string(width));
+                }
+                if (std::memcmp(ref_id.data(), got_id.data(), size_t(width) * 8 * 4) != 0) {
+                    throw std::runtime_error("fused BF16 router IDs not bit-exact at width " + std::to_string(width));
+                }
+                if (std::memcmp(ref_w.data(), got_w.data(), size_t(width) * 8 * 4) != 0) {
+                    throw std::runtime_error("fused BF16 router weights not bit-exact at width " +
+                                             std::to_string(width));
+                }
+                if (do_grp) {
+                    ExpertGroups host_grp{};
+                    check_hip(hipMemcpy(&host_grp, d_grp_got, sizeof(host_grp), hipMemcpyDeviceToHost), "grp d2h");
+                    if (host_grp.count < 8 || host_grp.count > width * 8) {
+                        throw std::runtime_error("fused BF16 invalid expert group count at width " +
+                                                 std::to_string(width));
+                    }
+                    std::vector<bool> seen(size_t(width) * 8, false);
+                    for (int j = 0; j < host_grp.count; ++j) {
+                        const auto & entry = host_grp.entries[j];
+                        for (int k = 0; k < 4 && (entry.token_mask & (1u << k)); ++k) {
+                            const int idx = entry.slot[k];
+                            if (idx < 0 || idx >= width * 8 || seen[idx] || ref_id[idx] != entry.id) {
+                                throw std::runtime_error("fused BF16 invalid expert group slot at width " +
+                                                         std::to_string(width));
+                            }
+                            seen[idx] = true;
+                        }
+                    }
+                    for (int idx = 0; idx < width * 8; ++idx) {
+                        if (!seen[idx]) {
+                            throw std::runtime_error("fused BF16 missing expert group slot at width " +
+                                                     std::to_string(width));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Verify prefill shared_router_dot_bf16_kernel matches F32 shared_router_dot_kernel bit-for-bit.
+    {
+        constexpr int         pf_toks = 17;
+        std::vector<uint16_t> h_xb(size_t(pf_toks) * kDim);
+        for (size_t i = 0; i < h_xb.size(); ++i) {
+            float    v = 0.5f * det(int(i) + 55);
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            h_xb[i] = uint16_t(u >> 16);
+        }
+        uint16_t * d_xb = nullptr;
+        float *    d_o0 = nullptr, *d_o1 = nullptr;
+        check_hip(hipMalloc(&d_xb, h_xb.size() * 2), "pf xb");
+        check_hip(hipMalloc(&d_o0, pf_toks * 4), "pf o0");
+        check_hip(hipMalloc(&d_o1, pf_toks * 4), "pf o1");
+        check_hip(hipMemcpy(d_xb, h_xb.data(), h_xb.size() * 2, hipMemcpyHostToDevice), "pf xb h2d");
+        prefill_fast::shared_router_dot_kernel<<<(pf_toks + 7) / 8, 256>>>(d_ws_ref, d_xb, d_o0, pf_toks);
+        prefill_fast::shared_router_dot_bf16_kernel<<<(pf_toks + 7) / 8, 256>>>(
+            static_cast<const uint16_t *>(m_s_bf16.data), d_xb, d_o1, pf_toks);
+        std::vector<float> o0(pf_toks), o1(pf_toks);
+        check_hip(hipMemcpy(o0.data(), d_o0, pf_toks * 4, hipMemcpyDeviceToHost), "pf o0 d2h");
+        check_hip(hipMemcpy(o1.data(), d_o1, pf_toks * 4, hipMemcpyDeviceToHost), "pf o1 d2h");
+        if (std::memcmp(o0.data(), o1.data(), pf_toks * 4) != 0) {
+            throw std::runtime_error("prefill shared_router_dot_bf16_kernel mismatch");
+        }
+        check_hip(hipFree(d_xb), "free pf xb");
+        check_hip(hipFree(d_o0), "free pf o0");
+        check_hip(hipFree(d_o1), "free pf o1");
+    }
+
+    // 5. Optional 40-layer DRAM microbenchmark for grid topology tuning when GUNGNIR_BENCH_ROUTER=1.
+    if (std::getenv("GUNGNIR_BENCH_ROUTER")) {
+        constexpr int kLayers = 40;
+        float *       d_wr40  = nullptr;
+        uint16_t *    d_wb40  = nullptr;
+        check_hip(hipMalloc(&d_wr40, size_t(kLayers) * kRouterN * 4), "wr40");
+        check_hip(hipMalloc(&d_wb40, size_t(kLayers) * kRouterN * 2), "wb40");
+        for (int l = 0; l < kLayers; ++l) {
+            check_hip(hipMemcpy(d_wr40 + size_t(l) * kRouterN, d_wr_ref, kRouterN * 4, hipMemcpyDeviceToDevice),
+                      "cp r");
+            check_hip(hipMemcpy(d_wb40 + size_t(l) * kRouterN, m_r_bf16.data, kRouterN * 2, hipMemcpyDeviceToDevice),
+                      "cp b");
+        }
+        hipEvent_t ev0, ev1;
+        check_hip(hipEventCreate(&ev0), "ev0");
+        check_hip(hipEventCreate(&ev1), "ev1");
+        constexpr int kWarm = 2, kPasses = 12;
+        auto          time_fn = [&](auto && fn) -> double {
+            for (int i = 0; i < kWarm; ++i) {
+                fn();
+            }
+            check_hip(hipEventRecord(ev0), "rec0");
+            for (int i = 0; i < kPasses; ++i) {
+                fn();
+            }
+            check_hip(hipEventRecord(ev1), "rec1");
+            check_hip(hipEventSynchronize(ev1), "sync1");
+            float ms = 0.0f;
+            check_hip(hipEventElapsedTime(&ms, ev0, ev1), "elap");
+            return double(ms) / kPasses;
+        };
+        std::printf("router 40-layer DRAM bench (ms per 40-layer pass):\n");
+        for (int width : { 1, 2, 3, 4, 8, 12, 16 }) {
+            const double base_proj  = time_fn([&]() {
+                for (int l = 0; l < kLayers; ++l) {
+                    Matrix mr{ d_wr40 + size_t(l) * kRouterN, 0, kDim, 256, 1, kRouterN * 4 };
+                    if (width == 1) {
+                        qwen4_router_shared_f32_kernel<1>
+                            <<<dim3(257, 1), 128>>>(mr, d_ws_ref, d_x1, d_or_ref, d_os_ref, 1);
+                    } else if (width <= 4) {
+                        qwen4_router_shared_f32_kernel<4>
+                            <<<dim3(257, 1), 128>>>(mr, d_ws_ref, d_x1, d_or_ref, d_os_ref, width);
+                    } else {
+                        qwen4_router_shared_f32_kernel<16>
+                            <<<dim3(257, 1), 128>>>(mr, d_ws_ref, d_x1, d_or_ref, d_os_ref, width);
+                    }
+                }
+            });
+            const double base_route = time_fn([&]() {
+                for (int l = 0; l < kLayers; ++l) {
+                    if (width == 1) {
+                        qwen4_route_kernel<<<1, 32>>>(d_or_ref, d_id_ref, d_w_ref);
+                    } else if (width <= 8) {
+                        route_and_group<<<1, width * 32>>>(d_or_ref, d_id_ref, d_w_ref, d_grp_got);
+                    } else {
+                        qwen4_route_kernel<<<width, 32>>>(d_or_ref, d_id_ref, d_w_ref);
+                        group_experts<<<1, 256>>>(d_id_ref, width, d_grp_got);
+                    }
+                }
+            });
+            const double base_tot   = time_fn([&]() {
+                for (int l = 0; l < kLayers; ++l) {
+                    Matrix mr{ d_wr40 + size_t(l) * kRouterN, 0, kDim, 256, 1, kRouterN * 4 };
+                    if (width == 1) {
+                        qwen4_router_shared_f32_kernel<1>
+                            <<<dim3(257, 1), 128>>>(mr, d_ws_ref, d_x1, d_or_ref, d_os_ref, 1);
+                        qwen4_route_kernel<<<1, 32>>>(d_or_ref, d_id_ref, d_w_ref);
+                    } else if (width <= 4) {
+                        qwen4_router_shared_f32_kernel<4>
+                            <<<dim3(257, 1), 128>>>(mr, d_ws_ref, d_x1, d_or_ref, d_os_ref, width);
+                        route_and_group<<<1, width * 32>>>(d_or_ref, d_id_ref, d_w_ref, d_grp_got);
+                    } else if (width <= 8) {
+                        qwen4_router_shared_f32_kernel<16>
+                            <<<dim3(257, 1), 128>>>(mr, d_ws_ref, d_x1, d_or_ref, d_os_ref, width);
+                        route_and_group<<<1, width * 32>>>(d_or_ref, d_id_ref, d_w_ref, d_grp_got);
+                    } else {
+                        qwen4_router_shared_f32_kernel<16>
+                            <<<dim3(257, 1), 128>>>(mr, d_ws_ref, d_x1, d_or_ref, d_os_ref, width);
+                        qwen4_route_kernel<<<width, 32>>>(d_or_ref, d_id_ref, d_w_ref);
+                        group_experts<<<1, 256>>>(d_id_ref, width, d_grp_got);
+                    }
+                }
+            });
+            const double bf16_tot   = time_fn([&]() {
+                for (int l = 0; l < kLayers; ++l) {
+                    Matrix mb{ d_wb40 + size_t(l) * kRouterN, 30, kDim, 256, 1, kRouterN * 2 };
+                    if (width == 1) {
+                        launch_qwen4_router_bf16_fused<false>(mb, m_s_bf16, d_x1, d_or_got, d_os_got, d_id_got, d_w_got,
+                                                                nullptr, d_done, width, nullptr);
+                    } else {
+                        launch_qwen4_router_bf16_fused<true>(mb, m_s_bf16, d_x1, d_or_got, d_os_got, d_id_got, d_w_got,
+                                                               d_grp_got, d_done, width, nullptr);
+                    }
+                }
+            });
+            std::printf(
+                "  w=%2d | F32: proj=%5.3f route=%5.3f tot=%5.3f | BF16_fused=%5.3f ms (delta=%+.3f ms, %.2fx)\n",
+                width, base_proj, base_route, base_tot, bf16_tot, bf16_tot - base_tot, base_tot / bf16_tot);
+        }
+        check_hip(hipEventDestroy(ev0), "d0");
+        check_hip(hipEventDestroy(ev1), "d1");
+        check_hip(hipFree(d_wr40), "free wr40");
+        check_hip(hipFree(d_wb40), "free wb40");
+    }
+
+    for (void * ptr :
+         std::vector<void *>{ d_wr_ref, d_ws_ref, d_wr_pack, d_ws_pack, d_x1, d_x2, d_or_ref, d_os_ref, d_w_ref,
+                              d_id_ref, d_or_got, d_os_got, d_w_got, d_id_got, d_grp_got, d_done }) {
+        check_hip(hipFree(ptr), "free router bf16");
+    }
+}
+
+void test_ple_q6k_tail() {
     // 3. Verify qwen4_q6k_gemv_kernel<2> matches m4::project<14> bit-for-bit.
     constexpr int        rows = 16, cols = 512, blks = cols / 256, qt = 2;
     std::vector<uint8_t> h_w6(size_t(rows) * blks * 210);
@@ -1816,6 +2166,8 @@ int main() {
     test_gdn_512_and_qsa_splitkv();
     test_ple_router_q6k();
     test_shared_gu_silu_128cta();
+    test_ple_q6k_tail();
+    test_router_bf16_fused();
     std::printf("qwen4-kernels-test: PASS\n");
     return 0;
 }

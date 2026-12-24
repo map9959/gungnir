@@ -494,14 +494,14 @@ struct Qwen4LayerWeights {
     const float * idx_k_norm = nullptr;
 
     // MoE + Shared Expert
-    Matrix        router{};
-    const float * shared_router = nullptr;
-    Matrix        exp_gate{};
-    Matrix        exp_up{};
-    Matrix        exp_down{};
-    Matrix        sh_gate{};
-    Matrix        sh_up{};
-    Matrix        sh_down{};
+    Matrix router{};
+    Matrix shared_router{};
+    Matrix exp_gate{};
+    Matrix exp_up{};
+    Matrix exp_down{};
+    Matrix sh_gate{};
+    Matrix sh_up{};
+    Matrix sh_down{};
 };
 
 struct Qwen4LayerState {
@@ -651,95 +651,96 @@ struct Qwen4Engine::Impl {
     Matrix            mtp_hc_head_up{};
 
     // Shared workspace uses ub >= 64; decode-only buffers use dec rows.
-    int32_t *                  d_tokens     = nullptr;
-    float *                    d_res_hc     = nullptr;  // [ub, 8192]
-    float *                    d_xn         = nullptr;  // [dec, 8192]
-    int8_t *                   d_xn_q8      = nullptr;  // [dec, 8192]
-    float *                    d_xn_d       = nullptr;  // [dec, 256]
-    uint16_t *                 d_xn_bf16    = nullptr;  // [ub, 8192]
-    float *                    d_lo_inj     = nullptr;  // [ub, 260]
-    int8_t *                   d_lo_q8      = nullptr;  // [dec, 256]
-    float *                    d_lo_d       = nullptr;  // [dec, 8]
-    uint16_t *                 d_lo_bf16    = nullptr;  // [ub, 256]
-    float *                    d_inject     = nullptr;  // [ub, 4]
-    float *                    d_hc_gate    = nullptr;  // [ub, 8192] (prefill only)
-    float *                    d_mixed      = nullptr;  // [dec, 2048]
-    int8_t *                   d_mixed_q8   = nullptr;  // [dec, 2048]
-    float *                    d_mixed_d    = nullptr;  // [dec, 64]
-    uint16_t *                 d_mixed_bf16 = nullptr;  // [ub, 2048]
-    float *                    d_block_out  = nullptr;  // [ub, 2048]
+    int32_t *                  d_tokens      = nullptr;
+    float *                    d_res_hc      = nullptr;  // [ub, 8192]
+    float *                    d_xn          = nullptr;  // [dec, 8192]
+    int8_t *                   d_xn_q8       = nullptr;  // [dec, 8192]
+    float *                    d_xn_d        = nullptr;  // [dec, 256]
+    uint16_t *                 d_xn_bf16     = nullptr;  // [ub, 8192]
+    float *                    d_lo_inj      = nullptr;  // [ub, 260]
+    int8_t *                   d_lo_q8       = nullptr;  // [dec, 256]
+    float *                    d_lo_d        = nullptr;  // [dec, 8]
+    uint16_t *                 d_lo_bf16     = nullptr;  // [ub, 256]
+    float *                    d_inject      = nullptr;  // [ub, 4]
+    float *                    d_hc_gate     = nullptr;  // [ub, 8192] (prefill only)
+    float *                    d_mixed       = nullptr;  // [dec, 2048]
+    int8_t *                   d_mixed_q8    = nullptr;  // [dec, 2048]
+    float *                    d_mixed_d     = nullptr;  // [dec, 64]
+    uint16_t *                 d_mixed_bf16  = nullptr;  // [ub, 2048]
+    float *                    d_block_out   = nullptr;  // [ub, 2048]
     // PLE scratch
-    float *                    d_ple_emb    = nullptr;  // [ub, 2048]
-    uint16_t *                 d_ple_emb16  = nullptr;  // [ub, 2048]
-    float *                    d_ple_key    = nullptr;  // [ub, 8192]
-    float *                    d_ple_val    = nullptr;  // [ub, 2048]
-    float *                    d_ple_gated  = nullptr;  // [ub, 8192]
-    float *                    d_ple_normed = nullptr;  // [ub, 8192]
+    float *                    d_ple_emb     = nullptr;  // [ub, 2048]
+    uint16_t *                 d_ple_emb16   = nullptr;  // [ub, 2048]
+    float *                    d_ple_key     = nullptr;  // [ub, 8192]
+    float *                    d_ple_val     = nullptr;  // [ub, 2048]
+    float *                    d_ple_gated   = nullptr;  // [ub, 8192]
+    float *                    d_ple_normed  = nullptr;  // [ub, 8192]
     // GDN / Attention / QSA scratch
-    float *                    d_qkv_gate   = nullptr;  // [ub, 12288]
-    float *                    d_qkv_split  = nullptr;  // [ub, 8192]
-    float *                    d_z_split    = nullptr;  // [ub, 4096]
-    float *                    d_ba         = nullptr;  // [ub, 64]
-    float *                    d_beta_s     = nullptr;  // [ub, 32]
-    float *                    d_alpha_s    = nullptr;  // [ub, 32]
-    float *                    d_gdn_work   = nullptr;
-    size_t                     gdn_work_fl  = 0;
-    float *                    d_attn_k     = nullptr;  // [ub, 512]
-    float *                    d_attn_v     = nullptr;  // [ub, 512]
-    float *                    d_attn_q     = nullptr;  // [attn_rows, 4096]
-    float *                    d_attn_gate  = nullptr;  // [attn_rows, 4096]
-    float *                    d_attn_out   = nullptr;  // [dec, 4096]
-    float *                    d_attn_work  = nullptr;  // flash_attention / splitkv workspace
-    float *                    d_attn_norm  = nullptr;  // [dec, 4608]
-    size_t                     attn_work_fl = 0;
-    int *                      d_attn_base  = nullptr;  // [dec] device base positions
-    int8_t *                   d_out4k_q8   = nullptr;  // [dec, 4096]
-    float *                    d_out4k_d    = nullptr;  // [dec, 128]
-    float *                    d_out4k_sum  = nullptr;  // [dec, 128]
-    uint16_t *                 d_out4k_bf16 = nullptr;  // [ub, 4096]
+    float *                    d_qkv_gate    = nullptr;  // [ub, 12288]
+    float *                    d_qkv_split   = nullptr;  // [ub, 8192]
+    float *                    d_z_split     = nullptr;  // [ub, 4096]
+    float *                    d_ba          = nullptr;  // [ub, 64]
+    float *                    d_beta_s      = nullptr;  // [ub, 32]
+    float *                    d_alpha_s     = nullptr;  // [ub, 32]
+    float *                    d_gdn_work    = nullptr;
+    size_t                     gdn_work_fl   = 0;
+    float *                    d_attn_k      = nullptr;  // [ub, 512]
+    float *                    d_attn_v      = nullptr;  // [ub, 512]
+    float *                    d_attn_q      = nullptr;  // [attn_rows, 4096]
+    float *                    d_attn_gate   = nullptr;  // [attn_rows, 4096]
+    float *                    d_attn_out    = nullptr;  // [dec, 4096]
+    float *                    d_attn_work   = nullptr;  // flash_attention / splitkv workspace
+    float *                    d_attn_norm   = nullptr;  // [dec, 4608]
+    size_t                     attn_work_fl  = 0;
+    int *                      d_attn_base   = nullptr;  // [dec] device base positions
+    int8_t *                   d_out4k_q8    = nullptr;  // [dec, 4096]
+    float *                    d_out4k_d     = nullptr;  // [dec, 128]
+    float *                    d_out4k_sum   = nullptr;  // [dec, 128]
+    uint16_t *                 d_out4k_bf16  = nullptr;  // [ub, 4096]
     // QSA indexer scratch
-    float *                    d_idx_q      = nullptr;  // [ub, 512]
-    float *                    d_idx_k      = nullptr;  // [ub, 128]
-    float *                    d_qsa_scores = nullptr;  // [attn_rows, cap/4]
-    int32_t *                  d_qsa_sel    = nullptr;  // [attn_rows, 2052]
-    int32_t *                  d_qsa_cnt    = nullptr;  // [ub]
+    float *                    d_idx_q       = nullptr;  // [ub, 512]
+    float *                    d_idx_k       = nullptr;  // [ub, 128]
+    float *                    d_qsa_scores  = nullptr;  // [attn_rows, cap/4]
+    int32_t *                  d_qsa_sel     = nullptr;  // [attn_rows, 2052]
+    int32_t *                  d_qsa_cnt     = nullptr;  // [ub]
     // MoE scratch
-    float *                    d_router     = nullptr;  // [ub, 256]
-    float *                    d_sh_router  = nullptr;  // [ub]
-    int32_t *                  d_top_ids    = nullptr;  // [ub, 8]
-    float *                    d_top_w      = nullptr;  // [ub, 8]
-    prefill_fast::MoERouting * d_pf_route   = nullptr;
-    uint16_t *                 d_ea_bf16    = nullptr;  // [ub * 8, 512]
-    uint16_t *                 d_eo_bf16    = nullptr;  // [ub * 8, 2048]
-    float *                    d_sg         = nullptr;  // [ub, 512]
-    float *                    d_su         = nullptr;  // [ub, 512]
-    uint16_t *                 d_sa_bf16    = nullptr;  // [ub, 512]
-    float *                    d_eg         = nullptr;  // [dec, 8, 512]
-    float *                    d_eu         = nullptr;  // [dec, 8, 512]
-    int8_t *                   d_ea_q8      = nullptr;  // [dec, 8, 512]
-    float *                    d_ea_d       = nullptr;  // [dec, 8, 16]
-    float *                    d_eo         = nullptr;  // [dec, 8, 2048]
-    float *                    d_so         = nullptr;  // [dec, 2048]
-    int8_t *                   d_sa_q8      = nullptr;  // [dec, 512]
-    float *                    d_sa_d       = nullptr;  // [dec, 16]
-    int *                      d_sh_done   = nullptr;  // [16] self-resetting arrival counters for shared_gu_silu_128cta
-    m4::Control *              d_ctrl      = nullptr;
-    m4::Control *              d_ctrl1     = nullptr;
-    m4::Control *              d_ctrl4     = nullptr;
-    m4::ExpertUnion *          d_union     = nullptr;
-    ExpertGroups *             d_groups    = nullptr;
+    float *                    d_router      = nullptr;  // [ub, 256]
+    float *                    d_sh_router   = nullptr;  // [ub]
+    int32_t *                  d_top_ids     = nullptr;  // [ub, 8]
+    float *                    d_top_w       = nullptr;  // [ub, 8]
+    prefill_fast::MoERouting * d_pf_route    = nullptr;
+    uint16_t *                 d_ea_bf16     = nullptr;  // [ub * 8, 512]
+    uint16_t *                 d_eo_bf16     = nullptr;  // [ub * 8, 2048]
+    float *                    d_sg          = nullptr;  // [ub, 512]
+    float *                    d_su          = nullptr;  // [ub, 512]
+    uint16_t *                 d_sa_bf16     = nullptr;  // [ub, 512]
+    float *                    d_eg          = nullptr;  // [dec, 8, 512]
+    float *                    d_eu          = nullptr;  // [dec, 8, 512]
+    int8_t *                   d_ea_q8       = nullptr;  // [dec, 8, 512]
+    float *                    d_ea_d        = nullptr;  // [dec, 8, 16]
+    float *                    d_eo          = nullptr;  // [dec, 8, 2048]
+    float *                    d_so          = nullptr;  // [dec, 2048]
+    int8_t *                   d_sa_q8       = nullptr;  // [dec, 512]
+    float *                    d_sa_d        = nullptr;  // [dec, 16]
+    int *                      d_sh_done     = nullptr;  // [16] self-resetting arrival counters for shared_gu_silu_128cta
+    m4::Control *              d_ctrl        = nullptr;
+    m4::Control *              d_ctrl1       = nullptr;
+    m4::Control *              d_ctrl4       = nullptr;
+    m4::ExpertUnion *          d_union       = nullptr;
+    ExpertGroups *             d_groups      = nullptr;
+    uint32_t *                 d_router_done = nullptr;
     // MTP scratch
-    float *                    d_mtp_emb   = nullptr;   // [2048]
-    int8_t *                   d_mtp_eh_q8 = nullptr;   // [4, 4096]
-    float *                    d_mtp_eh_d  = nullptr;   // [4, 128]
-    float *                    d_trunk_last = nullptr;  // [dec, 8192] saved trunk res_hc for MTP
+    float *                    d_mtp_emb     = nullptr;  // [2048]
+    int8_t *                   d_mtp_eh_q8   = nullptr;  // [4, 4096]
+    float *                    d_mtp_eh_d    = nullptr;  // [4, 128]
+    float *                    d_trunk_last  = nullptr;  // [dec, 8192] saved trunk res_hc for MTP
     // Logits & argmax
-    float *                    d_logits     = nullptr;  // [dec, vocab]
-    static constexpr int       kHeadParts   = 128;
-    float *                    d_amx_val    = nullptr;  // [dec, kHeadParts]
-    int32_t *                  d_amx_idx    = nullptr;  // [dec, kHeadParts]
-    int32_t *                  d_draft_ids  = nullptr;
-    int32_t *                  d_argmax     = nullptr;  // [dec]
+    float *                    d_logits      = nullptr;  // [dec, vocab]
+    static constexpr int       kHeadParts    = 128;
+    float *                    d_amx_val     = nullptr;  // [dec, kHeadParts]
+    int32_t *                  d_amx_idx     = nullptr;  // [dec, kHeadParts]
+    int32_t *                  d_draft_ids   = nullptr;
+    int32_t *                  d_argmax      = nullptr;  // [dec]
 
     hipStream_t    stream = nullptr;
     TileGraph      tile_graphs[8]{};
@@ -931,6 +932,7 @@ struct Qwen4Engine::Impl {
         output_hc_down = maybe_repack(mat_from_shard0("output_hc_down.weight", kHCDim, kHCLowRank));
         output_hc_up   = maybe_repack(mat_from_shard0("output_hc_up.weight", kHCLowRank, kHCDim));
 
+        std::vector<uint16_t> router_pack_buf(size_t(256) * kDim);
         auto load_layer = [&](int i, Qwen4LayerWeights & lw, bool is_attn, bool is_ple, bool is_mtp = false) {
             const std::string p = "blk." + std::to_string(i) + ".";
             lw.is_attn          = is_attn;
@@ -974,13 +976,22 @@ struct Qwen4Engine::Impl {
             }
 
             lw.router        = mat_from_shard0(p + "ffn_gate_inp.weight", kDim, 256);
-            lw.shared_router = f32_from_shard0(p + "ffn_gate_inp_shexp.weight");
-            lw.exp_gate      = mat_from_shard0(p + "ffn_gate_exps.weight", kDim, 512, 256);
-            lw.exp_up        = mat_from_shard0(p + "ffn_up_exps.weight", kDim, 512, 256);
-            lw.exp_down      = mat_from_shard0(p + "ffn_down_exps.weight", 512, kDim, 256);
-            lw.sh_gate       = maybe_repack(mat_from_shard0(p + "ffn_gate_shexp.weight", kDim, 512), is_mtp);
-            lw.sh_up         = maybe_repack(mat_from_shard0(p + "ffn_up_shexp.weight", kDim, 512), is_mtp);
-            lw.sh_down       = maybe_repack(mat_from_shard0(p + "ffn_down_shexp.weight", 512, kDim), is_mtp);
+            lw.shared_router = mat_from_shard0(p + "ffn_gate_inp_shexp.weight", kDim, 1);
+            {
+                const auto &  tr = gguf.tensor(p + "ffn_gate_inp.weight");
+                const auto &  ts = gguf.tensor(p + "ffn_gate_inp_shexp.weight");
+                const float * host_r =
+                    (tr.type == GGML_TYPE_F32) ? reinterpret_cast<const float *>(src + tr.offset) : nullptr;
+                const float * host_s =
+                    (ts.type == GGML_TYPE_F32) ? reinterpret_cast<const float *>(src + ts.offset) : nullptr;
+                qwen4_try_pack_router_bf16_inplace(lw.router, host_r, lw.shared_router, host_s, router_pack_buf.data());
+            }
+            lw.exp_gate = mat_from_shard0(p + "ffn_gate_exps.weight", kDim, 512, 256);
+            lw.exp_up   = mat_from_shard0(p + "ffn_up_exps.weight", kDim, 512, 256);
+            lw.exp_down = mat_from_shard0(p + "ffn_down_exps.weight", 512, kDim, 256);
+            lw.sh_gate  = maybe_repack(mat_from_shard0(p + "ffn_gate_shexp.weight", kDim, 512), is_mtp);
+            lw.sh_up    = maybe_repack(mat_from_shard0(p + "ffn_up_shexp.weight", kDim, 512), is_mtp);
+            lw.sh_down  = maybe_repack(mat_from_shard0(p + "ffn_down_shexp.weight", 512, kDim), is_mtp);
         };
 
         for (int i = 0; i < n_layers; ++i) {
@@ -1072,27 +1083,27 @@ struct Qwen4Engine::Impl {
                 hip_check(hipEventCreateWithFlags(&ple_uploaded[b], hipEventDisableTiming), "ple upload event");
             }
         }
-        d_attn_out  = alloc<float>(dec * 4096);
-        d_attn_norm = alloc<float>(dec * 4608);
-        d_attn_base = alloc<int>(dec);
-        d_out4k_q8  = alloc<int8_t>(dec * 4096);
-        d_out4k_d   = alloc<float>(dec * 128);
-        d_out4k_sum = alloc<float>(dec * 128);
-        d_pf_route  = alloc<prefill_fast::MoERouting>(1);
-        d_groups    = alloc<ExpertGroups>(1);
-        d_eg        = alloc<float>(dec * 8 * 512);
-        d_eu        = alloc<float>(dec * 8 * 512);
-        d_ea_q8     = alloc<int8_t>(dec * 8 * 512);
-        d_ea_d      = alloc<float>(dec * 8 * 16);
-        d_eo        = alloc<float>(dec * 8 * kDim);
-        d_so        = alloc<float>(dec * kDim);
-        d_sa_q8     = alloc<int8_t>(dec * 512);
-        d_sa_d      = alloc<float>(dec * 16);
-        d_sh_done   = alloc<int>(16);
-        hip_check(hipMemset(d_sh_done, 0, 16 * sizeof(int)), "init d_sh_done");
-        d_ctrl  = alloc<m4::Control>(1);
-        d_ctrl1 = alloc<m4::Control>(1);
-        d_ctrl4 = alloc<m4::Control>(1);
+        d_attn_out    = alloc<float>(dec * 4096);
+        d_attn_norm   = alloc<float>(dec * 4608);
+        d_attn_base   = alloc<int>(dec);
+        d_out4k_q8    = alloc<int8_t>(dec * 4096);
+        d_out4k_d     = alloc<float>(dec * 128);
+        d_out4k_sum   = alloc<float>(dec * 128);
+        d_pf_route    = alloc<prefill_fast::MoERouting>(1);
+        d_groups      = alloc<ExpertGroups>(1);
+        d_router_done = alloc<uint32_t>(1, true);
+        d_eg          = alloc<float>(dec * 8 * 512);
+        d_eu          = alloc<float>(dec * 8 * 512);
+        d_ea_q8       = alloc<int8_t>(dec * 8 * 512);
+        d_ea_d        = alloc<float>(dec * 8 * 16);
+        d_eo          = alloc<float>(dec * 8 * kDim);
+        d_so          = alloc<float>(dec * kDim);
+        d_sa_q8       = alloc<int8_t>(dec * 512);
+        d_sa_d        = alloc<float>(dec * 16);
+        d_sh_done     = alloc<int>(16, true);
+        d_ctrl        = alloc<m4::Control>(1);
+        d_ctrl1       = alloc<m4::Control>(1);
+        d_ctrl4       = alloc<m4::Control>(1);
         {
             m4::Control c1{}, c4{};
             c1.tokens = 1;
@@ -2109,8 +2120,13 @@ struct Qwen4Engine::Impl {
     void run_ffn_prefill(const Qwen4LayerWeights & lw, int n_tokens) {
         dispatch_dense_bf16(lw.router, d_mixed_bf16, d_router, nullptr, n_tokens, 0, stream);
         prefill_fast::route_topk_batch_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
-        prefill_fast::shared_router_dot_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(lw.shared_router, d_mixed_bf16,
-                                                                                       d_sh_router, n_tokens);
+        if (lw.shared_router.type == GGML_TYPE_BF16) {
+            prefill_fast::shared_router_dot_bf16_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(
+                static_cast<const uint16_t *>(lw.shared_router.data), d_mixed_bf16, d_sh_router, n_tokens);
+        } else {
+            prefill_fast::shared_router_dot_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(
+                static_cast<const float *>(lw.shared_router.data), d_mixed_bf16, d_sh_router, n_tokens);
+        }
         const int bm = (n_tokens >= 1024) ? 64 : 32;
         prefill_fast::moe_build_routing_kernel<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_pf_route, bm);
         // At most one partial tile per expert, and no more tiles than assignments.
@@ -2248,13 +2264,17 @@ struct Qwen4Engine::Impl {
             return w.type >= 12 && w.type <= 14;
         };
         const bool grouped = n_tokens > 1 && supported(lw.exp_gate) && supported(lw.exp_up) && supported(lw.exp_down);
+        const bool fused_bf16_router = (lw.router.type == GGML_TYPE_BF16 && lw.shared_router.type == GGML_TYPE_BF16 &&
+                                        n_tokens >= 1 && n_tokens <= kMaxARRows);
         if (grouped) {
             run_ffn_tile(lw, 0, n_tokens, true);
-            if (n_tokens <= 8) {
-                route_and_group<<<1, n_tokens * 32, 0, stream>>>(d_router, d_top_ids, d_top_w, d_groups);
-            } else {
-                qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
-                group_experts<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_groups);
+            if (!fused_bf16_router) {
+                if (n_tokens <= 8) {
+                    route_and_group<<<1, n_tokens * 32, 0, stream>>>(d_router, d_top_ids, d_top_w, d_groups);
+                } else {
+                    qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
+                    group_experts<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_groups);
+                }
             }
             if (lw.exp_gate.type == lw.exp_up.type) {
                 dispatch_moe_gu_fused<2>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens,
@@ -2284,22 +2304,38 @@ struct Qwen4Engine::Impl {
         auto         k_ok  = [](Matrix w) {
             return w.type >= 12 && w.type <= 14;
         };
-        const bool fused_gu = !grouped && lw.exp_gate.type == lw.exp_up.type && k_ok(lw.exp_gate);
-        const bool fused_t1 = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
-        if (n_tokens == 1) {
-            qwen4_router_shared_f32_kernel<1>
-                <<<dim3(257, 1), 128, 0, stream>>>(lw.router, lw.shared_router, mixed, d_router, d_sh_router, 1);
-        } else if (n_tokens > 4 && n_tokens <= 16) {
-            qwen4_router_shared_f32_kernel<16>
-                <<<dim3(257, 1), 128, 0, stream>>>(lw.router, lw.shared_router, mixed, d_router, d_sh_router, n_tokens);
+        const bool fused_gu          = !grouped && lw.exp_gate.type == lw.exp_up.type && k_ok(lw.exp_gate);
+        const bool fused_t1          = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
+        const bool fused_bf16_router = (lw.router.type == GGML_TYPE_BF16 && lw.shared_router.type == GGML_TYPE_BF16 &&
+                                        n_tokens >= 1 && n_tokens <= kMaxARRows);
+        if (fused_bf16_router) {
+            if (grouped) {
+                launch_qwen4_router_bf16_fused<true>(lw.router, lw.shared_router, mixed, d_router, d_sh_router,
+                                                     d_top_ids, d_top_w, d_groups, d_router_done, n_tokens, stream);
+            } else {
+                launch_qwen4_router_bf16_fused<false>(lw.router, lw.shared_router, mixed, d_router, d_sh_router,
+                                                      d_top_ids, d_top_w, nullptr, d_router_done, n_tokens, stream);
+                if (!fused_t1) {
+                    m4::compact(d_top_ids, ctrl, 256, d_union, stream);
+                }
+            }
         } else {
-            qwen4_router_shared_f32_kernel<4><<<dim3(257, tiles), 128, 0, stream>>>(lw.router, lw.shared_router, mixed,
-                                                                                    d_router, d_sh_router, n_tokens);
-        }
-        if (!grouped) {
-            qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
-            if (!fused_t1) {
-                m4::compact(d_top_ids, ctrl, 256, d_union, stream);
+            const auto * w_sh_f32 = static_cast<const float *>(lw.shared_router.data);
+            if (n_tokens == 1) {
+                qwen4_router_shared_f32_kernel<1>
+                    <<<dim3(257, 1), 128, 0, stream>>>(lw.router, w_sh_f32, mixed, d_router, d_sh_router, 1);
+            } else if (n_tokens > 4 && n_tokens <= 16) {
+                qwen4_router_shared_f32_kernel<16>
+                    <<<dim3(257, 1), 128, 0, stream>>>(lw.router, w_sh_f32, mixed, d_router, d_sh_router, n_tokens);
+            } else {
+                qwen4_router_shared_f32_kernel<4>
+                    <<<dim3(257, tiles), 128, 0, stream>>>(lw.router, w_sh_f32, mixed, d_router, d_sh_router, n_tokens);
+            }
+            if (!grouped) {
+                qwen4_route_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
+                if (!fused_t1) {
+                    m4::compact(d_top_ids, ctrl, 256, d_union, stream);
+                }
             }
         }
 

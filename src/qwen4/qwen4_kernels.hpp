@@ -2026,21 +2026,35 @@ __global__ void transpose_gdn_state(float * state) {
 
 // One wave per router row. Keep the two sums in their original order so
 // parallel selection cannot perturb expert weights at a quantization boundary.
-__device__ __forceinline__ void route_wave(const float * logits, int * ids, float * weights, float * p, int row) {
-    const int lane = threadIdx.x % 32;
+template <bool GlobalLoadCoherent = false>
+__device__ __forceinline__ void route_wave_impl(const float * logits,
+                                                int *         ids,
+                                                float *       weights,
+                                                float *       p,
+                                                int           row,
+                                                bool          active) {
+    const int lane = int(threadIdx.x) & 31;
     float     values[8], mx = -INFINITY;
+    if (active) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        values[i] = logits[row * 256 + 32 * i + lane];
-        mx        = fmaxf(mx, values[i]);
-    }
-    mx = q4_wave_max(mx);
+        for (int i = 0; i < 8; ++i) {
+            const int idx = row * 256 + 32 * i + lane;
+            values[i]     = GlobalLoadCoherent ? __hip_atomic_load(const_cast<float *>(logits + idx), __ATOMIC_RELAXED,
+                                                                   __HIP_MEMORY_SCOPE_AGENT) :
+                                                 logits[idx];
+            mx            = fmaxf(mx, values[i]);
+        }
+        mx = q4_wave_max(mx);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        values[i]        = expf(values[i] - mx);
-        p[32 * i + lane] = values[i];
+        for (int i = 0; i < 8; ++i) {
+            values[i]        = expf(values[i] - mx);
+            p[32 * i + lane] = values[i];
+        }
     }
     __syncthreads();
+    if (!active) {
+        return;
+    }
     float sum = 0.f;
     if (!lane) {
 #pragma unroll 16
@@ -2091,6 +2105,10 @@ __device__ __forceinline__ void route_wave(const float * logits, int * ids, floa
     }
 }
 
+__device__ __forceinline__ void route_wave(const float * logits, int * ids, float * weights, float * p, int row) {
+    route_wave_impl<false>(logits, ids, weights, p, row, true);
+}
+
 __global__ void qwen4_route_kernel(const float * logits, int * ids, float * weights) {
     __shared__ float p[256];
     route_wave(logits, ids, weights, p, blockIdx.x);
@@ -2110,14 +2128,18 @@ __global__ void router_projection(Matrix w, const float * x, float * out, int ro
 // Group up to four assignments to an expert across the full batch. The
 // atomic order affects only scheduling: each result goes to its original
 // (token, rank) and the final weighted sum retains rank order.
-__device__ __forceinline__ void group_rows(const int * ids, int rows, ExpertGroups * groups) {
-    __shared__ int counts[256], indices[256][4], total;
-    const int      i = threadIdx.x;
-    for (int j = i; j < 256; j += blockDim.x) {
+__device__ __forceinline__ void group_rows_with_scratch(const int *    ids,
+                                                        int            rows,
+                                                        ExpertGroups * groups,
+                                                        int *          counts,
+                                                        int (*indices)[4],
+                                                        int * total) {
+    const int i = int(threadIdx.x);
+    for (int j = i; j < 256; j += int(blockDim.x)) {
         counts[j] = 0;
     }
     if (!i) {
-        total = 0;
+        *total = 0;
     }
     __syncthreads();
     const bool active = i < rows * 8;
@@ -2125,11 +2147,11 @@ __device__ __forceinline__ void group_rows(const int * ids, int rows, ExpertGrou
     const int  rank   = active ? atomicAdd(counts + expert, 1) : 0;
     __syncthreads();
     if (active && rank % 4 == 0) {
-        indices[expert][rank / 4] = atomicAdd(&total, 1);
+        indices[expert][rank / 4] = atomicAdd(total, 1);
     }
     __syncthreads();
     if (!i) {
-        groups->count = total;
+        groups->count = *total;
     }
     if (active) {
         auto & entry = groups->entries[indices[expert][rank / 4]];
@@ -2139,6 +2161,11 @@ __device__ __forceinline__ void group_rows(const int * ids, int rows, ExpertGrou
         }
         entry.slot[rank % 4] = i;
     }
+}
+
+__device__ __forceinline__ void group_rows(const int * ids, int rows, ExpertGroups * groups) {
+    __shared__ int counts[256], indices[256][4], total;
+    group_rows_with_scratch(ids, rows, groups, counts, indices, &total);
 }
 
 __global__ void group_experts(const int * ids, int rows, ExpertGroups * groups) {
@@ -2235,6 +2262,288 @@ __global__ __launch_bounds__(128) void qwen4_router_shared_f32_kernel(Matrix w_r
         } else {
             out_shared[tid] = tot;
         }
+    }
+}
+
+// Verify that every F32 element has zero low 16 mantissa bits (0-ULP BF16-exact).
+inline bool qwen4_is_f32_bf16_exact(const float * data, size_t count) {
+    const auto * bits = reinterpret_cast<const uint32_t *>(data);
+    for (size_t i = 0; i < count; ++i) {
+        if ((bits[i] & 0xFFFFu) != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Exact F32 -> BF16 truncation for verified zero-low-16-bit F32 weights (0-ULP lossless).
+inline void qwen4_pack_f32_to_bf16_exact(const float * src, uint16_t * dst, size_t count) {
+    const auto * bits = reinterpret_cast<const uint32_t *>(src);
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = static_cast<uint16_t>(bits[i] >> 16);
+    }
+}
+
+// Verify both router [256, 2048] and shared_router [1, 2048] F32 tensors on host; if both are
+// BF16-exact (or already BF16), pack any F32 tensor in-place in device memory to GGML_TYPE_BF16 (30).
+// Falls back safely leaving both tensors untouched as F32 if either tensor has any non-zero low 16 bits.
+inline bool qwen4_try_pack_router_bf16_inplace(Matrix &      router,
+                                               const float * router_host,
+                                               Matrix &      shared_router,
+                                               const float * shared_host,
+                                               uint16_t *    host_scratch = nullptr) {
+    constexpr int    kTypeF32  = 0;
+    constexpr int    kTypeBF16 = 30;
+    constexpr size_t kRouterN  = size_t(256) * kDim;
+    constexpr size_t kSharedN  = size_t(kDim);
+
+    if (router.cols != kDim || router.rows != 256 || shared_router.cols != kDim || shared_router.rows != 1) {
+        return false;
+    }
+    const bool r_already = (router.type == kTypeBF16);
+    const bool s_already = (shared_router.type == kTypeBF16);
+    if (!r_already && (router.type != kTypeF32 || !router_host)) {
+        return false;
+    }
+    if (!s_already && (shared_router.type != kTypeF32 || !shared_host)) {
+        return false;
+    }
+    if (!r_already && !qwen4_is_f32_bf16_exact(router_host, kRouterN)) {
+        return false;
+    }
+    if (!s_already && !qwen4_is_f32_bf16_exact(shared_host, kSharedN)) {
+        return false;
+    }
+
+    uint16_t * local_buf = host_scratch;
+    uint16_t * owned_buf = nullptr;
+    if (!local_buf && (!r_already || !s_already)) {
+        owned_buf = new uint16_t[kRouterN];
+        local_buf = owned_buf;
+    }
+
+    bool ok = true;
+    if (!r_already) {
+        qwen4_pack_f32_to_bf16_exact(router_host, local_buf, kRouterN);
+        if (hipMemcpy(const_cast<void *>(router.data), local_buf, kRouterN * sizeof(uint16_t), hipMemcpyHostToDevice) !=
+            hipSuccess) {
+            ok = false;
+        }
+    }
+    if (ok && !s_already) {
+        qwen4_pack_f32_to_bf16_exact(shared_host, local_buf, kSharedN);
+        if (hipMemcpy(const_cast<void *>(shared_router.data), local_buf, kSharedN * sizeof(uint16_t),
+                      hipMemcpyHostToDevice) != hipSuccess) {
+            ok = false;
+        }
+    }
+    delete[] owned_buf;
+    if (!ok) {
+        return false;
+    }
+
+    router.type                 = kTypeBF16;
+    router.expert_stride        = kRouterN * sizeof(uint16_t);
+    shared_router.type          = kTypeBF16;
+    shared_router.expert_stride = kSharedN * sizeof(uint16_t);
+    return true;
+}
+
+// Fused 0-ULP exact BF16 router [256, 2048] + shared gate [1, 2048] + top-8 (+ optional ExpertGroups).
+// Reads BF16 weights (half the DRAM traffic of F32), issues all 4 coalesced 256 B/wave uint2 loads
+// back-to-back up front (kept purely in VGPRs, 0 scratch spills), unpacks bit-exact to FP32, and
+// accumulates in the identical 128-thread FMA + wave-sum tree as qwen4_router_shared_f32_kernel.
+// The last-arriving workgroup (agent-scoped ACQ_REL atomic counter, self-resetting for HIP graphs)
+// runs bit-exact route_wave (+ group_rows when DoGroup=true) directly on L2-hot router logits.
+// BlockThreads=256 (129 WGs, 8 waves) serves T<=8 in 1 epilogue pass; BlockThreads=512 (65 WGs,
+// 16 waves) serves T=9..16 in 1 epilogue pass.
+template <int MaxT, bool ExactT, bool DoGroup, int BlockThreads = 256>
+__global__ __launch_bounds__(BlockThreads) void qwen4_router_bf16_fused_kernel(Matrix w_router,
+                                                                               Matrix w_shared,
+                                                                               const float * __restrict__ x,
+                                                                               float * __restrict__ out_router,
+                                                                               float * __restrict__ out_shared,
+                                                                               int * __restrict__ out_ids,
+                                                                               float * __restrict__ out_weights,
+                                                                               ExpertGroups * __restrict__ groups,
+                                                                               uint32_t * __restrict__ done_counter,
+                                                                               int n_tokens) {
+    constexpr int kHalfsPerWG = BlockThreads / 128;
+    constexpr int kWaves      = BlockThreads / 32;
+    constexpr int kEpWaves    = (MaxT < kWaves) ? MaxT : kWaves;
+
+    union SharedScratch {
+        float sm[kHalfsPerWG][MaxT][4];
+        float p[kEpWaves][256];
+
+        struct {
+            int counts[DoGroup ? 256 : 1];
+            int indices[DoGroup ? 256 : 1][4];
+            int total;
+        } grp;
+    };
+
+    __shared__ SharedScratch scratch;
+    __shared__ int           selected[DoGroup ? (kMaxARRows * 8) : 1];
+    __shared__ bool          is_last;
+
+    const int tid    = int(threadIdx.x);
+    const int half   = tid >> 7;
+    const int tid128 = tid & 127;
+    const int wave   = tid128 >> 5;
+    const int lane   = tid128 & 31;
+    const int row    = int(blockIdx.x) * kHalfsPerWG + half;
+    const int T      = ExactT ? MaxT : n_tokens;
+
+    if (row < 257) {
+        const auto *  w_r = static_cast<const uint16_t *>(w_router.data);
+        const auto *  w_s = static_cast<const uint16_t *>(w_shared.data);
+        const uint2 * wp2 = reinterpret_cast<const uint2 *>((row < 256) ? (w_r + size_t(row) * kDim) : w_s);
+        // Issue all 4 coalesced 256 B/wave DRAM loads back-to-back up front (kept purely in VGPRs, 0 scratch).
+        const uint2   w0  = wp2[tid128 + 0 * 128];
+        const uint2   w1  = wp2[tid128 + 1 * 128];
+        const uint2   w2  = wp2[tid128 + 2 * 128];
+        const uint2   w3  = wp2[tid128 + 3 * 128];
+
+        float acc[MaxT] = {};
+#pragma unroll 1
+        for (int i = 0; i < 4; ++i) {
+            const uint2 wi = (i == 0) ? w0 : (i == 1) ? w1 : (i == 2) ? w2 : w3;
+            const float f0 = __uint_as_float(wi.x << 16);
+            const float f1 = __uint_as_float(wi.x & 0xFFFF0000u);
+            const float f2 = __uint_as_float(wi.y << 16);
+            const float f3 = __uint_as_float(wi.y & 0xFFFF0000u);
+            const int   c4 = tid128 + i * 128;
+#pragma unroll
+            for (int t = 0; t < MaxT; ++t) {
+                if constexpr (!ExactT) {
+                    if (t < T) {
+                        const float4 xv = reinterpret_cast<const float4 *>(x + size_t(t) * kDim)[c4];
+                        acc[t]          = fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, acc[t]))));
+                    }
+                } else {
+                    const float4 xv = reinterpret_cast<const float4 *>(x + size_t(t) * kDim)[c4];
+                    acc[t]          = fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, acc[t]))));
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) {
+            if constexpr (!ExactT) {
+                if (t < T) {
+                    const float ws = q4_wave_sum(acc[t]);
+                    if (lane == 0) {
+                        scratch.sm[half][t][wave] = ws;
+                    }
+                }
+            } else {
+                const float ws = q4_wave_sum(acc[t]);
+                if (lane == 0) {
+                    scratch.sm[half][t][wave] = ws;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (row < 257 && tid128 < T) {
+        const float tot = (scratch.sm[half][tid128][0] + scratch.sm[half][tid128][1]) +
+                          (scratch.sm[half][tid128][2] + scratch.sm[half][tid128][3]);
+        if (row < 256) {
+            out_router[size_t(tid128) * 256 + row] = tot;
+        } else {
+            out_shared[tid128] = tot;
+        }
+    }
+
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t arrived =
+            __hip_atomic_fetch_add(done_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        is_last = (arrived == uint32_t(gridDim.x));
+        if (is_last) {
+            __hip_atomic_store(done_counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+    __syncthreads();
+    if (!is_last) {
+        return;
+    }
+
+    const int ep_wave = tid >> 5;
+    int *     id_dst  = DoGroup ? selected : out_ids;
+    for (int base = 0; base < T; base += kWaves) {
+        const int  ep_row = base + ep_wave;
+        const bool active = ep_row < T;
+        float *    p_slot = scratch.p[(ep_wave < kEpWaves) ? ep_wave : 0];
+        route_wave_impl<true>(out_router, id_dst, out_weights, p_slot, ep_row, active);
+        if (base + kWaves < T) {
+            __syncthreads();
+        }
+    }
+    if constexpr (DoGroup) {
+        __syncthreads();
+        if (tid < T * 8) {
+            out_ids[tid] = selected[tid];
+        }
+        group_rows_with_scratch(selected, T, groups, scratch.grp.counts, scratch.grp.indices, &scratch.grp.total);
+    }
+}
+
+template <bool DoGroup>
+inline void launch_qwen4_router_bf16_fused(Matrix         w_router,
+                                           Matrix         w_shared,
+                                           const float *  x,
+                                           float *        out_router,
+                                           float *        out_shared,
+                                           int *          out_ids,
+                                           float *        out_weights,
+                                           ExpertGroups * groups,
+                                           uint32_t *     done_counter,
+                                           int            n_tokens,
+                                           hipStream_t    stream) {
+    constexpr int kGrid256 = (257 + 1) / 2;  // 129 WGs x 256t (2 rows/WG, 8-wave epilogue for T<=8)
+    constexpr int kGrid512 = (257 + 3) / 4;  //  65 WGs x 512t (4 rows/WG, 16-wave epilogue for T=9..16)
+    switch (n_tokens) {
+        case 1:
+            qwen4_router_bf16_fused_kernel<1, true, DoGroup, 256><<<kGrid256, 256, 0, stream>>>(
+                w_router, w_shared, x, out_router, out_shared, out_ids, out_weights, groups, done_counter, 1);
+            break;
+        case 2:
+            qwen4_router_bf16_fused_kernel<2, true, DoGroup, 256><<<kGrid256, 256, 0, stream>>>(
+                w_router, w_shared, x, out_router, out_shared, out_ids, out_weights, groups, done_counter, 2);
+            break;
+        case 3:
+            qwen4_router_bf16_fused_kernel<3, true, DoGroup, 256><<<kGrid256, 256, 0, stream>>>(
+                w_router, w_shared, x, out_router, out_shared, out_ids, out_weights, groups, done_counter, 3);
+            break;
+        case 4:
+            qwen4_router_bf16_fused_kernel<4, true, DoGroup, 256><<<kGrid256, 256, 0, stream>>>(
+                w_router, w_shared, x, out_router, out_shared, out_ids, out_weights, groups, done_counter, 4);
+            break;
+        case 8:
+            qwen4_router_bf16_fused_kernel<8, true, DoGroup, 256><<<kGrid256, 256, 0, stream>>>(
+                w_router, w_shared, x, out_router, out_shared, out_ids, out_weights, groups, done_counter, 8);
+            break;
+        case 12:
+            qwen4_router_bf16_fused_kernel<12, true, DoGroup, 512><<<kGrid512, 512, 0, stream>>>(
+                w_router, w_shared, x, out_router, out_shared, out_ids, out_weights, groups, done_counter, 12);
+            break;
+        case 16:
+            qwen4_router_bf16_fused_kernel<16, true, DoGroup, 512><<<kGrid512, 512, 0, stream>>>(
+                w_router, w_shared, x, out_router, out_shared, out_ids, out_weights, groups, done_counter, 16);
+            break;
+        default:
+            if (n_tokens <= 8) {
+                qwen4_router_bf16_fused_kernel<8, false, DoGroup, 256>
+                    <<<kGrid256, 256, 0, stream>>>(w_router, w_shared, x, out_router, out_shared, out_ids, out_weights,
+                                                   groups, done_counter, n_tokens);
+            } else {
+                qwen4_router_bf16_fused_kernel<16, false, DoGroup, 512>
+                    <<<kGrid512, 512, 0, stream>>>(w_router, w_shared, x, out_router, out_shared, out_ids, out_weights,
+                                                   groups, done_counter, n_tokens);
+            }
+            break;
     }
 }
 
