@@ -47,3 +47,33 @@ to choose the next experiment in that area.
 * Rebuild the combined branch, run CTest, replay widths and corrected FP32
   controls, then compare the full HTTP panel. Report variation, unresolved
   accuracy failures and regressions separately.
+
+## Solo baseline
+
+The 40-token printing-press essay took 19 cycles with 20 of 38 proposals
+accepted. Exclude dispatches through the first Q6_K head (prompt). The
+remaining 15,154 dispatches sum to 25.27 ms/cycle. The trace itself slowed
+decode to 42.66 tok/s. Use unprofiled runs for throughput.
+
+The profiling build of HIP/HSA and matching AQL profiling library (7.2.1)
+were used only for `rocprofv3`. The system runtime completed without
+registering dispatches, and mixing profiling runtimes aborted during
+queue creation. Check the `kernels` and `counters_collection` views of
+the resulting SQLite databases. The separate counter pass recorded both
+`SQ_WAVES` and `SQ_INSTS_VALU` for 16,624 dispatches including prefill.
+For each specialization, divide total VALU instructions by total waves.
+
+| Selected kernels | ms/cycle | VGPRs | VALU instructions/wave |
+|---|---:|---:|---:|
+| Streaming Q4_K gate/up | 2.450 | 152 | 1,716 |
+| Streaming Q5_K gate/up | 2.043 | 176 | 1,996 |
+| Grouped Q5_K down | 1.357 | 72 | 350 |
+| Grouped Q6_K down | 1.888 | 88 | 318 |
+| Width-three GDN Q8 GEMV | 2.027 | 40 | 468 |
+| Width-three other Q8 GEMV | 1.845 | 40 | 466 |
+| HC down split-K | 1.228 | 32 | 569 |
+| Width-three full Q6_K head | 0.949 | 56 | 734 |
+
+Each time is amortized over all 19 cycles, including cycles where the
+specialization did not run. For example the width-three head ran ten
+times, costing about 1.80 ms per actual call.
