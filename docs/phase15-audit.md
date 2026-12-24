@@ -94,8 +94,18 @@ priorities for investigation, not predicted savings.
   matched. The first observed layer-0 mixer difference was already at
   token 0, channel 0: −0.181977227 vs −0.181937590. A 64+9 split gave the
   same discrepancy; 65+8 restored the winner with different logits.
-  Disabling packed GDN output alone changed none of these results. Inspect
-  the width-dependent projections and GDN scan before blaming history carry.
+  Disabling packed GDN output alone changed none of these results.
+  With packing disabled, using the short convolution and normalization
+  for 73 rows changed the winner to 510 but left KL 0.01171 and the same
+  first mixer difference. Also forcing `scan_head_tiled` (FP32) in place
+  of `scan_and_gate_v128_c16` (FP16 fragments) produced **zero KL and zero
+  max difference** for splits beginning with 32, 41, 48, 64 and 65 rows.
+  This isolates the discrepancy to the GDN path switch for this prompt.
+  The 36+36+1 split still had KL 0.00536; tails of four or fewer tokens
+  use verification kernels. No arithmetic change was promoted.
+  A manually linked diagnostic library aborted on teardown; the reported
+  comparisons used the project's Ninja compile and link commands and
+  completed successfully.
 - **Qwen3.6 B:** the prompt has just 31 tokens. Holding prefill and slot
   zero fixed, changing from batch decode to `prefer_m3` recovered the
   original result. Logits first differed at position 31 (max 0.40955);
@@ -181,4 +191,9 @@ every device memory access. Qwen4 passed mixed QSA contexts, four sparse
 pooled rollbacks and transitions at depths 0–3 with zero reported KL.
 Both models passed stalled-reader, cancellation and reuse checks. The
 frozen Qwen3.6 512-prompt and Qwen4 essay comparisons matched 64/64 and
-300/300 generated tokens respectively.
+300/300 generated tokens respectively. Hybrid essay, MQ4 code and 16K
+context matched 300/300, 128/128 and 32/32, for 824/824 across the five
+checks. All 96-cycle commit sequences matched Phase 15 at widths 1, 2,
+3, 4, 8, 12 and 16. Story, source and ledger replay reports matched the
+corrected FP32 baseline reports byte for byte (690, 700 and 700 forced
+matches out of 704 each). These checks establish regression parity only.
