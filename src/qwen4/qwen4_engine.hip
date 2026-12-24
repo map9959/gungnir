@@ -6,6 +6,7 @@
 #include "m4_quant.hpp"
 #include "m4_router.hpp"
 #include "ple_cache.hpp"
+#include "ple_reader.hpp"
 #include "prefill_gdn.hpp"
 #include "prefill_wmma.hpp"
 #include "qwen4_depth.hpp"
@@ -622,7 +623,7 @@ struct Qwen4Engine::Impl {
     uint32_t *             ple_host_row_ids    = nullptr;
     uint32_t *             ple_host_miss_keys  = nullptr;
     uint32_t *             ple_host_miss_count = nullptr;
-    std::vector<uint32_t>  ple_read_order;
+    PleReader              ple_reader;
     uint64_t *             d_ple_tags           = nullptr;  // 8.00 MiB (131,072 x 8)
     uint8_t *              d_ple_payload        = nullptr;  // 72.00 MiB (131,072 x 8 x 72 B)
     uint8_t *              d_ple_miss_payload   = nullptr;  // [ub * 16 * 72 B]
@@ -1822,36 +1823,7 @@ struct Qwen4Engine::Impl {
         if (ple_fd < 0) {
             throw std::runtime_error("missing PLE file descriptor");
         }
-        if (count < 128) {
-            for (size_t i = 0; i < count; ++i) {
-                pread_exact(ple_fd, dst + i * row_sz, row_sz, ple_file_offset + uint64_t(keys[i]) * row_sz);
-            }
-            return;
-        }
-        // Sort read order by ascending table row / file offset so adjacent
-        // misses on the same 4 KiB page hit consecutively within one worker.
-        ple_read_order.resize(count);
-        std::iota(ple_read_order.begin(), ple_read_order.end(), uint32_t(0));
-        std::sort(ple_read_order.begin(), ple_read_order.end(),
-                  [&](uint32_t a, uint32_t b) { return keys[a] < keys[b]; });
-        auto read_slice = [&](size_t first, size_t last) {
-            for (size_t j = first; j < last; ++j) {
-                const size_t   idx = ple_read_order[j];
-                const uint64_t off = ple_file_offset + uint64_t(keys[idx]) * row_sz;
-                pread_exact(ple_fd, dst + idx * row_sz, row_sz, off);
-            }
-        };
-        const size_t             max_threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-        const size_t             nt          = (count < 512) ? std::min<size_t>(max_threads, 4u) : max_threads;
-        std::vector<std::thread> workers;
-        workers.reserve(nt > 1 ? nt - 1 : 0);
-        for (size_t w = 1; w < nt; ++w) {
-            workers.emplace_back(read_slice, count * w / nt, count * (w + 1) / nt);
-        }
-        read_slice(0, count / nt);
-        for (auto & worker : workers) {
-            worker.join();
-        }
+        ple_reader.read(ple_fd, ple_file_offset, dst, keys, count, row_sz);
     }
 
     PlePending begin_ple_plan(size_t n_rows, bool write_f32, bool also_bf16) {
