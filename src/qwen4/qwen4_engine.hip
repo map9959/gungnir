@@ -241,10 +241,11 @@ void dispatch_hc_down_splitk(Matrix              w_down,
         if (w_down.type == 8) {
             auto full = [&](auto width) {
                 constexpr int T = decltype(width)::value;
-                hc_down_splitk_kernel<8, T, true><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out, T);
+                const dim3    grid(w_down.rows, n_tokens / T);
+                hc_down_splitk_kernel<8, T, true><<<grid, 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
                 hip_check(hipGetLastError(), "hc_down_splitk_full");
             };
-            // Width 16 runs faster with the dynamic loop.
+            // Two independent 8-row tiles beat one full 16-row tile.
             switch (n_tokens) {
                 case 2:
                     return full(std::integral_constant<int, 2>{});
@@ -253,6 +254,7 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                 case 4:
                     return full(std::integral_constant<int, 4>{});
                 case 8:
+                case 16:
                     return full(std::integral_constant<int, 8>{});
                 case 12:
                     return full(std::integral_constant<int, 12>{});

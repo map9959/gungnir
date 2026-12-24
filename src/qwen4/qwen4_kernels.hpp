@@ -1065,7 +1065,7 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
 }
 
 // Full tiles expose all token accumulators to the compiler. The caller
-// must launch exactly one y tile with n_tokens == MaxT in this mode.
+// must launch exactly n_tokens / MaxT y tiles with no tail in this mode.
 template <int Type, int MaxT = 4, bool Full = false>
 __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
                                                              const int8_t * __restrict__ x_q8,

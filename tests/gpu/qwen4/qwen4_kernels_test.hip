@@ -2104,7 +2104,8 @@ void test_gated_prefill() {
         check_hip(hipMemcpy(scales, v.data(), T * (kHCDim / 32) * 4, hipMemcpyHostToDevice), "down scales");
         check_hip(hipMemset(tmp, 0xff, 2 * n * 4), "poison down");
         hc_down_splitk_kernel<8, (T <= 4 ? 4 : 16)><<<kHCDownRows, 128>>>(down, codes, scales, tmp, T);
-        hc_down_splitk_kernel<8, T, true><<<kHCDownRows, 128>>>(down, codes, scales, tmp + n, T);
+        constexpr int tile = T == 16 ? 8 : T;
+        hc_down_splitk_kernel<8, tile, true><<<dim3(kHCDownRows, T / tile), 128>>>(down, codes, scales, tmp + n, T);
         check_hip(hipMemcpy(v.data(), tmp, 2 * n * 4, hipMemcpyDeviceToHost), "down reduction");
         for (int i = 0; i < n; ++i) {
             if (!std::isfinite(v[i]) || v[i] != v[n + i]) {
@@ -2117,6 +2118,7 @@ void test_gated_prefill() {
     check_down(std::integral_constant<int, 4>{});
     check_down(std::integral_constant<int, 8>{});
     check_down(std::integral_constant<int, 12>{});
+    check_down(std::integral_constant<int, 16>{});
     std::vector<uint16_t> packed(input.size());
     for (int t = 0; t < rows; ++t) {
         for (int c = 0; c < kHCDim; ++c) {
