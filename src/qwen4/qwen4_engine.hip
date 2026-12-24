@@ -1724,11 +1724,7 @@ struct Qwen4Engine::Impl {
     }
 
     void project_bf16(Matrix w, const float * x, float * out, int rows) {
-        if (rows > 4 && rows <= 16) {
-            bf16_matvec_kernel<16><<<dim3((w.rows + 3) / 4, 1), 128, 0, stream>>>(w, x, out, rows);
-            return;
-        }
-        bf16_matvec_kernel<4><<<dim3((w.rows + 3) / 4, (rows + 3) / 4), 128, 0, stream>>>(w, x, out, rows);
+        dispatch_bf16_projection(w, x, out, rows, stream);
     }
 
     // Full tiles share a constant control. d_ctrl holds the final tile's count.

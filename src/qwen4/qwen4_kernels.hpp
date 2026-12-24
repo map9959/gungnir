@@ -1498,10 +1498,10 @@ inline void launch_shared_gu_silu_128cta(Matrix         wg,
 }
 
 // ============================================================================
-// 3. BF16 Matrix-Vector Projection (four tokens per grid.y tile for PLE and QSA)
+// 3. BF16 Matrix-Vector Projection (PLE key/value and QSA indexer K/Q)
 // ============================================================================
-// Coalesced uint4 BF16 loads (8 BF16s per lane x 32 lanes = 256 cols/iter!).
-// MaxT=4 for T<=4, MaxT=16 for T=5..16 (single weight read across all 16 rows!).
+// Reference scalar BF16 matvec (used as fallback for non-256-multiple K and
+// as the accuracy reference in unit tests).
 template <int MaxT = 4>
 __global__ __launch_bounds__(128) void bf16_matvec_kernel(Matrix w,
                                                           const float * __restrict__ x,
@@ -1546,6 +1546,187 @@ __global__ __launch_bounds__(128) void bf16_matvec_kernel(Matrix w,
             y[size_t(t) * w.rows + row] = sum;
         }
     }
+}
+
+// Coalesced Split-K=8 LDS-staged BF16->FP32 projection for K=2048 (PLE key/value
+// and QSA indexer K/Q) across widths T=1..16.
+// Phase 1 streams RowsPerWG rows of 2048 BF16 weights into LDS via 100%-coalesced
+// 4 KiB/row DRAM bursts (4 waves x 2 slices for RowsPerWG=4 in 16 KiB LDS; 8 waves
+// x 1 slice for RowsPerWG=8 in 32 KiB LDS). Phase 2 assigns one row per wave and
+// executes the exact same k=sl*256+lane*8 FMA order and wave reduction as
+// bf16_matvec_kernel (0-ULP bitwise identical across widths 1..16 while sharing
+// L1D activation loads across all waves in the workgroup).
+template <int T, int RowsPerWG>
+__global__ __launch_bounds__(RowsPerWG * 32, RowsPerWG == 4 ? 4 : 2) void
+bf16_lds_exact_kernel(Matrix w, const float * __restrict__ x, float * __restrict__ y) {
+    static_assert(RowsPerWG == 4 || RowsPerWG == 8);
+    const int row_base = int(blockIdx.x) * RowsPerWG;
+    if (row_base >= w.rows) {
+        return;
+    }
+    const int tid  = int(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ alignas(16) uint16_t smem_w[RowsPerWG][kDim];
+    const uint16_t *                w_ptr = static_cast<const uint16_t *>(w.data);
+    if constexpr (RowsPerWG == 4) {
+        const int k0 = wave * 256 + lane * 8;
+        const int k1 = (wave + 4) * 256 + lane * 8;
+        uint4     wv0[4], wv1[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int gr = min(row_base + r, w.rows - 1);
+            wv0[r]       = *reinterpret_cast<const uint4 *>(w_ptr + size_t(gr) * kDim + k0);
+            wv1[r]       = *reinterpret_cast<const uint4 *>(w_ptr + size_t(gr) * kDim + k1);
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            *reinterpret_cast<uint4 *>(&smem_w[r][k0]) = wv0[r];
+            *reinterpret_cast<uint4 *>(&smem_w[r][k1]) = wv1[r];
+        }
+    } else {
+        const int k_ld = wave * 256 + lane * 8;
+        uint4     wv[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int gr = min(row_base + r, w.rows - 1);
+            wv[r]        = *reinterpret_cast<const uint4 *>(w_ptr + size_t(gr) * kDim + k_ld);
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            *reinterpret_cast<uint4 *>(&smem_w[r][k_ld]) = wv[r];
+        }
+    }
+    __syncthreads();
+
+    const int row = row_base + wave;
+    if (row >= w.rows) {
+        return;
+    }
+
+    float acc[T] = {};
+    auto  step   = [&](int sl) {
+        const int      k    = sl * 256 + lane * 8;
+        const uint4    u    = *reinterpret_cast<const uint4 *>(&smem_w[wave][k]);
+        const uint32_t v[4] = { u.x, u.y, u.z, u.w };
+        float          wf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wf[2 * j + 0] = __uint_as_float((v[j] & 0xFFFFu) << 16);
+            wf[2 * j + 1] = __uint_as_float(v[j] & 0xFFFF0000u);
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 * xp = reinterpret_cast<const float4 *>(x + size_t(t) * kDim + k);
+            const float4   x0 = xp[0], x1 = xp[1];
+            float          a = acc[t];
+            a                = fmaf(wf[0], x0.x, a);
+            a                = fmaf(wf[1], x0.y, a);
+            a                = fmaf(wf[2], x0.z, a);
+            a                = fmaf(wf[3], x0.w, a);
+            a                = fmaf(wf[4], x1.x, a);
+            a                = fmaf(wf[5], x1.y, a);
+            a                = fmaf(wf[6], x1.z, a);
+            a                = fmaf(wf[7], x1.w, a);
+            acc[t]           = a;
+        }
+    };
+    if constexpr (T <= 3) {
+#pragma unroll
+        for (int sl = 0; sl < 8; ++sl) {
+            step(sl);
+        }
+    } else {
+#pragma unroll 1
+        for (int sl = 0; sl < 8; ++sl) {
+            step(sl);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = q4_wave_sum(acc[t]);
+        if (lane == 0) {
+            y[size_t(t) * w.rows + row] = sum;
+        }
+    }
+}
+
+template <int T> inline void launch_bf16_lds_exact(Matrix w, const float * x, float * out, hipStream_t stream) {
+    if constexpr (T <= 8) {
+        bf16_lds_exact_kernel<T, 4><<<(w.rows + 3) / 4, 128, 0, stream>>>(w, x, out);
+    } else {
+        bf16_lds_exact_kernel<T, 8><<<(w.rows + 7) / 8, 256, 0, stream>>>(w, x, out);
+    }
+}
+
+inline void dispatch_bf16_projection(Matrix w, const float * x, float * out, int rows, hipStream_t stream) {
+    if (rows <= 0) {
+        return;
+    }
+    if (w.cols == kDim) {
+        for (int off = 0; off < rows; off += 16) {
+            const int     n  = (rows - off < 16) ? (rows - off) : 16;
+            const float * xr = x + size_t(off) * kDim;
+            float *       yr = out + size_t(off) * w.rows;
+            switch (n) {
+                case 1:
+                    launch_bf16_lds_exact<1>(w, xr, yr, stream);
+                    break;
+                case 2:
+                    launch_bf16_lds_exact<2>(w, xr, yr, stream);
+                    break;
+                case 3:
+                    launch_bf16_lds_exact<3>(w, xr, yr, stream);
+                    break;
+                case 4:
+                    launch_bf16_lds_exact<4>(w, xr, yr, stream);
+                    break;
+                case 5:
+                    launch_bf16_lds_exact<5>(w, xr, yr, stream);
+                    break;
+                case 6:
+                    launch_bf16_lds_exact<6>(w, xr, yr, stream);
+                    break;
+                case 7:
+                    launch_bf16_lds_exact<7>(w, xr, yr, stream);
+                    break;
+                case 8:
+                    launch_bf16_lds_exact<8>(w, xr, yr, stream);
+                    break;
+                case 9:
+                    launch_bf16_lds_exact<9>(w, xr, yr, stream);
+                    break;
+                case 10:
+                    launch_bf16_lds_exact<10>(w, xr, yr, stream);
+                    break;
+                case 11:
+                    launch_bf16_lds_exact<11>(w, xr, yr, stream);
+                    break;
+                case 12:
+                    launch_bf16_lds_exact<12>(w, xr, yr, stream);
+                    break;
+                case 13:
+                    launch_bf16_lds_exact<13>(w, xr, yr, stream);
+                    break;
+                case 14:
+                    launch_bf16_lds_exact<14>(w, xr, yr, stream);
+                    break;
+                case 15:
+                    launch_bf16_lds_exact<15>(w, xr, yr, stream);
+                    break;
+                default:
+                    launch_bf16_lds_exact<16>(w, xr, yr, stream);
+                    break;
+            }
+        }
+        return;
+    }
+    if (rows > 4 && rows <= 16) {
+        bf16_matvec_kernel<16><<<dim3((w.rows + 3) / 4, 1), 128, 0, stream>>>(w, x, out, rows);
+        return;
+    }
+    bf16_matvec_kernel<4><<<dim3((w.rows + 3) / 4, (rows + 3) / 4), 128, 0, stream>>>(w, x, out, rows);
 }
 
 // ============================================================================

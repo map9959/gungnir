@@ -1733,9 +1733,74 @@ void test_shared_gu_silu_128cta() {
     check_hip(hipFree(ddone), "free ddone");
 }
 
+void test_bf16_splitk8_projections() {
+    constexpr int kMaxT = 17;
+    constexpr int kMaxN = 8192;
+    constexpr int kK    = kDim;
+
+    std::vector<uint16_t> h_w(size_t(kMaxN) * kK);
+    for (size_t i = 0; i < h_w.size(); ++i) {
+        const float    v = 0.25f * det(int(i % 65521) + int(i / 65521) * 13 + 7);
+        const uint32_t u = __builtin_bit_cast(uint32_t, v);
+        h_w[i]           = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    std::vector<float> h_x(size_t(kMaxT) * kK);
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        h_x[i] = 0.5f * det(int(i) * 5 + 19) + 1e-4f * std::sin(float(i + 1));
+    }
+
+    uint16_t * d_w   = nullptr;
+    float *    d_x   = nullptr;
+    float *    d_ref = nullptr;
+    float *    d_got = nullptr;
+    check_hip(hipMalloc(&d_w, h_w.size() * sizeof(uint16_t)), "bf16 w");
+    check_hip(hipMalloc(&d_x, h_x.size() * sizeof(float)), "bf16 x");
+    check_hip(hipMalloc(&d_ref, size_t(kMaxT) * kMaxN * sizeof(float)), "bf16 ref");
+    check_hip(hipMalloc(&d_got, size_t(kMaxT) * kMaxN * sizeof(float)), "bf16 got");
+    check_hip(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "bf16 w h2d");
+    check_hip(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice), "bf16 x h2d");
+
+    double worst_snr = 1e9;
+    float  worst_err = 0.0f;
+    for (int rows : { 128, 131, 512, 2048, 8192 }) {
+        Matrix w{ d_w, 30, kK, rows, 1, size_t(rows) * kK * 2 };
+        for (int t = 1; t <= kMaxT; ++t) {
+            const size_t n = size_t(t) * rows;
+            check_hip(hipMemset(d_ref, 0xff, n * sizeof(float)), "bf16 poison ref");
+            check_hip(hipMemset(d_got, 0xff, n * sizeof(float)), "bf16 poison got");
+            if (t > 4 && t <= 16) {
+                bf16_matvec_kernel<16><<<dim3((rows + 3) / 4, 1), 128>>>(w, d_x, d_ref, t);
+            } else {
+                bf16_matvec_kernel<4><<<dim3((rows + 3) / 4, (t + 3) / 4), 128>>>(w, d_x, d_ref, t);
+            }
+            dispatch_bf16_projection(w, d_x, d_got, t, nullptr);
+            check_hip(hipGetLastError(), "bf16 dispatch");
+            std::vector<float> ref(n), got(n);
+            check_hip(hipMemcpy(ref.data(), d_ref, n * sizeof(float), hipMemcpyDeviceToHost), "bf16 ref d2h");
+            check_hip(hipMemcpy(got.data(), d_got, n * sizeof(float), hipMemcpyDeviceToHost), "bf16 got d2h");
+            for (size_t i = 0; i < n; ++i) {
+                if (!std::isfinite(got[i]) || got[i] != ref[i]) {
+                    throw std::runtime_error("bf16 projection 0-ULP mismatch at rows=" + std::to_string(rows) +
+                                             " t=" + std::to_string(t) + " idx=" + std::to_string(i));
+                }
+            }
+            float        err = 0.0f;
+            const double snr = snr_db(ref, got, err);
+            worst_snr        = std::min(worst_snr, snr);
+            worst_err        = std::max(worst_err, err);
+        }
+    }
+    std::printf("bf16_lds_exact (widths 1..17): worst SNR=%.1f dB max_err=%.2e\n", worst_snr, worst_err);
+    check_hip(hipFree(d_w), "free bf16 w");
+    check_hip(hipFree(d_x), "free bf16 x");
+    check_hip(hipFree(d_ref), "free bf16 ref");
+    check_hip(hipFree(d_got), "free bf16 got");
+}
+
 }  // namespace
 
 int main() {
+    test_bf16_splitk8_projections();
     test_gated_prefill();
     test_iq4nl_embed_hc();
     test_hc_fused_mix_combine<1>();
