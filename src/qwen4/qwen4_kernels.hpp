@@ -5853,6 +5853,487 @@ struct DraftOffsets {
     int dst[kMaxARRows]{};
 };
 
+// ============================================================================
+// 7b. Load-Time Compact Split-Scale Q4_0 MTP Draft Head + Fused Online-Softmax Argmax
+// ============================================================================
+// Layout per row (K = 2,048, 64 blocks x 32 elems, 1,152 B/row = 9 x 128 B cachelines):
+//   [row * 1152 +    0 .. +1023]: 64 blocks x 16 B packed Q4_0 nibbles (lo = el 0..15, hi = el 16..31)
+//   [row * 1152 + 1024 .. +1151]: 64 x __half block scales (d_w)
+// Token ID mapping: compact row r maps to (r < prefix_rows) ? r : (r + skip_rows).
+// Target head `output.weight` (417.18 MB Q6_K) remains 100% untouched.
+struct CompactQ4Head {
+    void * data        = nullptr;
+    int    rows        = 0;
+    int    prefix_rows = 0;
+    int    skip_rows   = 0;
+
+    int chunks() const { return (rows + 127) / 128; }
+};
+
+// Load-time Q6_K -> split-scale 16B-aligned Q4_0 conversion for the MTP draft shortlist.
+// Grid: total_rows, Block: 64 (1 thread per 32-element block of K = 2,048).
+__global__ __launch_bounds__(64) void qwen4_prepare_mtp_q4_0_head_kernel(const unsigned char * __restrict__ src_q6k,
+                                                                         unsigned char * __restrict__ dst_q4,
+                                                                         int total_rows,
+                                                                         int prefix_rows,
+                                                                         int skip_rows) {
+    const int row = int(blockIdx.x);
+    const int b   = int(threadIdx.x);
+    if (row >= total_rows || b >= 64) {
+        return;
+    }
+    const int             src_row  = (row < prefix_rows) ? row : (row + skip_rows);
+    const int             sb       = b >> 3;
+    const int             grp      = b & 7;
+    const unsigned char * sb_ptr   = src_q6k + (size_t(src_row) * 8 + size_t(sb)) * 210;
+    const int             h        = grp >> 2;
+    const int             g_mod4   = grp & 3;
+    const unsigned char * ql_ptr   = sb_ptr + h * 64 + (g_mod4 & 1) * 32;
+    const int             ql_shift = (g_mod4 >> 1) * 4;
+    const unsigned char * qh_ptr   = sb_ptr + 128 + h * 32;
+    const int             qh_shift = g_mod4 * 2;
+    uint16_t              dh16;
+    std::memcpy(&dh16, sb_ptr + 208, 2);
+    const float d_sb = __half2float(__ushort_as_half(dh16));
+    const float sc0  = float(int8_t(sb_ptr[192 + 2 * grp])) * d_sb;
+    const float sc1  = float(int8_t(sb_ptr[192 + 2 * grp + 1])) * d_sb;
+
+    float v[32];
+    float hi = -3.0e38f;
+    float lo = 3.0e38f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int   q6  = int((ql_ptr[j] >> ql_shift) & 0x0Fu) | (int((qh_ptr[j] >> qh_shift) & 0x03u) << 4);
+        const float val = float(q6 - 32) * (j < 16 ? sc0 : sc1);
+        v[j]            = val;
+        hi              = fmaxf(hi, val);
+        lo              = fminf(lo, val);
+    }
+    const float  m    = (hi >= -lo) ? hi : lo;
+    const float  d    = m / -8.0f;
+    const __half dh   = __float2half_rn(d);
+    const float  dh_f = __half2float(dh);
+    const float  id   = (dh_f != 0.0f) ? (1.0f / dh_f) : 0.0f;
+
+    uint8_t packed[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int q_lo = int(fminf(fmaxf(fmaf(v[j], id, 8.5f), 0.0f), 15.0f));
+        const int q_hi = int(fminf(fmaxf(fmaf(v[j + 16], id, 8.5f), 0.0f), 15.0f));
+        packed[j]      = static_cast<uint8_t>(q_lo | (q_hi << 4));
+    }
+    unsigned char * row_dst = dst_q4 + size_t(row) * 1152;
+    uint4           p4;
+    std::memcpy(&p4, packed, 16);
+    *reinterpret_cast<uint4 *>(row_dst + size_t(b) * 16)          = p4;
+    *reinterpret_cast<uint16_t *>(row_dst + 1024 + size_t(b) * 2) = __half_as_ushort(dh);
+}
+
+__device__ __forceinline__ int q4_0_dot32_s8(uint4 packed, const uint32_t x_lo[4], const uint32_t x_hi[4]) {
+    constexpr uint32_t kMask = 0x0F0F0F0Fu;
+    int                acc   = 0;
+    acc                      = __builtin_amdgcn_sudot4(true, packed.x & kMask, true, x_lo[0], acc, false);
+    acc                      = __builtin_amdgcn_sudot4(true, packed.y & kMask, true, x_lo[1], acc, false);
+    acc                      = __builtin_amdgcn_sudot4(true, packed.z & kMask, true, x_lo[2], acc, false);
+    acc                      = __builtin_amdgcn_sudot4(true, packed.w & kMask, true, x_lo[3], acc, false);
+    acc                      = __builtin_amdgcn_sudot4(true, (packed.x >> 4) & kMask, true, x_hi[0], acc, false);
+    acc                      = __builtin_amdgcn_sudot4(true, (packed.y >> 4) & kMask, true, x_hi[1], acc, false);
+    acc                      = __builtin_amdgcn_sudot4(true, (packed.z >> 4) & kMask, true, x_hi[2], acc, false);
+    acc                      = __builtin_amdgcn_sudot4(true, (packed.w >> 4) & kMask, true, x_hi[3], acc, false);
+    return acc;
+}
+
+template <bool ComputeProb>
+__device__ __forceinline__ void q4_0_merge_row(float &   best_val,
+                                               int32_t & best_id,
+                                               float &   sum_exp,
+                                               float     logit,
+                                               int32_t   row_id) {
+    if constexpr (ComputeProb) {
+        if (logit > best_val) {
+            sum_exp  = (best_val > -INFINITY) ? fmaf(sum_exp, expf(best_val - logit), 1.0f) : 1.0f;
+            best_val = logit;
+            best_id  = row_id;
+        } else {
+            if (logit == best_val && row_id < best_id) {
+                best_id = row_id;
+            }
+            sum_exp += expf(logit - best_val);
+        }
+    } else {
+        if (logit > best_val || (logit == best_val && row_id < best_id)) {
+            best_val = logit;
+            best_id  = row_id;
+        }
+    }
+}
+
+// Fused M=1..4 split-scale Q4_0 compact MTP draft head + online-softmax argmax stage 1.
+// Eliminates global logit write/readback and separate argmax_stage1 launch.
+// Grid: (total_rows + 127) / 128, Block: 256 (8 waves x 16 rows/wave = 128 rows/WG).
+template <int T, bool ComputeProb>
+__global__ __launch_bounds__(256) void qwen4_mtp_q4_0_head_argmax_kernel(CompactQ4Head head,
+                                                                         const int8_t * __restrict__ x_q8,
+                                                                         const float * __restrict__ x_d,
+                                                                         float * __restrict__ part_val,
+                                                                         int32_t * __restrict__ part_idx,
+                                                                         float * __restrict__ part_sum) {
+    static_assert(T >= 1 && T <= 4, "T must be 1..4");
+    const int    tid      = int(threadIdx.x);
+    const int    wave     = tid >> 5;
+    const int    lane     = tid & 31;
+    const int    chunk    = int(blockIdx.x);
+    const int    n_chunks = int(gridDim.x);
+    const int    wave_row = chunk * 128 + wave * 16;
+    const auto * wbase    = static_cast<const unsigned char *>(head.data);
+
+    if constexpr (T == 1) {
+        const int    b0 = lane;
+        const int    b1 = lane + 32;
+        uint32_t     x0_lo[4], x0_hi[4], x1_lo[4], x1_hi[4];
+        const auto * xp0 = reinterpret_cast<const uint32_t *>(x_q8 + b0 * 32);
+        const auto * xp1 = reinterpret_cast<const uint32_t *>(x_q8 + b1 * 32);
+        int          s0  = 0;
+        int          s1  = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            x0_lo[i] = xp0[i];
+            x0_hi[i] = xp0[i + 4];
+            x1_lo[i] = xp1[i];
+            x1_hi[i] = xp1[i + 4];
+            s0       = __builtin_amdgcn_sudot4(true, 0x01010101u, true, x0_lo[i], s0, false);
+            s0       = __builtin_amdgcn_sudot4(true, 0x01010101u, true, x0_hi[i], s0, false);
+            s1       = __builtin_amdgcn_sudot4(true, 0x01010101u, true, x1_lo[i], s1, false);
+            s1       = __builtin_amdgcn_sudot4(true, 0x01010101u, true, x1_hi[i], s1, false);
+        }
+        const float dx0  = x_d[b0];
+        const float dx1  = x_d[b1];
+        const float off0 = -8.0f * dx0 * float(s0);
+        const float off1 = -8.0f * dx1 * float(s1);
+
+        float   best_val = -INFINITY;
+        int32_t best_id  = 0;
+        float   sum_exp  = 0.0f;
+
+        const size_t nib0  = size_t(lane) * 16;
+        const size_t nib1  = 512 + size_t(lane) * 16;
+        const size_t sc0_o = 1024 + size_t(lane) * 2;
+        const size_t sc1_o = 1088 + size_t(lane) * 2;
+        if (wave_row + 16 <= head.rows) {
+            const unsigned char * rp   = wbase + size_t(wave_row) * 1152;
+            uint4                 p0   = *reinterpret_cast<const uint4 *>(rp + nib0);
+            uint4                 p1   = *reinterpret_cast<const uint4 *>(rp + nib1);
+            uint16_t              s0_h = *reinterpret_cast<const uint16_t *>(rp + sc0_o);
+            uint16_t              s1_h = *reinterpret_cast<const uint16_t *>(rp + sc1_o);
+#pragma unroll 1
+            for (int r = 0; r < 16; ++r) {
+                uint4    np0{}, np1{};
+                uint16_t ns0 = 0, ns1 = 0;
+                if (r + 1 < 16) {
+                    const unsigned char * nrp = rp + size_t(r + 1) * 1152;
+                    np0                       = *reinterpret_cast<const uint4 *>(nrp + nib0);
+                    np1                       = *reinterpret_cast<const uint4 *>(nrp + nib1);
+                    ns0                       = *reinterpret_cast<const uint16_t *>(nrp + sc0_o);
+                    ns1                       = *reinterpret_cast<const uint16_t *>(nrp + sc1_o);
+                }
+                const int   dot0  = q4_0_dot32_s8(p0, x0_lo, x0_hi);
+                const float dw0   = __half2float(__ushort_as_half(s0_h));
+                const float v0    = dw0 * fmaf(float(dot0), dx0, off0);
+                const int   dot1  = q4_0_dot32_s8(p1, x1_lo, x1_hi);
+                const float dw1   = __half2float(__ushort_as_half(s1_h));
+                const float part  = fmaf(dw1, fmaf(float(dot1), dx1, off1), v0);
+                const float logit = q4_wave_sum(part);
+                if (lane == 0) {
+                    q4_0_merge_row<ComputeProb>(best_val, best_id, sum_exp, logit, wave_row + r);
+                }
+                p0   = np0;
+                p1   = np1;
+                s0_h = ns0;
+                s1_h = ns1;
+            }
+        } else {
+            for (int r = 0; r < 16; ++r) {
+                const int row = wave_row + r;
+                if (row >= head.rows) {
+                    break;
+                }
+                const unsigned char * rp    = wbase + size_t(row) * 1152;
+                const uint4           p0    = *reinterpret_cast<const uint4 *>(rp + nib0);
+                const uint4           p1    = *reinterpret_cast<const uint4 *>(rp + nib1);
+                const uint16_t        s0_h  = *reinterpret_cast<const uint16_t *>(rp + sc0_o);
+                const uint16_t        s1_h  = *reinterpret_cast<const uint16_t *>(rp + sc1_o);
+                const int             dot0  = q4_0_dot32_s8(p0, x0_lo, x0_hi);
+                const float           dw0   = __half2float(__ushort_as_half(s0_h));
+                const float           v0    = dw0 * fmaf(float(dot0), dx0, off0);
+                const int             dot1  = q4_0_dot32_s8(p1, x1_lo, x1_hi);
+                const float           dw1   = __half2float(__ushort_as_half(s1_h));
+                const float           part  = fmaf(dw1, fmaf(float(dot1), dx1, off1), v0);
+                const float           logit = q4_wave_sum(part);
+                if (lane == 0) {
+                    q4_0_merge_row<ComputeProb>(best_val, best_id, sum_exp, logit, row);
+                }
+            }
+        }
+
+        __shared__ float   sv[8];
+        __shared__ int32_t si[8];
+        __shared__ float   ss[8];
+        if (lane == 0) {
+            sv[wave] = best_val;
+            si[wave] = (best_id < head.prefix_rows) ? best_id : (best_id + head.skip_rows);
+            if constexpr (ComputeProb) {
+                ss[wave] = sum_exp;
+            }
+        }
+        __syncthreads();
+        if (wave == 0) {
+            float   mx  = (lane < 8) ? sv[lane] : -INFINITY;
+            int32_t id  = (lane < 8) ? si[lane] : 0;
+            float   sum = (ComputeProb && lane < 8) ? ss[lane] : 0.0f;
+#pragma unroll
+            for (int m = 4; m; m >>= 1) {
+                const float   ov = __shfl_xor(mx, m, 32);
+                const int32_t oi = __shfl_xor(id, m, 32);
+                if constexpr (ComputeProb) {
+                    const float os     = __shfl_xor(sum, m, 32);
+                    const float new_mx = fmaxf(mx, ov);
+                    float       ns     = 0.0f;
+                    if (mx > -INFINITY) {
+                        ns += sum * expf(mx - new_mx);
+                    }
+                    if (ov > -INFINITY) {
+                        ns += os * expf(ov - new_mx);
+                    }
+                    if (ov > mx || (ov == mx && oi < id)) {
+                        id = oi;
+                    }
+                    mx  = new_mx;
+                    sum = ns;
+                } else {
+                    if (ov > mx || (ov == mx && oi < id)) {
+                        mx = ov;
+                        id = oi;
+                    }
+                }
+            }
+            if (lane == 0) {
+                part_val[chunk] = mx;
+                part_idx[chunk] = id;
+                if constexpr (ComputeProb) {
+                    part_sum[chunk] = sum;
+                }
+            }
+        }
+        return;
+    } else {
+        // Multi-row T=2..4: zero-bank-conflict SoA LDS for Q8_1 activations (<= 10 KiB)
+        // + 5-shuffle butterfly reduce-scatter across wave32.
+        __shared__ uint32_t lds_x[T][8][64];
+        __shared__ float    lds_dx[T][64];
+        __shared__ float    lds_off[T][64];
+        if (tid < T * 64) {
+            const int    tok = tid >> 6;
+            const int    blk = tid & 63;
+            const auto * xp  = reinterpret_cast<const uint32_t *>(x_q8 + size_t(tok) * 2048 + size_t(blk) * 32);
+            int          xs  = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t wv  = xp[i];
+                lds_x[tok][i][blk] = wv;
+                xs                 = __builtin_amdgcn_sudot4(true, 0x01010101u, true, wv, xs, false);
+            }
+            const float dx    = x_d[size_t(tok) * 64 + blk];
+            lds_dx[tok][blk]  = dx;
+            lds_off[tok][blk] = -8.0f * dx * float(xs);
+        }
+        __syncthreads();
+
+        const int    b0      = lane;
+        const int    b1      = lane + 32;
+        const bool   hi16    = (lane >= 16);
+        const bool   hi8     = ((lane & 15) >= 8);
+        const int    bt_tok  = (T == 2) ? (lane >> 4) : (lane >> 3);
+        const bool   bt_lead = (T == 2) ? ((lane & 15) == 0) : ((lane & 7) == 0 && bt_tok < T);
+        const size_t nib0    = size_t(lane) * 16;
+        const size_t nib1    = 512 + size_t(lane) * 16;
+        const size_t sc0_o   = 1024 + size_t(lane) * 2;
+        const size_t sc1_o   = 1088 + size_t(lane) * 2;
+
+        float   best_val = -INFINITY;
+        int32_t best_id  = 0;
+        float   sum_exp  = 0.0f;
+
+        auto eval_row = [&](uint4 p0, uint4 p1, uint16_t s0, uint16_t s1, int row) {
+            const float dw0 = __half2float(__ushort_as_half(s0));
+            const float dw1 = __half2float(__ushort_as_half(s1));
+            float       pa[4]{};
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                uint32_t x0_lo[4], x0_hi[4], x1_lo[4], x1_hi[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    x0_lo[i] = lds_x[t][i][b0];
+                    x0_hi[i] = lds_x[t][i + 4][b0];
+                    x1_lo[i] = lds_x[t][i][b1];
+                    x1_hi[i] = lds_x[t][i + 4][b1];
+                }
+                const int   dot0 = q4_0_dot32_s8(p0, x0_lo, x0_hi);
+                const float v0   = dw0 * fmaf(float(dot0), lds_dx[t][b0], lds_off[t][b0]);
+                const int   dot1 = q4_0_dot32_s8(p1, x1_lo, x1_hi);
+                pa[t]            = fmaf(dw1, fmaf(float(dot1), lds_dx[t][b1], lds_off[t][b1]), v0);
+            }
+            float val;
+            if constexpr (T == 2) {
+                const float s16 = hi16 ? pa[0] : pa[1];
+                const float k16 = hi16 ? pa[1] : pa[0];
+                val             = k16 + __shfl_xor(s16, 16, 32);
+                val += __shfl_xor(val, 8, 32);
+                val += __shfl_xor(val, 4, 32);
+                val += __shfl_xor(val, 2, 32);
+                val += __shfl_xor(val, 1, 32);
+            } else {
+                const float s16_0 = hi16 ? pa[0] : pa[2];
+                const float k16_0 = hi16 ? pa[2] : pa[0];
+                const float b16_0 = k16_0 + __shfl_xor(s16_0, 16, 32);
+                const float s16_1 = hi16 ? pa[1] : pa[3];
+                const float k16_1 = hi16 ? pa[3] : pa[1];
+                const float b16_1 = k16_1 + __shfl_xor(s16_1, 16, 32);
+                const float s8    = hi8 ? b16_0 : b16_1;
+                const float k8    = hi8 ? b16_1 : b16_0;
+                val               = k8 + __shfl_xor(s8, 8, 32);
+                val += __shfl_xor(val, 4, 32);
+                val += __shfl_xor(val, 2, 32);
+                val += __shfl_xor(val, 1, 32);
+            }
+            if (bt_lead) {
+                q4_0_merge_row<ComputeProb>(best_val, best_id, sum_exp, val, row);
+            }
+        };
+
+        if (wave_row + 16 <= head.rows) {
+            const unsigned char * rp = wbase + size_t(wave_row) * 1152;
+            uint4                 p0 = *reinterpret_cast<const uint4 *>(rp + nib0);
+            uint4                 p1 = *reinterpret_cast<const uint4 *>(rp + nib1);
+            uint16_t              s0 = *reinterpret_cast<const uint16_t *>(rp + sc0_o);
+            uint16_t              s1 = *reinterpret_cast<const uint16_t *>(rp + sc1_o);
+#pragma unroll 1
+            for (int r = 0; r < 16; ++r) {
+                uint4    np0{}, np1{};
+                uint16_t ns0 = 0, ns1 = 0;
+                if (r + 1 < 16) {
+                    const unsigned char * nrp = rp + size_t(r + 1) * 1152;
+                    np0                       = *reinterpret_cast<const uint4 *>(nrp + nib0);
+                    np1                       = *reinterpret_cast<const uint4 *>(nrp + nib1);
+                    ns0                       = *reinterpret_cast<const uint16_t *>(nrp + sc0_o);
+                    ns1                       = *reinterpret_cast<const uint16_t *>(nrp + sc1_o);
+                }
+                eval_row(p0, p1, s0, s1, wave_row + r);
+                p0 = np0;
+                p1 = np1;
+                s0 = ns0;
+                s1 = ns1;
+            }
+        } else {
+            for (int r = 0; r < 16; ++r) {
+                const int row = wave_row + r;
+                if (row >= head.rows) {
+                    break;
+                }
+                const unsigned char * rp = wbase + size_t(row) * 1152;
+                const uint4           p0 = *reinterpret_cast<const uint4 *>(rp + nib0);
+                const uint4           p1 = *reinterpret_cast<const uint4 *>(rp + nib1);
+                const uint16_t        s0 = *reinterpret_cast<const uint16_t *>(rp + sc0_o);
+                const uint16_t        s1 = *reinterpret_cast<const uint16_t *>(rp + sc1_o);
+                eval_row(p0, p1, s0, s1, row);
+            }
+        }
+
+        __shared__ float   sv[T][8];
+        __shared__ int32_t si[T][8];
+        __shared__ float   ss[T][8];
+        if (bt_lead) {
+            sv[bt_tok][wave] = best_val;
+            si[bt_tok][wave] = (best_id < head.prefix_rows) ? best_id : (best_id + head.skip_rows);
+            if constexpr (ComputeProb) {
+                ss[bt_tok][wave] = sum_exp;
+            }
+        }
+        __syncthreads();
+        if (wave < T) {
+            float   mx  = (lane < 8) ? sv[wave][lane] : -INFINITY;
+            int32_t id  = (lane < 8) ? si[wave][lane] : 0;
+            float   sum = (ComputeProb && lane < 8) ? ss[wave][lane] : 0.0f;
+#pragma unroll
+            for (int m = 4; m; m >>= 1) {
+                const float   ov = __shfl_xor(mx, m, 32);
+                const int32_t oi = __shfl_xor(id, m, 32);
+                if constexpr (ComputeProb) {
+                    const float os     = __shfl_xor(sum, m, 32);
+                    const float new_mx = fmaxf(mx, ov);
+                    float       ns     = 0.0f;
+                    if (mx > -INFINITY) {
+                        ns += sum * expf(mx - new_mx);
+                    }
+                    if (ov > -INFINITY) {
+                        ns += os * expf(ov - new_mx);
+                    }
+                    if (ov > mx || (ov == mx && oi < id)) {
+                        id = oi;
+                    }
+                    mx  = new_mx;
+                    sum = ns;
+                } else {
+                    if (ov > mx || (ov == mx && oi < id)) {
+                        mx = ov;
+                        id = oi;
+                    }
+                }
+            }
+            if (lane == 0) {
+                const int idx = wave * n_chunks + chunk;
+                part_val[idx] = mx;
+                part_idx[idx] = id;
+                if constexpr (ComputeProb) {
+                    part_sum[idx] = sum;
+                }
+            }
+        }
+    }
+}
+
+template <bool ComputeProb>
+inline void dispatch_mtp_q4_0_head_argmax(CompactQ4Head  head,
+                                          const int8_t * x_q8,
+                                          const float *  x_d,
+                                          float *        part_val,
+                                          int32_t *      part_idx,
+                                          float *        part_sum,
+                                          int32_t *      out_id,
+                                          float *        out_prob,
+                                          int            n_tokens,
+                                          hipStream_t    stream) {
+    const int chunks = head.chunks();
+    for (int off = 0; off < n_tokens; off += 4) {
+        const int      t  = std::min(4, n_tokens - off);
+        const int8_t * q  = x_q8 + size_t(off) * 2048;
+        const float *  xd = x_d + size_t(off) * 64;
+        float *        pv = part_val + size_t(off) * chunks;
+        int32_t *      pi = part_idx + size_t(off) * chunks;
+        float *        ps = ComputeProb ? (part_sum + size_t(off) * chunks) : nullptr;
+        if (t == 1) {
+            qwen4_mtp_q4_0_head_argmax_kernel<1, ComputeProb><<<chunks, 256, 0, stream>>>(head, q, xd, pv, pi, ps);
+        } else if (t == 2) {
+            qwen4_mtp_q4_0_head_argmax_kernel<2, ComputeProb><<<chunks, 256, 0, stream>>>(head, q, xd, pv, pi, ps);
+        } else if (t == 3) {
+            qwen4_mtp_q4_0_head_argmax_kernel<3, ComputeProb><<<chunks, 256, 0, stream>>>(head, q, xd, pv, pi, ps);
+        } else {
+            qwen4_mtp_q4_0_head_argmax_kernel<4, ComputeProb><<<chunks, 256, 0, stream>>>(head, q, xd, pv, pi, ps);
+        }
+    }
+    qwen4_argmax_stage2_kernel<ComputeProb><<<n_tokens, 256, 0, stream>>>(
+        part_val, part_idx, out_id, chunks, ComputeProb ? part_sum : nullptr, ComputeProb ? out_prob : nullptr);
+}
+
 __global__ __launch_bounds__(32) void qwen4_scatter_draft_tokens_kernel(const int32_t * __restrict__ src,
                                                                         int32_t * __restrict__ dst,
                                                                         DraftOffsets offsets,

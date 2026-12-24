@@ -2780,6 +2780,205 @@ void test_hc_up_collapse_wmma_wide() {
     (void) hipFree(d_mq4);
 }
 
+void test_compact_mtp_q4_0_head() {
+    // 320 source Q6_K rows, K = 2048; compact shortlist keeps 200 prefix + 100 tail (skip = 20 -> 300 rows, non-128 multiple!).
+    constexpr int src_rows    = 320;
+    constexpr int prefix_rows = 200;
+    constexpr int skip_rows   = 20;
+    constexpr int total_rows  = 300;
+    constexpr int cols        = 2048;
+    constexpr int n_sb        = cols / 256;
+
+    std::vector<uint8_t> h_q6k(size_t(src_rows) * n_sb * 210);
+    for (int r = 0; r < src_rows; ++r) {
+        for (int sb = 0; sb < n_sb; ++sb) {
+            auto * p = h_q6k.data() + (size_t(r) * n_sb + sb) * 210;
+            for (int i = 0; i < 128; ++i) {
+                p[i] = static_cast<uint8_t>((r * 37 + sb * 13 + i * 19 + 7) & 0xFF);
+            }
+            for (int i = 0; i < 64; ++i) {
+                p[128 + i] = static_cast<uint8_t>((r * 53 + sb * 29 + i * 11 + 3) & 0xFF);
+            }
+            for (int i = 0; i < 16; ++i) {
+                int s      = ((r * 7 + sb * 5 + i * 3) % 25) - 12;
+                p[192 + i] = static_cast<uint8_t>(int8_t(s));
+            }
+            const __half   dh = __float2half_rn(0.005f + 0.001f * float((r + sb) % 7));
+            const uint16_t hb = __half_as_ushort(dh);
+            std::memcpy(p + 208, &hb, 2);
+        }
+    }
+
+    // Independent CPU reference for Q6_K -> split-scale Q4_0 conversion
+    std::vector<uint8_t> ref_q4(size_t(total_rows) * 1152, 0);
+    std::vector<float>   q4_dequant(size_t(total_rows) * cols, 0.0f);
+    for (int r = 0; r < total_rows; ++r) {
+        const int sr = (r < prefix_rows) ? r : (r + skip_rows);
+        for (int b = 0; b < 64; ++b) {
+            const int       sb    = b >> 3;
+            const int       grp   = b & 7;
+            const uint8_t * sbp   = h_q6k.data() + (size_t(sr) * n_sb + sb) * 210;
+            const int       h     = grp >> 2;
+            const int       gm4   = grp & 3;
+            const uint8_t * ql    = sbp + h * 64 + (gm4 & 1) * 32;
+            const int       ql_sh = (gm4 >> 1) * 4;
+            const uint8_t * qh    = sbp + 128 + h * 32;
+            const int       qh_sh = gm4 * 2;
+            uint16_t        dh16;
+            std::memcpy(&dh16, sbp + 208, 2);
+            const float d_sb = __half2float(__ushort_as_half(dh16));
+            const float sc0  = float(int8_t(sbp[192 + 2 * grp])) * d_sb;
+            const float sc1  = float(int8_t(sbp[192 + 2 * grp + 1])) * d_sb;
+            float       v[32];
+            float       hi = -3.0e38f, lo = 3.0e38f;
+            for (int j = 0; j < 32; ++j) {
+                const int q6 = int((ql[j] >> ql_sh) & 0x0Fu) | (int((qh[j] >> qh_sh) & 0x03u) << 4);
+                v[j]         = float(q6 - 32) * (j < 16 ? sc0 : sc1);
+                hi           = std::fmax(hi, v[j]);
+                lo           = std::fmin(lo, v[j]);
+            }
+            const float  m    = (hi >= -lo) ? hi : lo;
+            const __half dh   = __float2half_rn(m / -8.0f);
+            const float  dh_f = __half2float(dh);
+            const float  id   = (dh_f != 0.0f) ? (1.0f / dh_f) : 0.0f;
+            uint8_t *    dst  = ref_q4.data() + size_t(r) * 1152;
+            for (int j = 0; j < 16; ++j) {
+                const int q_lo          = int(std::fmin(std::fmax(std::fma(v[j], id, 8.5f), 0.0f), 15.0f));
+                const int q_hi          = int(std::fmin(std::fmax(std::fma(v[j + 16], id, 8.5f), 0.0f), 15.0f));
+                dst[size_t(b) * 16 + j] = static_cast<uint8_t>(q_lo | (q_hi << 4));
+                q4_dequant[size_t(r) * cols + b * 32 + j]      = float(q_lo - 8) * dh_f;
+                q4_dequant[size_t(r) * cols + b * 32 + j + 16] = float(q_hi - 8) * dh_f;
+            }
+            const uint16_t hb = __half_as_ushort(dh);
+            std::memcpy(dst + 1024 + size_t(b) * 2, &hb, 2);
+        }
+    }
+
+    uint8_t * d_q6k = nullptr;
+    uint8_t * d_q4  = nullptr;
+    check_hip(hipMalloc(&d_q6k, h_q6k.size()), "q6k");
+    check_hip(hipMalloc(&d_q4, ref_q4.size()), "q4");
+    check_hip(hipMemcpy(d_q6k, h_q6k.data(), h_q6k.size(), hipMemcpyHostToDevice), "q6k h2d");
+    qwen4_prepare_mtp_q4_0_head_kernel<<<total_rows, 64>>>(d_q6k, d_q4, total_rows, prefix_rows, skip_rows);
+    check_hip(hipDeviceSynchronize(), "prep q4 sync");
+
+    std::vector<uint8_t> got_q4(ref_q4.size());
+    check_hip(hipMemcpy(got_q4.data(), d_q4, got_q4.size(), hipMemcpyDeviceToHost), "q4 d2h");
+    for (size_t i = 0; i < ref_q4.size(); ++i) {
+        if (got_q4[i] != ref_q4[i]) {
+            throw std::runtime_error("prepare_mtp_q4_0 byte mismatch at " + std::to_string(i));
+        }
+    }
+
+    // Test fused matvec + online-softmax argmax for T = 1, 2, 3, 4, 6 (including tail special row winners!)
+    constexpr int       max_t = 6;
+    CompactQ4Head       ch{ d_q4, total_rows, prefix_rows, skip_rows };
+    const int           chunks = ch.chunks();
+    std::vector<int8_t> h_xq(size_t(max_t) * cols);
+    std::vector<float>  h_xd(size_t(max_t) * 64);
+    for (int t = 0; t < max_t; ++t) {
+        // Align token t with row (t % 2 == 0 ? 37 + 19 * t : 240 + 7 * t) so both prefix and remapped tail win!
+        const int target_r = (t % 2 == 0) ? (37 + 19 * t) : (240 + 7 * t);
+        for (int b = 0; b < 64; ++b) {
+            float mx = 0.0f;
+            float xv[32];
+            for (int j = 0; j < 32; ++j) {
+                xv[j] = 1.5f * q4_dequant[size_t(target_r) * cols + b * 32 + j] +
+                        0.02f * det(t * 9973 + b * 131 + j * 17 + 1);
+                mx = std::fmax(mx, std::fabs(xv[j]));
+            }
+            const float dx           = mx / 127.0f;
+            h_xd[size_t(t) * 64 + b] = dx;
+            for (int j = 0; j < 32; ++j) {
+                h_xq[size_t(t) * cols + b * 32 + j] = static_cast<int8_t>(dx > 0.0f ? std::lround(xv[j] / dx) : 0);
+            }
+        }
+    }
+
+    std::vector<int32_t> ref_id(max_t);
+    std::vector<float>   ref_prob(max_t);
+    for (int t = 0; t < max_t; ++t) {
+        std::vector<double> logits(total_rows);
+        double              mx = -1e300;
+        int32_t             id = 0;
+        for (int r = 0; r < total_rows; ++r) {
+            double dot = 0.0;
+            for (int b = 0; b < 64; ++b) {
+                const double dx = double(h_xd[size_t(t) * 64 + b]);
+                for (int j = 0; j < 32; ++j) {
+                    dot += double(q4_dequant[size_t(r) * cols + b * 32 + j]) *
+                           double(h_xq[size_t(t) * cols + b * 32 + j]) * dx;
+                }
+            }
+            logits[r]              = dot;
+            const int32_t mapped_r = (r < prefix_rows) ? r : (r + skip_rows);
+            if (dot > mx || (dot == mx && mapped_r < id)) {
+                mx = dot;
+                id = mapped_r;
+            }
+        }
+        double sum = 0.0;
+        for (int r = 0; r < total_rows; ++r) {
+            sum += std::exp(logits[r] - mx);
+        }
+        ref_id[t]   = id;
+        ref_prob[t] = float(1.0 / sum);
+    }
+
+    int8_t * d_xq = nullptr;
+    float *  d_xd = nullptr, *d_pv = nullptr, *d_ps = nullptr, *d_pr = nullptr;
+    int32_t *d_pi = nullptr, *d_id = nullptr;
+    check_hip(hipMalloc(&d_xq, h_xq.size()), "xq");
+    check_hip(hipMalloc(&d_xd, h_xd.size() * 4), "xd");
+    check_hip(hipMalloc(&d_pv, size_t(max_t) * chunks * 4), "pv");
+    check_hip(hipMalloc(&d_ps, size_t(max_t) * chunks * 4), "ps");
+    check_hip(hipMalloc(&d_pi, size_t(max_t) * chunks * 4), "pi");
+    check_hip(hipMalloc(&d_id, size_t(max_t) * 4), "id");
+    check_hip(hipMalloc(&d_pr, size_t(max_t) * 4), "pr");
+    check_hip(hipMemcpy(d_xq, h_xq.data(), h_xq.size(), hipMemcpyHostToDevice), "xq h2d");
+    check_hip(hipMemcpy(d_xd, h_xd.data(), h_xd.size() * 4, hipMemcpyHostToDevice), "xd h2d");
+
+    for (int n : { 1, 2, 3, 4, 6 }) {
+        for (int prob_mode = 0; prob_mode < 2; ++prob_mode) {
+            if (prob_mode) {
+                dispatch_mtp_q4_0_head_argmax<true>(ch, d_xq, d_xd, d_pv, d_pi, d_ps, d_id, d_pr, n, nullptr);
+            } else {
+                dispatch_mtp_q4_0_head_argmax<false>(ch, d_xq, d_xd, d_pv, d_pi, nullptr, d_id, nullptr, n, nullptr);
+            }
+            check_hip(hipDeviceSynchronize(), "q4 head sync");
+            std::vector<int32_t> got_id(n);
+            std::vector<float>   got_pr(n, 0.0f);
+            check_hip(hipMemcpy(got_id.data(), d_id, size_t(n) * 4, hipMemcpyDeviceToHost), "id d2h");
+            if (prob_mode) {
+                check_hip(hipMemcpy(got_pr.data(), d_pr, size_t(n) * 4, hipMemcpyDeviceToHost), "pr d2h");
+            }
+            for (int t = 0; t < n; ++t) {
+                if (got_id[t] != ref_id[t]) {
+                    throw std::runtime_error("compact_mtp_q4_0 id mismatch n=" + std::to_string(n) +
+                                             " prob=" + std::to_string(prob_mode) + " t=" + std::to_string(t) +
+                                             " got=" + std::to_string(got_id[t]) + " ref=" + std::to_string(ref_id[t]));
+                }
+                if (prob_mode && std::fabs(got_pr[t] - ref_prob[t]) > 1e-4f) {
+                    throw std::runtime_error("compact_mtp_q4_0 prob mismatch n=" + std::to_string(n) +
+                                             " t=" + std::to_string(t) + " got=" + std::to_string(got_pr[t]) +
+                                             " ref=" + std::to_string(ref_prob[t]));
+                }
+            }
+        }
+    }
+    std::printf("compact_mtp_q4_0_head (prep + T=1,2,3,4,6 + prob + tail-remap): PASS (id0=%d id1=%d p0=%.5f)\n",
+                ref_id[0], ref_id[1], ref_prob[0]);
+    check_hip(hipFree(d_q6k), "f");
+    check_hip(hipFree(d_q4), "f");
+    check_hip(hipFree(d_xq), "f");
+    check_hip(hipFree(d_xd), "f");
+    check_hip(hipFree(d_pv), "f");
+    check_hip(hipFree(d_ps), "f");
+    check_hip(hipFree(d_pi), "f");
+    check_hip(hipFree(d_id), "f");
+    check_hip(hipFree(d_pr), "f");
+}
+
 }  // namespace
 
 int main() {
@@ -2804,6 +3003,7 @@ int main() {
     test_router_bf16_fused();
     test_deferred_gdn_commit();
     test_argmax_prob();
+    test_compact_mtp_q4_0_head();
     std::printf("qwen4-kernels-test: PASS\n");
     return 0;
 }

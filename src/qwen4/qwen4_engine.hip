@@ -670,84 +670,84 @@ struct Qwen4Engine::Impl {
     Matrix            mtp_hc_head_up{};
 
     // Shared workspace uses ub >= 64; decode-only buffers use dec rows.
-    int32_t *                  d_tokens         = nullptr;
-    float *                    d_res_hc         = nullptr;  // [ub, 8192]
-    float *                    d_xn             = nullptr;  // [dec, 8192]
-    int8_t *                   d_xn_q8          = nullptr;  // [dec, 8192]
-    float *                    d_xn_d           = nullptr;  // [dec, 256]
-    uint16_t *                 d_xn_bf16        = nullptr;  // [ub, 8192]
-    float *                    d_lo_inj         = nullptr;  // [ub, 260]
-    int8_t *                   d_lo_q8          = nullptr;  // [dec, 256]
-    float *                    d_lo_d           = nullptr;  // [dec, 8]
-    uint16_t *                 d_lo_bf16        = nullptr;  // [ub, 256]
-    float *                    d_inject         = nullptr;  // [ub, 4]
-    float *                    d_hc_gate        = nullptr;  // [ub, 8192] (prefill only)
-    float *                    d_mixed          = nullptr;  // [dec, 2048]
-    int8_t *                   d_mixed_q8       = nullptr;  // [dec, 2048]
-    float *                    d_mixed_d        = nullptr;  // [dec, 64]
-    uint16_t *                 d_mixed_bf16     = nullptr;  // [ub, 2048]
-    float *                    d_block_out      = nullptr;  // [ub, 2048]
+    int32_t *                  d_tokens     = nullptr;
+    float *                    d_res_hc     = nullptr;  // [ub, 8192]
+    float *                    d_xn         = nullptr;  // [dec, 8192]
+    int8_t *                   d_xn_q8      = nullptr;  // [dec, 8192]
+    float *                    d_xn_d       = nullptr;  // [dec, 256]
+    uint16_t *                 d_xn_bf16    = nullptr;  // [ub, 8192]
+    float *                    d_lo_inj     = nullptr;  // [ub, 260]
+    int8_t *                   d_lo_q8      = nullptr;  // [dec, 256]
+    float *                    d_lo_d       = nullptr;  // [dec, 8]
+    uint16_t *                 d_lo_bf16    = nullptr;  // [ub, 256]
+    float *                    d_inject     = nullptr;  // [ub, 4]
+    float *                    d_hc_gate    = nullptr;  // [ub, 8192] (prefill only)
+    float *                    d_mixed      = nullptr;  // [dec, 2048]
+    int8_t *                   d_mixed_q8   = nullptr;  // [dec, 2048]
+    float *                    d_mixed_d    = nullptr;  // [dec, 64]
+    uint16_t *                 d_mixed_bf16 = nullptr;  // [ub, 2048]
+    float *                    d_block_out  = nullptr;  // [ub, 2048]
     // PLE scratch
-    float *                    d_ple_emb        = nullptr;  // [ub, 2048]
-    uint16_t *                 d_ple_emb16      = nullptr;  // [ub, 2048]
-    float *                    d_ple_key        = nullptr;  // [ub, 8192]
-    float *                    d_ple_val        = nullptr;  // [ub, 2048]
-    float *                    d_ple_gated      = nullptr;  // [ub, 8192]
-    float *                    d_ple_normed     = nullptr;  // [ub, 8192]
+    float *                    d_ple_emb    = nullptr;  // [ub, 2048]
+    uint16_t *                 d_ple_emb16  = nullptr;  // [ub, 2048]
+    float *                    d_ple_key    = nullptr;  // [ub, 8192]
+    float *                    d_ple_val    = nullptr;  // [ub, 2048]
+    float *                    d_ple_gated  = nullptr;  // [ub, 8192]
+    float *                    d_ple_normed = nullptr;  // [ub, 8192]
     // GDN / Attention / QSA scratch
-    float *                    d_qkv_gate       = nullptr;  // [ub, 12288]
-    float *                    d_qkv_split      = nullptr;  // [ub, 8192]
-    float *                    d_z_split        = nullptr;  // [ub, 4096]
-    float *                    d_ba             = nullptr;  // [ub, 64]
-    float *                    d_beta_s         = nullptr;  // [ub, 32]
-    float *                    d_alpha_s        = nullptr;  // [ub, 32]
-    float *                    d_gdn_work       = nullptr;
-    size_t                     gdn_work_fl      = 0;
-    float *                    d_attn_k         = nullptr;  // [ub, 512]
-    float *                    d_attn_v         = nullptr;  // [ub, 512]
-    float *                    d_attn_q         = nullptr;  // [attn_rows, 4096]
-    float *                    d_attn_gate      = nullptr;  // [attn_rows, 4096]
-    float *                    d_attn_out       = nullptr;  // [dec, 4096]
-    float *                    d_attn_work      = nullptr;  // flash_attention / splitkv workspace
-    float *                    d_attn_norm      = nullptr;  // [dec, 4608]
-    size_t                     attn_work_fl     = 0;
-    int *                      d_attn_base      = nullptr;  // [dec] device base positions
-    int8_t *                   d_out4k_q8       = nullptr;  // [dec, 4096]
-    float *                    d_out4k_d        = nullptr;  // [dec, 128]
-    float *                    d_out4k_sum      = nullptr;  // [dec, 128]
-    uint16_t *                 d_out4k_bf16     = nullptr;  // [ub, 4096]
+    float *                    d_qkv_gate   = nullptr;  // [ub, 12288]
+    float *                    d_qkv_split  = nullptr;  // [ub, 8192]
+    float *                    d_z_split    = nullptr;  // [ub, 4096]
+    float *                    d_ba         = nullptr;  // [ub, 64]
+    float *                    d_beta_s     = nullptr;  // [ub, 32]
+    float *                    d_alpha_s    = nullptr;  // [ub, 32]
+    float *                    d_gdn_work   = nullptr;
+    size_t                     gdn_work_fl  = 0;
+    float *                    d_attn_k     = nullptr;  // [ub, 512]
+    float *                    d_attn_v     = nullptr;  // [ub, 512]
+    float *                    d_attn_q     = nullptr;  // [attn_rows, 4096]
+    float *                    d_attn_gate  = nullptr;  // [attn_rows, 4096]
+    float *                    d_attn_out   = nullptr;  // [dec, 4096]
+    float *                    d_attn_work  = nullptr;  // flash_attention / splitkv workspace
+    float *                    d_attn_norm  = nullptr;  // [dec, 4608]
+    size_t                     attn_work_fl = 0;
+    int *                      d_attn_base  = nullptr;  // [dec] device base positions
+    int8_t *                   d_out4k_q8   = nullptr;  // [dec, 4096]
+    float *                    d_out4k_d    = nullptr;  // [dec, 128]
+    float *                    d_out4k_sum  = nullptr;  // [dec, 128]
+    uint16_t *                 d_out4k_bf16 = nullptr;  // [ub, 4096]
     // QSA indexer scratch
-    float *                    d_idx_q          = nullptr;  // [ub, 512]
-    float *                    d_idx_k          = nullptr;  // [ub, 128]
-    float *                    d_qsa_scores     = nullptr;  // [attn_rows, cap/4]
-    int32_t *                  d_qsa_sel        = nullptr;  // [attn_rows, 2052]
-    int32_t *                  d_qsa_cnt        = nullptr;  // [ub]
+    float *                    d_idx_q      = nullptr;  // [ub, 512]
+    float *                    d_idx_k      = nullptr;  // [ub, 128]
+    float *                    d_qsa_scores = nullptr;  // [attn_rows, cap/4]
+    int32_t *                  d_qsa_sel    = nullptr;  // [attn_rows, 2052]
+    int32_t *                  d_qsa_cnt    = nullptr;  // [ub]
     // MoE scratch
-    float *                    d_router         = nullptr;  // [ub, 256]
-    float *                    d_sh_router      = nullptr;  // [ub]
-    int32_t *                  d_top_ids        = nullptr;  // [ub, 8]
-    float *                    d_top_w          = nullptr;  // [ub, 8]
-    prefill_fast::MoERouting * d_pf_route       = nullptr;
-    uint16_t *                 d_ea_bf16        = nullptr;  // [ub * 8, 512]
-    uint16_t *                 d_eo_bf16        = nullptr;  // [ub * 8, 2048]
-    float *                    d_sg             = nullptr;  // [ub, 512]
-    float *                    d_su             = nullptr;  // [ub, 512]
-    uint16_t *                 d_sa_bf16        = nullptr;  // [ub, 512]
-    float *                    d_eg             = nullptr;  // [dec, 8, 512]
-    float *                    d_eu             = nullptr;  // [dec, 8, 512]
-    int8_t *                   d_ea_q8          = nullptr;  // [dec, 8, 512]
-    float *                    d_ea_d           = nullptr;  // [dec, 8, 16]
-    float *                    d_eo             = nullptr;  // [dec, 8, 2048]
-    float *                    d_so             = nullptr;  // [dec, 2048]
-    int8_t *                   d_sa_q8          = nullptr;  // [dec, 512]
-    float *                    d_sa_d           = nullptr;  // [dec, 16]
-    int *                      d_sh_done        = nullptr;  // [16] self-resetting arrival counters for shared_gu_silu_128cta
-    m4::Control *              d_ctrl           = nullptr;
-    m4::Control *              d_ctrl1          = nullptr;
-    m4::Control *              d_ctrl4          = nullptr;
-    m4::Control *              d_ctrl_k         = nullptr;  // [4] constant controls for 1..4 rows
-    m4::ExpertUnion *          d_union          = nullptr;
-    ExpertGroups *             d_groups         = nullptr;
+    float *                    d_router     = nullptr;  // [ub, 256]
+    float *                    d_sh_router  = nullptr;  // [ub]
+    int32_t *                  d_top_ids    = nullptr;  // [ub, 8]
+    float *                    d_top_w      = nullptr;  // [ub, 8]
+    prefill_fast::MoERouting * d_pf_route   = nullptr;
+    uint16_t *                 d_ea_bf16    = nullptr;  // [ub * 8, 512]
+    uint16_t *                 d_eo_bf16    = nullptr;  // [ub * 8, 2048]
+    float *                    d_sg         = nullptr;  // [ub, 512]
+    float *                    d_su         = nullptr;  // [ub, 512]
+    uint16_t *                 d_sa_bf16    = nullptr;  // [ub, 512]
+    float *                    d_eg         = nullptr;  // [dec, 8, 512]
+    float *                    d_eu         = nullptr;  // [dec, 8, 512]
+    int8_t *                   d_ea_q8      = nullptr;  // [dec, 8, 512]
+    float *                    d_ea_d       = nullptr;  // [dec, 8, 16]
+    float *                    d_eo         = nullptr;  // [dec, 8, 2048]
+    float *                    d_so         = nullptr;  // [dec, 2048]
+    int8_t *                   d_sa_q8      = nullptr;  // [dec, 512]
+    float *                    d_sa_d       = nullptr;  // [dec, 16]
+    int *                      d_sh_done = nullptr;  // [16] self-resetting arrival counters for shared_gu_silu_128cta
+    m4::Control *              d_ctrl    = nullptr;
+    m4::Control *              d_ctrl1   = nullptr;
+    m4::Control *              d_ctrl4   = nullptr;
+    m4::Control *              d_ctrl_k  = nullptr;  // [4] constant controls for 1..4 rows
+    m4::ExpertUnion *          d_union   = nullptr;
+    ExpertGroups *             d_groups  = nullptr;
     uint32_t *                 d_router_done    = nullptr;
     // Deferred GDN/PLE capture slices (live inside arena beyond dec_bytes)
     float *                    d_cap_qkv_gate   = nullptr;  // [30, dec, 12288]
@@ -763,12 +763,14 @@ struct Qwen4Engine::Impl {
     // Logits & argmax
     float *                    d_logits         = nullptr;  // [dec, vocab]
     static constexpr int       kHeadParts       = 128;
-    float *                    d_amx_val        = nullptr;  // [dec, kHeadParts]
-    int32_t *                  d_amx_idx        = nullptr;  // [dec, kHeadParts]
-    float *                    d_amx_sum        = nullptr;  // [dec, kHeadParts] online-softmax partial sums
+    float *                    d_amx_val        = nullptr;  // [dec, max(kHeadParts, mtp_q4_head.chunks())]
+    int32_t *                  d_amx_idx        = nullptr;  // [dec, max(kHeadParts, mtp_q4_head.chunks())]
+    float *                    d_amx_sum        = nullptr;  // [dec, max(kHeadParts, mtp_q4_head.chunks())]
     float *                    d_draft_prob     = nullptr;  // [dec] draft top-1 softmax probability
     int32_t *                  d_draft_ids      = nullptr;
     int32_t *                  d_argmax         = nullptr;  // [dec]
+
+    CompactQ4Head mtp_q4_head{};  // Load-time 75.8 MB Q4_0 MTP shortlist (target head untouched)
 
     hipStream_t    stream = nullptr;
     TileGraph      tile_graphs[32]{};
@@ -1283,16 +1285,38 @@ struct Qwen4Engine::Impl {
         d_trunk_last = alloc<float>(dec * kHCDim);
         d_draft_pos  = alloc<int>(3 * kMaxARRows);
         d_logits     = alloc<float>(dec * vocab);
-        d_amx_val    = alloc<float>(dec * kHeadParts);
-        d_amx_idx    = alloc<int32_t>(dec * kHeadParts);
-        d_amx_sum    = alloc<float>(dec * kHeadParts);
-        d_draft_prob = alloc<float>(dec);
-        d_argmax     = alloc<int32_t>(dec);
         if (has_mtp_block && cfg.parallel == 1 && head.type == 14 &&
             (cfg.draft_vocab_limit == 16384 || cfg.draft_vocab_limit == 32768) &&
             cfg.draft_vocab_limit >= (vocab + 31) / 32 + draft_history_rows() && cfg.draft_vocab_limit < vocab) {
             d_draft_ids = alloc<int32_t>((vocab + 31) / 32 + draft_history_rows());
         }
+        // Build load-time compact split-scale Q4_0 MTP draft head (75.8 MB vs 110.1 MB Q6_K).
+        // Target head `head` (417.18 MB Q6_K) remains 100% untouched for lossless target verification.
+        if (has_mtp_block && head.type == 14 && head.cols == kDim && cfg.draft_vocab_limit > 0 &&
+            cfg.draft_vocab_limit < vocab && !d_draft_ids) {
+            const int    prefix_rows   = cfg.draft_vocab_limit;
+            const int    special_start = (vocab == 248320 && prefix_rows == 65536) ? 248044 : vocab;
+            const int    tail_rows     = vocab - special_start;
+            const int    total_rows    = prefix_rows + tail_rows;
+            const int    skip_rows     = tail_rows > 0 ? (special_start - prefix_rows) : 0;
+            const size_t q4_bytes      = size_t(total_rows) * 1152;
+            mtp_q4_head.data           = alloc_bytes(q4_bytes);
+            mtp_q4_head.rows           = total_rows;
+            mtp_q4_head.prefix_rows    = prefix_rows;
+            mtp_q4_head.skip_rows      = skip_rows;
+            memory.weights += q4_bytes;
+            qwen4_prepare_mtp_q4_0_head_kernel<<<total_rows, 64, 0, stream>>>(
+                static_cast<const unsigned char *>(head.data), static_cast<unsigned char *>(mtp_q4_head.data),
+                total_rows, prefix_rows, skip_rows);
+            hip_check(hipGetLastError(), "prepare mtp q4_0 head");
+            hip_check(hipStreamSynchronize(stream), "prepare mtp q4_0 head sync");
+        }
+        const int amx_parts = std::max(kHeadParts, mtp_q4_head.chunks());
+        d_amx_val           = alloc<float>(dec * amx_parts);
+        d_amx_idx           = alloc<int32_t>(dec * amx_parts);
+        d_amx_sum           = alloc<float>(dec * amx_parts);
+        d_draft_prob        = alloc<float>(dec);
+        d_argmax            = alloc<int32_t>(dec);
         allocate_workspace(dec, predictors);
         if (!cfg.dflash2_path.empty()) {
             allocate_draft();
@@ -3131,21 +3155,33 @@ struct Qwen4Engine::Impl {
             hip_check(hipMemcpyAsync(seq.mtp_h, d_res_hc, kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
                       "mtp h_out");
             run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, false, 1);
-            if (contextual) {
-                qwen4_q6k_gemv_kernel<1, true><<<(hmat.rows + 3) / 4, 128, 0, stream>>>(hmat, d_mixed_q8, d_mixed_d,
-                                                                                        d_logits, d_draft_ids, prefix);
+            if (mtp_q4_head.data && !contextual && head_rows_limit == mtp_q4_head.prefix_rows) {
+                if (compute_prob) {
+                    dispatch_mtp_q4_0_head_argmax<true>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val, d_amx_idx,
+                                                        d_amx_sum, d_tokens + d + 1, d_draft_prob + d, 1, stream);
+                } else {
+                    dispatch_mtp_q4_0_head_argmax<false>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val, d_amx_idx,
+                                                         nullptr, d_tokens + d + 1, nullptr, 1, stream);
+                }
             } else {
-                project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, 1);
-            }
-            if (compute_prob) {
-                qwen4_argmax_stage1_kernel<true><<<128, 256, 0, stream>>>(
-                    d_logits, d_amx_val, d_amx_idx, hmat.rows, contextual ? d_draft_ids : nullptr, prefix, d_amx_sum);
-                qwen4_argmax_stage2_kernel<true>
-                    <<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_tokens + d + 1, 128, d_amx_sum, d_draft_prob + d);
-            } else {
-                qwen4_argmax_stage1_kernel<false><<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows,
-                                                                           contextual ? d_draft_ids : nullptr, prefix);
-                qwen4_argmax_stage2_kernel<false><<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_tokens + d + 1, 128);
+                if (contextual) {
+                    qwen4_q6k_gemv_kernel<1, true><<<(hmat.rows + 3) / 4, 128, 0, stream>>>(
+                        hmat, d_mixed_q8, d_mixed_d, d_logits, d_draft_ids, prefix);
+                } else {
+                    project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, 1);
+                }
+                if (compute_prob) {
+                    qwen4_argmax_stage1_kernel<true><<<128, 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows,
+                                                                              contextual ? d_draft_ids : nullptr,
+                                                                              prefix, d_amx_sum);
+                    qwen4_argmax_stage2_kernel<true><<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_tokens + d + 1, 128,
+                                                                            d_amx_sum, d_draft_prob + d);
+                } else {
+                    qwen4_argmax_stage1_kernel<false><<<128, 256, 0, stream>>>(
+                        d_logits, d_amx_val, d_amx_idx, hmat.rows, contextual ? d_draft_ids : nullptr, prefix);
+                    qwen4_argmax_stage2_kernel<false>
+                        <<<1, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_tokens + d + 1, 128);
+                }
             }
         };
 
@@ -3372,16 +3408,28 @@ struct Qwen4Engine::Impl {
                         }
                     }
                     run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, false, n);
-                    project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, n);
-                    if (compute_prob) {
-                        qwen4_argmax_stage1_kernel<true><<<dim3(128, n), 256, 0, stream>>>(
-                            d_logits, d_amx_val, d_amx_idx, hmat.rows, nullptr, 0, d_amx_sum);
-                        qwen4_argmax_stage2_kernel<true>
-                            <<<n, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128, d_amx_sum, d_draft_prob);
+                    if (mtp_q4_head.data) {
+                        if (compute_prob) {
+                            dispatch_mtp_q4_0_head_argmax<true>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val,
+                                                                d_amx_idx, d_amx_sum, d_argmax, d_draft_prob, n,
+                                                                stream);
+                        } else {
+                            dispatch_mtp_q4_0_head_argmax<false>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val,
+                                                                 d_amx_idx, nullptr, d_argmax, nullptr, n, stream);
+                        }
                     } else {
-                        qwen4_argmax_stage1_kernel<false>
-                            <<<dim3(128, n), 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows);
-                        qwen4_argmax_stage2_kernel<false><<<n, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
+                        project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, n);
+                        if (compute_prob) {
+                            qwen4_argmax_stage1_kernel<true><<<dim3(128, n), 256, 0, stream>>>(
+                                d_logits, d_amx_val, d_amx_idx, hmat.rows, nullptr, 0, d_amx_sum);
+                            qwen4_argmax_stage2_kernel<true>
+                                <<<n, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128, d_amx_sum, d_draft_prob);
+                        } else {
+                            qwen4_argmax_stage1_kernel<false>
+                                <<<dim3(128, n), 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows);
+                            qwen4_argmax_stage2_kernel<false>
+                                <<<n, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
+                        }
                     }
                 };
 
@@ -3504,10 +3552,15 @@ struct Qwen4Engine::Impl {
                     }
                 }
                 run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, false, n);
-                project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, n);
-                qwen4_argmax_stage1_kernel<false>
-                    <<<dim3(128, n), 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows);
-                qwen4_argmax_stage2_kernel<false><<<n, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
+                if (mtp_q4_head.data) {
+                    dispatch_mtp_q4_0_head_argmax<false>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val, d_amx_idx,
+                                                         nullptr, d_argmax, nullptr, n, stream);
+                } else {
+                    project_dense(hmat, d_mixed_q8, d_mixed_d, d_logits, n);
+                    qwen4_argmax_stage1_kernel<false>
+                        <<<dim3(128, n), 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, hmat.rows);
+                    qwen4_argmax_stage2_kernel<false><<<n, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, 128);
+                }
                 qwen4_scatter_draft_tokens_kernel<<<1, 32, 0, stream>>>(d_argmax, d_tokens, dst_off, n);
             }
         };
