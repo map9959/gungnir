@@ -85,6 +85,10 @@ struct GGUFTensor {
 // Block size and byte size per block for supported GGML quantization formats.
 void ggml_type_info(uint32_t type, uint64_t & block_elems, uint64_t & block_bytes);
 
+// Read exactly `nbytes` from `fd` starting at `file_offset` using pread(2),
+// retrying on EINTR and short reads.
+void pread_exact(int fd, void * dst, size_t nbytes, uint64_t file_offset);
+
 class GGUFFile {
   public:
     GGUFFile() = default;
@@ -107,6 +111,16 @@ class GGUFFile {
     const uint8_t * mapped_data() const { return mapped_; }
 
     const uint8_t * tensor_bytes(const GGUFTensor & t) const;
+
+    int      shard_fd(uint32_t shard) const;
+    uint64_t tensor_file_offset(const GGUFTensor & t) const;
+
+    // Unmap a shard's mmap region; optionally advise the kernel to drop clean
+    // page-cache pages and/or close the underlying file descriptor.
+    void unmap_shard(uint32_t shard, bool drop_cache = true, bool close_fd = false);
+
+    // Unmap Shard 0, advise POSIX_FADV_DONTNEED, and close its fd after GPU upload.
+    void release_shard0() { unmap_shard(0, true, true); }
 
     bool              has_kv(const std::string & key) const;
     const GGUFValue & kv(const std::string & key) const;

@@ -248,7 +248,8 @@ struct Engine::Impl {
             throw std::runtime_error("unexpected qwen35moe model dimensions");
         }
 
-        // Single canonical GPU weight bank: upload full GGUF tensor payload once in 256 MiB chunks.
+        // Single canonical GPU weight bank: upload full GGUF tensor payload once in 256 MiB chunks,
+        // then unmap and drop Shard 0 host page cache immediately.
         const uint64_t span      = gguf.payload_span_bytes();
         device_weights           = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
         memory.weights           = span;
@@ -259,6 +260,7 @@ struct Engine::Impl {
             hip_check(hipMemcpy(device_weights + off, src + off, static_cast<size_t>(n), hipMemcpyHostToDevice),
                       "weight upload");
         }
+        gguf.release_shard0();
 
         embedding   = mat("token_embd.weight", { uint64_t(dim), uint64_t(vocab) });
         head        = mat("output.weight", { uint64_t(dim), uint64_t(vocab) });

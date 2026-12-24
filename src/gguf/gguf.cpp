@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -612,10 +613,81 @@ void GGUFFile::close() {
 
 const uint8_t * GGUFFile::tensor_bytes(const GGUFTensor & t) const {
     if (t.shard == 0) {
+        if (!mapped_) {
+            throw std::runtime_error("GGUF shard 0 is unmapped: " + t.name);
+        }
         return mapped_ + data_offset_ + t.offset;
     }
     const Shard & sh = extra_shards_.at(t.shard - 1);
+    if (!sh.mapped) {
+        throw std::runtime_error("GGUF split shard is unmapped: " + t.name);
+    }
     return sh.mapped + sh.data_offset + t.offset;
+}
+
+int GGUFFile::shard_fd(uint32_t shard) const {
+    if (shard == 0) {
+        return fd_;
+    }
+    return extra_shards_.at(shard - 1).fd;
+}
+
+uint64_t GGUFFile::tensor_file_offset(const GGUFTensor & t) const {
+    if (t.shard == 0) {
+        return data_offset_ + t.offset;
+    }
+    const Shard & sh = extra_shards_.at(t.shard - 1);
+    return sh.data_offset + t.offset;
+}
+
+void GGUFFile::unmap_shard(uint32_t shard, bool drop_cache, bool close_fd) {
+    if (shard == 0) {
+        if (mapped_) {
+            ::munmap(mapped_, static_cast<size_t>(file_size_));
+            mapped_ = nullptr;
+        }
+        if (drop_cache && fd_ >= 0) {
+            (void) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+        }
+        if (close_fd && fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+        return;
+    }
+    Shard & sh = extra_shards_.at(shard - 1);
+    if (sh.mapped) {
+        ::munmap(sh.mapped, static_cast<size_t>(sh.file_size));
+        sh.mapped = nullptr;
+    }
+    if (drop_cache && sh.fd >= 0) {
+        (void) ::posix_fadvise(sh.fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+    if (close_fd && sh.fd >= 0) {
+        ::close(sh.fd);
+        sh.fd = -1;
+    }
+}
+
+void pread_exact(int fd, void * dst, size_t nbytes, uint64_t file_offset) {
+    auto *   out = static_cast<uint8_t *>(dst);
+    size_t   rem = nbytes;
+    uint64_t off = file_offset;
+    while (rem > 0) {
+        const ssize_t got = ::pread(fd, out, rem, static_cast<off_t>(off));
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
+        }
+        if (got == 0) {
+            throw std::runtime_error("unexpected EOF in pread");
+        }
+        out += static_cast<size_t>(got);
+        off += static_cast<uint64_t>(got);
+        rem -= static_cast<size_t>(got);
+    }
 }
 
 bool GGUFFile::has_kv(const std::string & key) const {

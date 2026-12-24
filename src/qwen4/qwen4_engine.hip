@@ -5,6 +5,7 @@
 #include "m4_megakernel.hpp"
 #include "m4_quant.hpp"
 #include "m4_router.hpp"
+#include "ple_cache.hpp"
 #include "prefill_gdn.hpp"
 #include "prefill_wmma.hpp"
 #include "qwen4_depth.hpp"
@@ -13,14 +14,15 @@
 #include "qwen4_prefill.hpp"
 #include "repack.hpp"
 
+#include <fcntl.h>
 #include <hip/hip_runtime.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -591,49 +593,48 @@ struct Qwen4Engine::Impl {
     float rms_eps    = 1.0e-6f;
     float freq_base  = 10000000.0f;
 
-    // PLE host metadata & mmap pointer (shard 1, zero GPU VRAM!)
-    bool                   has_ple        = false;
-    const uint8_t *        ple_table_host = nullptr;
-    uint32_t               ple_table_type = 20;
-    int                    ple_head_dim   = 128;
-    int                    ple_ngram_size = 3;
-    int                    ple_heads_per  = 8;
-    int                    ple_n_heads    = 16;
-    int64_t                ple_eos_id     = 248044;
+    // PLE raw-fd metadata (shard 1 unmapped) + always-on 80 MiB GPU 8-way cache
+    bool                   has_ple         = false;
+    bool                   ple_gpu_cache   = false;
+    int                    ple_fd          = -1;
+    uint64_t               ple_file_offset = 0;
+    uint32_t               ple_table_type  = 20;
+    int                    ple_head_dim    = 128;
+    int                    ple_ngram_size  = 3;
+    int                    ple_heads_per   = 8;
+    int                    ple_n_heads     = 16;
+    int64_t                ple_eos_id      = 248044;
     std::vector<uint64_t>  ple_multipliers;
     std::vector<uint64_t>  ple_head_offsets;
     std::vector<uint64_t>  ple_head_vocabs;
     std::vector<Qwen4Slot> slots;
     uint8_t *              ple_pinned[2]{};
     hipEvent_t             ple_uploaded[2]{};
-    int                    ple_pinned_bank = 0;
+    int                    ple_pinned_bank     = 0;
+    uint32_t *             ple_host_row_ids    = nullptr;
+    uint32_t *             ple_host_miss_keys  = nullptr;
+    uint32_t *             ple_host_miss_count = nullptr;
+    std::vector<uint32_t>  ple_read_order;
+    uint64_t *             d_ple_tags           = nullptr;  // 8.00 MiB (131,072 x 8)
+    uint8_t *              d_ple_payload        = nullptr;  // 72.00 MiB (131,072 x 8 x 72 B)
+    uint8_t *              d_ple_miss_payload   = nullptr;  // [ub * 16 * 72 B]
+    uint32_t *             d_ple_row_ids        = nullptr;  // [ub * 16]
+    uint32_t *             d_ple_slot_map       = nullptr;  // [ub * 16]
+    uint32_t *             d_ple_miss_keys      = nullptr;  // [ub * 16]
+    uint32_t *             d_ple_miss_slots     = nullptr;  // [ub * 16]
+    uint32_t *             d_ple_miss_count     = nullptr;  // [1]
+    uint32_t               ple_epoch            = 0;
+    bool                   ple_miss_count_dirty = false;
 
-    // Keep compact IQ4_NL rows across long prefills. Each set evicts in
-    // insertion order; tags are exact table offsets plus one (zero = empty).
-    struct PleSet {
-        uint32_t tags[32]{};
-        uint8_t  data[32][72];
-        unsigned next = 0;
-
-        const uint8_t * find(uint32_t id) const {
-            for (unsigned i = 0; i < 32; ++i) {
-                if (tags[i] == id + 1) {
-                    return data[i];
-                }
-            }
-            return nullptr;
-        }
-
-        void insert(uint32_t id, const uint8_t * row) {
-            if (!find(id)) {
-                tags[next] = id + 1;
-                std::memcpy(data[next], row, sizeof(data[next]));
-                next = (next + 1) % 32;
-            }
-        }
+    struct PlePending {
+        size_t   n_rows     = 0;
+        uint32_t miss_count = 0;
+        uint32_t epoch      = 0;
+        size_t   row_sz     = 0;
+        bool     active     = false;
+        bool     write_f32  = true;
+        bool     also_bf16  = false;
     };
-
-    std::vector<PleSet> ple_cache;
 
     // GPU allocations
     std::vector<std::pair<void *, size_t>> owned;
@@ -907,24 +908,68 @@ struct Qwen4Engine::Impl {
             prefill_ub = 64;
         }
 
-        // Upload shard 0 contiguous weight bank (~21.3 GiB) to GPU in 256 MiB chunks.
-        // Shard 1 (`per_layer_token_embd.weight`, ~11.5 GiB) stays mmap'd in host RAM!
-        const uint64_t span      = gguf.payload_span_bytes();
-        device_weights           = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
-        memory.weights           = allocated_bytes;
-        const uint8_t *    src   = gguf.mapped_data() + gguf.tensor_data_offset();
-        constexpr uint64_t chunk = uint64_t(256) << 20;
-        for (uint64_t off = 0; off < span; off += chunk) {
-            const uint64_t n = std::min(chunk, span - off);
-            hip_check(hipMemcpy(device_weights + off, src + off, static_cast<size_t>(n), hipMemcpyHostToDevice),
-                      "qwen4 weight upload");
+        // Stream shard 0 contiguous weight bank (~23.02 GiB) to GPU in 64 MiB chunks via pread
+        // and drop host page cache immediately so Linux host VmRSS stays <1 GiB.
+        const uint64_t span     = gguf.payload_span_bytes();
+        const uint64_t data_off = gguf.tensor_data_offset();
+        device_weights          = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
+        memory.weights          = allocated_bytes;
+        const bool ple_on_shard0 =
+            gguf.has_tensor("per_layer_token_embd.weight") && gguf.tensor("per_layer_token_embd.weight").shard == 0;
+        gguf.unmap_shard(0, /*drop_cache=*/false, /*close_fd=*/false);
+        const int fd0 = gguf.shard_fd(0);
+        if (fd0 < 0) {
+            throw std::runtime_error("missing shard 0 file descriptor");
+        }
+        {
+            constexpr uint64_t chunk       = uint64_t(64) << 20;
+            const size_t       stage_bytes = static_cast<size_t>(std::min(chunk, span));
+            uint8_t *          stage       = nullptr;
+            bool               pinned      = false;
+            if (stage_bytes > 0) {
+                if (hipHostMalloc(&stage, stage_bytes) == hipSuccess) {
+                    pinned = true;
+                } else {
+                    stage = new uint8_t[stage_bytes];
+                }
+            }
+
+            struct StageGuard {
+                uint8_t * ptr;
+                bool      is_pinned;
+
+                ~StageGuard() {
+                    if (ptr) {
+                        if (is_pinned) {
+                            (void) hipHostFree(ptr);
+                        } else {
+                            delete[] ptr;
+                        }
+                    }
+                }
+            } guard{ stage, pinned };
+
+            for (uint64_t off = 0; off < span; off += chunk) {
+                const uint64_t n = std::min(chunk, span - off);
+                pread_exact(fd0, stage, static_cast<size_t>(n), data_off + off);
+                hip_check(hipMemcpy(device_weights + off, stage, static_cast<size_t>(n), hipMemcpyHostToDevice),
+                          "qwen4 weight upload");
+                (void) ::posix_fadvise(fd0, static_cast<off_t>(data_off + off), static_cast<off_t>(n),
+                                       POSIX_FADV_DONTNEED);
+            }
+        }
+        if (ple_on_shard0) {
+            gguf.unmap_shard(0, /*drop_cache=*/true, /*close_fd=*/false);
+        } else {
+            gguf.release_shard0();
         }
 
-        // PLE host-mmap table metadata
+        // PLE raw-fd table metadata (unmap shard 1 VMA; read deduplicated misses via pread + POSIX_FADV_RANDOM).
         if (gguf.has_tensor("per_layer_token_embd.weight") && gguf.has_kv("qwen4exp.ple.layer_multipliers")) {
             const auto & pt  = gguf.tensor("per_layer_token_embd.weight");
             has_ple          = true;
-            ple_table_host   = gguf.tensor_bytes(pt);
+            ple_fd           = gguf.shard_fd(pt.shard);
+            ple_file_offset  = gguf.tensor_file_offset(pt);
             ple_table_type   = pt.type;
             ple_head_dim     = int(pt.dims[0]);
             ple_ngram_size   = int(gguf.kv_int("qwen4exp.ple.ngram_size", 3));
@@ -934,6 +979,12 @@ struct Qwen4Engine::Impl {
             ple_multipliers  = gguf.kv("qwen4exp.ple.layer_multipliers").as_uint64_array();
             ple_head_offsets = gguf.kv("qwen4exp.ple.head_offsets").as_uint64_array();
             ple_head_vocabs  = gguf.kv("qwen4exp.ple.head_vocab_sizes").as_uint64_array();
+            if (pt.shard != 0) {
+                gguf.unmap_shard(pt.shard, /*drop_cache=*/false, /*close_fd=*/false);
+            }
+            if (ple_fd >= 0) {
+                (void) ::posix_fadvise(ple_fd, 0, 0, POSIX_FADV_RANDOM);
+            }
         }
 
         // Load-time weight repacking (Phase 6 MQ4 / RQ8) on dense, HC, blk.40 MTP (Q5_K->MQ4), and LM head (Q6_K->MQ4)!
@@ -1149,10 +1200,29 @@ struct Qwen4Engine::Impl {
         if (has_ple) {
             const size_t row_sz =
                 (ple_table_type == GGML_TYPE_IQ4_NL) ? size_t(ple_head_dim / 32) * 18 : size_t(ple_head_dim) * 4;
-            const size_t pin_bytes = ub * size_t(ple_n_heads) * row_sz;
+            const size_t max_rows  = ub * size_t(ple_n_heads);
+            const size_t pin_bytes = max_rows * row_sz;
             for (int b = 0; b < 2; ++b) {
                 hip_check(hipHostMalloc(&ple_pinned[b], pin_bytes), "ple pinned alloc");
                 hip_check(hipEventCreateWithFlags(&ple_uploaded[b], hipEventDisableTiming), "ple upload event");
+            }
+            hip_check(hipHostMalloc(&ple_host_row_ids, max_rows * sizeof(uint32_t)), "ple host row_ids");
+            hip_check(hipHostMalloc(&ple_host_miss_keys, max_rows * sizeof(uint32_t)), "ple host miss_keys");
+            hip_check(hipHostMalloc(&ple_host_miss_count, sizeof(uint32_t)), "ple host miss_count");
+
+            // Always-on 80 MiB GPU-resident 8-way set-associative PLE cache
+            // (131,072 x 8 = 1,048,576 slots: 8 MiB atomic tags + 72 MiB IQ4_NL payloads)
+            // active at all context lengths and batch sizes (prefill and decode).
+            ple_gpu_cache = (ple_table_type == GGML_TYPE_IQ4_NL && ple_head_dim == 128 && row_sz == kPleRowBytes);
+            if (ple_gpu_cache) {
+                d_ple_tags         = alloc<uint64_t>(kPleCacheSlots, true);
+                d_ple_payload      = alloc<uint8_t>(size_t(kPleCacheSlots) * kPleRowBytes);
+                d_ple_miss_payload = alloc<uint8_t>(max_rows * kPleRowBytes);
+                d_ple_row_ids      = alloc<uint32_t>(max_rows);
+                d_ple_slot_map     = alloc<uint32_t>(max_rows);
+                d_ple_miss_keys    = alloc<uint32_t>(max_rows);
+                d_ple_miss_slots   = alloc<uint32_t>(max_rows);
+                d_ple_miss_count   = alloc<uint32_t>(1, true);
             }
         }
         d_attn_out    = alloc<float>(dec * 4096);
@@ -1379,6 +1449,7 @@ struct Qwen4Engine::Impl {
         d.bank = alloc<uint8_t>(bytes);
         hip_check(hipMemcpy(d.bank, d.file.mapped_data() + d.file.tensor_data_offset(), bytes, hipMemcpyHostToDevice),
                   "upload DFlash2");
+        d.file.release_shard0();
         memory.weights += bytes;
         d.features = alloc<float>(size_t(prefill_ub) * 10240);
         d.ring     = alloc<__half>(5 * 2048 * 512);
@@ -1542,6 +1613,15 @@ struct Qwen4Engine::Impl {
                 (void) hipHostFree(ple_pinned[b]);
             }
         }
+        if (ple_host_row_ids) {
+            (void) hipHostFree(ple_host_row_ids);
+        }
+        if (ple_host_miss_keys) {
+            (void) hipHostFree(ple_host_miss_keys);
+        }
+        if (ple_host_miss_count) {
+            (void) hipHostFree(ple_host_miss_count);
+        }
         for (auto & [p, _] : owned) {
             if (p) {
                 (void) hipFree(p);
@@ -1635,85 +1715,8 @@ struct Qwen4Engine::Impl {
         ple_pinned_bank ^= 1;
     }
 
-    void stage_ple_rows(const std::vector<int32_t> & idxs, size_t row_sz) {
-        const size_t n_rows = idxs.size();
-        const bool   cache  = cfg.capacity >= 16384 && n_rows >= 2048 && ple_table_type == GGML_TYPE_IQ4_NL &&
-                           row_sz == sizeof(PleSet::data[0]);
-        std::vector<uint32_t> misses;
-        uint8_t *             pin = nullptr;
-        if (cache) {
-            if (ple_cache.empty()) {
-                ple_cache.resize(16384);
-            }
-            pin = acquire_ple_bank();
-            misses.reserve(n_rows);
-            for (size_t i = 0; i < n_rows; ++i) {
-                const uint32_t id = idxs[i];
-                if (const auto * row = ple_cache[id % ple_cache.size()].find(id)) {
-                    std::memcpy(pin + i * row_sz, row, row_sz);
-                } else {
-                    misses.push_back(static_cast<uint32_t>(i));
-                }
-            }
-        }
-        const size_t count = cache ? misses.size() : n_rows;
-        auto         index = [&](size_t i) {
-            return cache ? size_t(misses[i]) : i;
-        };
-        if (n_rows >= 512) {
-            const long page = ::sysconf(_SC_PAGESIZE);
-            if (page > 0) {
-                const uintptr_t mask = ~(uintptr_t(page) - 1);
-                uintptr_t       prev = 0;
-                for (size_t i = 0; i < count; ++i) {
-                    const uintptr_t addr =
-                        reinterpret_cast<uintptr_t>(ple_table_host + size_t(idxs[index(i)]) * row_sz);
-                    const uintptr_t first = addr & mask;
-                    if (first != prev || ((addr + row_sz - 1) & mask) != first) {
-                        (void) ::madvise(reinterpret_cast<void *>(first), addr + row_sz - first, MADV_WILLNEED);
-                        prev = first;
-                    }
-                }
-            }
-        }
-        if (!pin) {
-            pin = acquire_ple_bank();
-        }
-        auto copy = [&](size_t first, size_t last) {
-            for (size_t i = first; i < last; ++i) {
-                const size_t k = index(i);
-                std::memcpy(pin + k * row_sz, ple_table_host + size_t(idxs[k]) * row_sz, row_sz);
-            }
-        };
-        const size_t             nt = count < 2048 ? 1 : std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-        std::vector<std::thread> workers;
-        workers.reserve(nt - 1);
-        for (size_t w = 1; w < nt; ++w) {
-            workers.emplace_back(copy, count * w / nt, count * (w + 1) / nt);
-        }
-        copy(0, count / nt);
-        for (auto & worker : workers) {
-            worker.join();
-        }
-        // Publish only after all copies finish. Duplicate misses within this
-        // chunk occupy one entry and never race with reads or other inserts.
-        for (uint32_t k : misses) {
-            const uint32_t id = idxs[k];
-            ple_cache[id % ple_cache.size()].insert(id, pin + size_t(k) * row_sz);
-        }
-    }
-
-    // Host-side PLE n-gram hash + madvise + IQ4_NL gather for `n_tokens` tokens starting at `base_pos`.
-    // Assumes `token_history` already holds tokens [0 .. base_pos + n_tokens - 1].
-    void gather_ple_upload(int base_pos, int n_tokens, bool also_bf16, int slot, const DecodeTile * tile = nullptr) {
-        if (!has_ple) {
-            return;
-        }
-        const int    n_heads = ple_n_heads;  // 16
-        const size_t n_rows  = size_t(n_tokens) * n_heads;
-        const size_t row_sz =
-            (ple_table_type == GGML_TYPE_IQ4_NL) ? size_t(ple_head_dim / 32) * 18 : size_t(ple_head_dim) * 4;
-        std::vector<int32_t> idxs(n_rows);
+    void fill_ple_row_ids_single(int base_pos, int n_tokens, int slot, const DecodeTile * tile) {
+        const int n_heads = ple_n_heads;  // 16
         for (int i = 0; i < n_tokens; ++i) {
             const auto & token_history = (tile ? *tile->sequences[i] : slots[slot]).token_history;
             const int    pos           = tile ? tile->positions[i] : base_pos + i;
@@ -1733,39 +1736,15 @@ struct Qwen4Engine::Impl {
                 const int base_h = (n - 2) * ple_heads_per;
                 for (int g = 0; g < ple_heads_per; ++g) {
                     const int h = base_h + g;
-                    idxs[size_t(i) * n_heads + h] =
-                        static_cast<int32_t>(mixed % ple_head_vocabs[h] + ple_head_offsets[h]);
+                    ple_host_row_ids[size_t(i) * n_heads + h] =
+                        static_cast<uint32_t>(mixed % ple_head_vocabs[h] + ple_head_offsets[h]);
                 }
-            }
-        }
-
-        stage_ple_rows(idxs, row_sz);
-        if (ple_table_type == GGML_TYPE_IQ4_NL) {
-            // Alias d_qkv_gate (free before layer 0) for compact raw IQ4_NL upload -> zero extra GPU VRAM!
-            auto * d_raw = reinterpret_cast<uint8_t *>(d_qkv_gate);
-            upload_ple_bank(d_raw, n_rows * row_sz);
-            qwen4_ple_dequant_iq4nl_kernel<<<int(n_rows), 32, 0, stream>>>(
-                d_raw, d_ple_emb, also_bf16 ? d_ple_emb16 : nullptr, ple_head_dim, int(n_rows));
-        } else {
-            upload_ple_bank(d_ple_emb, n_rows * row_sz);
-            if (also_bf16) {
-                const int count4 = (n_tokens * kDim) / 4;
-                prefill_fast::f32_to_bf16_vec_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(d_ple_emb, d_ple_emb16,
-                                                                                               count4);
             }
         }
     }
 
-    // Multi-sequence host PLE gather + pinned DMA + GPU IQ4_NL dequant for combined prefill batch.
-    void gather_ple_upload_multi(const PrefillSpan * spans, const int * offsets, int n_spans, int total_tokens) {
-        if (!has_ple) {
-            return;
-        }
-        const int    n_heads = ple_n_heads;
-        const size_t n_rows  = size_t(total_tokens) * n_heads;
-        const size_t row_sz =
-            (ple_table_type == GGML_TYPE_IQ4_NL) ? size_t(ple_head_dim / 32) * 18 : size_t(ple_head_dim) * 4;
-        std::vector<int32_t> idxs(n_rows);
+    void fill_ple_row_ids_multi(const PrefillSpan * spans, const int * offsets, int n_spans) {
+        const int n_heads = ple_n_heads;
         for (int k = 0; k < n_spans; ++k) {
             const auto & sp            = spans[k];
             const auto & token_history = slots[sp.slot].token_history;
@@ -1788,23 +1767,167 @@ struct Qwen4Engine::Impl {
                     const int base_h = (n - 2) * ple_heads_per;
                     for (int g = 0; g < ple_heads_per; ++g) {
                         const int h = base_h + g;
-                        idxs[size_t(off + i) * n_heads + h] =
-                            static_cast<int32_t>(mixed % ple_head_vocabs[h] + ple_head_offsets[h]);
+                        ple_host_row_ids[size_t(off + i) * n_heads + h] =
+                            static_cast<uint32_t>(mixed % ple_head_vocabs[h] + ple_head_offsets[h]);
                     }
                 }
             }
         }
-        stage_ple_rows(idxs, row_sz);
+    }
+
+    void pread_ple_rows(uint8_t * dst, const uint32_t * keys, size_t count, size_t row_sz) {
+        if (count == 0) {
+            return;
+        }
+        if (ple_fd < 0) {
+            throw std::runtime_error("missing PLE file descriptor");
+        }
+        if (count < 128) {
+            for (size_t i = 0; i < count; ++i) {
+                pread_exact(ple_fd, dst + i * row_sz, row_sz, ple_file_offset + uint64_t(keys[i]) * row_sz);
+            }
+            return;
+        }
+        // Sort read order by ascending table row / file offset so adjacent
+        // misses on the same 4 KiB page hit consecutively within one worker.
+        ple_read_order.resize(count);
+        std::iota(ple_read_order.begin(), ple_read_order.end(), uint32_t(0));
+        std::sort(ple_read_order.begin(), ple_read_order.end(),
+                  [&](uint32_t a, uint32_t b) { return keys[a] < keys[b]; });
+        auto read_slice = [&](size_t first, size_t last) {
+            for (size_t j = first; j < last; ++j) {
+                const size_t   idx = ple_read_order[j];
+                const uint64_t off = ple_file_offset + uint64_t(keys[idx]) * row_sz;
+                pread_exact(ple_fd, dst + idx * row_sz, row_sz, off);
+            }
+        };
+        const size_t             max_threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+        const size_t             nt          = (count < 512) ? std::min<size_t>(max_threads, 4u) : max_threads;
+        std::vector<std::thread> workers;
+        workers.reserve(nt > 1 ? nt - 1 : 0);
+        for (size_t w = 1; w < nt; ++w) {
+            workers.emplace_back(read_slice, count * w / nt, count * (w + 1) / nt);
+        }
+        read_slice(0, count / nt);
+        for (auto & worker : workers) {
+            worker.join();
+        }
+    }
+
+    PlePending begin_ple_plan(size_t n_rows, bool write_f32, bool also_bf16) {
+        PlePending p{};
+        p.n_rows    = n_rows;
+        p.write_f32 = write_f32;
+        p.also_bf16 = also_bf16;
+        p.row_sz    = (ple_table_type == GGML_TYPE_IQ4_NL) ? size_t(ple_head_dim / 32) * 18 : size_t(ple_head_dim) * 4;
+        if (!has_ple || !ple_gpu_cache || n_rows == 0) {
+            return p;
+        }
+        if (ple_epoch == 0xFFFFFFFFu) {
+            hip_check(hipMemsetAsync(d_ple_tags, 0, size_t(kPleCacheSlots) * sizeof(uint64_t), stream),
+                      "reset ple tags");
+            ple_epoch = 0;
+        }
+        const uint32_t ep = ++ple_epoch;
+        if (ple_miss_count_dirty) {
+            hip_check(hipMemsetAsync(d_ple_miss_count, 0, sizeof(uint32_t), stream), "zero ple miss count");
+        }
+        ple_miss_count_dirty = true;
+        hip_check(
+            hipMemcpyAsync(d_ple_row_ids, ple_host_row_ids, n_rows * sizeof(uint32_t), hipMemcpyHostToDevice, stream),
+            "ple row_ids h2d");
+        const int blocks = int((n_rows + 255) / 256);
+        ple_cache_plan_kernel<<<blocks, 256, 0, stream>>>(d_ple_row_ids, d_ple_tags, d_ple_slot_map, d_ple_miss_keys,
+                                                          d_ple_miss_slots, d_ple_miss_count, uint32_t(n_rows), ep);
+        hip_check(hipGetLastError(), "ple_cache_plan");
+        hip_check(
+            hipMemcpyAsync(ple_host_miss_count, d_ple_miss_count, sizeof(uint32_t), hipMemcpyDeviceToHost, stream),
+            "ple miss_count d2h");
+        // For decode-sized batches (<= 256 rows), copy miss_keys in the same
+        // round-trip so cold decode rows pay only one stream sync.
+        const bool eager_keys = (n_rows <= 256);
+        if (eager_keys) {
+            hip_check(hipMemcpyAsync(ple_host_miss_keys, d_ple_miss_keys, n_rows * sizeof(uint32_t),
+                                     hipMemcpyDeviceToHost, stream),
+                      "ple miss_keys eager d2h");
+        }
+        hip_check(hipStreamSynchronize(stream), "ple plan sync");
+        const uint32_t mc = *ple_host_miss_count;
+        if (mc == 0) {
+            ple_miss_count_dirty = false;
+        } else if (!eager_keys) {
+            hip_check(hipMemcpyAsync(ple_host_miss_keys, d_ple_miss_keys, size_t(mc) * sizeof(uint32_t),
+                                     hipMemcpyDeviceToHost, stream),
+                      "ple miss_keys d2h");
+            hip_check(hipStreamSynchronize(stream), "ple miss_keys sync");
+        }
+        p.miss_count = mc;
+        p.epoch      = ep;
+        p.active     = true;
+        return p;
+    }
+
+    void fetch_ple_misses(const PlePending & p) {
+        if (!p.active || p.miss_count == 0) {
+            return;
+        }
+        uint8_t * pin = acquire_ple_bank();
+        pread_ple_rows(pin, ple_host_miss_keys, p.miss_count, kPleRowBytes);
+    }
+
+    void finish_ple_upload(const PlePending & p) {
+        if (!p.active) {
+            return;
+        }
+        if (p.miss_count > 0) {
+            upload_ple_bank(d_ple_miss_payload, size_t(p.miss_count) * kPleRowBytes);
+            const int blocks = int((p.miss_count + 3u) / 4u);
+            ple_cache_publish_kernel<<<blocks, 128, 0, stream>>>(d_ple_miss_payload, d_ple_miss_keys, d_ple_miss_slots,
+                                                                 d_ple_tags, d_ple_payload, p.miss_count, p.epoch);
+        }
+        ple_cache_dequant_kernel<<<int(p.n_rows), 32, 0, stream>>>(
+            d_ple_slot_map, d_ple_payload, d_ple_miss_payload, p.write_f32 ? d_ple_emb : nullptr,
+            p.also_bf16 ? d_ple_emb16 : nullptr, ple_head_dim, int(p.n_rows));
+        hip_check(hipGetLastError(), "ple finish");
+    }
+
+    // Fallback for non-IQ4_NL or non-128-dim PLE tables (still uses pread, zero mmap).
+    void gather_ple_fallback(size_t n_rows, bool write_f32, bool also_bf16) {
+        if (!has_ple || n_rows == 0) {
+            return;
+        }
+        const size_t row_sz =
+            (ple_table_type == GGML_TYPE_IQ4_NL) ? size_t(ple_head_dim / 32) * 18 : size_t(ple_head_dim) * 4;
+        uint8_t * pin = acquire_ple_bank();
+        pread_ple_rows(pin, ple_host_row_ids, n_rows, row_sz);
         if (ple_table_type == GGML_TYPE_IQ4_NL) {
             auto * d_raw = reinterpret_cast<uint8_t *>(d_qkv_gate);
             upload_ple_bank(d_raw, n_rows * row_sz);
-            qwen4_ple_dequant_iq4nl_kernel<<<int(n_rows), 32, 0, stream>>>(d_raw, d_ple_emb, d_ple_emb16, ple_head_dim,
-                                                                           int(n_rows));
+            qwen4_ple_dequant_iq4nl_kernel<<<int(n_rows), 32, 0, stream>>>(
+                d_raw, write_f32 ? d_ple_emb : d_ple_emb, also_bf16 ? d_ple_emb16 : nullptr, ple_head_dim, int(n_rows));
         } else {
             upload_ple_bank(d_ple_emb, n_rows * row_sz);
-            const int count4 = (total_tokens * kDim) / 4;
-            prefill_fast::f32_to_bf16_vec_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(d_ple_emb, d_ple_emb16,
-                                                                                           count4);
+            if (also_bf16) {
+                const int count4 = int((n_rows * size_t(ple_head_dim)) / 4);
+                prefill_fast::f32_to_bf16_vec_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(d_ple_emb, d_ple_emb16,
+                                                                                               count4);
+            }
+        }
+    }
+
+    // PLE lookup + deduplicated pread + 80 MiB GPU cache publish + dequant for decode.
+    void gather_ple_upload(int base_pos, int n_tokens, bool also_bf16, int slot, const DecodeTile * tile = nullptr) {
+        if (!has_ple) {
+            return;
+        }
+        const size_t n_rows = size_t(n_tokens) * size_t(ple_n_heads);
+        fill_ple_row_ids_single(base_pos, n_tokens, slot, tile);
+        if (ple_gpu_cache) {
+            const PlePending ple = begin_ple_plan(n_rows, /*write_f32=*/true, also_bf16);
+            fetch_ple_misses(ple);
+            finish_ple_upload(ple);
+        } else {
+            gather_ple_fallback(n_rows, /*write_f32=*/true, also_bf16);
         }
     }
 
@@ -2563,18 +2686,32 @@ struct Qwen4Engine::Impl {
         }
         flush_gdn_ring(slots[slot]);
         PrefillWorkspace workspace(*this);
+        PlePending       ple{};
+        if (has_ple) {
+            const size_t n_rows = size_t(n_tokens) * size_t(ple_n_heads);
+            fill_ple_row_ids_single(base_pos, n_tokens, slot, nullptr);
+            if (ple_gpu_cache) {
+                ple = begin_ple_plan(n_rows, /*write_f32=*/false, /*also_bf16=*/true);
+            } else {
+                gather_ple_fallback(n_rows, /*write_f32=*/false, /*also_bf16=*/true);
+            }
+        }
         hip_check(hipMemcpyAsync(d_tokens, tokens, size_t(n_tokens) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
                   "pf tokens h2d");
         embed_init_kernel<true>
             <<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(embedding, d_tokens, d_res_hc, n_tokens);
-        if (has_ple) {
-            gather_ple_upload(base_pos, n_tokens, true, slot);
-        }
 
         GDNConfig gc{ 16, 32, 128, 4 };
         for (int i = 0; i < n_layers; ++i) {
             const auto & lw = layers[i];
             if (lw.has_ple) {
+                if (ple.active) {
+                    // Flush Layer 0 onto the GPU queue so host pread overlaps Layer 0 compute.
+                    (void) hipStreamQuery(stream);
+                    fetch_ple_misses(ple);
+                    finish_ple_upload(ple);
+                    ple.active = false;
+                }
                 run_ple(lw, n_tokens, true, true, slot);
             }
             const bool already_normed = (i > 0 && !lw.has_ple);
@@ -3546,18 +3683,31 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
         all_tokens.insert(all_tokens.end(), spans[k].tokens, spans[k].tokens + spans[k].count);
     }
 
+    Impl::PlePending ple{};
+    if (e.has_ple) {
+        const size_t n_rows = size_t(total) * size_t(e.ple_n_heads);
+        e.fill_ple_row_ids_multi(spans, offsets.data(), n_spans);
+        if (e.ple_gpu_cache) {
+            ple = e.begin_ple_plan(n_rows, /*write_f32=*/false, /*also_bf16=*/true);
+        } else {
+            e.gather_ple_fallback(n_rows, /*write_f32=*/false, /*also_bf16=*/true);
+        }
+    }
     hip_check(
         hipMemcpyAsync(e.d_tokens, all_tokens.data(), size_t(total) * sizeof(int32_t), hipMemcpyHostToDevice, e.stream),
         "multi pf tokens h2d");
     embed_init_kernel<true><<<dim3(kDim / 256, total), 256, 0, e.stream>>>(e.embedding, e.d_tokens, e.d_res_hc, total);
-    if (e.has_ple) {
-        e.gather_ple_upload_multi(spans, offsets.data(), n_spans, total);
-    }
 
     GDNConfig gc{ 16, 32, 128, 4 };
     for (int i = 0; i < e.n_layers; ++i) {
         const auto & lw = e.layers[i];
         if (lw.has_ple) {
+            if (ple.active) {
+                (void) hipStreamQuery(e.stream);
+                e.fetch_ple_misses(ple);
+                e.finish_ple_upload(ple);
+                ple.active = false;
+            }
             dispatch_dense_bf16(lw.ple_key, e.d_ple_emb16, e.d_ple_key, nullptr, total, 0, e.stream);
             dispatch_dense_bf16(lw.ple_value, e.d_ple_emb16, e.d_ple_val, nullptr, total, 0, e.stream);
             ple_gate_norm_kernel<<<dim3(kHC, total), 256, 0, e.stream>>>(

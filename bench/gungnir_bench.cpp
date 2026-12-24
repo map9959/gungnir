@@ -21,15 +21,17 @@ using namespace gungnir;
 struct Options {
     std::string model;
     std::string tokenizer;
-    std::string mode         = "m3";  // m3 | m4
-    std::string prompt       = "Explain GPU megakernels in two concise sentences.";
-    bool        chat         = true;
-    bool        thinking     = false;
-    int         prompt_toks  = 0;  // If >0, synthesize deterministic token sequence of this exact length
-    int         max_tokens   = 128;
-    int         depth        = 3;
-    int         draft_vocab  = 0;
-    float       mtp_min_prob = 0.0f;
+    std::string mode   = "m3";  // m3 | m4
+    std::string prompt = "Explain GPU megakernels in two concise sentences.";
+    std::string warmup_prompt;
+    bool        has_warmup_prompt = false;
+    bool        chat              = true;
+    bool        thinking          = false;
+    int         prompt_toks       = 0;  // If >0, synthesize deterministic token sequence of this exact length
+    int         max_tokens        = 128;
+    int         depth             = 3;
+    int         draft_vocab       = 0;
+    float       mtp_min_prob      = 0.0f;
     std::string dflash2;
     int         capacity     = 8448;
     int         warmup       = 1;
@@ -54,6 +56,7 @@ void usage() {
                  "  --mode m3|m4          Engine mode (default: m3)\n"
                  "  --prompt TEXT         Prompt text\n"
                  "  --prompt-file PATH    Read prompt text from a file, preserving trailing newlines\n"
+                 "  --warmup-file PATH    Read separate warmup prompt text from a file\n"
                  "  --raw                 Do not wrap prompt in Qwen ChatML template\n"
                  "  --thinking            Enable thinking in ChatML template\n"
                  "  --prompt-tokens N     Build deterministic prompt of exact length N tokens\n"
@@ -102,6 +105,13 @@ Options parse_args(int argc, char ** argv) {
             if (!std::getline(input, o.prompt, '\0') || !input.eof()) {
                 throw std::invalid_argument("expected a readable, nonempty prompt file without NUL bytes: " + path);
             }
+        } else if (a == "--warmup-file") {
+            const auto    path = need(i, "--warmup-file");
+            std::ifstream input(path, std::ios::binary);
+            if (!std::getline(input, o.warmup_prompt, '\0') || !input.eof()) {
+                throw std::invalid_argument("expected a readable, nonempty warmup file without NUL bytes: " + path);
+            }
+            o.has_warmup_prompt = true;
         } else if (a == "--raw") {
             o.chat = false;
         } else if (a == "--thinking") {
@@ -322,14 +332,18 @@ double topk_kl_divergence(const std::vector<std::pair<int32_t, float>> & ref,
     return kld;
 }
 
-std::vector<int32_t> build_prompt_tokens(const Engine & engine, const Options & o) {
-    const std::string    text = o.chat ? Tokenizer::format_chat(
-                                          {
-                                              { "user", o.prompt }
+std::vector<int32_t> encode_prompt_text(const Engine & engine, const std::string & prompt, bool chat, bool thinking) {
+    const std::string text = chat ? Tokenizer::format_chat(
+                                        {
+                                            { "user", prompt }
     },
-                                          o.thinking) :
-                                         o.prompt;
-    std::vector<int32_t> ids  = engine.tokenizer().encode(text, true);
+                                        thinking) :
+                                    prompt;
+    return engine.tokenizer().encode(text, true);
+}
+
+std::vector<int32_t> build_prompt_tokens(const Engine & engine, const Options & o) {
+    std::vector<int32_t> ids = encode_prompt_text(engine, o.prompt, o.chat, o.thinking);
     if (o.prompt_toks > 0) {
         std::vector<int32_t> base = engine.tokenizer().encode(
             "The quick brown fox jumps over the lazy dog while computing matrix multiplications on RDNA3.5.\n", false);
@@ -400,6 +414,8 @@ int main(int argc, char ** argv) {
         }
 
         prompt_ids = build_prompt_tokens(engine, o);
+        const std::vector<int32_t> warmup_ids =
+            o.has_warmup_prompt ? encode_prompt_text(engine, o.warmup_prompt, o.chat, o.thinking) : prompt_ids;
 
         if (!o.dump_oracle.empty()) {
             Oracle ora;
@@ -416,18 +432,19 @@ int main(int argc, char ** argv) {
             return 0;
         }
 
-        auto run_once = [&]() -> GenerationResult {
-            return (o.mode == "m4") ? engine.generate_m4(prompt_ids, o.max_tokens, o.depth, o.ignore_eos) :
-                                      engine.generate_m3(prompt_ids, o.max_tokens, o.ignore_eos);
+        auto run_once = [&](const std::vector<int32_t> & ids) -> GenerationResult {
+            return (o.mode == "m4") ? engine.generate_m4(ids, o.max_tokens, o.depth, o.ignore_eos) :
+                                      engine.generate_m3(ids, o.max_tokens, o.ignore_eos);
         };
 
         std::ostringstream memory;
         auto               measured_run = [&](bool warmup, int rep) {
+            const auto & ids = warmup ? warmup_ids : prompt_ids;
             if (!o.memory_stats) {
-                return run_once();
+                return run_once(ids);
             }
             const auto before = bench::MemoryStats::capture();
-            auto       result = run_once();
+            auto       result = run_once(ids);
             const auto after  = bench::MemoryStats::capture();
             memory << (memory.tellp() > 0 ? "," : "") << "{\"warmup\":" << (warmup ? "true" : "false")
                    << ",\"rep\":" << rep << ",\"ttft_ms\":" << result.ttft_ms << ",\"total_ms\":" << result.total_ms
