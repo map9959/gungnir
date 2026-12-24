@@ -120,16 +120,20 @@ struct Engine::Impl {
     int              speculative_slots = 1;
     BatchMemory      memory{};
 
-    void * alloc_bytes(size_t bytes, bool zero = false) {
-        if (cfg.memory_cap_bytes > 0 && allocated_bytes + bytes > cfg.memory_cap_bytes) {
+    void check_allocation(size_t bytes) const {
+        if (cfg.memory_cap_bytes && (bytes > cfg.memory_cap_bytes || allocated_bytes > cfg.memory_cap_bytes - bytes)) {
             throw std::runtime_error("GPU memory cap exceeded: need at least " +
                                      std::to_string(allocated_bytes + bytes) + " bytes; reduce --parallel or --ctx");
         }
         size_t free_b = 0, total_b = 0;
         hip_check(hipMemGetInfo(&free_b, &total_b), "hipMemGetInfo");
-        if (bytes + cfg.memory_reserve_bytes > free_b) {
+        if (bytes > free_b || cfg.memory_reserve_bytes > free_b - bytes) {
             throw std::runtime_error("insufficient free GPU memory respecting reserve");
         }
+    }
+
+    void * alloc_bytes(size_t bytes, bool zero = false) {
+        check_allocation(bytes);
         void * p = nullptr;
         hip_check(hipMalloc(&p, bytes), "hipMalloc");
         owned.push_back({ p, bytes });
@@ -327,14 +331,11 @@ struct Engine::Impl {
         const int repack_head_type  = (cfg.repack_mode == "rq8") ? repack::TypeRQ8 :
                                       (cfg.repack_mode == "mq4") ? repack::TypeMQ4 :
                                                                    0;
-        if (cfg.repack_mode != "none" && cfg.repack_mode != "rq8" && cfg.repack_mode != "mq4-dense" &&
-            cfg.repack_mode != "mq4") {
-            throw std::invalid_argument("invalid repack_mode (expected none|rq8|mq4-dense|mq4): " + cfg.repack_mode);
-        }
         auto maybe_repack = [&](Matrix m, int target_type) -> Matrix {
             if (!target_type || m.type != 8 || m.experts != 1) {
                 return m;
             }
+            check_allocation(repack::repacked_bytes(m, target_type));
             void * dst       = nullptr;
             size_t out_bytes = 0;
             Matrix rm        = repack::repack_q8_matrix(m, target_type, dst, out_bytes);
@@ -627,6 +628,10 @@ struct Engine::Impl {
 };
 
 Engine::Engine(const EngineConfig & cfg) : impl_(std::make_unique<Impl>()) {
+    if (cfg.repack_mode != "none" && cfg.repack_mode != "rq8" && cfg.repack_mode != "mq4-dense" &&
+        cfg.repack_mode != "mq4") {
+        throw std::invalid_argument("invalid repack_mode (expected none|rq8|mq4-dense|mq4): " + cfg.repack_mode);
+    }
     size_t before = 0, total = 0;
     if (cfg.parallel > 1) {
         hip_check(hipMemGetInfo(&before, &total), "batch memory baseline");

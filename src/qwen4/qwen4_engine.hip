@@ -802,13 +802,12 @@ struct Qwen4Engine::Impl {
         return entry;
     }
 
-    void * alloc_bytes(size_t bytes, bool zero = false) {
-        const size_t aligned = (bytes + 255u) & ~size_t(255u);
-        if (cfg.memory_cap_bytes > 0 && allocated_bytes + aligned > cfg.memory_cap_bytes) {
+    void check_allocation(size_t aligned) const {
+        if (cfg.memory_cap_bytes && (aligned > cfg.memory_cap_bytes || allocated_bytes > cfg.memory_cap_bytes - aligned)) {
             throw std::runtime_error("Qwen4 GPU memory cap exceeded (" + std::to_string(allocated_bytes + aligned) +
                                      " > " + std::to_string(cfg.memory_cap_bytes) + ")");
         }
-        if (cfg.parallel > 1 && cfg.memory_reserve_bytes) {
+        if (cfg.memory_reserve_bytes) {
             size_t available = 0, total = 0;
             hip_check(hipMemGetInfo(&available, &total), "Qwen4 free memory");
             if (aligned > available || available - aligned < cfg.memory_reserve_bytes) {
@@ -817,6 +816,11 @@ struct Qwen4Engine::Impl {
                                          ", available " + std::to_string(available));
             }
         }
+    }
+
+    void * alloc_bytes(size_t bytes, bool zero = false) {
+        const size_t aligned = (bytes + 255u) & ~size_t(255u);
+        check_allocation(aligned);
         void * p = nullptr;
         hip_check(hipMalloc(&p, aligned), "hipMalloc");
         owned.push_back({ p, aligned });
@@ -985,10 +989,10 @@ struct Qwen4Engine::Impl {
             if (!target || m.experts != 1 || (m.cols % 256) != 0) {
                 return m;
             }
-            const bool ok = (target == repack::TypeRQ8) ? (m.type == 8) : (m.type == 8);
-            if (!ok) {
+            if (m.type != 8) {
                 return m;
             }
+            check_allocation(repack::repacked_bytes(m, target));
             void * dst       = nullptr;
             size_t out_bytes = 0;
             Matrix rm        = repack::repack_matrix(m, target, dst, out_bytes, stream);
@@ -1001,6 +1005,7 @@ struct Qwen4Engine::Impl {
         embedding = mat_from_shard0("token_embd.weight", kDim, vocab);
         head      = mat_from_shard0("output.weight", kDim, vocab);
         if (repack_head_type && (head.type == 8 || head.type == 13 || head.type == 14)) {
+            check_allocation(repack::repacked_bytes(head, repack_head_type));
             void * dst       = nullptr;
             size_t out_bytes = 0;
             head             = repack::repack_matrix(head, repack_head_type, dst, out_bytes, stream);

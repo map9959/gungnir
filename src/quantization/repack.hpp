@@ -121,6 +121,10 @@ q6k_to_mq4_sb_kernel(const unsigned char * __restrict__ src, unsigned char * __r
     pack_wave_mq4(val, g, lane, dst + sb * 144);
 }
 
+inline size_t repacked_bytes(Matrix src, int target_type) {
+    return target_type == TypeMQ4 ? mq4_bytes(src.rows, src.cols) : rq8_bytes(src.rows, src.cols);
+}
+
 inline Matrix repack_matrix(Matrix      src,
                             int         target_type,
                             void *&     dst_out,
@@ -136,7 +140,7 @@ inline Matrix repack_matrix(Matrix      src,
         throw std::invalid_argument("TypeMQ4 repacking requires Q8_0, Q5_K, or Q6_K source");
     }
     const size_t total_sbs = size_t(src.rows) * (size_t(src.cols) / 256);
-    out_bytes              = (target_type == TypeMQ4) ? mq4_bytes(src.rows, src.cols) : rq8_bytes(src.rows, src.cols);
+    out_bytes              = repacked_bytes(src, target_type);
     void * dst             = nullptr;
     if (hipMalloc(&dst, out_bytes) != hipSuccess) {
         throw std::runtime_error("hipMalloc failed during load-time weight repacking");

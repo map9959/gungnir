@@ -547,7 +547,7 @@ int main(int argc, char ** argv) try {
     if (argc < 2 || std::string(argv[1]) == "--help") {
         std::fprintf(stderr,
                      "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--four|--wide] "
-                     "[--mtp] [--long] [--scheduler]\n",
+                     "[--mtp] [--long] [--scheduler] [--check-reserve]\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
     }
@@ -561,7 +561,20 @@ int main(int argc, char ** argv) try {
     bool stress            = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--scheduler") {
+        if (arg == "--check-reserve") {
+            cfg.parallel             = 1;
+            cfg.memory_reserve_bytes = size_t(128) << 30;
+            try {
+                Engine rejected(cfg);
+            } catch (const std::runtime_error & e) {
+                if (std::string(e.what()).find("reserve") == std::string::npos) {
+                    throw;
+                }
+                std::puts("PASS: single-stream reserve enforced");
+                return 0;
+            }
+            throw std::runtime_error("admitted impossible single-stream reserve");
+        } else if (arg == "--scheduler") {
             stress = true;
         } else if (arg == "--cooperative") {
             cfg.batch_cooperative = true;
