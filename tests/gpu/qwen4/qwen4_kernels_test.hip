@@ -2153,6 +2153,43 @@ void test_gated_prefill() {
     }
 }
 
+__global__ void combine_reference(const float * so,
+                                  const float * eo,
+                                  const float * weights,
+                                  const float * gate,
+                                  float *       out) {
+    const int t = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+    float     sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sum = fmaf(eo[(t * 8 + k) * kDim + d], weights[t * 8 + k], sum);
+    }
+    out[t * kDim + d] = fmaf(so[t * kDim + d], 1.f / (1.f + expf(-gate[t])), sum);
+}
+
+template <int T> void test_shared_down(Matrix w, const int8_t * q, const float * scale) {
+    constexpr int      n = T * kDim;
+    std::vector<float> data(n * 8 + T * 9);
+    for (int i = 0; i < int(data.size()); ++i) {
+        data[i] = det(i);
+    }
+    float * buf;
+    check_hip(hipMalloc(&buf, (data.size() + 3 * n) * sizeof(float)), "down scratch");
+    check_hip(hipMemcpy(buf, data.data(), data.size() * sizeof(float), hipMemcpyHostToDevice), "down inputs");
+    float *weights = buf + 8 * n, *gate = weights + T * 8, *so = gate + T, *ref = so + n, *got = ref + n;
+    qwen4_q8_gemv_kernel<T><<<kDim / 4, 128>>>(w, q, scale, so);
+    combine_reference<<<dim3(kDim / 256, T), 256>>>(so, buf, weights, gate, ref);
+    check_hip(hipMemset(got, 0xff, n * sizeof(float)), "poison down");
+    qwen4_q8_gemv_kernel<T, false, true><<<kDim / 8, 256>>>(w, q, scale, got, {}, nullptr, buf, weights, gate);
+    check_hip(hipMemcpy(data.data(), ref, 2 * n * sizeof(float), hipMemcpyDeviceToHost), "down outputs");
+    check_hip(hipFree(buf), "down scratch");
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(data[i]) || data[i] != data[n + i]) {
+            throw std::runtime_error("fused shared down mismatch");
+        }
+    }
+}
+
 void test_shared_gu_silu_128cta() {
     constexpr int        kMaxT = 16;
     std::vector<uint8_t> hwg(size_t(512) * 64 * 34), hwu(size_t(512) * 64 * 34);
@@ -2203,6 +2240,11 @@ void test_shared_gu_silu_128cta() {
     check_hip(hipMemcpy(dxq, hxq.data(), hxq.size(), hipMemcpyHostToDevice), "sh128 xq h2d");
     check_hip(hipMemcpy(dxd, hxd.data(), hxd.size() * 4, hipMemcpyHostToDevice), "sh128 xd h2d");
     check_hip(hipMemset(ddone, 0, 16 * sizeof(int)), "sh128 done zero");
+    // Reinterpret the same Q8_0 blocks as the transposed shape.
+    Matrix down{ dwg, 8, 512, kDim, 1, hwg.size() };
+    test_shared_down<2>(down, dxq, dxd);
+    test_shared_down<3>(down, dxq, dxd);
+    test_shared_down<4>(down, dxq, dxd);
 
     Matrix mg_q8{ dwg, 8, kDim, 512, 1, hwg.size() };
     Matrix mu_q8{ dwu, 8, kDim, 512, 1, hwu.size() };

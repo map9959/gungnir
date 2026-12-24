@@ -2470,6 +2470,15 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    static bool combine_shared_down(Matrix w, int rows) {
+        return rows >= 2 && rows <= 4 && w.type == 8 && w.cols == 512 && w.rows == kDim;
+    }
+
+    template <int T> void shared_down(Matrix w) {
+        qwen4_q8_gemv_kernel<T, false, true>
+            <<<kDim / 8, 256, 0, stream>>>(w, d_sa_q8, d_sa_d, d_block_out, {}, nullptr, d_eo, d_top_w, d_sh_router);
+    }
+
     void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens) {
         auto supported = [](Matrix w) {
             return w.type >= 12 && w.type <= 14;
@@ -2505,6 +2514,16 @@ struct Qwen4Engine::Impl {
                                                                                n_tokens * 8 * 16);
             }
             project_groups<true>(lw.exp_down, d_ea_q8, d_ea_d, d_eo, n_tokens);
+            if (combine_shared_down(lw.sh_down, n_tokens)) {
+                if (n_tokens == 2) {
+                    shared_down<2>(lw.sh_down);
+                } else if (n_tokens == 3) {
+                    shared_down<3>(lw.sh_down);
+                } else {
+                    shared_down<4>(lw.sh_down);
+                }
+                return;
+            }
             qwen4_ffn_combine_decode_kernel<<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(
                 d_eo, d_top_w, d_so, d_sh_router, d_block_out, n_tokens);
         } else {
@@ -2578,7 +2597,9 @@ struct Qwen4Engine::Impl {
             qwen4_silu_mul_quant_kernel<<<(n_tokens * 16 + 7) / 8, 256, 0, stream>>>(d_sg, d_su, d_sa_q8, d_sa_d,
                                                                                      n_tokens * 16);
         }
-        project_dense(lw.sh_down, d_sa_q8, d_sa_d, d_so, n_tokens);
+        if (!grouped || !combine_shared_down(lw.sh_down, n_tokens)) {
+            project_dense(lw.sh_down, d_sa_q8, d_sa_d, d_so, n_tokens);
+        }
         if (grouped) {
             return;
         }

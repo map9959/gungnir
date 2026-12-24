@@ -3032,16 +3032,20 @@ inline void dispatch_q6k_wmma(Matrix         w,
 
 // Fast Q8_0 GEMV for T=1..3 decode: 0 LDS, ~24 VGPRs, 64-bit global_load_dwordx2 + sdot4.
 // Grid: (w.rows + 3) / 4, Block: 128 (4 waves = 4 output rows/CTA).
-template <int T, bool GDN = false>
-__global__ __launch_bounds__(128) void qwen4_q8_gemv_kernel(Matrix w,
-                                                            const int8_t * __restrict__ x_q8,
-                                                            const float * __restrict__ x_d,
-                                                            float * out,
-                                                            Matrix  ba  = {},
-                                                            float * aux = nullptr) {
+template <int T, bool GDN = false, bool Combine = false>
+__global__ __launch_bounds__(Combine ? 256 : 128) void qwen4_q8_gemv_kernel(Matrix w,
+                                                                            const int8_t * __restrict__ x_q8,
+                                                                            const float * __restrict__ x_d,
+                                                                            float *       out,
+                                                                            Matrix        ba      = {},
+                                                                            float *       aux     = nullptr,
+                                                                            const float * eo      = nullptr,
+                                                                            const float * weights = nullptr,
+                                                                            const float * gate    = nullptr) {
+    static_assert(!Combine || (!GDN && T >= 2 && T <= 4));
     const int wave = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
-    int       row  = int(blockIdx.x) * 4 + wave;
+    int       row  = int(blockIdx.x) * (Combine ? 8 : 4) + wave;
     if constexpr (GDN) {
         if (row >= 12288) {
             row -= 12288;
@@ -3052,7 +3056,7 @@ __global__ __launch_bounds__(128) void qwen4_q8_gemv_kernel(Matrix w,
     if (row >= w.rows) {
         return;
     }
-    const int             groups  = w.cols >> 5;
+    const int             groups  = Combine ? 16 : w.cols >> 5;
     const int             g_sub   = lane >> 2;  // 0..7
     const int             sub     = lane & 3;   // 0..3
     const unsigned char * row_ptr = static_cast<const unsigned char *>(w.data) + size_t(row) * groups * 34;
@@ -3080,11 +3084,34 @@ __global__ __launch_bounds__(128) void qwen4_q8_gemv_kernel(Matrix w,
             }
         }
     }
+    if constexpr (Combine) {
+        // Exactly eight complete rows per CTA. Transpose the wave sums so
+        // each token wave reads contiguous routed channels in rank order.
+        __shared__ float shared[T][8];
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-        const float sum = q4_wave_sum(acc[t]);
-        if (lane == 0) {
-            out[size_t(t) * w.rows + row] = sum;
+        for (int t = 0; t < T; ++t) {
+            const float sum = q4_wave_sum(acc[t]);
+            if (!lane) {
+                shared[t][wave] = sum;
+            }
+        }
+        __syncthreads();
+        if (wave < T && lane < 8) {
+            const int d   = int(blockIdx.x) * 8 + lane;
+            float     sum = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                sum = fmaf(eo[(wave * 8 + k) * kDim + d], weights[wave * 8 + k], sum);
+            }
+            out[wave * kDim + d] = fmaf(shared[wave][lane], 1.f / (1.f + expf(-gate[wave])), sum);
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float sum = q4_wave_sum(acc[t]);
+            if (lane == 0) {
+                out[size_t(t) * w.rows + row] = sum;
+            }
         }
     }
 }
