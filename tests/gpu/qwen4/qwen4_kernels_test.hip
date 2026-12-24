@@ -476,7 +476,7 @@ template <int Type> __global__ void check_gate_words(const unsigned char * data,
 }
 
 template <int Type> void test_gate_words() {
-    std::vector<unsigned char> bytes(16 * m4::device::Format<Type>::bytes + 4);
+    std::vector<unsigned char> bytes(16 * m4::device::Format<Type>::bytes + 12);
     for (int i = 0; i < int(bytes.size()); ++i) {
         bytes[i] = uint8_t(127 * (1 + det(i)));
     }
@@ -486,7 +486,7 @@ template <int Type> void test_gate_words() {
     check_hip(hipMemcpy(data, bytes.data(), bytes.size(), hipMemcpyHostToDevice), "gate bytes");
     check_hip(hipMalloc(&errors, sizeof(unsigned)), "gate errors");
     check_hip(hipMemset(errors, 0, sizeof(unsigned)), "clear gate errors");
-    for (int offset : { 0, 4 }) {
+    for (int offset : { 0, 4, 8, 12 }) {
         check_gate_words<Type><<<1, 256>>>(data + offset, errors);
         check_hip(hipGetLastError(), "check gate words");
     }

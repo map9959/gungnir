@@ -217,12 +217,14 @@ template <int Type, bool StreamGate = false> struct KFragment {
         const auto * p = reinterpret_cast<const unsigned *>(bytes);
         if constexpr (StreamGate) {
             // All lanes in a half-wave request the same 16-byte header.
-            uint4 header;
-            std::memcpy(&header, p, sizeof(header));
-            dh = header.x;
-            a  = header.y;
-            b  = header.z;
-            c  = header.w;
+            // A native vector keeps the request together through scalarization.
+            // GGUF slices guarantee only word alignment.
+            typedef unsigned Header __attribute__((ext_vector_type(4), aligned(4), may_alias));
+            const auto       header = *reinterpret_cast<const Header *>(p);
+            dh                      = header.x;
+            a                       = header.y;
+            b                       = header.z;
+            c                       = header.w;
         } else {
             const unsigned meta = sub < 4 ? p[sub] : 0;
             dh                  = __shfl(meta, 0, 16);
@@ -233,9 +235,9 @@ template <int Type, bool StreamGate = false> struct KFragment {
         if constexpr (StreamGate && Type == 12) {
             // Load consecutive pairs, then recover the original dot-product
             // order. Both words must be available to every shuffle source.
-            uint2 pair;
-            std::memcpy(&pair, p + 4 + 2 * sub, sizeof(pair));
-            const int owner = (sub / 4) * 4 + (sub % 4) / 2;
+            typedef unsigned Pair __attribute__((ext_vector_type(2), aligned(4), may_alias));
+            const auto       pair  = *reinterpret_cast<const Pair *>(p + 4 + 2 * sub);
+            const int        owner = (sub / 4) * 4 + (sub % 4) / 2;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const unsigned lo = __shfl(pair.x, owner + 2 * j, 16);
