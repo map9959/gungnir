@@ -59,9 +59,11 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
-[Phase 14 qualification](docs/phase14-qualification.md) is in progress.
-The log separates native checkpoints from isolated experiments and records
-which candidates failed numerical checks.
+[Phase 14 qualification](docs/phase14-qualification.md) measured **78.19 tok/s**
+on the native essay (+11.7% vs Phase 13), **78.01 tok/s** on HTTP short
+decode and **146.60 tok/s** across four HTTP streams. The 32K HTTP run
+delivered first text in 15.35 s with zero process major faults. Loom
+remains faster, and independent CPU parity remains open.
 
 [Phase 13](docs/phase13.md#integrated-qualification-gung-329) fused
 expert selection with grouping and combined the GDN input projections.

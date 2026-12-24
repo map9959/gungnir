@@ -1,5 +1,82 @@
 # Phase 14 qualification log
 
+## Outcome
+
+The integration branch retains all seven Tier 1 changes, the GDN race
+fix, the [compact draft head](phase14-draft-head.md) and the reduced
+sparse attention change. Target verification still covers all 248,320
+rows. Short decode reached the 78 tok/s milestone. Four-stream and
+prefill targets remain open.
+
+### Same-hardware HTTP results
+
+Rates in tok/s. Phase 13 uses the [longer repeats](phase13.md) for
+short and four-stream decode. Loom 0.3.0 (`da364845`) is the previously
+measured control on the same machine and model. These were separate
+server sessions, so differences include runtime and scheduling effects.
+
+| Workload | Phase 13 | Phase 14 | Milestone | Loom |
+|---|---:|---:|---:|---:|
+| Short | 69.57–70.01 | 78.01 | 78 | 98.00 |
+| 2K | 69.12 | 81.30 | — | 101.28 |
+| 32K | 70.20 | 71.18 | — | 92.11 |
+| Four streams, steady | 129.25–130.11 | 146.60 | 155 | 218.77 |
+| 1K prefill | 2,315 | 2,349 | — | 3,262 |
+| 2K prefill | 2,540 | 2,578 | — | 3,125 |
+| 8K prefill | 2,440 | 2,464 | 2,700 | 3,463 |
+| 16K prefill | 2,289 | 2,301 | — | 3,397 |
+| 32K prefill | 2,166 | 2,173 | 2,350 | 3,080 |
+
+The complete panel ran on `b3dd39f`. Rows at 8K and above use the
+repeated measurements on `710785d`, which adds the sparse prefill
+change. Before that change, 8K/16K/32K prefill measured
+2,462/2,295/2,163 and 32K decode measured 71.38. The final 32K
+session recorded 15.35/15.26/15.27 s to first text, zero process major
+faults and 27.9 MiB read. The first decode was slower (59.08 tok/s).
+See [residency experiments](phase14-ple.md) for unrelated prompts.
+Four-stream steady decode had three valid passes, one major fault and
+329.5 MiB read. Median sampled power was about 85 W on these decode rows.
+
+All 344 timed burst and multi-turn requests completed. At 1/2/4/8/16
+clients Qwen4 delivered 62.99/99.57/150.79/187.44/245.65 tok/s and
+245.99 over three turns. Qwen3.6 delivered 80.92/93.18/144.19/181.71/
+235.17 and 234.59 over three turns. Burst rates include prefill.
+Separate MQ4 short/C4/8K results were 82.22/160.27/1,988. Hybrid short
+decode measured 76.96. Neither control contributes to the primary table.
+
+`710785d` passed 38/38 CTests, all 29 frozen comparisons (4,188/4,188
+tokens), ten pooled rollbacks, mixed wide contexts and all three
+byte-identical FP32 replays. Remote source, test, benchmark and top-level
+CMake file hashes matched the local checkout.
+
+## Paired Phase 13 comparison
+
+On `gfx1151`, Release, original Q4_K_XL with FP16 KV, depth three,
+65,536 draft rows plus special tokens and the full Q6_K target head,
+compare Phase 13 `1989120` with `b3dd39f` (GDN fix included, before
+the sparse prefill change). Each ABBA/BAAB leg used one warm-up and
+three timed runs. Values are medians of four leg medians with their ranges.
+
+| Native workload | Phase 13 tok/s | Phase 14 tok/s | Change |
+|---|---:|---:|---:|
+| 300-token essay | 69.992 (69.984–70.008) | 78.192 (78.137–78.205) | +11.7% |
+| 8K prefill | 2,431.95 (2,428.20–2,434.94) | 2,453.53 (2,452.16–2,454.78) | +0.89% |
+
+Essay acceptance rose from 148/307 (48.21%) to 150/301 (49.83%);
+cycles fell from 151 to 149. Separate AR, hybrid and Q8 KV controls
+measured 56.67, 77.14 and 77.29 tok/s respectively.
+
+`b3dd39f` passed 38 CTests, 29 frozen comparisons (4,188 tokens, zero
+reported prompt top-k KL), ten pooled sparse rollbacks, wide mixed
+context, and stalled-reader, cancellation and slot reuse on both models.
+All three corrected FP32 traces matched Phase 12 byte for byte.
+
+**Open accuracy issues:** The independent cached CPU checks still
+exceeded 0.001 nats at 51/64 prose, 20/64 code and 1/4 long positions.
+The cross-chunk greedy diagnostics remain 0/9 on Qwen4 A and 4/5 on
+Qwen3.6 B. See [reference protocol](phase13-quality.md). No equivalent
+forced-ID Loom full-logit traces were available for an accuracy ranking.
+
 ## Integration checkpoints
 
 The seven Tier 1 changes together (`229690e`) passed 38/38 CTests and

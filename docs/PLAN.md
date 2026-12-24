@@ -135,12 +135,13 @@ projections. Warm essay decode gained 0.87% over [Phase 12](phase12.md).
 Floating-point WMMA and cooperative HC trials missed promotion gates.
 Loom throughput, CPU parity and first-use paging remain open.
 
-### Phase 14 — [Qwen4 decode, residency and prefill](phase14-qualification.md) (In progress)
+### Phase 14 — [Qwen4 decode, residency and prefill](phase14-qualification.md) (Complete)
 
-The [Loom audit](loom-audit-summary.md) guides the kernel experiments.
-Keep full-vocabulary target verification and qualify draft changes separately.
-Compare each changed arithmetic path against all three held-out workloads
-before including it in the integrated HTTP panel.
+Retained the seven Tier 1 changes with a deferred GDN synchronization fix,
+the compact MTP draft head and reduced QSA prefill changes. Full-vocabulary
+target verification remains enabled. Short HTTP decode reached 78.01 tok/s.
+Four-stream throughput, prefill, CPU accuracy and [Loom](loom-audit-summary.md)
+parity remain open.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
