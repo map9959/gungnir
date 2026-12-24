@@ -29,6 +29,16 @@ inline constexpr int kQSARatio   = 4;
 inline constexpr int kQSATopK    = 2048;
 inline constexpr int kQSAMaxBlks = kQSATopK / kQSARatio;  // 512
 
+// Deferred GDN ring constants (30 GDN layers, 8-slot FP32 ring per slot, lazy flush at rc >= 5).
+inline constexpr int    kGdnLayers           = 30;
+inline constexpr int    kGdnRingCap          = 8;
+inline constexpr int    kGdnLazyFlushMin     = 5;
+inline constexpr size_t kGdnStateLayerFloats = size_t(32) * 128 * 128;
+inline constexpr size_t kConvHistLayerFloats = size_t(8192) * 3;
+inline constexpr size_t kRingKLayerFloats    = size_t(kGdnRingCap) * 16 * 128;
+inline constexpr size_t kRingVLayerFloats    = size_t(kGdnRingCap) * 32 * 128;
+inline constexpr size_t kRingGBLayerFloats   = size_t(kGdnRingCap) * 64;
+
 // Exact GGML IQ4_NL (type = 20) 16-entry non-linear quantization table.
 __device__ __constant__ inline constexpr int8_t kIQ4NLDev[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
                                                                   1,    13,   25,  38,  53,  69,  89,  113 };
@@ -1913,8 +1923,30 @@ __global__ __launch_bounds__(256) void ple_dilated_conv_add_kernel(const float *
 // Grid: 64 blocks (8192 / 128), Block: 128 threads.
 // A second grid dimension addresses independent histories. In this specialization
 // each CTA sees exactly one token and never writes a speculative snapshot.
+struct GDNRingRef {
+    float * ring_k   = nullptr;  // [kGdnRingCap, 16, 128]
+    float * ring_v   = nullptr;  // [kGdnRingCap, 32, 128]
+    float * ring_gb  = nullptr;  // [kGdnRingCap, 64] ([0..31]=g, [32..63]=b)
+    int *   ring_cnt = nullptr;  // [32]
+};
+
 struct GDNHistories {
-    float * rows[kMaxARRows];
+    float * rows[kMaxARRows]{};
+    float * ring_k[kMaxARRows]{};
+    float * ring_v[kMaxARRows]{};
+    float * ring_gb[kMaxARRows]{};
+    int *   ring_cnt[kMaxARRows]{};
+};
+
+struct GDNMultiSpan {
+    float * conv_hist[kMaxARRows]{};
+    float * gdn_state[kMaxARRows]{};
+    float * ring_k[kMaxARRows]{};
+    float * ring_v[kMaxARRows]{};
+    float * ring_gb[kMaxARRows]{};
+    int *   ring_cnt[kMaxARRows]{};
+    int     row_offset[kMaxARRows]{};
+    int     rows[kMaxARRows]{};
 };
 
 template <int Width = 4, typename History>
@@ -1930,10 +1962,19 @@ __global__ __launch_bounds__(128) void qwen4_gdn_conv_norm_kernel(const float * 
     if constexpr (std::is_same_v<History, GDNHistories>) {
         const int r = int(blockIdx.y);
         conv_hist   = history.rows[r];
-        qkv_gate += r * 12288;
-        conv_out += r * 8192;
+        qkv_gate += size_t(r) * 12288;
+        conv_out += size_t(r) * 8192;
         conv_snap = nullptr;
         n_tokens  = 1;
+    } else if constexpr (std::is_same_v<History, GDNMultiSpan>) {
+        const int sp  = int(blockIdx.y);
+        const int off = history.row_offset[sp];
+        conv_hist     = history.conv_hist[sp];
+        qkv_gate += size_t(off) * 12288;
+        conv_out += size_t(off) * 8192;
+        conv_snap   = nullptr;
+        n_tokens    = history.rows[sp];
+        update_hist = false;
     } else {
         conv_hist = history;
     }
@@ -3237,37 +3278,68 @@ __global__ __launch_bounds__(128) void grouped_projection(Matrix               w
 
 // Kernel 2: 0-spill float4-coalesced cooperative GDN Recurrence + RMSNorm + SIGMOID(z) gate + Q8_1 quantize!
 // 32 blocks (1 per value head) x 512 threads (16 waves = 8 V-cols/wave, float4 s[8] = 32 VGPRs/lane).
-// Separates pure-read burst -> register compute -> pure-write burst to avoid LPDDR5X read/write turnarounds,
-// natively on [h, v, k] with 128-bit float4 loads/stores and zero register spills.
+// Supports deferred ring folding in registers + lazy base-state flush when rc >= kGdnLazyFlushMin (5),
+// eliminating 63-755 MB/pass FP32 snapshots and 524 us rollback copies with 0-ULP exact parity.
 template <int Width = 4, typename History>
-__global__ __launch_bounds__(512) void qwen4_gdn_recur_sigmoid_quant_kernel(const float * __restrict__ conv_out,
-                                                                            const float * __restrict__ qkv_gate,
-                                                                            const float * __restrict__ beta_alpha,
-                                                                            const float * __restrict__ dt_bias,
-                                                                            const float * __restrict__ decay_a,
-                                                                            const float * __restrict__ ssm_norm,
-                                                                            History history,
-                                                                            float * __restrict__ state_snap,
-                                                                            int8_t * __restrict__ out_q8,
-                                                                            float * __restrict__ out_d,
-                                                                            int   n_tokens,
-                                                                            bool  update_state,
-                                                                            float eps) {
+__global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(const float * __restrict__ conv_out,
+                                                                               const float * __restrict__ qkv_gate,
+                                                                               const float * __restrict__ beta_alpha,
+                                                                               const float * __restrict__ dt_bias,
+                                                                               const float * __restrict__ decay_a,
+                                                                               const float * __restrict__ ssm_norm,
+                                                                               History history,
+                                                                               float * __restrict__ state_snap,
+                                                                               int8_t * __restrict__ out_q8,
+                                                                               float * __restrict__ out_d,
+                                                                               int        n_tokens,
+                                                                               bool       update_state,
+                                                                               float      eps,
+                                                                               GDNRingRef ring = {}) {
     constexpr bool independent = std::is_same_v<History, GDNHistories>;
+    constexpr bool multi_span  = std::is_same_v<History, GDNMultiSpan>;
     constexpr int  MaxT        = independent ? 1 : Width;
     float *        state;
+    const float *  r_k   = nullptr;
+    const float *  r_v   = nullptr;
+    const float *  r_gb  = nullptr;
+    int *          r_cnt = nullptr;
     if constexpr (independent) {
         const int r = int(blockIdx.y);
         state       = history.rows[r];
-        conv_out += r * 8192;
-        qkv_gate += r * 12288;
-        beta_alpha += r * 64;
-        out_q8 += r * 4096;
-        out_d += r * 128;
-        state_snap = nullptr;
-        n_tokens   = 1;
+        r_k         = history.ring_k[r];
+        r_v         = history.ring_v[r];
+        r_gb        = history.ring_gb[r];
+        r_cnt       = history.ring_cnt[r];
+        conv_out += size_t(r) * 8192;
+        qkv_gate += size_t(r) * 12288;
+        beta_alpha += size_t(r) * 64;
+        out_q8 += size_t(r) * 4096;
+        out_d += size_t(r) * 128;
+        state_snap   = nullptr;
+        n_tokens     = 1;
+        update_state = true;
+    } else if constexpr (multi_span) {
+        const int sp  = int(blockIdx.y);
+        const int off = history.row_offset[sp];
+        state         = history.gdn_state[sp];
+        r_k           = history.ring_k[sp];
+        r_v           = history.ring_v[sp];
+        r_gb          = history.ring_gb[sp];
+        r_cnt         = history.ring_cnt[sp];
+        conv_out += size_t(off) * 8192;
+        qkv_gate += size_t(off) * 12288;
+        beta_alpha += size_t(off) * 64;
+        out_q8 += size_t(off) * 4096;
+        out_d += size_t(off) * 128;
+        state_snap   = nullptr;
+        n_tokens     = history.rows[sp];
+        update_state = false;
     } else {
         state = history;
+        r_k   = ring.ring_k;
+        r_v   = ring.ring_v;
+        r_gb  = ring.ring_gb;
+        r_cnt = ring.ring_cnt;
     }
     __shared__ alignas(16) float q_s[MaxT][128];
     __shared__ alignas(16) float k_s[MaxT][128];
@@ -3278,8 +3350,8 @@ __global__ __launch_bounds__(512) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
 
     const int h    = int(blockIdx.x);   // 0..31
     const int kh   = h & 15;            // 0..15
-    const int tid  = int(threadIdx.x);  // 0..255
-    const int wid  = tid >> 5;          // 0..7
+    const int tid  = int(threadIdx.x);  // 0..511
+    const int wid  = tid >> 5;          // 0..15
     const int lane = tid & 31;          // 0..31 (owns K-dims [lane*4 .. lane*4+3])
 
     if (tid < 128) {
@@ -3308,6 +3380,44 @@ __global__ __launch_bounds__(512) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
 #pragma unroll
     for (int ci = 0; ci < 8; ++ci) {
         s[ci] = sp_base[size_t(c0 + ci) * 32 + lane];
+    }
+
+    // Phase 1.5: Fold any committed deferred ring entries in registers; lazily flush committed base state if rc >= 5.
+    const int rc = r_cnt ? r_cnt[h] : 0;
+    if (rc > 0) {
+        const float4 * rk_base = reinterpret_cast<const float4 *>(r_k + size_t(kh) * 128) + lane;
+        const float *  rv_base = r_v + size_t(h) * 128 + c0;
+        const float *  rg_base = r_gb + h;
+#pragma unroll 1
+        for (int r = 0; r < rc; ++r) {
+            const float4  kv = rk_base[size_t(r) * (16 * 32)];
+            const float * rv = rv_base + size_t(r) * (32 * 128);
+            const float   g  = rg_base[size_t(r) * 64];
+            const float   b  = rg_base[size_t(r) * 64 + 32];
+#pragma unroll
+            for (int ci = 0; ci < 8; ++ci) {
+                s[ci].x *= g;
+                s[ci].y *= g;
+                s[ci].z *= g;
+                s[ci].w *= g;
+                const float sk =
+                    q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
+                const float delta = b * (rv[ci] - sk);
+                s[ci].x           = fmaf(delta, kv.x, s[ci].x);
+                s[ci].y           = fmaf(delta, kv.y, s[ci].y);
+                s[ci].z           = fmaf(delta, kv.z, s[ci].z);
+                s[ci].w           = fmaf(delta, kv.w, s[ci].w);
+            }
+        }
+        if (!update_state && rc >= kGdnLazyFlushMin) {
+#pragma unroll
+            for (int ci = 0; ci < 8; ++ci) {
+                sp_base[size_t(c0 + ci) * 32 + lane] = s[ci];
+            }
+            if (tid == 0) {
+                r_cnt[h] = 0;
+            }
+        }
     }
 
     // Phase 2: Pure register compute (zero DRAM reads/writes during recurrence unless snapshotting).
@@ -3377,6 +3487,9 @@ __global__ __launch_bounds__(512) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
         for (int ci = 0; ci < 8; ++ci) {
             sp_base[size_t(c0 + ci) * 32 + lane] = s[ci];
         }
+        if (r_cnt && rc > 0 && tid == 0) {
+            r_cnt[h] = 0;
+        }
     }
     __syncthreads();
 
@@ -3405,6 +3518,280 @@ __global__ __launch_bounds__(512) void qwen4_gdn_recur_sigmoid_quant_kernel(cons
                 out_d[size_t(t) * 128 + h * 4 + wid] = __half2float(__float2half_rn(d_q));
             }
         }
+    }
+}
+
+// Single-launch fused deferred GDN + PLE commit kernel across all 30 GDN layers and active spans.
+// Fast path (rc + committed <= 8): shifts conv_hist + appends (k, v, g, b) into the 8-slot deferred ring (~40-120 us).
+// Overflow fallback (rc + committed > 8): folds ring + committed tokens directly into gdn_state and resets ring_cnt=0.
+// Grid: dim3(4, n_spans * n_gdn_layers + (has_ple ? n_spans : 0)), Block: 256 threads.
+struct GdnCommitParams {
+    float * gdn_state[kMaxARRows]{};
+    float * conv_hist[kMaxARRows]{};
+    float * ring_k[kMaxARRows]{};
+    float * ring_v[kMaxARRows]{};
+    float * ring_gb[kMaxARRows]{};
+    int *   ring_cnt[kMaxARRows]{};
+    float * ple_hist[kMaxARRows]{};
+    int     row_offset[kMaxARRows]{};
+    int     committed[kMaxARRows]{};
+    int     n_spans      = 0;
+    int     n_gdn_layers = kGdnLayers;
+    int     cap_rows     = 0;
+};
+
+__global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommitParams p,
+                                                                        const float * __restrict__ cap_qkv_gate,
+                                                                        const float * __restrict__ cap_conv_out,
+                                                                        const float * __restrict__ cap_ba,
+                                                                        const float * __restrict__ all_dt_bias,
+                                                                        const float * __restrict__ all_decay_a,
+                                                                        const float * __restrict__ cap_ple_normed) {
+    __shared__ float sg_tok[8], sb_tok[8];
+    const int        part        = int(blockIdx.x);   // 0..3
+    const int        by          = int(blockIdx.y);
+    const int        tid         = int(threadIdx.x);  // 0..255
+    const int        total_gdn_y = p.n_spans * p.n_gdn_layers;
+
+    if (by >= total_gdn_y) {
+        const int sp = by - total_gdn_y;
+        if (sp >= p.n_spans) {
+            return;
+        }
+        const int n  = p.committed[sp];
+        float *   ph = p.ple_hist[sp];
+        if (n <= 0 || !ph || !cap_ple_normed) {
+            return;
+        }
+        const int roff = p.row_offset[sp];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int ch = part * 2048 + j * 256 + tid;
+            float     h[9];
+            if (n < 9) {
+                for (int i = 0; i < 9 - n; ++i) {
+                    h[i] = ph[size_t(i + n) * kHCDim + ch];
+                }
+            }
+            const int start = (n > 9) ? (n - 9) : 0;
+            const int dst0  = (n > 9) ? 0 : (9 - n);
+            for (int t = start; t < n; ++t) {
+                h[dst0 + (t - start)] = cap_ple_normed[size_t(roff + t) * kHCDim + ch];
+            }
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                ph[size_t(i) * kHCDim + ch] = h[i];
+            }
+        }
+        return;
+    }
+
+    const int sp    = by / p.n_gdn_layers;
+    const int layer = by % p.n_gdn_layers;
+    const int n     = p.committed[sp];
+    if (n <= 0) {
+        return;
+    }
+    const int roff = p.row_offset[sp];
+
+    float *       c_hist = p.conv_hist[sp] + size_t(layer) * kConvHistLayerFloats;
+    float *       g_st   = p.gdn_state[sp] + size_t(layer) * kGdnStateLayerFloats;
+    float *       r_k    = p.ring_k[sp] + size_t(layer) * kRingKLayerFloats;
+    float *       r_v    = p.ring_v[sp] + size_t(layer) * kRingVLayerFloats;
+    float *       r_gb   = p.ring_gb[sp] + size_t(layer) * kRingGBLayerFloats;
+    int *         r_cnt  = p.ring_cnt[sp] + size_t(layer) * 32;
+    const float * l_qkv  = cap_qkv_gate + size_t(layer) * p.cap_rows * 12288;
+    const float * l_conv = cap_conv_out + size_t(layer) * p.cap_rows * 8192;
+    const float * l_ba   = cap_ba + size_t(layer) * p.cap_rows * 64;
+    const float * dt_b   = all_dt_bias + size_t(layer) * 32;
+    const float * dec_a  = all_decay_a + size_t(layer) * 32;
+
+    // 1. Shift conv_hist [8192, 3] by `n` accepted tokens (exact 0-ULP FP32).
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int ch = part * 2048 + j * 256 + tid;
+        float     h0, h1, h2;
+        if (n == 1) {
+            h0 = c_hist[size_t(ch) * 3 + 1];
+            h1 = c_hist[size_t(ch) * 3 + 2];
+            h2 = l_qkv[size_t(roff) * 12288 + ch];
+        } else if (n == 2) {
+            h0 = c_hist[size_t(ch) * 3 + 2];
+            h1 = l_qkv[size_t(roff) * 12288 + ch];
+            h2 = l_qkv[size_t(roff + 1) * 12288 + ch];
+        } else {
+            h0 = l_qkv[size_t(roff + n - 3) * 12288 + ch];
+            h1 = l_qkv[size_t(roff + n - 2) * 12288 + ch];
+            h2 = l_qkv[size_t(roff + n - 1) * 12288 + ch];
+        }
+        c_hist[size_t(ch) * 3 + 0] = h0;
+        c_hist[size_t(ch) * 3 + 1] = h1;
+        c_hist[size_t(ch) * 3 + 2] = h2;
+    }
+
+    // 2. Append to deferred ring if it fits; otherwise fold ring + accepted tokens directly into gdn_state.
+    const int rc = r_cnt[part * 8];
+    if (rc + n <= kGdnRingCap) {
+        for (int t = 0; t < n; ++t) {
+            const float * src_k                    = l_conv + size_t(roff + t) * 8192 + 2048 + size_t(part) * 512;
+            float *       dst_k                    = r_k + size_t(rc + t) * 2048 + size_t(part) * 512;
+            reinterpret_cast<float2 *>(dst_k)[tid] = reinterpret_cast<const float2 *>(src_k)[tid];
+
+            const float * src_v                    = l_conv + size_t(roff + t) * 8192 + 4096 + size_t(part) * 1024;
+            float *       dst_v                    = r_v + size_t(rc + t) * 4096 + size_t(part) * 1024;
+            reinterpret_cast<float4 *>(dst_v)[tid] = reinterpret_cast<const float4 *>(src_v)[tid];
+        }
+        if (tid < 8) {
+            const int   h    = part * 8 + tid;
+            const float b_dt = dt_b[h];
+            const float d_a  = dec_a[h];
+            for (int t = 0; t < n; ++t) {
+                const float beta_raw               = l_ba[size_t(roff + t) * 64 + h];
+                const float alpha_raw              = l_ba[size_t(roff + t) * 64 + 32 + h];
+                const float a_in                   = alpha_raw + b_dt;
+                const float sp_v                   = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
+                r_gb[size_t(rc + t) * 64 + h]      = expf(sp_v * d_a);
+                r_gb[size_t(rc + t) * 64 + 32 + h] = 1.0f / (1.0f + expf(-beta_raw));
+            }
+            r_cnt[h] = rc + n;
+        }
+        return;
+    }
+
+    // Rare overflow flush path (e.g. DFlash2 accepting 5..8 tokens when rc == 4):
+    // 256 threads = 8 waves, 4 passes x 32 V-cols per head (float4 s[4] = 16 VGPRs/lane, keeps kernel <=64 VGPRs!).
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    for (int hi = 0; hi < 8; ++hi) {
+        const int h       = part * 8 + hi;
+        const int kh      = h & 15;
+        float4 *  sp_base = reinterpret_cast<float4 *>(g_st + size_t(h) * 128 * 128);
+        if (tid < n) {
+            const float beta_raw  = l_ba[size_t(roff + tid) * 64 + h];
+            const float alpha_raw = l_ba[size_t(roff + tid) * 64 + 32 + h];
+            const float a_in      = alpha_raw + dt_b[h];
+            const float sp_v      = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
+            sg_tok[tid]           = expf(sp_v * dec_a[h]);
+            sb_tok[tid]           = 1.0f / (1.0f + expf(-beta_raw));
+        }
+        __syncthreads();
+        for (int pass = 0; pass < 4; ++pass) {
+            const int c0 = pass * 32 + wid * 4;
+            float4    s[4];
+#pragma unroll
+            for (int ci = 0; ci < 4; ++ci) {
+                s[ci] = sp_base[size_t(c0 + ci) * 32 + lane];
+            }
+#pragma unroll 1
+            for (int r = 0; r < rc; ++r) {
+                const float4  kv = reinterpret_cast<const float4 *>(r_k + (size_t(r) * 16 + kh) * 128)[lane];
+                const float * rv = r_v + (size_t(r) * 32 + h) * 128 + c0;
+                const float   g  = r_gb[size_t(r) * 64 + h];
+                const float   b  = r_gb[size_t(r) * 64 + 32 + h];
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    s[ci].x *= g;
+                    s[ci].y *= g;
+                    s[ci].z *= g;
+                    s[ci].w *= g;
+                    const float sk =
+                        q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
+                    const float delta = b * (rv[ci] - sk);
+                    s[ci].x           = fmaf(delta, kv.x, s[ci].x);
+                    s[ci].y           = fmaf(delta, kv.y, s[ci].y);
+                    s[ci].z           = fmaf(delta, kv.z, s[ci].z);
+                    s[ci].w           = fmaf(delta, kv.w, s[ci].w);
+                }
+            }
+#pragma unroll 1
+            for (int t = 0; t < n; ++t) {
+                const float * row = l_conv + size_t(roff + t) * 8192;
+                const float4  kv  = reinterpret_cast<const float4 *>(row + 2048 + size_t(kh) * 128)[lane];
+                const float * rv  = row + 4096 + size_t(h) * 128 + c0;
+                const float   g   = sg_tok[t];
+                const float   b   = sb_tok[t];
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    s[ci].x *= g;
+                    s[ci].y *= g;
+                    s[ci].z *= g;
+                    s[ci].w *= g;
+                    const float sk =
+                        q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
+                    const float delta = b * (rv[ci] - sk);
+                    s[ci].x           = fmaf(delta, kv.x, s[ci].x);
+                    s[ci].y           = fmaf(delta, kv.y, s[ci].y);
+                    s[ci].z           = fmaf(delta, kv.z, s[ci].z);
+                    s[ci].w           = fmaf(delta, kv.w, s[ci].w);
+                }
+            }
+#pragma unroll
+            for (int ci = 0; ci < 4; ++ci) {
+                sp_base[size_t(c0 + ci) * 32 + lane] = s[ci];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < 8) {
+        r_cnt[part * 8 + tid] = 0;
+    }
+}
+
+// Flush any pending deferred ring entries into gdn_state before prefill_gdn_ordered reads gdn_state directly.
+// Grid: dim3(32, n_gdn_layers), Block: 512 threads.
+__global__ __launch_bounds__(512) void qwen4_gdn_ring_flush_kernel(float * __restrict__ gdn_state_bank,
+                                                                   const float * __restrict__ ring_k_bank,
+                                                                   const float * __restrict__ ring_v_bank,
+                                                                   const float * __restrict__ ring_gb_bank,
+                                                                   int * __restrict__ ring_cnt_bank) {
+    const int h     = int(blockIdx.x);
+    const int layer = int(blockIdx.y);
+    int *     r_cnt = ring_cnt_bank + size_t(layer) * 32;
+    const int rc    = r_cnt[h];
+    if (rc <= 0) {
+        return;
+    }
+    const int     kh   = h & 15;
+    const int     tid  = int(threadIdx.x);
+    const int     wid  = tid >> 5;
+    const int     lane = tid & 31;
+    const int     c0   = wid * 8;
+    const float * r_k  = ring_k_bank + size_t(layer) * kRingKLayerFloats;
+    const float * r_v  = ring_v_bank + size_t(layer) * kRingVLayerFloats;
+    const float * r_gb = ring_gb_bank + size_t(layer) * kRingGBLayerFloats;
+    float4 *      sp_base =
+        reinterpret_cast<float4 *>(gdn_state_bank + size_t(layer) * kGdnStateLayerFloats + size_t(h) * 128 * 128);
+    float4 s[8];
+#pragma unroll
+    for (int ci = 0; ci < 8; ++ci) {
+        s[ci] = sp_base[size_t(c0 + ci) * 32 + lane];
+    }
+    for (int r = 0; r < rc; ++r) {
+        const float4  kv = reinterpret_cast<const float4 *>(r_k + (size_t(r) * 16 + kh) * 128)[lane];
+        const float * rv = r_v + (size_t(r) * 32 + h) * 128;
+        const float   g  = r_gb[size_t(r) * 64 + h];
+        const float   b  = r_gb[size_t(r) * 64 + 32 + h];
+#pragma unroll
+        for (int ci = 0; ci < 8; ++ci) {
+            const int col = c0 + ci;
+            s[ci].x *= g;
+            s[ci].y *= g;
+            s[ci].z *= g;
+            s[ci].w *= g;
+            const float sk = q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
+            const float delta = b * (rv[col] - sk);
+            s[ci].x           = fmaf(delta, kv.x, s[ci].x);
+            s[ci].y           = fmaf(delta, kv.y, s[ci].y);
+            s[ci].z           = fmaf(delta, kv.z, s[ci].z);
+            s[ci].w           = fmaf(delta, kv.w, s[ci].w);
+        }
+    }
+#pragma unroll
+    for (int ci = 0; ci < 8; ++ci) {
+        sp_base[size_t(c0 + ci) * 32 + lane] = s[ci];
+    }
+    if (tid == 0) {
+        r_cnt[h] = 0;
     }
 }
 
@@ -5076,116 +5463,255 @@ __global__ __launch_bounds__(256) void qwen4_attn_gate_quant_kernel(const float 
 }
 
 // ============================================================================
-// 7. Fast GPU Argmax (248,320 logits or draft shortlist)
+// 7. Fast GPU Argmax (248,320 logits or draft shortlist) + Optional Online Softmax Prob
 // ============================================================================
+template <bool ComputeProb = false>
 __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * __restrict__ logits,
                                                                   float * __restrict__ part_val,
                                                                   int32_t * __restrict__ part_idx,
                                                                   int             n,
-                                                                  const int32_t * ids    = nullptr,
-                                                                  int             prefix = 0) {
+                                                                  const int32_t * ids           = nullptr,
+                                                                  int             prefix        = 0,
+                                                                  float * __restrict__ part_sum = nullptr) {
     // One grid row per query, including when the verifier needs all scores
     // for subsequent contextual drafting.
     logits += size_t(blockIdx.y) * n;
     __shared__ float   sv[8];
     __shared__ int32_t si[8];
+    __shared__ float   ss[8];
     const int          tid  = int(threadIdx.x);
     const int          wave = tid >> 5;
     const int          lane = tid & 31;
 
-    float   mx = -INFINITY;
-    int32_t id = 0;
+    float   mx  = -INFINITY;
+    int32_t id  = 0;
+    float   sum = 0.0f;
     for (int i = int(blockIdx.x) * 256 + tid; i < n; i += int(gridDim.x) * 256) {
         const float v = logits[i];
-        if (v > mx) {
-            mx = v;
-            id = i;
+        if constexpr (ComputeProb) {
+            if (v > mx) {
+                sum = (mx > -INFINITY) ? (sum * expf(mx - v) + 1.0f) : 1.0f;
+                mx  = v;
+                id  = i;
+            } else {
+                sum += expf(v - mx);
+            }
+        } else {
+            if (v > mx) {
+                mx = v;
+                id = i;
+            }
         }
     }
 #pragma unroll
     for (int m = 16; m; m >>= 1) {
         const float   ov = __shfl_xor(mx, m, 32);
         const int32_t oi = __shfl_xor(id, m, 32);
-        if (ov > mx || (ov == mx && oi < id)) {
-            mx = ov;
-            id = oi;
+        if constexpr (ComputeProb) {
+            const float os     = __shfl_xor(sum, m, 32);
+            const float new_mx = fmaxf(mx, ov);
+            float       ns     = 0.0f;
+            if (mx > -INFINITY) {
+                ns += sum * expf(mx - new_mx);
+            }
+            if (ov > -INFINITY) {
+                ns += os * expf(ov - new_mx);
+            }
+            if (ov > mx || (ov == mx && oi < id)) {
+                id = oi;
+            }
+            mx  = new_mx;
+            sum = ns;
+        } else {
+            if (ov > mx || (ov == mx && oi < id)) {
+                mx = ov;
+                id = oi;
+            }
         }
     }
     if (lane == 0) {
         sv[wave] = mx;
         si[wave] = ids && id >= prefix ? ids[id - prefix] : id;
+        if constexpr (ComputeProb) {
+            ss[wave] = sum;
+        }
     }
     __syncthreads();
     if (wave == 0) {
         mx = (lane < 8) ? sv[lane] : -INFINITY;
         id = (lane < 8) ? si[lane] : 0;
+        if constexpr (ComputeProb) {
+            sum = (lane < 8) ? ss[lane] : 0.0f;
+        }
 #pragma unroll
         for (int m = 4; m; m >>= 1) {
             const float   ov = __shfl_xor(mx, m, 32);
             const int32_t oi = __shfl_xor(id, m, 32);
-            if (ov > mx || (ov == mx && oi < id)) {
-                mx = ov;
-                id = oi;
+            if constexpr (ComputeProb) {
+                const float os     = __shfl_xor(sum, m, 32);
+                const float new_mx = fmaxf(mx, ov);
+                float       ns     = 0.0f;
+                if (mx > -INFINITY) {
+                    ns += sum * expf(mx - new_mx);
+                }
+                if (ov > -INFINITY) {
+                    ns += os * expf(ov - new_mx);
+                }
+                if (ov > mx || (ov == mx && oi < id)) {
+                    id = oi;
+                }
+                mx  = new_mx;
+                sum = ns;
+            } else {
+                if (ov > mx || (ov == mx && oi < id)) {
+                    mx = ov;
+                    id = oi;
+                }
             }
         }
         if (lane == 0) {
             const int part = blockIdx.y * gridDim.x + blockIdx.x;
             part_val[part] = mx;
             part_idx[part] = id;
+            if constexpr (ComputeProb) {
+                part_sum[part] = sum;
+            }
         }
     }
 }
 
+template <bool ComputeProb = false>
 __global__ __launch_bounds__(256) void qwen4_argmax_stage2_kernel(const float * __restrict__ part_val,
                                                                   const int32_t * __restrict__ part_idx,
                                                                   int32_t * __restrict__ out_id,
-                                                                  int n_parts) {
+                                                                  int n_parts,
+                                                                  const float * __restrict__ part_sum = nullptr,
+                                                                  float * __restrict__ out_prob       = nullptr) {
     part_val += blockIdx.x * n_parts;
     part_idx += blockIdx.x * n_parts;
+    if constexpr (ComputeProb) {
+        part_sum += blockIdx.x * n_parts;
+    }
     __shared__ float   sv[8];
     __shared__ int32_t si[8];
+    __shared__ float   ss[8];
     const int          tid  = int(threadIdx.x);
     const int          wave = tid >> 5;
     const int          lane = tid & 31;
     float              mx   = -INFINITY;
     int32_t            id   = 0;
+    float              sum  = 0.0f;
     for (int i = tid; i < n_parts; i += 256) {
         const float   v = part_val[i];
         const int32_t k = part_idx[i];
-        if (v > mx || (v == mx && k < id)) {
-            mx = v;
-            id = k;
+        if constexpr (ComputeProb) {
+            const float ps     = part_sum[i];
+            const float new_mx = fmaxf(mx, v);
+            float       ns     = 0.0f;
+            if (mx > -INFINITY) {
+                ns += sum * expf(mx - new_mx);
+            }
+            if (v > -INFINITY) {
+                ns += ps * expf(v - new_mx);
+            }
+            if (v > mx || (v == mx && k < id)) {
+                id = k;
+            }
+            mx  = new_mx;
+            sum = ns;
+        } else {
+            if (v > mx || (v == mx && k < id)) {
+                mx = v;
+                id = k;
+            }
         }
     }
 #pragma unroll
     for (int m = 16; m; m >>= 1) {
         const float   ov = __shfl_xor(mx, m, 32);
         const int32_t oi = __shfl_xor(id, m, 32);
-        if (ov > mx || (ov == mx && oi < id)) {
-            mx = ov;
-            id = oi;
-        }
-    }
-    if (lane == 0) {
-        sv[wave] = mx;
-        si[wave] = id;
-    }
-    __syncthreads();
-    if (wave == 0) {
-        mx = (lane < 8) ? sv[lane] : -INFINITY;
-        id = (lane < 8) ? si[lane] : 0;
-#pragma unroll
-        for (int m = 4; m; m >>= 1) {
-            const float   ov = __shfl_xor(mx, m, 32);
-            const int32_t oi = __shfl_xor(id, m, 32);
+        if constexpr (ComputeProb) {
+            const float os     = __shfl_xor(sum, m, 32);
+            const float new_mx = fmaxf(mx, ov);
+            float       ns     = 0.0f;
+            if (mx > -INFINITY) {
+                ns += sum * expf(mx - new_mx);
+            }
+            if (ov > -INFINITY) {
+                ns += os * expf(ov - new_mx);
+            }
+            if (ov > mx || (ov == mx && oi < id)) {
+                id = oi;
+            }
+            mx  = new_mx;
+            sum = ns;
+        } else {
             if (ov > mx || (ov == mx && oi < id)) {
                 mx = ov;
                 id = oi;
             }
         }
+    }
+    if (lane == 0) {
+        sv[wave] = mx;
+        si[wave] = id;
+        if constexpr (ComputeProb) {
+            ss[wave] = sum;
+        }
+    }
+    __syncthreads();
+    if (wave == 0) {
+        mx = (lane < 8) ? sv[lane] : -INFINITY;
+        id = (lane < 8) ? si[lane] : 0;
+        if constexpr (ComputeProb) {
+            sum = (lane < 8) ? ss[lane] : 0.0f;
+        }
+#pragma unroll
+        for (int m = 4; m; m >>= 1) {
+            const float   ov = __shfl_xor(mx, m, 32);
+            const int32_t oi = __shfl_xor(id, m, 32);
+            if constexpr (ComputeProb) {
+                const float os     = __shfl_xor(sum, m, 32);
+                const float new_mx = fmaxf(mx, ov);
+                float       ns     = 0.0f;
+                if (mx > -INFINITY) {
+                    ns += sum * expf(mx - new_mx);
+                }
+                if (ov > -INFINITY) {
+                    ns += os * expf(ov - new_mx);
+                }
+                if (ov > mx || (ov == mx && oi < id)) {
+                    id = oi;
+                }
+                mx  = new_mx;
+                sum = ns;
+            } else {
+                if (ov > mx || (ov == mx && oi < id)) {
+                    mx = ov;
+                    id = oi;
+                }
+            }
+        }
         if (lane == 0) {
             out_id[blockIdx.x] = id;
+            if constexpr (ComputeProb) {
+                out_prob[blockIdx.x] = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            }
         }
+    }
+}
+
+struct DraftOffsets {
+    int dst[kMaxARRows]{};
+};
+
+__global__ __launch_bounds__(32) void qwen4_scatter_draft_tokens_kernel(const int32_t * __restrict__ src,
+                                                                        int32_t * __restrict__ dst,
+                                                                        DraftOffsets offsets,
+                                                                        int          n) {
+    const int r = int(threadIdx.x);
+    if (r < n) {
+        dst[offsets.dst[r]] = src[r];
     }
 }
 

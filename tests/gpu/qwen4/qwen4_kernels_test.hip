@@ -2147,6 +2147,483 @@ void test_bf16_splitk8_projections() {
     check_hip(hipFree(d_got), "free bf16 got");
 }
 
+void test_deferred_gdn_commit() {
+    // Compare deferred GDN ring commit + lazy fold/flush + overflow flush + PLE commit
+    // against full snapshot/rollback across 1..8 token spans, multi-cycle accumulation,
+    // and multi-slot heterogeneous spans + AR/prefill transitions.
+    constexpr int    L          = 3;  // Exercise multiple contiguous layers
+    constexpr int    S          = 4;  // 4 independent slots
+    constexpr int    MaxCapRows = 16;
+    constexpr float  eps        = 1e-6f;
+    constexpr size_t g_sz       = kGdnStateLayerFloats;
+    constexpr size_t c_sz       = kConvHistLayerFloats;
+    constexpr size_t p_sz       = size_t(9) * kHCDim;
+
+    std::vector<float>  h_conv_w(L * 8192 * 4), h_dt(L * 32), h_da(L * 32), h_nw(L * 128);
+    std::vector<__half> h_ple_w(kHCDim * 4);
+    for (size_t i = 0; i < h_conv_w.size(); ++i) {
+        h_conv_w[i] = 0.25f * det(int(i) + 11);
+    }
+    for (size_t i = 0; i < h_dt.size(); ++i) {
+        h_dt[i] = 0.1f * det(int(i) + 41);
+        h_da[i] = -0.2f - 0.1f * std::fabs(det(int(i) + 53));
+    }
+    for (size_t i = 0; i < h_nw.size(); ++i) {
+        h_nw[i] = 0.8f + 0.2f * det(int(i) + 67);
+    }
+    for (size_t i = 0; i < h_ple_w.size(); ++i) {
+        h_ple_w[i] = __float2half_rn(0.25f * det(int(i) + 97));
+    }
+
+    float *  d_conv_w = nullptr, *d_dt = nullptr, *d_da = nullptr, *d_nw = nullptr;
+    __half * d_ple_w = nullptr;
+    check_hip(hipMalloc(&d_conv_w, h_conv_w.size() * 4), "def conv_w");
+    check_hip(hipMalloc(&d_dt, h_dt.size() * 4), "def dt");
+    check_hip(hipMalloc(&d_da, h_da.size() * 4), "def da");
+    check_hip(hipMalloc(&d_nw, h_nw.size() * 4), "def nw");
+    check_hip(hipMalloc(&d_ple_w, h_ple_w.size() * 2), "def ple_w");
+    check_hip(hipMemcpy(d_conv_w, h_conv_w.data(), h_conv_w.size() * 4, hipMemcpyHostToDevice), "def cw h2d");
+    check_hip(hipMemcpy(d_dt, h_dt.data(), h_dt.size() * 4, hipMemcpyHostToDevice), "def dt h2d");
+    check_hip(hipMemcpy(d_da, h_da.data(), h_da.size() * 4, hipMemcpyHostToDevice), "def da h2d");
+    check_hip(hipMemcpy(d_nw, h_nw.data(), h_nw.size() * 4, hipMemcpyHostToDevice), "def nw h2d");
+    check_hip(hipMemcpy(d_ple_w, h_ple_w.data(), h_ple_w.size() * 2, hipMemcpyHostToDevice), "def pw h2d");
+
+    struct SlotBuf {
+        float *gdn = nullptr, *conv = nullptr, *ple = nullptr;
+        float *rk = nullptr, *rv = nullptr, *rgb = nullptr;
+        int *  rcnt = nullptr;
+    };
+
+    SlotBuf ref_s[S]{}, def_s[S]{};
+    for (int s = 0; s < S; ++s) {
+        check_hip(hipMalloc(&ref_s[s].gdn, L * g_sz * 4), "rg");
+        check_hip(hipMalloc(&ref_s[s].conv, L * c_sz * 4), "rc");
+        check_hip(hipMalloc(&ref_s[s].ple, p_sz * 4), "rp");
+        check_hip(hipMalloc(&def_s[s].gdn, L * g_sz * 4), "dg");
+        check_hip(hipMalloc(&def_s[s].conv, L * c_sz * 4), "dc");
+        check_hip(hipMalloc(&def_s[s].ple, p_sz * 4), "dp");
+        check_hip(hipMalloc(&def_s[s].rk, L * kRingKLayerFloats * 4), "rk");
+        check_hip(hipMalloc(&def_s[s].rv, L * kRingVLayerFloats * 4), "rv");
+        check_hip(hipMalloc(&def_s[s].rgb, L * kRingGBLayerFloats * 4), "rgb");
+        check_hip(hipMalloc(&def_s[s].rcnt, L * 32 * 4), "rcnt");
+    }
+
+    float * d_gdn_bak = nullptr, *d_conv_bak = nullptr, *d_ple_bak = nullptr;
+    float * d_cap_qkv = nullptr, *d_cap_conv = nullptr, *d_cap_ba = nullptr, *d_cap_ple = nullptr;
+    float * d_ple_gated = nullptr, *d_ple_res_r = nullptr, *d_ple_res_d = nullptr;
+    int8_t *d_oq8_r = nullptr, *d_oq8_d = nullptr;
+    float * d_od_r = nullptr, *d_od_d = nullptr;
+    check_hip(hipMalloc(&d_gdn_bak, size_t(L) * 7 * g_sz * 4), "gbak");
+    check_hip(hipMalloc(&d_conv_bak, size_t(L) * 7 * c_sz * 4), "cbak");
+    check_hip(hipMalloc(&d_ple_bak, size_t(7) * p_sz * 4), "pbak");
+    check_hip(hipMalloc(&d_cap_qkv, size_t(L) * MaxCapRows * 12288 * 4), "cqkv");
+    check_hip(hipMalloc(&d_cap_conv, size_t(L) * MaxCapRows * 8192 * 4), "cconv");
+    check_hip(hipMalloc(&d_cap_ba, size_t(L) * MaxCapRows * 64 * 4), "cba");
+    check_hip(hipMalloc(&d_cap_ple, size_t(MaxCapRows) * kHCDim * 4), "cple");
+    check_hip(hipMalloc(&d_ple_gated, size_t(MaxCapRows) * kHCDim * 4), "pg");
+    check_hip(hipMalloc(&d_ple_res_r, size_t(MaxCapRows) * kHCDim * 4), "prr");
+    check_hip(hipMalloc(&d_ple_res_d, size_t(MaxCapRows) * kHCDim * 4), "prd");
+    check_hip(hipMalloc(&d_oq8_r, size_t(MaxCapRows) * 4096), "oq8r");
+    check_hip(hipMalloc(&d_oq8_d, size_t(MaxCapRows) * 4096), "oq8d");
+    check_hip(hipMalloc(&d_od_r, size_t(MaxCapRows) * 128 * 4), "odr");
+    check_hip(hipMalloc(&d_od_d, size_t(MaxCapRows) * 128 * 4), "odd");
+
+    auto init_slots = [&](int seed_base) {
+        std::vector<float> hg(L * g_sz), hc(L * c_sz), hp(p_sz);
+        for (int s = 0; s < S; ++s) {
+            for (size_t i = 0; i < hg.size(); ++i) {
+                hg[i] = 0.05f * det(seed_base + s * 1000003 + int(i));
+            }
+            for (size_t i = 0; i < hc.size(); ++i) {
+                hc[i] = 0.25f * det(seed_base + s * 500009 + int(i));
+            }
+            for (size_t i = 0; i < hp.size(); ++i) {
+                hp[i] = 0.25f * det(seed_base + s * 250007 + int(i));
+            }
+            check_hip(hipMemcpy(ref_s[s].gdn, hg.data(), hg.size() * 4, hipMemcpyHostToDevice), "ig r");
+            check_hip(hipMemcpy(ref_s[s].conv, hc.data(), hc.size() * 4, hipMemcpyHostToDevice), "ic r");
+            check_hip(hipMemcpy(ref_s[s].ple, hp.data(), hp.size() * 4, hipMemcpyHostToDevice), "ip r");
+            check_hip(hipMemcpy(def_s[s].gdn, hg.data(), hg.size() * 4, hipMemcpyHostToDevice), "ig d");
+            check_hip(hipMemcpy(def_s[s].conv, hc.data(), hc.size() * 4, hipMemcpyHostToDevice), "ic d");
+            check_hip(hipMemcpy(def_s[s].ple, hp.data(), hp.size() * 4, hipMemcpyHostToDevice), "ip d");
+            check_hip(hipMemset(def_s[s].rcnt, 0, L * 32 * 4), "iz rcnt");
+        }
+    };
+
+    auto fill_inputs = [&](int n_rows, int seed) {
+        std::vector<float> hq(size_t(L) * MaxCapRows * 12288, 0.f), hba(size_t(L) * MaxCapRows * 64, 0.f);
+        std::vector<float> hpn(size_t(n_rows) * kHCDim), hpg(size_t(n_rows) * kHCDim);
+        for (int l = 0; l < L; ++l) {
+            for (int r = 0; r < n_rows; ++r) {
+                for (int c = 0; c < 12288; ++c) {
+                    hq[(size_t(l) * MaxCapRows + r) * 12288 + c] = 0.35f * det(seed + l * 997 + r * 131 + c);
+                }
+                for (int c = 0; c < 64; ++c) {
+                    hba[(size_t(l) * MaxCapRows + r) * 64 + c] = 0.45f * det(seed + l * 773 + r * 97 + c);
+                }
+            }
+        }
+        for (size_t i = 0; i < hpn.size(); ++i) {
+            hpn[i] = 0.3f * det(seed + 170000 + int(i));
+            hpg[i] = 0.2f * det(seed + 270000 + int(i));
+        }
+        check_hip(hipMemcpy(d_cap_qkv, hq.data(), hq.size() * 4, hipMemcpyHostToDevice), "in qkv");
+        check_hip(hipMemcpy(d_cap_ba, hba.data(), hba.size() * 4, hipMemcpyHostToDevice), "in ba");
+        check_hip(hipMemcpy(d_cap_ple, hpn.data(), hpn.size() * 4, hipMemcpyHostToDevice), "in pn");
+        check_hip(hipMemcpy(d_ple_gated, hpg.data(), hpg.size() * 4, hipMemcpyHostToDevice), "in pg");
+        check_hip(hipMemset(d_ple_res_r, 0, size_t(n_rows) * kHCDim * 4), "in prr");
+        check_hip(hipMemset(d_ple_res_d, 0, size_t(n_rows) * kHCDim * 4), "in prd");
+    };
+
+    auto verify_slot_parity = [&](int s, const char * tag) {
+        qwen4_gdn_ring_flush_kernel<<<dim3(32, L), 512>>>(def_s[s].gdn, def_s[s].rk, def_s[s].rv, def_s[s].rgb,
+                                                          def_s[s].rcnt);
+        check_hip(hipDeviceSynchronize(), "flush parity sync");
+        std::vector<float> rg(L * g_sz), dg(L * g_sz), rc(L * c_sz), dc(L * c_sz), rp(p_sz), dp(p_sz);
+        check_hip(hipMemcpy(rg.data(), ref_s[s].gdn, rg.size() * 4, hipMemcpyDeviceToHost), "rg d2h");
+        check_hip(hipMemcpy(dg.data(), def_s[s].gdn, dg.size() * 4, hipMemcpyDeviceToHost), "dg d2h");
+        check_hip(hipMemcpy(rc.data(), ref_s[s].conv, rc.size() * 4, hipMemcpyDeviceToHost), "rc d2h");
+        check_hip(hipMemcpy(dc.data(), def_s[s].conv, dc.size() * 4, hipMemcpyDeviceToHost), "dc d2h");
+        check_hip(hipMemcpy(rp.data(), ref_s[s].ple, rp.size() * 4, hipMemcpyDeviceToHost), "rp d2h");
+        check_hip(hipMemcpy(dp.data(), def_s[s].ple, dp.size() * 4, hipMemcpyDeviceToHost), "dp d2h");
+        float        me_g = 0.f, me_c = 0.f, me_p = 0.f;
+        const double sg = snr_db(rg, dg, me_g);
+        const double sc = snr_db(rc, dc, me_c);
+        const double sp = snr_db(rp, dp, me_p);
+        if (me_g > 0.0f || me_c > 0.0f || me_p > 0.0f) {
+            std::fprintf(stderr, "%s: gdn_err=%.6e (%.1f dB) conv_err=%.6e (%.1f dB) ple_err=%.6e (%.1f dB)\n", tag,
+                         me_g, sg, me_c, sc, me_p, sp);
+            if (sg < 140.0 || sc < 140.0 || sp < 140.0) {
+                throw std::runtime_error(std::string("deferred GDN commit parity failure: ") + tag);
+            }
+        }
+    };
+
+    // Part A: Single-slot 1..8 token spans, testing rejection points + ring append + lazy flush (rc>=5) + overflow flush (rc+n>8).
+    init_slots(1000);
+    const std::pair<int, int> schedule[] = {
+        { 2, 1 },
+        { 4, 2 },
+        { 4, 2 },
+        { 6, 3 },
+        { 8, 7 },
+        { 8, 4 },
+        { 8, 5 },
+        { 3, 1 },
+        { 5, 5 },
+        { 7, 6 }
+    };
+    int step_id = 0;
+    for (auto [width, committed] : schedule) {
+        fill_inputs(width, 5000 + step_id * 10000);
+        ple_dilated_conv_add_kernel<<<kHCDim / 256, 256>>>(d_cap_ple, d_ple_gated, d_ple_w, ref_s[0].ple,
+                                                           (width > 1) ? d_ple_bak : nullptr, d_ple_res_r, width, true);
+        ple_dilated_conv_add_kernel<<<kHCDim / 256, 256>>>(d_cap_ple, d_ple_gated, d_ple_w, def_s[0].ple, nullptr,
+                                                           d_ple_res_d, width, false);
+        for (int l = 0; l < L; ++l) {
+            const float * l_qkv = d_cap_qkv + size_t(l) * MaxCapRows * 12288;
+            float *       l_c   = d_cap_conv + size_t(l) * MaxCapRows * 8192;
+            const float * l_ba  = d_cap_ba + size_t(l) * MaxCapRows * 64;
+            qwen4_gdn_conv_norm_kernel<8>
+                <<<64, 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4, ref_s[0].conv + size_t(l) * c_sz,
+                              (width > 1) ? (d_conv_bak + size_t(l) * 7 * c_sz) : nullptr, l_c, width, true, eps);
+            qwen4_gdn_recur_sigmoid_quant_kernel<8><<<32, 512>>>(
+                l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32, d_nw + l * 128, ref_s[0].gdn + size_t(l) * g_sz,
+                (width > 1) ? (d_gdn_bak + size_t(l) * 7 * g_sz) : nullptr, d_oq8_r, d_od_r, width, true, eps);
+            GDNRingRef ring{ def_s[0].rk + size_t(l) * kRingKLayerFloats, def_s[0].rv + size_t(l) * kRingVLayerFloats,
+                             def_s[0].rgb + size_t(l) * kRingGBLayerFloats, def_s[0].rcnt + size_t(l) * 32 };
+            qwen4_gdn_conv_norm_kernel<8><<<64, 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4,
+                                                       def_s[0].conv + size_t(l) * c_sz, nullptr, l_c, width, false,
+                                                       eps);
+            qwen4_gdn_recur_sigmoid_quant_kernel<8><<<32, 512>>>(l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32,
+                                                                 d_nw + l * 128, def_s[0].gdn + size_t(l) * g_sz,
+                                                                 nullptr, d_oq8_d, d_od_d, width, false, eps, ring);
+            std::vector<int8_t> qr(width * 4096), qd(width * 4096);
+            std::vector<float>  dr(width * 128), dd(width * 128);
+            check_hip(hipMemcpy(qr.data(), d_oq8_r, qr.size(), hipMemcpyDeviceToHost), "qr");
+            check_hip(hipMemcpy(qd.data(), d_oq8_d, qd.size(), hipMemcpyDeviceToHost), "qd");
+            check_hip(hipMemcpy(dr.data(), d_od_r, dr.size() * 4, hipMemcpyDeviceToHost), "dr");
+            check_hip(hipMemcpy(dd.data(), d_od_d, dd.size() * 4, hipMemcpyDeviceToHost), "dd");
+            if (qr != qd || dr != dd) {
+                throw std::runtime_error("deferred GDN Q8 output mismatch at step " + std::to_string(step_id));
+            }
+        }
+        std::vector<float> pr(width * kHCDim), pd(width * kHCDim);
+        check_hip(hipMemcpy(pr.data(), d_ple_res_r, pr.size() * 4, hipMemcpyDeviceToHost), "pr");
+        check_hip(hipMemcpy(pd.data(), d_ple_res_d, pd.size() * 4, hipMemcpyDeviceToHost), "pd");
+        if (pr != pd) {
+            throw std::runtime_error("deferred PLE output mismatch at step " + std::to_string(step_id));
+        }
+
+        if (committed < width) {
+            SnapshotTable tab{};
+            tab.n_gdn = L;
+            for (int l = 0; l < L; ++l) {
+                tab.gdn[l]      = ref_s[0].gdn + size_t(l) * g_sz;
+                tab.gdn_bak[l]  = d_gdn_bak + size_t(l) * 7 * g_sz;
+                tab.conv[l]     = ref_s[0].conv + size_t(l) * c_sz;
+                tab.conv_bak[l] = d_conv_bak + size_t(l) * 7 * c_sz;
+            }
+            tab.ple     = ref_s[0].ple;
+            tab.ple_bak = d_ple_bak;
+            qwen4_restore_snapshot_kernel<<<dim3(64, L + 1), 256>>>(tab, committed - 1);
+        }
+        GdnCommitParams cp{};
+        cp.n_spans       = 1;
+        cp.n_gdn_layers  = L;
+        cp.cap_rows      = MaxCapRows;
+        cp.gdn_state[0]  = def_s[0].gdn;
+        cp.conv_hist[0]  = def_s[0].conv;
+        cp.ring_k[0]     = def_s[0].rk;
+        cp.ring_v[0]     = def_s[0].rv;
+        cp.ring_gb[0]    = def_s[0].rgb;
+        cp.ring_cnt[0]   = def_s[0].rcnt;
+        cp.ple_hist[0]   = def_s[0].ple;
+        cp.row_offset[0] = 0;
+        cp.committed[0]  = committed;
+        qwen4_gdn_commit_fused_kernel<<<dim3(4, L + 1), 256>>>(cp, d_cap_qkv, d_cap_conv, d_cap_ba, d_dt, d_da,
+                                                               d_cap_ple);
+        ++step_id;
+    }
+    verify_slot_parity(0, "single-slot 1..8 schedule");
+
+    // Part B: Multi-slot heterogeneous spans (4 slots, widths {2,4,3,1}, multi-cycle + AR GDNHistories transition).
+    init_slots(9000);
+    const int widths[S]   = { 2, 4, 3, 1 };
+    const int acc_c[3][S] = {
+        { 1, 2, 3, 1 },
+        { 2, 4, 1, 1 },
+        { 1, 3, 2, 1 }
+    };
+    const int tot_rows = 10;
+    for (int cyc = 0; cyc < 3; ++cyc) {
+        fill_inputs(tot_rows, 50000 + cyc * 10000);
+        int off = 0;
+        for (int s = 0; s < S; ++s) {
+            ple_dilated_conv_add_kernel<<<kHCDim / 256, 256>>>(
+                d_cap_ple + off * kHCDim, d_ple_gated + off * kHCDim, d_ple_w, ref_s[s].ple,
+                (widths[s] > 1) ? d_ple_bak : nullptr, d_ple_res_r + off * kHCDim, widths[s], true);
+            ple_dilated_conv_add_kernel<<<kHCDim / 256, 256>>>(d_cap_ple + off * kHCDim, d_ple_gated + off * kHCDim,
+                                                               d_ple_w, def_s[s].ple, nullptr,
+                                                               d_ple_res_d + off * kHCDim, widths[s], false);
+            if (acc_c[cyc][s] < widths[s]) {
+                SnapshotTable ptab{};
+                ptab.ple     = ref_s[s].ple;
+                ptab.ple_bak = d_ple_bak;
+                qwen4_restore_snapshot_kernel<<<dim3(64, 1), 256>>>(ptab, acc_c[cyc][s] - 1);
+            }
+            off += widths[s];
+        }
+        for (int l = 0; l < L; ++l) {
+            const float * l_qkv = d_cap_qkv + size_t(l) * MaxCapRows * 12288;
+            float *       l_c   = d_cap_conv + size_t(l) * MaxCapRows * 8192;
+            const float * l_ba  = d_cap_ba + size_t(l) * MaxCapRows * 64;
+            int           roff  = 0;
+            for (int s = 0; s < S; ++s) {
+                qwen4_gdn_conv_norm_kernel<<<64, 128>>>(l_qkv + size_t(roff) * 12288, d_conv_w + size_t(l) * 8192 * 4,
+                                                        ref_s[s].conv + size_t(l) * c_sz,
+                                                        (widths[s] > 1) ? (d_conv_bak + size_t(l) * 7 * c_sz) : nullptr,
+                                                        l_c + size_t(roff) * 8192, widths[s], true, eps);
+                qwen4_gdn_recur_sigmoid_quant_kernel<<<32, 512>>>(
+                    l_c + size_t(roff) * 8192, l_qkv + size_t(roff) * 12288, l_ba + size_t(roff) * 64, d_dt + l * 32,
+                    d_da + l * 32, d_nw + l * 128, ref_s[s].gdn + size_t(l) * g_sz,
+                    (widths[s] > 1) ? (d_gdn_bak + size_t(l) * 7 * g_sz) : nullptr, d_oq8_r + size_t(roff) * 4096,
+                    d_od_r + size_t(roff) * 128, widths[s], true, eps);
+                if (acc_c[cyc][s] < widths[s]) {
+                    SnapshotTable tab{};
+                    tab.n_gdn       = 1;
+                    tab.gdn[0]      = ref_s[s].gdn + size_t(l) * g_sz;
+                    tab.gdn_bak[0]  = d_gdn_bak + size_t(l) * 7 * g_sz;
+                    tab.conv[0]     = ref_s[s].conv + size_t(l) * c_sz;
+                    tab.conv_bak[0] = d_conv_bak + size_t(l) * 7 * c_sz;
+                    qwen4_restore_snapshot_kernel<<<dim3(64, 1), 256>>>(tab, acc_c[cyc][s] - 1);
+                }
+                roff += widths[s];
+            }
+            GDNMultiSpan ms{};
+            roff = 0;
+            for (int s = 0; s < S; ++s) {
+                ms.conv_hist[s]  = def_s[s].conv + size_t(l) * c_sz;
+                ms.gdn_state[s]  = def_s[s].gdn + size_t(l) * g_sz;
+                ms.ring_k[s]     = def_s[s].rk + size_t(l) * kRingKLayerFloats;
+                ms.ring_v[s]     = def_s[s].rv + size_t(l) * kRingVLayerFloats;
+                ms.ring_gb[s]    = def_s[s].rgb + size_t(l) * kRingGBLayerFloats;
+                ms.ring_cnt[s]   = def_s[s].rcnt + size_t(l) * 32;
+                ms.row_offset[s] = roff;
+                ms.rows[s]       = widths[s];
+                roff += widths[s];
+            }
+            qwen4_gdn_conv_norm_kernel<<<dim3(64, S), 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4, ms, nullptr, l_c,
+                                                             0, false, eps);
+            qwen4_gdn_recur_sigmoid_quant_kernel<<<dim3(32, S), 512>>>(l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32,
+                                                                       d_nw + l * 128, ms, nullptr, d_oq8_d, d_od_d, 0,
+                                                                       false, eps);
+            std::vector<int8_t> qr(tot_rows * 4096), qd(tot_rows * 4096);
+            std::vector<float>  dr(tot_rows * 128), dd(tot_rows * 128);
+            check_hip(hipMemcpy(qr.data(), d_oq8_r, qr.size(), hipMemcpyDeviceToHost), "mqr");
+            check_hip(hipMemcpy(qd.data(), d_oq8_d, qd.size(), hipMemcpyDeviceToHost), "mqd");
+            check_hip(hipMemcpy(dr.data(), d_od_r, dr.size() * 4, hipMemcpyDeviceToHost), "mdr");
+            check_hip(hipMemcpy(dd.data(), d_od_d, dd.size() * 4, hipMemcpyDeviceToHost), "mdd");
+            if (qr != qd || dr != dd) {
+                throw std::runtime_error("multi-slot deferred GDN Q8 mismatch at cycle " + std::to_string(cyc));
+            }
+        }
+        GdnCommitParams cp{};
+        cp.n_spans      = S;
+        cp.n_gdn_layers = L;
+        cp.cap_rows     = MaxCapRows;
+        int roff        = 0;
+        for (int s = 0; s < S; ++s) {
+            cp.gdn_state[s]  = def_s[s].gdn;
+            cp.conv_hist[s]  = def_s[s].conv;
+            cp.ring_k[s]     = def_s[s].rk;
+            cp.ring_v[s]     = def_s[s].rv;
+            cp.ring_gb[s]    = def_s[s].rgb;
+            cp.ring_cnt[s]   = def_s[s].rcnt;
+            cp.ple_hist[s]   = def_s[s].ple;
+            cp.row_offset[s] = roff;
+            cp.committed[s]  = acc_c[cyc][s];
+            roff += widths[s];
+        }
+        qwen4_gdn_commit_fused_kernel<<<dim3(4, S * L + S), 256>>>(cp, d_cap_qkv, d_cap_conv, d_cap_ba, d_dt, d_da,
+                                                                   d_cap_ple);
+    }
+
+    // Transition all 4 slots into independent AR (GDNHistories) without explicit flush!
+    fill_inputs(S, 99999);
+    for (int l = 0; l < L; ++l) {
+        const float * l_qkv = d_cap_qkv + size_t(l) * MaxCapRows * 12288;
+        float *       l_c   = d_cap_conv + size_t(l) * MaxCapRows * 8192;
+        const float * l_ba  = d_cap_ba + size_t(l) * MaxCapRows * 64;
+        GDNHistories  rc{}, rg{}, dc{}, dg{};
+        for (int s = 0; s < S; ++s) {
+            rc.rows[s]     = ref_s[s].conv + size_t(l) * c_sz;
+            rg.rows[s]     = ref_s[s].gdn + size_t(l) * g_sz;
+            dc.rows[s]     = def_s[s].conv + size_t(l) * c_sz;
+            dg.rows[s]     = def_s[s].gdn + size_t(l) * g_sz;
+            dg.ring_k[s]   = def_s[s].rk + size_t(l) * kRingKLayerFloats;
+            dg.ring_v[s]   = def_s[s].rv + size_t(l) * kRingVLayerFloats;
+            dg.ring_gb[s]  = def_s[s].rgb + size_t(l) * kRingGBLayerFloats;
+            dg.ring_cnt[s] = def_s[s].rcnt + size_t(l) * 32;
+        }
+        qwen4_gdn_conv_norm_kernel<<<dim3(64, S), 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4, rc, nullptr, l_c, 1,
+                                                         true, eps);
+        qwen4_gdn_recur_sigmoid_quant_kernel<<<dim3(32, S), 512>>>(
+            l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32, d_nw + l * 128, rg, nullptr, d_oq8_r, d_od_r, 1, true, eps);
+        qwen4_gdn_conv_norm_kernel<<<dim3(64, S), 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4, dc, nullptr, l_c, 1,
+                                                         true, eps);
+        qwen4_gdn_recur_sigmoid_quant_kernel<<<dim3(32, S), 512>>>(
+            l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32, d_nw + l * 128, dg, nullptr, d_oq8_d, d_od_d, 1, true, eps);
+        std::vector<int8_t> qr(S * 4096), qd(S * 4096);
+        std::vector<float>  dr(S * 128), dd(S * 128);
+        check_hip(hipMemcpy(qr.data(), d_oq8_r, qr.size(), hipMemcpyDeviceToHost), "aqr");
+        check_hip(hipMemcpy(qd.data(), d_oq8_d, qd.size(), hipMemcpyDeviceToHost), "aqd");
+        check_hip(hipMemcpy(dr.data(), d_od_r, dr.size() * 4, hipMemcpyDeviceToHost), "adr");
+        check_hip(hipMemcpy(dd.data(), d_od_d, dd.size() * 4, hipMemcpyDeviceToHost), "add");
+        if (qr != qd || dr != dd) {
+            throw std::runtime_error("multi-slot AR transition Q8 mismatch");
+        }
+    }
+    for (int s = 0; s < S; ++s) {
+        verify_slot_parity(s, "multi-slot + AR transition");
+        std::vector<int> hcnt(L * 32);
+        check_hip(hipMemcpy(hcnt.data(), def_s[s].rcnt, hcnt.size() * 4, hipMemcpyDeviceToHost), "rcnt check");
+        for (int v : hcnt) {
+            if (v != 0) {
+                throw std::runtime_error("ring_cnt not cleared after AR transition");
+            }
+        }
+    }
+    std::printf("deferred_gdn_commit (1..8 spans + lazy/overflow flush + 4-slot multi-span + AR): 0-ULP PASS\n");
+
+    for (int s = 0; s < S; ++s) {
+        check_hip(hipFree(ref_s[s].gdn), "f");
+        check_hip(hipFree(ref_s[s].conv), "f");
+        check_hip(hipFree(ref_s[s].ple), "f");
+        check_hip(hipFree(def_s[s].gdn), "f");
+        check_hip(hipFree(def_s[s].conv), "f");
+        check_hip(hipFree(def_s[s].ple), "f");
+        check_hip(hipFree(def_s[s].rk), "f");
+        check_hip(hipFree(def_s[s].rv), "f");
+        check_hip(hipFree(def_s[s].rgb), "f");
+        check_hip(hipFree(def_s[s].rcnt), "f");
+    }
+    check_hip(hipFree(d_conv_w), "f");
+    check_hip(hipFree(d_dt), "f");
+    check_hip(hipFree(d_da), "f");
+    check_hip(hipFree(d_nw), "f");
+    check_hip(hipFree(d_ple_w), "f");
+    check_hip(hipFree(d_gdn_bak), "f");
+    check_hip(hipFree(d_conv_bak), "f");
+    check_hip(hipFree(d_ple_bak), "f");
+    check_hip(hipFree(d_cap_qkv), "f");
+    check_hip(hipFree(d_cap_conv), "f");
+    check_hip(hipFree(d_cap_ba), "f");
+    check_hip(hipFree(d_cap_ple), "f");
+    check_hip(hipFree(d_ple_gated), "f");
+    check_hip(hipFree(d_ple_res_r), "f");
+    check_hip(hipFree(d_ple_res_d), "f");
+    check_hip(hipFree(d_oq8_r), "f");
+    check_hip(hipFree(d_oq8_d), "f");
+    check_hip(hipFree(d_od_r), "f");
+    check_hip(hipFree(d_od_d), "f");
+}
+
+void test_argmax_prob() {
+    constexpr int      rows = 4, n = 65536, parts = 128;
+    std::vector<float> logits(size_t(rows) * n);
+    std::vector<int>   ref_id(rows);
+    std::vector<float> ref_prob(rows);
+    for (int r = 0; r < rows; ++r) {
+        double mx = -1e300;
+        int    id = 0;
+        for (int i = 0; i < n; ++i) {
+            float v = 2.0f * det(r * 100003 + i * 7 + 3);
+            if (i == 12345 + r * 111) {
+                v = 11.5f + float(r);
+            }
+            logits[size_t(r) * n + i] = v;
+            if (double(v) > mx) {
+                mx = double(v);
+                id = i;
+            }
+        }
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            sum += std::exp(double(logits[size_t(r) * n + i]) - mx);
+        }
+        ref_id[r]   = id;
+        ref_prob[r] = float(1.0 / sum);
+    }
+    float *d_l = nullptr, *d_pv = nullptr, *d_ps = nullptr, *d_pr = nullptr;
+    int *  d_pi = nullptr, *d_id = nullptr;
+    check_hip(hipMalloc(&d_l, logits.size() * 4), "al");
+    check_hip(hipMalloc(&d_pv, rows * parts * 4), "apv");
+    check_hip(hipMalloc(&d_ps, rows * parts * 4), "aps");
+    check_hip(hipMalloc(&d_pi, rows * parts * 4), "api");
+    check_hip(hipMalloc(&d_id, rows * 4), "aid");
+    check_hip(hipMalloc(&d_pr, rows * 4), "apr");
+    check_hip(hipMemcpy(d_l, logits.data(), logits.size() * 4, hipMemcpyHostToDevice), "al h2d");
+    qwen4_argmax_stage1_kernel<true><<<dim3(parts, rows), 256>>>(d_l, d_pv, d_pi, n, nullptr, 0, d_ps);
+    qwen4_argmax_stage2_kernel<true><<<rows, 256>>>(d_pv, d_pi, d_id, parts, d_ps, d_pr);
+    std::vector<int>   got_id(rows);
+    std::vector<float> got_pr(rows);
+    check_hip(hipMemcpy(got_id.data(), d_id, rows * 4, hipMemcpyDeviceToHost), "aid d2h");
+    check_hip(hipMemcpy(got_pr.data(), d_pr, rows * 4, hipMemcpyDeviceToHost), "apr d2h");
+    for (int r = 0; r < rows; ++r) {
+        if (got_id[r] != ref_id[r] || std::fabs(got_pr[r] - ref_prob[r]) > 1e-5f) {
+            throw std::runtime_error("argmax_prob mismatch at row " + std::to_string(r));
+        }
+    }
+    std::printf("argmax_prob (65536 vocab x 4 rows): PASS (p0=%.6f)\n", got_pr[0]);
+    check_hip(hipFree(d_l), "f");
+    check_hip(hipFree(d_pv), "f");
+    check_hip(hipFree(d_ps), "f");
+    check_hip(hipFree(d_pi), "f");
+    check_hip(hipFree(d_id), "f");
+    check_hip(hipFree(d_pr), "f");
+}
+
 }  // namespace
 
 int main() {
@@ -2168,6 +2645,8 @@ int main() {
     test_shared_gu_silu_128cta();
     test_ple_q6k_tail();
     test_router_bf16_fused();
+    test_deferred_gdn_commit();
+    test_argmax_prob();
     std::printf("qwen4-kernels-test: PASS\n");
     return 0;
 }

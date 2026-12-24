@@ -20,6 +20,7 @@ struct EngineConfig {
     int         prefill_gdn_mode   = 1;         // 0 = step, 1 = ordered batch
     bool        enable_mtp         = false;     // Load blk.40 + M4 trunk/predictor if present
     int         draft_vocab_limit  = 0;         // 0 = full head; affects drafting only, never target verification
+    float       mtp_min_prob       = 0.0f;      // 0 = disabled; stop MTP draft chain when draft prob < mtp_min_prob
     std::string dflash2_path;                   // Optional Qwen4 single-stream block drafter
     bool        kv_q8                = false;   // Opt-in Q8_0 KV cache (272 B/tok/head vs 512 B FP16)
     std::string repack_mode          = "none";  // "none" | "rq8" (lossless) | "mq4-dense" | "mq4" (4-bit dense+head)

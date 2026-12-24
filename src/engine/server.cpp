@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -698,6 +699,11 @@ int main(int argc, char ** argv) {
                 }
             } else if (a == "--draft-vocab") {
                 cfg.draft_vocab_limit = std::stoi(need(i, "--draft-vocab"));
+            } else if (a == "--mtp-min-prob") {
+                cfg.mtp_min_prob = std::stof(need(i, "--mtp-min-prob"));
+                if (!std::isfinite(cfg.mtp_min_prob) || cfg.mtp_min_prob < 0.0f || cfg.mtp_min_prob > 1.0f) {
+                    throw std::invalid_argument("--mtp-min-prob must be in [0, 1]");
+                }
             } else if (a == "--kv-q8") {
                 cfg.kv_q8 = true;
             } else if (a == "--repack") {
@@ -709,7 +715,8 @@ int main(int argc, char ** argv) {
         if (cfg.model_path.empty()) {
             std::fprintf(stderr,
                          "Usage: gungnir-serve --model MODEL.gguf [--host 127.0.0.1] [--port 8005] "
-                         "[--ctx 8448] [--mode m3|m4] [--depth 3] [--dflash2 DRAFT.gguf] [--draft-vocab 0] [--kv-q8] "
+                         "[--ctx 8448] [--mode m3|m4] [--depth 3] [--dflash2 DRAFT.gguf] [--draft-vocab 0] "
+                         "[--mtp-min-prob 0] [--kv-q8] "
                          "[--repack none|rq8|mq4-dense|mq4] [--parallel 1] [--max-batch-rows 16] "
                          "[--prefill-chunk 256] [--speculative-slots 1] [--batch-cooperative] [--batch-stats] "
                          "[--request-stats]\n");

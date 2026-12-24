@@ -9,13 +9,17 @@
 // Fixed prompts and slot order for replay. This measures the synchronous
 // engine API, including proposal, acceptance and rollback, without HTTP.
 int main(int argc, char ** argv) try {
-    if (argc != 3) {
-        std::cerr << "Usage: " << argv[0] << " MODEL.gguf CYCLES\n";
+    if (argc < 3 || argc > 4) {
+        std::cerr << "Usage: " << argv[0] << " MODEL.gguf CYCLES [MTP_MIN_PROB]\n";
         return 2;
     }
-    const int cycles = std::stoi(argv[2]);
+    const int   cycles   = std::stoi(argv[2]);
+    const float min_prob = (argc == 4) ? std::stof(argv[3]) : 0.0f;
     if (cycles < 1 || cycles > 96) {
         throw std::invalid_argument("cycles must be 1..96");
+    }
+    if (min_prob < 0.0f || min_prob > 1.0f) {
+        throw std::invalid_argument("mtp_min_prob must be in [0, 1]");
     }
     gungnir::EngineConfig cfg;
     cfg.model_path         = argv[1];
@@ -24,6 +28,7 @@ int main(int argc, char ** argv) try {
     cfg.parallel = cfg.speculative_slots = 4;
     cfg.enable_mtp                       = true;
     cfg.draft_vocab_limit                = 65536;
+    cfg.mtp_min_prob                     = min_prob;
     gungnir::Engine e(cfg);
     if (!e.has_mtp() || e.batch_memory().snapshot_rows < 12) {
         throw std::runtime_error("expected four Qwen4 predictors");

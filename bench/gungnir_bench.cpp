@@ -21,14 +21,15 @@ using namespace gungnir;
 struct Options {
     std::string model;
     std::string tokenizer;
-    std::string mode        = "m3";  // m3 | m4
-    std::string prompt      = "Explain GPU megakernels in two concise sentences.";
-    bool        chat        = true;
-    bool        thinking    = false;
-    int         prompt_toks = 0;  // If >0, synthesize deterministic token sequence of this exact length
-    int         max_tokens  = 128;
-    int         depth       = 3;
-    int         draft_vocab = 0;
+    std::string mode         = "m3";  // m3 | m4
+    std::string prompt       = "Explain GPU megakernels in two concise sentences.";
+    bool        chat         = true;
+    bool        thinking     = false;
+    int         prompt_toks  = 0;  // If >0, synthesize deterministic token sequence of this exact length
+    int         max_tokens   = 128;
+    int         depth        = 3;
+    int         draft_vocab  = 0;
+    float       mtp_min_prob = 0.0f;
     std::string dflash2;
     int         capacity     = 8448;
     int         warmup       = 1;
@@ -61,6 +62,7 @@ void usage() {
                  "  --dflash2 PATH        Qwen4 Q8_0 drafter for single-stream M4\n"
                  "  --draft-vocab N       MTP draft rows (0 = full vocabulary, default); Qwen4 single-stream\n"
                  "                        Q6_K uses contextual selection at 16384, otherwise a prefix\n"
+                 "  --mtp-min-prob P      MTP draft confidence early-stop floor in [0, 1] (default: 0 = off)\n"
                  "  --ctx N               Context capacity, multiple of 256 (default: 8448)\n"
                  "  --warmup N            Warmup runs before timed reps (default: 1)\n"
                  "  --reps N              Timed repetitions (default: 3)\n"
@@ -114,6 +116,11 @@ Options parse_args(int argc, char ** argv) {
             o.dflash2 = need(i, "--dflash2");
         } else if (a == "--draft-vocab") {
             o.draft_vocab = std::stoi(need(i, "--draft-vocab"));
+        } else if (a == "--mtp-min-prob") {
+            o.mtp_min_prob = std::stof(need(i, "--mtp-min-prob"));
+            if (!std::isfinite(o.mtp_min_prob) || o.mtp_min_prob < 0.0f || o.mtp_min_prob > 1.0f) {
+                throw std::invalid_argument("--mtp-min-prob must be in [0, 1]");
+            }
         } else if (a == "--ctx") {
             o.capacity = std::stoi(need(i, "--ctx"));
         } else if (a == "--warmup") {
@@ -357,6 +364,7 @@ int main(int argc, char ** argv) {
         cfg.prefill_gdn_mode  = o.prefill_gdn;
         cfg.enable_mtp        = (o.mode == "m4");
         cfg.draft_vocab_limit = o.draft_vocab;
+        cfg.mtp_min_prob      = o.mtp_min_prob;
         cfg.kv_q8             = o.kv_q8;
         cfg.repack_mode       = o.repack_mode;
         cfg.spec_stats        = o.spec_stats;
