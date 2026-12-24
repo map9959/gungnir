@@ -468,7 +468,8 @@ template <int Type, bool Stage> void test_routed_gu() {
         const __half scales[] = { __float2half_rn(0.0005f), __float2half_rn(0.003f) };
         std::memcpy(weights.data() + i, scales, sizeof(scales));
     }
-    std::vector<int8_t> x(4 * kDim);
+    // Include a second, partial group of the same expert at widths 5–7.
+    std::vector<int8_t> x(7 * kDim);
     std::vector<float>  d(x.size() / 32);
     for (int i = 0; i < int(x.size()); ++i) {
         x[i] = int8_t(127 * det(i + 31));
@@ -486,29 +487,37 @@ template <int Type, bool Stage> void test_routed_gu() {
     Matrix gate{ w, Type, kDim, 512, 1, stride }, up{ w + stride, Type, kDim, 512, 1, stride };
     auto * q     = upload(x.data(), x.size());
     auto * scale = upload(d.data(), d.size() * sizeof(float));
-    for (int n = 1; n <= 4; ++n) {
-        m4::ExpertUnion u{};
+    for (int n = 1; n <= 7; ++n) {
+        m4::ExpertUnion u[2]{};
         ExpertGroups    groups{};
-        u.count = groups.count = 1;
+        groups.count = (n + 3) / 4;
         for (int t = 0; t < n; ++t) {
-            u.entries[0].token_mask |= 1u << t;
-            u.entries[0].slot[t] = 7 - t;
-            groups.entries[0].token_mask |= 1u << t;
-            groups.entries[0].slot[t] = 8 * t + 7 - t;
+            const int group = t / 4, local = t % 4;
+            u[group].count = 1;
+            u[group].entries[0].token_mask |= 1u << local;
+            u[group].entries[0].slot[local] = 7 - t;
+            groups.entries[group].token_mask |= 1u << local;
+            groups.entries[group].slot[local] = 8 * t + 7 - t;
         }
-        auto *              du = upload(&u, sizeof(u));
+        constexpr int       slots = 7 * 8;
+        auto *              du    = upload(u, sizeof(u));
         auto *              dg = upload(&groups, sizeof(groups));
-        std::vector<int8_t> y(2 * 32 * 512);
-        std::vector<float>  s(2 * 32 * 16);
+        std::vector<int8_t> y(2 * slots * 512);
+        std::vector<float>  s(2 * slots * 16);
         auto *              dy = upload(y.data(), y.size());
         auto *              ds = upload(s.data(), s.size() * sizeof(float));
-        qwen4_moe_gu_silu_quant_kernel<Type, 1><<<16, 256>>>(gate, up, q, scale, nullptr, du, nullptr, dy, ds, 4);
-        qwen4_moe_gu_silu_quant_kernel<Type, 2, Stage, !Stage>
-            <<<16, 256>>>(gate, up, q, scale, nullptr, nullptr, dg, dy + 32 * 512, ds + 32 * 16, 4);
+        for (int i = 0; i < groups.count; ++i) {
+            const int row = 4 * i;
+            qwen4_moe_gu_silu_quant_kernel<Type, 1><<<16, 256>>>(gate, up, q + row * kDim, scale + row * 64, nullptr,
+                                                                 du + i, nullptr, dy + row * 8 * 512, ds + row * 8 * 16,
+                                                                 std::min(4, n - row));
+        }
+        qwen4_moe_gu_silu_quant_kernel<Type, 2, Stage, !Stage><<<dim3(16, groups.count), 256>>>(
+            gate, up, q, scale, nullptr, nullptr, dg, dy + slots * 512, ds + slots * 16, n);
         check_hip(hipMemcpy(y.data(), dy, y.size(), hipMemcpyDeviceToHost), "routed q");
         check_hip(hipMemcpy(s.data(), ds, s.size() * sizeof(float), hipMemcpyDeviceToHost), "routed scales");
-        if (!std::equal(y.begin(), y.begin() + 32 * 512, y.begin() + 32 * 512) ||
-            !std::equal(s.begin(), s.begin() + 32 * 16, s.begin() + 32 * 16) ||
+        if (!std::equal(y.begin(), y.begin() + slots * 512, y.begin() + slots * 512) ||
+            !std::equal(s.begin(), s.begin() + slots * 16, s.begin() + slots * 16) ||
             !std::all_of(s.begin(), s.end(), [](float v) { return std::isfinite(v); }) || s[7 * 16] == 0) {
             throw std::runtime_error("packed routed gate/up mismatch");
         }
