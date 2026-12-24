@@ -60,6 +60,13 @@ lock. All three had zero process major faults.
 | Changing-prompt C4 | 170.13 | 200 | 17.6% | 84.99 |
 | 8K prefill | 2,721.77 | 3,100 | 13.9% | 86.58 |
 
+The other six control rows also had zero process major faults. The
+2K prefill control lasted only 16 power samples (0.2 s interval);
+its reported upper median was 102.74 W, with a 35.84–115.50 W range.
+Treat that row as a short burst. The nominal power setting remained
+unchanged. At 32K, control decode rose from 68.92 tok/s on the first
+request to 71.83 and 71.80 on the repeats.
+
 ## Solo baseline
 
 The 40-token printing-press essay took 19 cycles with 20 of 38 proposals
@@ -96,6 +103,9 @@ These measurements isolate one change at a time against the control.
 Use combined results for overall throughput; the individual percentages
 cover different widths, prompt lengths and benchmark windows.
 
+* [387–390: routed gate/up](phase17-387.md). Extend four-row register
+  reuse to widths 5–7 (`50efa89`). Two-slot verification cycle times
+  fell 1.71%, 2.80% and 2.58%, respectively. Solo throughput was flat.
 * [391–394: routed down](phase17-391.md). Keep Q5_K/Q6_K register
   streaming (`9865c19`). The native essay gained 2.64%, and grouped
   verification cycle times fell 2.21–5.87%.
@@ -140,3 +150,93 @@ and 21 width replays. The model suite used the default dense head.
 See the target head report for separate compact-mode checks. The earlier
 prefill-only run reached the wrapper time limit during reference replay;
 the completed run used a 900-second limit.
+
+Final build `fa9b864` passed all 42 CTests, 716/716 frozen tokens,
+the batch and rollback suite and all three corrected FP32 comparisons.
+The standard and two-slot replays matched the control commit sequences
+in 30 runs of 96 cycles. The standard replay also matched verified row
+counts. Below are means of two warm repetitions, excluding the first.
+Widths 5–7 use the two-slot probe from GUNG-387; the other rows use
+the standard Phase 16 replay. These separate qualification runs were
+not interleaved or locked for benchmarking.
+
+| Width | Slots | Committed / 96 cycles | Control ms/cycle | Phase 17 ms/cycle |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 96 | 17.775 | 17.796 |
+| 2 | 1 | 163 | 22.014 | 21.355 |
+| 3 | 1 | 193 | 25.414 | 24.431 |
+| 4 | 1 | 202 | 28.617 | 27.268 |
+| 5 | 2 | 349 | 31.370 | 29.626 |
+| 6 | 2 | 379 | 33.234 | 30.972 |
+| 7 | 2 | 394 | 36.492 | 33.774 |
+| 8 | 4 | 645 | 37.224 | 35.144 |
+| 12 | 4 | 756 | 45.680 | 43.084 |
+| 16 | 4 | 841 | 53.494 | 49.785 |
+
+At width eight, 645 commits from 768 verified rows yield 6.72 tokens
+per cycle. At that yield the 200 tok/s target needs 33.59 ms/cycle.
+Width 16 improved yield to 8.76 but required 49.79 ms. Keep the
+four-stream width-eight cap. HTTP uses changing prompts and measures
+overlap across four streams, so the native ratio is only diagnostic.
+
+## HTTP results
+
+Rates in tokens/s, median of three repetitions with the same client
+and presets as the control. Solo and prefill used `a825074`; C4 used
+`fa9b864`. The only subsequent production change selected a different
+gate/up kernel at verification widths 5–7, outside solo depth three.
+The [Loom 0.3.0 measurements](phase13.md#local-loom-repeat-gung-329)
+are from earlier sessions on the same machine and model. The last
+column is the increase required from Phase 17 to match Loom.
+
+| Workload | Phase 16 | Phase 17 [range] | Change | Loom | Needed |
+|---|---:|---:|---:|---:|---:|
+| Short decode | 79.14 | 82.03 [81.34–82.05] | +3.65% | 98.00 | 19.47% |
+| 2K decode | 82.035 | 85.16 [84.32–85.39] | +3.81% | 101.28 | 18.93% |
+| 32K decode | 71.80 | 74.56 [73.35–74.58] | +3.84% | 92.11 | 23.54% |
+| C4 overlap | 170.13 | 182.73 [179.88–185.79] | +7.41% | 218.77 | 19.72% |
+| 1K prefill | 2,718.66 | 2,753.68 [2,724.69–2,755.03] | +1.29% | 3,262 | 18.46% |
+| 2K prefill | 2,930.44 | 2,927.04 [2,914.70–2,940.61] | −0.12% | 3,125 | 6.76% |
+| 8K prefill | 2,721.77 | 2,717.96 [2,702.47–2,791.46] | −0.14% | 3,463 | 27.41% |
+| 16K prefill | 2,524.73 | 2,531.14 [2,530.15–2,533.34] | +0.25% | 3,397 | 34.21% |
+| 32K prefill | 2,362.79 | 2,374.36 [2,371.31–2,378.35] | +0.49% | 3,080 | 29.72% |
+
+All decode trials were valid. C4 used changing prompts, four streams
+of 400 tokens each and a peak of eight verification rows. Its three
+overlap rates exceeded the control range (167.76–170.33). The 32K
+decode median includes warm repeats; Loom reused 1,024 prefix tokens
+on its repeats. All Phase 17 rows had zero process major faults and
+zero measured full memory pressure. The decode medians drew 84.99–85.06 W.
+Short prefill sessions varied more (78.19 W at 1K, 102.02 W at 2K).
+
+The three intermediate targets remain open. Short decode needs another
+9.7% and C4 needs 9.4%. The HTTP 8K prompt includes 8,181 tokens after
+formatting. Achieving 3,100 tok/s requires cutting median TTFT from
+3.010 to 2.639 seconds. The 2K and 8K prefill declines were smaller
+than the spread within each row. These runs show no clear 8K HTTP win.
+
+## Interleaved confirmation
+
+One quiet benchmark lock, Phase 16 A and final `fa9b864` B. Each leg
+ran the native essay and 8,143-token document (one warmup, three timed
+repetitions each), then changing-prompt HTTP C4 (two valid repetitions).
+Rates in tok/s; change compares means of the two leg medians per build.
+
+| Workload | A1 | B1 | B2 | A2 | Change |
+|---|---:|---:|---:|---:|---:|
+| Native essay | 78.922 | 82.029 | 82.017 | 78.987 | +3.89% |
+| Native 8K prefill | 2,718.853 | 2,730.339 | 2,729.797 | 2,708.417 | +0.61% |
+| HTTP C4 | 171.315 | 183.147 | 181.448 | 170.727 | +6.59% |
+
+All four essay legs used 149 cycles and accepted 150 of 301 drafts.
+Reported verification time fell from 23.46 to 22.51 ms/cycle across
+894 timed cycles per build. This accounts for nearly the entire
+decode improvement. Native prefill improved in both pairs; the separate
+HTTP panel used a different prompt length and did not reproduce that gain.
+
+The [forced-MTP Loom essay](loom-audit-spec.md) took 146 cycles for
+299 decoded tokens in 3,050 ms, or 20.89 ms/cycle. At 82.02 tok/s the
+Phase 17 essay took about 24.47 ms/cycle. Matching the cycle count alone
+at the same average cost would yield about 83.7 tok/s. The remaining
+3.57 ms/cycle difference includes all decode work; the benchmark does
+not attribute it to a particular kernel or establish matching logits.

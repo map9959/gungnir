@@ -155,10 +155,12 @@ Selective routed register reuse gained 0.90% on the warm native essay.
 Queue and Qwen3.6 fixes passed integration. Chunk consistency and independent
 CPU parity remain open.
 
-### Phase 17 — [Qwen4 throughput experiments](phase17.md) (In progress)
+### Phase 17 — [Qwen4 throughput experiments](phase17.md) (Complete)
 
-Compare four designs per area using measured cycle costs, correctness gates
-and paired wall times. Qualify retained changes together on the HTTP panel.
+Completed 36 experiments across nine areas. HTTP short decode improved
+79.14 → 82.03 tok/s and four-stream overlap 170.13 → 182.73 tok/s.
+8K prefill was flat within variation (2,721.77 → 2,717.96 tok/s).
+The 90/200/3,100 goals and independent accuracy discrepancies remain open.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
