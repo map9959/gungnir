@@ -773,13 +773,19 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
 // WAIT: even better — ALL 4 K-splits for 1 row live in the SAME 128-thread CTA (4 waves = 2048 cols/wave),
 // reducing directly in LDS with ZERO global partial buffer and ZERO second kernel launch!!
 // Grid: rows (260 or 256 CTAs = 6.5 CTAs/CU = 26 waves/CU -> 100% CU saturation!), Block: 128 threads (4 waves).
-// WMMA 16x16x16 INT8 fused hc_up (256 -> 8192) + sigmoid(gate)*xn + mean_4 -> mixed + Q8_1 for T=5..16!
-// Grid: 64 CTAs (kDim/32 = 64 Q8_1 groups), Block: 256 threads (8 waves = 8 K-groups of 32 cols!).
-// Loads lo_q8/lo_d ONCE and w_up ONCE across all 16 tokens; 10 KiB LDS, ~36 VGPRs, 16 WMMAs/wave.
+// 1-Barrier 4-Wave-per-Stream Block-Diagonal WMMA 16x16x16 INT8 fused hc_up (256 -> 8192) +
+// sigmoid(gate) * xn + mean_4 -> mixed + Q8_1 (mixed_q8, mixed_d) for T=5..16!
+// Grid: 64 CTAs (kDim/32 = 64 Q8_1 groups -> weights w_up read ONCE from DRAM/MALL).
+// Block: 256 threads (2 half-CTAs x 4 waves; 1 wave per HC stream per 16-feature half).
+// Each wave owns full K = 256 in 2 half-block passes (hh=0: sub-blocks 0,1; hh=1: sub-blocks 2,3),
+// packing 8 tokens x 2 sub-blocks block-diagonally into each 16x16x16 INT8 WMMA, preserving exact
+// 0-ULP XOR-tree reduction matching hc_post_up_q8_kernel / hc_up_collapse_decode_kernel,
+// bank-conflict-free XOR-swizzled LDS (4 KiB for MaxT=8, 8 KiB for MaxT=16), 0 scratch,
+// and ONE single __syncthreads() per call (down from 65!).
 using Q4WmmaI4 = int __attribute__((ext_vector_type(4)));
 using Q4WmmaI8 = int __attribute__((ext_vector_type(8)));
 
-template <int Type>
+template <int Type, int MaxT = 8>
 __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
                                                                   const int8_t * __restrict__ lo_q8,
                                                                   const float * __restrict__ lo_d,
@@ -788,123 +794,265 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
                                                                   int8_t * __restrict__ mixed_q8,
                                                                   float * __restrict__ mixed_d,
                                                                   int n_tokens) {
+#pragma clang fp                       contract(off)
     static_assert(Type == 8 || Type == 100 || Type == 101);
-    __shared__ float partial[8][8][32];
-    __shared__ float sm_out[16][32];
+    static_assert(MaxT == 8 || MaxT == 16);
 
-    const int tid   = int(threadIdx.x);
-    const int wave  = tid >> 5;   // 0..7 = K-group g (8 groups of 32 = 256 cols!)
-    const int lane  = tid & 31;
-    const int col   = lane & 15;  // 0..15 (output row within 16-row half, or token idx)
-    const int plane = lane >> 4;  // 0..1
-    const int grp   = int(blockIdx.x);
-    const int d0    = grp * 32;
-    const int token = 2 * wave + plane;
+    // [stream][token][feature ^ ((token & 1) * 16)] -> 4 KiB (MaxT=8) / 8 KiB (MaxT=16), 0 bank conflicts.
+    __shared__ float s_sig[kHC][MaxT][32];
 
-    // Load lo_q8 and lo_d ONCE per K-group wave and reuse across all 2 halves x 4 streams!
-    Q4WmmaI4 input = {};
-    float    sx    = 0.0f;
-    if (col < n_tokens) {
-        const size_t group = size_t(col) * 8 + wave;
-        const uint4  xv    = reinterpret_cast<const uint4 *>(lo_q8 + group * 32)[plane];
-        input              = Q4WmmaI4{ int(xv.x), int(xv.y), int(xv.z), int(xv.w) };
-        if (!plane) {
-            sx = lo_d[group];
-        }
-    }
-    float sx_shfl[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        sx_shfl[i] = __shfl(sx, 2 * i + plane, 32);
-    }
+    const int tid    = int(threadIdx.x);
+    const int wave   = tid >> 5;   // 0..7
+    const int half   = wave >> 2;  // 0..1 (16 features per half-CTA)
+    const int stream = wave & 3;   // 0..3 (1 wave per HC stream)
+    const int lane   = tid & 31;
+    const int col    = lane & 15;  // 0..15 (feature in half-CTA; 0..7 = h0/2, 8..15 = h1/3)
+    const int plane = lane >> 4;  // 0..1 (even vs odd token row; K-half for MaxT=16 zero-dup load)
+    const int grp     = int(blockIdx.x);
+    const int d0      = grp * 32;
+    const int d       = d0 + half * 16 + col;
+    const int row     = stream * kDim + d;
+    const int last_t  = n_tokens - 1;
+    const int col_hi  = col >> 3;
+    const int tok_raw = col & 7;
+    const int swiz    = (half * 16 + col) ^ (plane * 16);
 
     const auto * wdata = static_cast<const unsigned char *>(w_up.data);
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int d       = d0 + half * 16 + col;
-        float     acc_dim = 0.0f;
-#pragma unroll
-        for (int s = 0; s < kHC; ++s) {
-            const int row = s * kDim + d;
-            Q4WmmaI4  wv{};
-            unsigned  dh = 0u;
-            if constexpr (Type == 8) {
-                const auto * p = wdata + (size_t(row) * 8 + wave) * 34;
-                if (!plane) {
-                    uint16_t hb;
-                    std::memcpy(&hb, p, 2);
-                    dh = hb;
-                }
-                uint64_t q0, q1;
-                std::memcpy(&q0, p + 2 + plane * 16, 8);
-                std::memcpy(&q1, p + 2 + plane * 16 + 8, 8);
-                wv = Q4WmmaI4{ int(q0 & 0xFFFFFFFFull), int(q0 >> 32), int(q1 & 0xFFFFFFFFull), int(q1 >> 32) };
-            } else if constexpr (Type == 100) {
-                const auto * p = wdata + size_t(row) * 144;
-                if (!plane) {
-                    dh            = reinterpret_cast<const uint16_t *>(p)[wave];
-                    const uint4 v = reinterpret_cast<const uint4 *>(p + 16)[wave];
-                    wv            = Q4WmmaI4{ int(v.x), int(v.y), int(v.z), int(v.w) };
-                }
-            } else {
-                const auto * p = wdata + size_t(row) * 272;
-                if (!plane) {
-                    dh = reinterpret_cast<const uint16_t *>(p)[wave];
-                }
-                const uint4 v = reinterpret_cast<const uint4 *>(p + 16)[2 * wave + plane];
-                wv            = Q4WmmaI4{ int(v.x), int(v.y), int(v.z), int(v.w) };
-            }
-            const float dw = __half2float(__ushort_as_half(uint16_t(__shfl(int(dh), col, 32))));
-            float       sub_sum[4];
-#pragma unroll
-            for (int h = 0; h < 4; ++h) {
-                Q4WmmaI4 a = {}, b = {};
+
+    uint4 sc_pack = {};
+    if constexpr (Type == 100) {
+        sc_pack = reinterpret_cast<const uint4 *>(wdata + size_t(row) * 144)[0];
+    } else if constexpr (Type == 101) {
+        sc_pack = reinterpret_cast<const uint4 *>(wdata + size_t(row) * 272)[0];
+    }
+
+    auto load_half_blk = [&](int g, int hh, Q4WmmaI4 & w_out, float & dw_out) __attribute__((always_inline)) {
+        if constexpr (Type == 8) {
+            const auto * p = wdata + (size_t(row) * 8 + g) * 34;
+            uint16_t     hb;
+            std::memcpy(&hb, p, 2);
+            dw_out = __half2float(__ushort_as_half(hb));
+            uint4 v;
+            std::memcpy(&v, p + 2 + hh * 16, 16);
+            w_out = Q4WmmaI4{ int(v.x), int(v.y), int(v.z), int(v.w) };
+        } else if constexpr (Type == 101) {
+            const auto * p = wdata + size_t(row) * 272;
+            const uint4  v = reinterpret_cast<const uint4 *>(p + 16)[2 * g + hh];
+            w_out          = Q4WmmaI4{ int(v.x), int(v.y), int(v.z), int(v.w) };
+            const unsigned sc_word = (g < 2) ? sc_pack.x : (g < 4) ? sc_pack.y : (g < 6) ? sc_pack.z : sc_pack.w;
+            dw_out = __half2float(__ushort_as_half(uint16_t((g & 1) ? (sc_word >> 16) : (sc_word & 0xFFFFu))));
+        } else {
+            const auto *   p   = wdata + size_t(row) * 144;
+            const uint2    v   = reinterpret_cast<const uint2 *>(p + 16 + g * 16)[hh];
+            const unsigned lo0 = v.x & 0x0F0F0F0Fu;
+            const unsigned hi0 = (v.x >> 4) & 0x0F0F0F0Fu;
+            const unsigned lo1 = v.y & 0x0F0F0F0Fu;
+            const unsigned hi1 = (v.y >> 4) & 0x0F0F0F0Fu;
+            w_out              = Q4WmmaI4{
+                int(((lo0 | 0x80808080u) - 0x08080808u) ^ 0x80808080u),
+                int(((hi0 | 0x80808080u) - 0x08080808u) ^ 0x80808080u),
+                int(((lo1 | 0x80808080u) - 0x08080808u) ^ 0x80808080u),
+                int(((hi1 | 0x80808080u) - 0x08080808u) ^ 0x80808080u),
+            };
+            const unsigned sc_word = (g < 2) ? sc_pack.x : (g < 4) ? sc_pack.y : (g < 6) ? sc_pack.z : sc_pack.w;
+            dw_out = __half2float(__ushort_as_half(uint16_t((g & 1) ? (sc_word >> 16) : (sc_word & 0xFFFFu))));
+        }
+    };
+
+    if constexpr (MaxT == 8) {
+        // MaxT=8 (C4 width 5..8): 2-pass over hh=0..1 with zero weight shuffles, 16 WMMAs/wave, 4 KiB LDS.
+        const int      tok_in = (tok_raw < last_t) ? tok_raw : last_t;
+        const int8_t * lo_row = lo_q8 + size_t(tok_in) * kHCLowRank;
+        float          s02[4] = {}, s13[4] = {};
+
+#pragma nounroll
+        for (int hh = 0; hh < 2; ++hh) {
+            auto eval_half = [&](int g, const Q4WmmaI4 & a, float dwc, float o0[4], float o1[4])
+                __attribute__((always_inline)) {
+                Q4WmmaI4 b;
                 if constexpr (Type == 100) {
-                    const unsigned word = unsigned(__shfl(wv[h], col, 32));
-#pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        const unsigned nib = (word >> (4 * j)) & 0x0f0f0f0fu;
-                        a[j]               = int(((nib | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                        b[j]               = __shfl(input[h], col + j * 16, 32);
-                    }
+                    const int widx = 2 * hh + col_hi;
+                    const int xlo  = reinterpret_cast<const int *>(lo_row + g * 32)[widx];
+                    const int xhi  = reinterpret_cast<const int *>(lo_row + g * 32 + 16)[widx];
+                    b              = col_hi ? Q4WmmaI4{ 0, 0, xlo, xhi } : Q4WmmaI4{ xlo, xhi, 0, 0 };
                 } else {
-#pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        const int k = 2 * (h & 1) + j, src = col + (h >> 1) * 16;
-                        a[j] = __shfl(wv[k], src, 32);
-                        b[j] = __shfl(input[k], src, 32);
-                    }
+                    const uint2 xv = reinterpret_cast<const uint2 *>(lo_row + g * 32 + hh * 16 + col_hi * 8)[0];
+                    b = col_hi ? Q4WmmaI4{ 0, 0, int(xv.x), int(xv.y) } : Q4WmmaI4{ int(xv.x), int(xv.y), 0, 0 };
                 }
                 const Q4WmmaI8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, Q4WmmaI8{}, false);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    partial[wave][i][lane] = (dw * sx_shfl[i]) * float(dot[i]);
+                for (int i = 0; i < 4; ++i) {
+                    const int   t  = 2 * i + plane;
+                    const int   ts = (t < last_t) ? t : last_t;
+                    const float sc = dwc * lo_d[size_t(ts) * 8 + g];
+                    o0[i]          = sc * float(dot[i]);
+                    o1[i]          = sc * float(dot[4 + i]);
                 }
-                __syncthreads();
-                if (token < n_tokens) {
-                    const float p0 = partial[0][wave][lane] + partial[4][wave][lane];
-                    const float p1 = partial[1][wave][lane] + partial[5][wave][lane];
-                    const float p2 = partial[2][wave][lane] + partial[6][wave][lane];
-                    const float p3 = partial[3][wave][lane] + partial[7][wave][lane];
-                    sub_sum[h]     = (p0 + p2) + (p1 + p3);
-                }
-                __syncthreads();
+            };
+
+            Q4WmmaI4 w0, w1, w2, w3, w4, w5, w6, w7;
+            float    dw0, dw1, dw2, dw3, dw4, dw5, dw6, dw7;
+            load_half_blk(0, hh, w0, dw0);
+            load_half_blk(1, hh, w1, dw1);
+            load_half_blk(2, hh, w2, dw2);
+            load_half_blk(3, hh, w3, dw3);
+            load_half_blk(4, hh, w4, dw4);
+            load_half_blk(5, hh, w5, dw5);
+            load_half_blk(6, hh, w6, dw6);
+            load_half_blk(7, hh, w7, dw7);
+
+            float a0[4], a1[4], b0[4], b1[4], e0[4], e1[4], o0[4], o1[4];
+            eval_half(0, w0, dw0, a0, a1);
+            eval_half(4, w4, dw4, b0, b1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                e0[i] = a0[i] + b0[i];
+                e1[i] = a1[i] + b1[i];
             }
-            if (token < n_tokens) {
-                const float gsum = (sub_sum[0] + sub_sum[2]) + (sub_sum[1] + sub_sum[3]);
-                const float sig  = 1.0f / (1.0f + expf(-gsum));
-                acc_dim          = fmaf(xn[size_t(token) * kHCDim + size_t(s) * kDim + d], sig, acc_dim);
+            eval_half(2, w2, dw2, a0, a1);
+            eval_half(6, w6, dw6, b0, b1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                e0[i] = e0[i] + (a0[i] + b0[i]);
+                e1[i] = e1[i] + (a1[i] + b1[i]);
+            }
+            eval_half(1, w1, dw1, a0, a1);
+            eval_half(5, w5, dw5, b0, b1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o0[i] = a0[i] + b0[i];
+                o1[i] = a1[i] + b1[i];
+            }
+            eval_half(3, w3, dw3, a0, a1);
+            eval_half(7, w7, dw7, b0, b1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float sub0 = e0[i] + (o0[i] + (a0[i] + b0[i]));
+                const float sub1 = e1[i] + (o1[i] + (a1[i] + b1[i]));
+                if (hh == 0) {
+                    s02[i] = sub0;
+                    s13[i] = sub1;
+                } else {
+                    s02[i] = s02[i] + sub0;
+                    s13[i] = s13[i] + sub1;
+                }
             }
         }
-        if (token < n_tokens) {
-            sm_out[token][half * 16 + col] = 0.25f * acc_dim;
+
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s_sig[stream][2 * i + plane][swiz] = 1.0f / (1.0f + expf(-(s02[i] + s13[i])));
+        }
+    } else {
+        // MaxT=16 (widths 9..16): zero-duplicate half-wave load ONCE into w[0..7] (plane=0 reads hh=0,
+        // plane=1 reads hh=1) and reuse registers across both 8-token halves (1x DRAM weight traffic!).
+        Q4WmmaI4 w[8];
+        float    dw[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            load_half_blk(g, plane, w[g], dw[g]);
+        }
+
+#pragma nounroll
+        for (int th = 0; th < 2; ++th) {
+            const int      t_base = th * 8;
+            const int      tok_in = (t_base + tok_raw < last_t) ? (t_base + tok_raw) : last_t;
+            const int8_t * lo_row = lo_q8 + size_t(tok_in) * kHCLowRank;
+            float          s02[4] = {}, s13[4] = {};
+
+            auto eval_h = [&](int g, int hh, const Q4WmmaI4 & wg, float o0[4], float o1[4])
+                __attribute__((always_inline)) {
+                Q4WmmaI4 wp;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wp[j] = __shfl_xor(wg[j], 16, 32);
+                }
+                const Q4WmmaI4 a = ((plane ^ hh) == 0) ? wg : wp;
+                Q4WmmaI4       b;
+                if constexpr (Type == 100) {
+                    const int widx = 2 * hh + col_hi;
+                    const int xlo  = reinterpret_cast<const int *>(lo_row + g * 32)[widx];
+                    const int xhi  = reinterpret_cast<const int *>(lo_row + g * 32 + 16)[widx];
+                    b              = col_hi ? Q4WmmaI4{ 0, 0, xlo, xhi } : Q4WmmaI4{ xlo, xhi, 0, 0 };
+                } else {
+                    const uint2 xv = reinterpret_cast<const uint2 *>(lo_row + g * 32 + hh * 16 + col_hi * 8)[0];
+                    b = col_hi ? Q4WmmaI4{ 0, 0, int(xv.x), int(xv.y) } : Q4WmmaI4{ int(xv.x), int(xv.y), 0, 0 };
+                }
+                const Q4WmmaI8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, Q4WmmaI8{}, false);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int   t  = t_base + 2 * i + plane;
+                    const int   ts = (t < last_t) ? t : last_t;
+                    const float sc = dw[g] * lo_d[size_t(ts) * 8 + g];
+                    o0[i]          = sc * float(dot[i]);
+                    o1[i]          = sc * float(dot[4 + i]);
+                }
+            };
+
+#pragma nounroll
+            for (int hh = 0; hh < 2; ++hh) {
+                float a0[4], a1[4], b0[4], b1[4], e0[4], e1[4], o0[4], o1[4];
+                eval_h(0, hh, w[0], a0, a1);
+                eval_h(4, hh, w[4], b0, b1);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    e0[i] = a0[i] + b0[i];
+                    e1[i] = a1[i] + b1[i];
+                }
+                eval_h(2, hh, w[2], a0, a1);
+                eval_h(6, hh, w[6], b0, b1);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    e0[i] = e0[i] + (a0[i] + b0[i]);
+                    e1[i] = e1[i] + (a1[i] + b1[i]);
+                }
+                eval_h(1, hh, w[1], a0, a1);
+                eval_h(5, hh, w[5], b0, b1);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    o0[i] = a0[i] + b0[i];
+                    o1[i] = a1[i] + b1[i];
+                }
+                eval_h(3, hh, w[3], a0, a1);
+                eval_h(7, hh, w[7], b0, b1);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float sub0 = e0[i] + (o0[i] + (a0[i] + b0[i]));
+                    const float sub1 = e1[i] + (o1[i] + (a1[i] + b1[i]));
+                    if (hh == 0) {
+                        s02[i] = sub0;
+                        s13[i] = sub1;
+                    } else {
+                        s02[i] = s02[i] + sub0;
+                        s13[i] = s13[i] + sub1;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s_sig[stream][t_base + 2 * i + plane][swiz] = 1.0f / (1.0f + expf(-(s02[i] + s13[i])));
+            }
         }
     }
+
     __syncthreads();
 
+    // Epilogue: all 8 waves collapse 4 streams with exact fmaf(xn, sig, sum)
+    // (128B coalesced xn loads) + write mixed + fused Q8_1 quant.
     for (int t = wave; t < n_tokens; t += 8) {
-        const float v                       = sm_out[t][lane];
-        mixed[size_t(t) * kDim + d0 + lane] = v;
+        const int sc  = lane ^ ((t & 1) * 16);
+        float     sum = 0.0f;
+#pragma unroll
+        for (int s = 0; s < kHC; ++s) {
+            const float sig = s_sig[s][t][sc];
+            const float x   = xn[size_t(t) * kHCDim + size_t(s) * kDim + d0 + lane];
+            sum             = fmaf(x, sig, sum);
+        }
+        const float v = 0.25f * sum;
+        if (mixed) {
+            mixed[size_t(t) * kDim + d0 + lane] = v;
+        }
         if (mixed_q8) {
             const float mx                         = q4_wave_max(fabsf(v));
             const float dq                         = mx / 127.0f;

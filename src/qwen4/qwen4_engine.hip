@@ -201,15 +201,23 @@ void dispatch_hc_up_collapse_decode(Matrix         w_up,
                                     hipStream_t    stream) {
     if (n_tokens > 4 && n_tokens <= 16 && (w_up.type == 8 || w_up.type == 100 || w_up.type == 101)) {
         const dim3 grid(kDim / 32, 1);
-        if (w_up.type == 100) {
-            hc_up_collapse_wmma_kernel<100>
-                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
-        } else if (w_up.type == 101) {
-            hc_up_collapse_wmma_kernel<101>
-                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+        auto       launch_wmma = [&](auto max_t) {
+            constexpr int MaxT = decltype(max_t)::value;
+            if (w_up.type == 100) {
+                hc_up_collapse_wmma_kernel<100, MaxT>
+                    <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+            } else if (w_up.type == 101) {
+                hc_up_collapse_wmma_kernel<101, MaxT>
+                    <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+            } else {
+                hc_up_collapse_wmma_kernel<8, MaxT>
+                    <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+            }
+        };
+        if (n_tokens <= 8) {
+            launch_wmma(std::integral_constant<int, 8>{});
         } else {
-            hc_up_collapse_wmma_kernel<8>
-                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+            launch_wmma(std::integral_constant<int, 16>{});
         }
         hip_check(hipGetLastError(), "hc_up_collapse_wmma");
         return;

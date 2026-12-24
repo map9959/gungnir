@@ -2624,6 +2624,162 @@ void test_argmax_prob() {
     check_hip(hipFree(d_pr), "f");
 }
 
+void test_hc_up_collapse_wmma_wide() {
+    constexpr int        kMaxW = 16;
+    std::vector<uint8_t> h_wup_q8(size_t(kHCDim) * (kHCLowRank / 32) * 34);
+    for (int r = 0; r < kHCDim; ++r) {
+        for (int g = 0; g < 8; ++g) {
+            float vals[32], mx = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                vals[k] = det((r * 256 + g * 32 + k) * 3 + 17) * 0.25f;
+                mx      = std::max(mx, std::fabs(vals[k]));
+            }
+            const __half   dh = __float2half_rn(mx / 127.0f);
+            const float    df = __half2float(dh);
+            const uint16_t hb = __half_as_ushort(dh);
+            uint8_t *      p  = h_wup_q8.data() + (size_t(r) * 8 + g) * 34;
+            p[0]              = uint8_t(hb & 0xFFu);
+            p[1]              = uint8_t(hb >> 8);
+            for (int k = 0; k < 32; ++k) {
+                const int8_t q = (df > 0.0f) ? int8_t(std::round(vals[k] / df)) : 0;
+                p[2 + k]       = uint8_t(q);
+            }
+        }
+    }
+    std::vector<float> h_xn(size_t(kMaxW) * kHCDim), h_lo_in(size_t(kMaxW) * kHCDownRows);
+    for (size_t i = 0; i < h_xn.size(); ++i) {
+        h_xn[i] = det(int(i) * 5 + 23) * 0.75f;
+    }
+    for (size_t i = 0; i < h_lo_in.size(); ++i) {
+        h_lo_in[i] = det(int(i) * 11 + 31) * 2.0f;
+    }
+    // Exercise an exact-zero low-rank group on row 0.
+    std::fill_n(h_lo_in.begin(), 32, 0.0f);
+
+    void *   d_wup = nullptr;
+    float *  d_xn = nullptr, *d_lo_in = nullptr, *d_lo_d = nullptr;
+    int8_t * d_lo_q8 = nullptr;
+    float *  d_ref_m = nullptr, *d_ref_d = nullptr, *d_got_m = nullptr, *d_got_d = nullptr;
+    int8_t * d_ref_q = nullptr, *d_got_q = nullptr;
+    check_hip(hipMalloc(&d_wup, h_wup_q8.size()), "wmma wup");
+    check_hip(hipMemcpy(d_wup, h_wup_q8.data(), h_wup_q8.size(), hipMemcpyHostToDevice), "wmma wup h2d");
+    check_hip(hipMalloc(&d_xn, h_xn.size() * 4), "wmma xn");
+    check_hip(hipMemcpy(d_xn, h_xn.data(), h_xn.size() * 4, hipMemcpyHostToDevice), "wmma xn h2d");
+    check_hip(hipMalloc(&d_lo_in, h_lo_in.size() * 4), "wmma lo_in");
+    check_hip(hipMemcpy(d_lo_in, h_lo_in.data(), h_lo_in.size() * 4, hipMemcpyHostToDevice), "wmma lo_in h2d");
+    check_hip(hipMalloc(&d_lo_q8, size_t(kMaxW) * kHCLowRank), "wmma lo_q8");
+    check_hip(hipMalloc(&d_lo_d, size_t(kMaxW) * 8 * 4), "wmma lo_d");
+    check_hip(hipMalloc(&d_ref_m, size_t(kMaxW) * kDim * 4), "wmma ref_m");
+    check_hip(hipMalloc(&d_ref_q, size_t(kMaxW) * kDim), "wmma ref_q");
+    check_hip(hipMalloc(&d_ref_d, size_t(kMaxW) * (kDim / 32) * 4), "wmma ref_d");
+    check_hip(hipMalloc(&d_got_m, size_t(kMaxW) * kDim * 4), "wmma got_m");
+    check_hip(hipMalloc(&d_got_q, size_t(kMaxW) * kDim), "wmma got_q");
+    check_hip(hipMalloc(&d_got_d, size_t(kMaxW) * (kDim / 32) * 4), "wmma got_d");
+
+    hc_down_post_kernel<<<kMaxW, 256>>>(d_lo_in, d_lo_q8, d_lo_d, nullptr, nullptr, kHCDownRows, kMaxW);
+    check_hip(hipDeviceSynchronize(), "wmma down_post");
+
+    Matrix m_q8{ d_wup, 8, kHCLowRank, kHCDim, 1, h_wup_q8.size() };
+    void * d_rq8 = nullptr, *d_mq4 = nullptr;
+    size_t b_rq8 = 0, b_mq4 = 0;
+    Matrix m_rq8 = repack::repack_q8_matrix(m_q8, repack::TypeRQ8, d_rq8, b_rq8);
+    Matrix m_mq4 = repack::repack_q8_matrix(m_q8, repack::TypeMQ4, d_mq4, b_mq4);
+
+    auto run_type = [&](auto type_tag, const char * label, Matrix mat) {
+        constexpr int Type      = decltype(type_tag)::value;
+        double        worst_snr = 999.0;
+        float         worst_err = 0.0f;
+        for (int w = 1; w <= kMaxW; ++w) {
+            const size_t n_m = size_t(w) * kDim;
+            const size_t n_d = size_t(w) * (kDim / 32);
+            check_hip(hipMemset(d_ref_m, 0xff, n_m * 4), "poison ref_m");
+            check_hip(hipMemset(d_ref_q, 0xff, n_m), "poison ref_q");
+            check_hip(hipMemset(d_ref_d, 0xff, n_d * 4), "poison ref_d");
+            hc_up_collapse_decode_kernel<Type>
+                <<<dim3(kDim / 32, (w + 3) / 4), 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_ref_m, d_ref_q, d_ref_d, w);
+
+            std::vector<float>  ref_m(n_m), got_m(n_m);
+            std::vector<int8_t> ref_q(n_m), got_q(n_m);
+            std::vector<float>  ref_d(n_d), got_d(n_d);
+            check_hip(hipMemcpy(ref_m.data(), d_ref_m, n_m * 4, hipMemcpyDeviceToHost), "ref_m d2h");
+            check_hip(hipMemcpy(ref_q.data(), d_ref_q, n_m, hipMemcpyDeviceToHost), "ref_q d2h");
+            check_hip(hipMemcpy(ref_d.data(), d_ref_d, n_d * 4, hipMemcpyDeviceToHost), "ref_d d2h");
+
+            auto verify_variant = [&](auto max_t_tag) {
+                constexpr int MaxT = decltype(max_t_tag)::value;
+                const dim3    grid(kDim / 32, 1);
+                check_hip(hipMemset(d_got_m, 0xff, n_m * 4), "poison got_m");
+                check_hip(hipMemset(d_got_q, 0xff, n_m), "poison got_q");
+                check_hip(hipMemset(d_got_d, 0xff, n_d * 4), "poison got_d");
+                hc_up_collapse_wmma_kernel<Type, MaxT>
+                    <<<grid, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_got_m, d_got_q, d_got_d, w);
+                check_hip(hipMemcpy(got_m.data(), d_got_m, n_m * 4, hipMemcpyDeviceToHost), "got_m d2h");
+                check_hip(hipMemcpy(got_q.data(), d_got_q, n_m, hipMemcpyDeviceToHost), "got_q d2h");
+                check_hip(hipMemcpy(got_d.data(), d_got_d, n_d * 4, hipMemcpyDeviceToHost), "got_d d2h");
+
+                float        err = 0.0f;
+                const double snr = snr_db(ref_m, got_m, err);
+                const double eff = (err == 0.0f) ? 200.0 : snr;
+                worst_snr        = std::min(worst_snr, eff);
+                worst_err        = std::max(worst_err, err);
+                if (eff < 140.0 || err != 0.0f) {
+                    throw std::runtime_error(std::string("hc_up_wmma exactness failure ") + label +
+                                             " w=" + std::to_string(w) + " MaxT=" + std::to_string(MaxT) +
+                                             " snr=" + std::to_string(eff) + " err=" + std::to_string(err));
+                }
+                if (got_q != ref_q || got_d != ref_d) {
+                    throw std::runtime_error(std::string("hc_up_wmma Q8 mismatch ") + label +
+                                             " w=" + std::to_string(w) + " MaxT=" + std::to_string(MaxT));
+                }
+                // Verify null mixed (Q8-only) and null mixed_q8 (FP32-only) paths.
+                if (w == 8 || w == 16) {
+                    check_hip(hipMemset(d_got_q, 0xff, n_m), "poison got_q null_m");
+                    check_hip(hipMemset(d_got_d, 0xff, n_d * 4), "poison got_d null_m");
+                    hc_up_collapse_wmma_kernel<Type, MaxT>
+                        <<<grid, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, nullptr, d_got_q, d_got_d, w);
+                    check_hip(hipMemcpy(got_q.data(), d_got_q, n_m, hipMemcpyDeviceToHost), "got_q null_m d2h");
+                    check_hip(hipMemcpy(got_d.data(), d_got_d, n_d * 4, hipMemcpyDeviceToHost), "got_d null_m d2h");
+                    if (got_q != ref_q || got_d != ref_d) {
+                        throw std::runtime_error(std::string("hc_up_wmma null mixed mismatch ") + label);
+                    }
+                    check_hip(hipMemset(d_got_m, 0xff, n_m * 4), "poison got_m null_q");
+                    hc_up_collapse_wmma_kernel<Type, MaxT>
+                        <<<grid, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_got_m, nullptr, nullptr, w);
+                    std::vector<float> got_m2(n_m);
+                    check_hip(hipMemcpy(got_m2.data(), d_got_m, n_m * 4, hipMemcpyDeviceToHost), "got_m2 d2h");
+                    if (got_m2 != got_m) {
+                        throw std::runtime_error(std::string("hc_up_wmma null q8 mismatch ") + label);
+                    }
+                }
+            };
+            if (w <= 8) {
+                verify_variant(std::integral_constant<int, 8>{});
+            }
+            verify_variant(std::integral_constant<int, 16>{});
+        }
+        std::printf("hc_up_collapse_wmma[%s] widths 1..16: min_snr=%.2f dB max_err=%.3e (exact Q8)\n", label, worst_snr,
+                    worst_err);
+    };
+
+    run_type(std::integral_constant<int, 8>{}, "Q8_0", m_q8);
+    run_type(std::integral_constant<int, 101>{}, "RQ8", m_rq8);
+    run_type(std::integral_constant<int, 100>{}, "MQ4", m_mq4);
+
+    (void) hipFree(d_wup);
+    (void) hipFree(d_xn);
+    (void) hipFree(d_lo_in);
+    (void) hipFree(d_lo_q8);
+    (void) hipFree(d_lo_d);
+    (void) hipFree(d_ref_m);
+    (void) hipFree(d_ref_q);
+    (void) hipFree(d_ref_d);
+    (void) hipFree(d_got_m);
+    (void) hipFree(d_got_q);
+    (void) hipFree(d_got_d);
+    (void) hipFree(d_rq8);
+    (void) hipFree(d_mq4);
+}
+
 }  // namespace
 
 int main() {
@@ -2634,6 +2790,7 @@ int main() {
     test_hc_fused_mix_combine<2>();
     test_hc_fused_mix_combine<3>();
     test_hc_fused_mix_combine<4>();
+    test_hc_up_collapse_wmma_wide();
     test_ple_gate_dilated_conv();
     test_gdn_layout();
     test_router();
