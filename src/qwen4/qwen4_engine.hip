@@ -100,6 +100,11 @@ void launch_dense_bf16_impl(Matrix           w,
         if constexpr (Type == 8 && Ep == 0) {
             // Larger K projections benefit from retaining both LDS stages.
             if (w.cols <= kDim && tokens >= 1024) {
+                if (w.cols == kDim && w.rows == 8192) {
+                    prefill_fast::dense_bf16_wmma_128x128<Type, Ep, true, false, true>
+                        <<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
+                    return;
+                }
                 prefill_fast::dense_bf16_wmma_128x128<Type, Ep, true>
                     <<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
                 return;

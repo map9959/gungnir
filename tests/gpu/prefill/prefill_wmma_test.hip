@@ -154,6 +154,14 @@ void test_dense(int type, int cols, int rows, int tokens) {
         ck(hipMemcpy(got.data(), d_y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
         ck(hipMemcpy(ref.data(), d_ref, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
         need(got == ref, "Q8 register prefetch changed the dense output");
+        if (cols == 2048) {
+            ck(hipMemset(d_y, 0xff, got.size() * sizeof(float)));
+            prefill_fast::dense_bf16_wmma_128x128<8, 0, true, false, true>
+                <<<grid, 256>>>(m, d_xb, d_y, nullptr, tokens);
+            ck(hipGetLastError());
+            ck(hipMemcpy(got.data(), d_y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+            need(got == ref, "Q8 early decode changed the dense output");
+        }
     }
 
     ck(hipFree(d_w));

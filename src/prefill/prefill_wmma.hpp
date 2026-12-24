@@ -343,7 +343,7 @@ __device__ __forceinline__ void load_w_tile_64x64_bf16(const unsigned char * __r
 //   2 = gated residual add y[m, n] += acc * sigmoid(gate[m])
 //   3 = gated store (128x128 only)
 // ============================================================================
-template <int Type, int Epilogue, bool Prefetch = false, bool PackedX = false>
+template <int Type, int Epilogue, bool Prefetch = false, bool PackedX = false, bool EarlyDecode = false>
 __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                                                                const uint16_t * __restrict__ x_bf16,
                                                                float * __restrict__ y,
@@ -441,16 +441,33 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
             __builtin_amdgcn_sched_barrier(0);
             if (k != 0) {
                 compute_stage(0);
-                __syncthreads();
+                if constexpr (!EarlyDecode) {
+                    __syncthreads();
+                }
             }
-            xd[0]         = x0;
-            xd[1]         = x1;
-            const float d = __half2float(__ushort_as_half(scale));
+            if constexpr (!EarlyDecode) {
+                xd[0] = x0;
+                xd[1] = x1;
+            }
+            uint32_t    decoded[8];
+            auto *      dst = EarlyDecode ? decoded : wd;
+            const float d   = __half2float(__ushort_as_half(scale));
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t v = q[i];
-                wd[2 * i]        = pack_bf16x2_rne(d * float(int8_t(v)), d * float(int8_t(v >> 8)));
-                wd[2 * i + 1]    = pack_bf16x2_rne(d * float(int8_t(v >> 16)), d * float(int8_t(v >> 24)));
+                dst[2 * i]       = pack_bf16x2_rne(d * float(int8_t(v)), d * float(int8_t(v >> 8)));
+                dst[2 * i + 1]   = pack_bf16x2_rne(d * float(int8_t(v >> 16)), d * float(int8_t(v >> 24)));
+            }
+            if constexpr (EarlyDecode) {
+                // Finish conversion before the LDS reuse barrier. The previous
+                // tile is still live until every wave has consumed it.
+                __builtin_amdgcn_sched_barrier(0);
+                if (k != 0) {
+                    __syncthreads();
+                }
+                xd[0] = x0;
+                xd[1] = x1;
+                std::memcpy(wd, decoded, sizeof(decoded));
             }
             __syncthreads();
         }
