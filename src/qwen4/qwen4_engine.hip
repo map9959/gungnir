@@ -6,6 +6,7 @@
 #include "m4_quant.hpp"
 #include "m4_router.hpp"
 #include "ple_cache.hpp"
+#include "ple_metadata.hpp"
 #include "ple_reader.hpp"
 #include "prefill_gdn.hpp"
 #include "prefill_wmma.hpp"
@@ -886,6 +887,25 @@ struct Qwen4Engine::Impl {
             (cfg.parallel != 1 || !cfg.enable_mtp || !gguf.has_tensor("blk.40.nextn.eh_proj.weight"))) {
             throw std::invalid_argument("DFlash2 requires single-stream Qwen4 MTP");
         }
+        has_ple = gguf.has_tensor("per_layer_token_embd.weight");
+        if (has_ple != gguf.has_kv("qwen4exp.ple.layer_multipliers")) {
+            throw std::runtime_error("incomplete Qwen4 PLE table or metadata");
+        }
+        if (has_ple) {
+            const auto & pt        = gguf.tensor("per_layer_token_embd.weight");
+            const auto   ngram     = gguf.kv_int("qwen4exp.ple.ngram_size", 3);
+            const auto   heads_per = gguf.kv_int("qwen4exp.ple.heads_per_ngram", 8);
+            ple_multipliers        = gguf.kv("qwen4exp.ple.layer_multipliers").as_uint64_array();
+            ple_head_offsets       = gguf.kv("qwen4exp.ple.head_offsets").as_uint64_array();
+            ple_head_vocabs        = gguf.kv("qwen4exp.ple.head_vocab_sizes").as_uint64_array();
+            validate_ple_metadata(pt, kDim, ngram, heads_per, ple_multipliers, ple_head_offsets, ple_head_vocabs);
+            ple_table_type = pt.type;
+            ple_head_dim   = int(pt.dims[0]);
+            ple_ngram_size = int(ngram);
+            ple_heads_per  = int(heads_per);
+            ple_n_heads    = (ple_ngram_size - 1) * ple_heads_per;
+            ple_eos_id     = gguf.kv_int("qwen4exp.ple.eos_token_id", 248044);
+        }
         slots.resize(cfg.parallel);
         hip_check(hipStreamCreate(&stream), "hipStreamCreate");
 
@@ -955,20 +975,10 @@ struct Qwen4Engine::Impl {
         }
 
         // PLE raw-fd table metadata (unmap shard 1 VMA; read deduplicated misses via pread + POSIX_FADV_RANDOM).
-        if (gguf.has_tensor("per_layer_token_embd.weight") && gguf.has_kv("qwen4exp.ple.layer_multipliers")) {
+        if (has_ple) {
             const auto & pt  = gguf.tensor("per_layer_token_embd.weight");
-            has_ple          = true;
             ple_fd           = gguf.shard_fd(pt.shard);
             ple_file_offset  = gguf.tensor_file_offset(pt);
-            ple_table_type   = pt.type;
-            ple_head_dim     = int(pt.dims[0]);
-            ple_ngram_size   = int(gguf.kv_int("qwen4exp.ple.ngram_size", 3));
-            ple_heads_per    = int(gguf.kv_int("qwen4exp.ple.heads_per_ngram", 8));
-            ple_n_heads      = (ple_ngram_size - 1) * ple_heads_per;
-            ple_eos_id       = gguf.kv_int("qwen4exp.ple.eos_token_id", 248044);
-            ple_multipliers  = gguf.kv("qwen4exp.ple.layer_multipliers").as_uint64_array();
-            ple_head_offsets = gguf.kv("qwen4exp.ple.head_offsets").as_uint64_array();
-            ple_head_vocabs  = gguf.kv("qwen4exp.ple.head_vocab_sizes").as_uint64_array();
             if (pt.shard != 0) {
                 gguf.unmap_shard(pt.shard, /*drop_cache=*/false, /*close_fd=*/false);
             }
@@ -1755,7 +1765,7 @@ struct Qwen4Engine::Impl {
         for (int i = 0; i < n_tokens; ++i) {
             const auto & token_history = (tile ? *tile->sequences[i] : slots[slot]).token_history;
             const int    pos           = tile ? tile->positions[i] : base_pos + i;
-            int64_t      ctx[8];
+            int64_t      ctx[kPleMaxNgram];
             ctx[0]   = token_history[pos];
             bool cut = false;
             for (int s = 1; s < ple_ngram_size; ++s) {
@@ -1786,7 +1796,7 @@ struct Qwen4Engine::Impl {
             const int    off           = offsets[k];
             for (int i = 0; i < sp.count; ++i) {
                 const int pos = sp.position + i;
-                int64_t   ctx[8];
+                int64_t   ctx[kPleMaxNgram];
                 ctx[0]   = token_history[pos];
                 bool cut = false;
                 for (int s = 1; s < ple_ngram_size; ++s) {
@@ -1890,6 +1900,7 @@ struct Qwen4Engine::Impl {
             const int blocks = int((p.miss_count + 3u) / 4u);
             ple_cache_publish_kernel<<<blocks, 128, 0, stream>>>(d_ple_miss_payload, d_ple_miss_keys, d_ple_miss_slots,
                                                                  d_ple_tags, d_ple_payload, p.miss_count, p.epoch);
+            hip_check(hipGetLastError(), "ple_cache_publish");
         }
         ple_cache_dequant_kernel<<<int(p.n_rows), 32, 0, stream>>>(
             d_ple_slot_map, d_ple_payload, d_ple_miss_payload, p.write_f32 ? d_ple_emb : nullptr,

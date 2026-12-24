@@ -172,6 +172,11 @@ add_test(NAME concurrent-window COMMAND gungnir-concurrent-window-test)
 add_executable(gungnir-ple-reader-test tests/ple_reader_test.cpp)
 target_link_libraries(gungnir-ple-reader-test PRIVATE gungnir_gguf Threads::Threads)
 add_test(NAME ple-reader COMMAND gungnir-ple-reader-test)
+
+add_executable(gungnir-ple-metadata-test tests/cpu/ple_metadata_test.cpp)
+target_link_libraries(gungnir-ple-metadata-test PRIVATE gungnir_gguf)
+add_test(NAME ple-metadata COMMAND gungnir-ple-metadata-test)
+
 if(TARGET gungnir-concurrent)
     add_executable(gungnir-concurrent-http-test tests/concurrent_http.cpp)
     target_compile_features(gungnir-concurrent-http-test PRIVATE cxx_std_20)
