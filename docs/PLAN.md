@@ -135,6 +135,13 @@ projections. Warm essay decode gained 0.87% over [Phase 12](phase12.md).
 Floating-point WMMA and cooperative HC trials missed promotion gates.
 Loom throughput, CPU parity and first-use paging remain open.
 
+### Phase 14 — [Qwen4 decode, residency and prefill](phase14-qualification.md) (In progress)
+
+The [Loom audit](loom-audit-summary.md) guides the kernel experiments.
+Keep full-vocabulary target verification and qualify draft changes separately.
+Compare each changed arithmetic path against all three held-out workloads
+before including it in the integrated HTTP panel.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

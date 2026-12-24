@@ -4,7 +4,7 @@ Measured on `map9959` (AMD Strix Halo `gfx1151`, ROCm Clang 22.0.0, Release, 100
 
 This work is strictly separated into two parts:
 - **Part A (Shipped — 100% Lossless Target):** Load-time split-scale 16B-aligned Q4_0 compact MTP draft head (`75.82 MB` vs `110.10 MB` Q6_K shortlist) with fused single-pass online-softmax argmax for the **MTP drafter ONLY**. The target LM head `output.weight` (`417.18 MB` Q6_K) remains **100% untouched** (`topk_kld = 0`, `max_abs_diff = 0`, `300/300` greedy parity on frozen M4 essay oracle).
-- **Part B (Evaluated & Proven — Target Head Left Untouched Here):** Rigorous mathematical and empirical evaluation of provably zero-miss Cauchy-Schwarz screened target heads (2.25-bit, 3.25-bit, and 4.50-bit Q4_0) on all 151 real essay decode verify passes (458 hidden states) against real `output.weight` (`248,320 × 2,048` Q6_K) on `gfx1151`.
+- **Part B (prototype only):** Cauchy-Schwarz screening evaluated on 151 essay verification passes (458 hidden states) against `output.weight` (`248,320 × 2,048` Q6_K) on `gfx1151`. The engine still evaluates the full target head.
 
 ---
 
@@ -95,7 +95,7 @@ Given the exact Q6_K target head weights $w_i \in \mathbb{R}^{2048}$ ($i \in [0,
 By the **Cauchy-Schwarz inequality**, for **every** $x \in \mathbb{R}^{2048}$ and **every** vocabulary row $i$:
 $$|z_i - \hat{z}_i| = |r_i \cdot x| \le \sum_{g=0}^{63} e_{i,g} \|x_g\|_2 \le e_i \|x\|_2$$
 
-This gives three **mathematically provable zero-miss** greedy argmax pruning rules (guaranteed **zero missed greedy argmax** on every possible input $x \in \mathbb{R}^{2048}$, with exact Q6_K fallback on every open row/tile):
+In real arithmetic the following rules retain every maximizer. A GPU implementation also needs conservative bounds on norm rounding, quantization and accumulation errors for both scores, including the anchor. The $\epsilon_{\text{fp32}}$ below is a placeholder for that analysis. Preserve ties and fall back to full evaluation whenever bounds are unreliable. The prototype tests do not establish this guarantee for all machine inputs.
 1. **Unanchored Global CS (`CS-Unanchored`):** $L^* = \max_j (\hat{z}_j - e_j \|x\|_2) \le z^*$; open row $i$ iff $\hat{z}_i + e_i \|x\|_2 \ge L^*$ (slack $\approx 2 e_i \|x\|_2$).
 2. **Exact-Top1-Anchored Global CS (`CS-Anchored`):** Evaluate **one** exact Q6_K row $z_{\hat{i}} = w_{\hat{i}} \cdot x$ at the Stage-1 coarse winner $\hat{i} = \arg\max_j \hat{z}_j$ (cost: `1.68 KB` $\approx 2\text{ }\mu\text{s}$). Since $z^* \ge z_{\hat{i}}$ unconditionally, open row $i$ iff $\hat{z}_i + e_i \|x\|_2 + \epsilon_{\text{fp32}} \ge z_{\hat{i}}$ (**cuts provable slack in half!**).
 3. **Exact-Top1-Anchored Per-32-Group CS (`CS-Group64-Anchored`):** Open row $i$ iff $\hat{z}_i + \sum_{g=0}^{63} e_{i,g} \|x_g\|_2 + \epsilon_{\text{fp32}} \ge z_{\hat{i}}$ (`+15.9–31.8 MB` norm table).
@@ -159,6 +159,6 @@ Measured directly on `map9959` over all 248,320 rows of real `output.weight`:
 
 ### 5. Part B Engineering Conclusions
 
-1. **2.25-bit and 3.25-bit provable Cauchy-Schwarz target head screening CANNOT beat 1.80 ms** due to the $\sqrt{2048} = 45.25$ concentration-of-measure gap (`99.9%` and `81.8%` open tiles → `2.5–2.9 ms`). Loom's `0.80 ms` screened head relies strictly on an unverified fixed `12.25` heuristic that silently corrupts greedy argmax under scale-invariant norm growth (`3×` scaling misses on real essay hidden states) and must **not** be shipped as exact.
-2. **However, 4.50-bit Q4_0 with Exact-Top1-Anchored Global Cauchy-Schwarz (`4.50b CS-Anchored`, `+0.50 MB` upward-rounded FP16 residual norms) DOES beat 1.80 ms by `−0.513 ms/pass` (`1.839 → 1.326 ms`, `−27.9%`) with mathematically provable ZERO missed greedy argmax (`458/458` essay + `3/3` adversarial uniform noise).**
-3. **Production scoping (why target head stays untouched in `GUNG-353`):** Shipping `4.50b CS-Anchored` as a dedicated follow-up requires `+286.56 MB` VRAM (`+210.7 MB` net if sharing Part A's 65,536-row Q4_0 MTP prefix) and applies strictly to greedy argmax (`temperature == 0` / `top_k == 1`, no full logit readback, no `d_draft_ids`). Keeping Part A's target head 100% untouched exact Q6_K preserves strict separation while documenting `4.50b CS-Anchored` as a verified, provably lossless `−0.51 ms/pass` greedy-decode optimization candidate.
+1. The 2.25-bit and 3.25-bit estimates exceeded 1.80 ms on this workload. A fixed `12.25` margin missed a winner in the 3× scaling stress test.
+2. The 4.50-bit anchored prototype measured `1.839 → 1.326 ms/pass` with no observed misses on 458 essay states and three uniform-noise cases.
+3. A greedy-only implementation would require another 286.56 MB (210.7 MB if sharing the draft prefix). Full logits and sampling still require full evaluation. Production use also requires the finite-precision analysis above.

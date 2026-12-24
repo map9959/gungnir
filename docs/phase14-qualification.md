@@ -1,0 +1,40 @@
+# Phase 14 qualification log
+
+## Integration checkpoints
+
+The seven Tier 1 changes together (`229690e`) passed 38/38 CTests and
+matched the frozen essay on 300/300 tokens (zero reported top-k KL and
+maximum absolute difference). The wide batch test passed with 136.44 dB
+SNR and maximum absolute error 4.77e-6. The original-path A diagnostic
+remained 0/9. These checks cover different paths.
+
+The preliminary warm native essay median was 76.325 tok/s (76.264–76.375,
+151 cycles, 148 accepted). The 24-cycle width sweep's third repetition
+measured 189.63, 177.61 and 168.57 committed tok/s at widths 8, 12 and 16.
+These are native measurements; HTTP concurrency remains to be measured.
+
+`c5b3f5d` adds the compact draft head. Its isolated 78.38 tok/s essay
+result used a different build. Integrated qualification is pending.
+
+## Experiments excluded from integration
+
+Compare mean KL, p95 KL and forced top-1 matches independently for each
+[held-out workload](phase13-quality.md). Any regression disqualifies
+changed arithmetic. Each set has 704 positions.
+
+| Trial | Story mean / p95 / matches | Source mean / p95 / matches | Ledger mean / p95 / matches |
+|---|---|---|---|
+| Phase 12 | .004567 / .024818 / 690 | .001632 / .006448 / 700 | .005494 / .015935 / 700 |
+| GUNG-351 routed WMMA | .003938 / .020751 / 688 | .001596 / .005128 / 698 | .004398 / .016445 / 699 |
+| GUNG-356 prefill MoE | .004844 / .025612 / 687 | .001656 / .005367 / 702 | .005212 / .015074 / 699 |
+
+- **GUNG-351:** Width-eight median cycle time fell from 37.154 to
+  31.770 ms in the 24-cycle screen. Forced matches declined on all
+  three sets and ledger p95 increased. The recovered benchmark and
+  replay logs predate the archived worktree (`p14-351`, `0bd2417`);
+  exact correspondence to that snapshot is unverified.
+- **GUNG-356:** Median native TTFT fell from 3,353 to 3,003 ms at 8K
+  and 15,344 to 13,801 ms at 32K. Story regressed on all three metrics,
+  source mean KL rose and ledger lost one match. The frozen essay
+  matched 48/300. Detailed ABBA/BAAB results are in
+  `docs/phase14-prefill-moe.md` on `p14-356` (`d5bc765`).

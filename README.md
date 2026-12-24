@@ -59,6 +59,10 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
+[Phase 14 qualification](docs/phase14-qualification.md) is in progress.
+The log separates native checkpoints from isolated experiments and records
+which candidates failed numerical checks.
+
 [Phase 13](docs/phase13.md#integrated-qualification-gung-329) fused
 expert selection with grouping and combined the GDN input projections.
 Median target dispatches fell from 814 to 744 on the warm essay. Decode
