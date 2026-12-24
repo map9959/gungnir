@@ -3073,8 +3073,39 @@ inline void dispatch_q6k_wmma(Matrix         w,
     }
 }
 
-// Fast Q8_0 GEMV for T=1..3 decode: 0 LDS, ~24 VGPRs, 64-bit global_load_dwordx2 + sdot4.
-// Grid: (w.rows + 3) / 4, Block: 128 (4 waves = 4 output rows/CTA).
+template <int T, bool Combine>
+__device__ __forceinline__ void q4_q8_gemv_row(int    row,
+                                               Matrix w,
+                                               const int8_t * __restrict__ x_q8,
+                                               const float * __restrict__ x_d,
+                                               float *       out,
+                                               const float * eo      = nullptr,
+                                               const float * weights = nullptr,
+                                               const float * gate    = nullptr);
+
+// Append K and V to Q's grid. All three consume the same quantized activation.
+template <int T>
+__global__ __launch_bounds__(128) void qwen4_qkv_gemv_kernel(Matrix         q,
+                                                             Matrix         k,
+                                                             Matrix         v,
+                                                             const int8_t * x,
+                                                             const float *  d,
+                                                             float *        oq,
+                                                             float *        ok,
+                                                             float *        ov) {
+    int row = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    if (row >= 8704) {
+        row -= 8704;
+        q  = v;
+        oq = ov;
+    } else if (row >= 8192) {
+        row -= 8192;
+        q  = k;
+        oq = ok;
+    }
+    q4_q8_gemv_row<T, false>(row, q, x, d, oq);
+}
+
 template <int T, bool GDN = false, bool Combine = false>
 __global__ __launch_bounds__(Combine ? 256 : 128) void qwen4_q8_gemv_kernel(Matrix w,
                                                                             const int8_t * __restrict__ x_q8,
@@ -3087,7 +3118,6 @@ __global__ __launch_bounds__(Combine ? 256 : 128) void qwen4_q8_gemv_kernel(Matr
                                                                             const float * gate    = nullptr) {
     static_assert(!Combine || (!GDN && T >= 2 && T <= 4));
     const int wave = int(threadIdx.x) >> 5;
-    const int lane = int(threadIdx.x) & 31;
     int       row  = int(blockIdx.x) * (Combine ? 8 : 4) + wave;
     if constexpr (GDN) {
         if (row >= 12288) {
@@ -3096,6 +3126,20 @@ __global__ __launch_bounds__(Combine ? 256 : 128) void qwen4_q8_gemv_kernel(Matr
             out = aux;
         }
     }
+    q4_q8_gemv_row<T, Combine>(row, w, x_q8, x_d, out, eo, weights, gate);
+}
+
+template <int T, bool Combine>
+__device__ __forceinline__ void q4_q8_gemv_row(int    row,
+                                               Matrix w,
+                                               const int8_t * __restrict__ x_q8,
+                                               const float * __restrict__ x_d,
+                                               float *       out,
+                                               const float * eo,
+                                               const float * weights,
+                                               const float * gate) {
+    const int wave = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
     if (row >= w.rows) {
         return;
     }

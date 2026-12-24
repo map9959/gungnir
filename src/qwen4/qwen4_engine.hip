@@ -2103,9 +2103,31 @@ struct Qwen4Engine::Impl {
             dispatch_dense_bf16(lw.wk, d_mixed_bf16, d_attn_k, nullptr, n_tokens, 0, stream);
             dispatch_dense_bf16(lw.wv, d_mixed_bf16, d_attn_v, nullptr, n_tokens, 0, stream);
         } else {
-            project_dense(lw.wq, d_mixed_q8, d_mixed_d, d_qkv_split, n_tokens);
-            project_dense(lw.wk, d_mixed_q8, d_mixed_d, d_attn_k, n_tokens);
-            project_dense(lw.wv, d_mixed_q8, d_mixed_d, d_attn_v, n_tokens);
+            if (n_tokens >= 1 && n_tokens <= 4 && lw.wq.type == 8 && lw.wk.type == 8 && lw.wv.type == 8) {
+                auto launch = [&](auto width) {
+                    constexpr int T = decltype(width)::value;
+                    qwen4_qkv_gemv_kernel<T><<<(8192 + 512 + 512) / 4, 128, 0, stream>>>(
+                        lw.wq, lw.wk, lw.wv, d_mixed_q8, d_mixed_d, d_qkv_split, d_attn_k, d_attn_v);
+                };
+                switch (n_tokens) {
+                    case 1:
+                        launch(std::integral_constant<int, 1>{});
+                        break;
+                    case 2:
+                        launch(std::integral_constant<int, 2>{});
+                        break;
+                    case 3:
+                        launch(std::integral_constant<int, 3>{});
+                        break;
+                    case 4:
+                        launch(std::integral_constant<int, 4>{});
+                        break;
+                }
+            } else {
+                project_dense(lw.wq, d_mixed_q8, d_mixed_d, d_qkv_split, n_tokens);
+                project_dense(lw.wk, d_mixed_q8, d_mixed_d, d_attn_k, n_tokens);
+                project_dense(lw.wv, d_mixed_q8, d_mixed_d, d_attn_v, n_tokens);
+            }
             if (sparse) {
                 project_bf16(lw.idx_q_proj, d_mixed, d_idx_q, n_tokens);
             }

@@ -36,7 +36,7 @@ SELECT id,name,ns,width,
     WHEN instr(name,'router_') THEN 'router'
     WHEN instr(name,'gdn_') THEN 'GDN'
     WHEN instr(name,'ple_') OR (instr(name,'bf16_lds_exact') AND grid_x>4096) THEN 'PLE'
-    WHEN instr(name,'q8_gemv') OR instr(name,'project_kernel') THEN 'dense'
+    WHEN instr(name,'q8_gemv') OR instr(name,'qkv_gemv') OR instr(name,'project_kernel') THEN 'dense'
     WHEN instr(name,'qsa_') OR instr(name,'bf16_lds_exact') OR instr(name,'_kv_') OR instr(name,'rope_') THEN 'attention'
     WHEN instr(name,'embed_init_kernel<true>') THEN 'embedding'
     ELSE 'other'

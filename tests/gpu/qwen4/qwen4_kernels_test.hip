@@ -2242,6 +2242,34 @@ template <int T> void test_shared_down(Matrix w, const int8_t * q, const float *
     }
 }
 
+template <int T> void test_decode_qkv(Matrix k, Matrix v, const int8_t * x, const float * d) {
+    constexpr int n     = T * 9216;
+    constexpr int bytes = 512 * 64 * 34;
+    uint8_t *     w;
+    float *       ref;
+    check_hip(hipMalloc(&w, 16 * bytes), "Q weights");
+    for (int i = 0; i < 16; ++i) {
+        check_hip(hipMemcpy(w + i * bytes, i % 2 ? k.data : v.data, bytes, hipMemcpyDeviceToDevice), "Q tile");
+    }
+    Matrix q{ w, 8, kDim, 8192, 1, 16 * bytes };
+    check_hip(hipMalloc(&ref, 2 * n * sizeof(float)), "QKV outputs");
+    float * got = ref + n;
+    check_hip(hipMemset(got, 0xff, n * sizeof(float)), "poison QKV");
+    qwen4_q8_gemv_kernel<T><<<2048, 128>>>(q, x, d, ref);
+    qwen4_q8_gemv_kernel<T><<<128, 128>>>(k, x, d, ref + T * 8192);
+    qwen4_q8_gemv_kernel<T><<<128, 128>>>(v, x, d, ref + T * 8704);
+    qwen4_qkv_gemv_kernel<T><<<2304, 128>>>(q, k, v, x, d, got, got + T * 8192, got + T * 8704);
+    std::vector<float> data(2 * n);
+    check_hip(hipMemcpy(data.data(), ref, data.size() * sizeof(float), hipMemcpyDeviceToHost), "QKV results");
+    check_hip(hipFree(ref), "free QKV");
+    check_hip(hipFree(w), "free Q");
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(data[i]) || data[i] != data[n + i]) {
+            throw std::runtime_error("decode QKV mismatch");
+        }
+    }
+}
+
 void test_shared_gu_silu_128cta() {
     constexpr int        kMaxT = 16;
     std::vector<uint8_t> hwg(size_t(512) * 64 * 34), hwu(size_t(512) * 64 * 34);
@@ -2300,6 +2328,10 @@ void test_shared_gu_silu_128cta() {
 
     Matrix mg_q8{ dwg, 8, kDim, 512, 1, hwg.size() };
     Matrix mu_q8{ dwu, 8, kDim, 512, 1, hwu.size() };
+    test_decode_qkv<1>(mg_q8, mu_q8, dxq, dxd);
+    test_decode_qkv<2>(mg_q8, mu_q8, dxq, dxd);
+    test_decode_qkv<3>(mg_q8, mu_q8, dxq, dxd);
+    test_decode_qkv<4>(mg_q8, mu_q8, dxq, dxd);
     void * dg_rq8 = nullptr, *du_rq8 = nullptr, *dg_mq4 = nullptr, *du_mq4 = nullptr;
     size_t bg_rq8 = 0, bu_rq8 = 0, bg_mq4 = 0, bu_mq4 = 0;
     Matrix mg_rq8 = repack::repack_q8_matrix(mg_q8, repack::TypeRQ8, dg_rq8, bg_rq8);
