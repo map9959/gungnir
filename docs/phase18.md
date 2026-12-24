@@ -10,6 +10,34 @@ Changing the weight loads raised default native solo throughput from
 82.156 to 83.796 tok/s in a paired comparison. The baseline measurements
 below precede that change.
 
+## Parallel investigations (GUNG-426)
+
+Use `8ed2680` as the common control. Each investigation starts with
+prior negative results and a measurable question. Keep experimental
+precision and screening policies separate from default-path comparisons.
+
+| Ticket | Question |
+|---|---|
+| GUNG-427 | Can HC projections or fusion reduce the cost beyond dispatch savings? |
+| GUNG-428 | Where do residency, storage traffic or power limit sustained performance? |
+| GUNG-429 | What determines throughput with four changing prompts in flight? |
+| GUNG-430 | Does exact compact screening survive different prompts and high survivor counts? |
+| GUNG-431 | Which prefill matrix tiles and expert groups limit 8K throughput? |
+| GUNG-432 | Which routed weight-loading changes transfer to other projections? |
+| GUNG-433 | Which graph boundaries can be removed with guaranteed residency? |
+| GUNG-434 | Where does attention spend time as the KV history grows? |
+| GUNG-435 | Which GDN scan operations cause chunk sensitivity? |
+| GUNG-436 | Which dense projections can use the memory system more efficiently? |
+| GUNG-437 | Can speculation save verification cycles after charging for draft work? |
+| GUNG-438 | Where do independent CPU and FP32 comparisons first diverge? |
+
+For integration, check operator results, frozen tokens, mixed-width
+replay, rollback and the three corrected FP32 reports. Compare the
+combined build directly with the control under the same GPU lock.
+Use native essay, changing-prompt HTTP C4 and native 8K prefill as
+separate metrics. Recheck affected long-context and HTTP workloads.
+Keep the earlier Loom measurements labeled by workload and interface.
+
 ## Cycle count and width
 
 Both runs decoded 299 tokens after the first token. Gungnir spent
