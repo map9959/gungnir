@@ -49,3 +49,35 @@ offset of 8, so even cancellation in that expansion is covered by `b`.
   **every** query. Recompute survivors with the original GEMV arithmetic,
   set others to negative infinity and use the original smallest-ID argmax.
   The argument depends on these reduction trees and compiler semantics.
+
+## Results on map9959
+
+Release ROCm Clang 22.0.0, gfx1151, Qwen4-35B-A3B-UD-Q4_K_XL, FP16 KV,
+`d9c0c92` Phase 14 baseline vs `3559d7a` enabled. Both `qwen4-kernels`
+and `qwen4-q6k-head` passed. Widths 1–4 cover exact ties, a Q4 tie with
+a different Q6 winner, 3× scaling, noise, zero, tiny, huge and NaN scales.
+Frozen `ar.gnor`: 300/300 greedy, prompt top-k KLD and max difference 0.
+`--mtp --wide` passed 8 predictors / 16 rows (dense wide fallback);
+`--mtp --long` passed four sparse pooled rollbacks and seven rejected
+spans, mixed AR KLD 0.
+
+On the 48-token printing-press prefix, rocprofv3 mean GEMV times for
+widths 2/3/4 were 1.789/1.803/1.820 ms (6/12/5 calls). The coarse pass
+took 1.324/1.309/1.299 ms, masked GEMV 0.072/0.078/0.086 ms, and
+anchor selection, gather, norms and mask together about 0.022–0.032 ms.
+The common final argmax is excluded. Screen preparation took 3.19 ms.
+
+Printing-press essay, 29 prompt / 300 output tokens, M4 depth 3, draft
+vocabulary 65536, one warmup and three measured repetitions per arm
+under `scripts/run_gpu.sh --wait 7200 --bench`:
+
+| Arm | Decode tok/s median (range) | Median total ms | GPU GiB |
+|---|---:|---:|---:|
+| A1 | 78.142 (78.140–78.189) | 3901.740 | 24.007 |
+| B1 | 80.283 (80.280–80.294) | 3797.022 | 24.274 |
+| B2 | 80.290 (80.282–80.306) | 3796.496 | 24.274 |
+| A2 | 78.138 (78.123–78.170) | 3901.819 | 24.007 |
+
+Mean of arm medians: **+2.75%** with identical 149 cycles, 301 drafts
+and 150 accepts. Keep opt-in: this is one throughput workload, the extra
+bank costs 0.267 GiB, and low-separation inputs can pay for both passes.
