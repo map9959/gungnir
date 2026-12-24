@@ -210,6 +210,9 @@ struct Engine::Impl {
         if (arch != "qwen35moe" && arch != "qwen4exp") {
             throw std::runtime_error("unsupported GGUF architecture: " + arch + " (expected qwen35moe or qwen4exp)");
         }
+        if (arch == "qwen35moe" && !gguf.is_single_file()) {
+            throw std::runtime_error("qwen35moe requires a single GGUF weight file");
+        }
 
         if (!cfg.tokenizer_path.empty()) {
             tok = Tokenizer::from_file(cfg.tokenizer_path, &gguf);

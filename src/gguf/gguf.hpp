@@ -108,10 +108,14 @@ class GGUFFile {
 
     uint64_t payload_span_bytes() const { return payload_span_; }
 
+    // A single GPU bank uses offsets relative to shard 0 only.
+    bool is_single_file() const { return kv_int("split.count", 1) == 1 && kv_int("split.no", 0) == 0; }
+
     const uint8_t * mapped_data() const { return mapped_; }
 
     const uint8_t * tensor_bytes(const GGUFTensor & t) const;
 
+    // Borrowed until close_fd, assignment or destruction; unmapping alone preserves it.
     int      shard_fd(uint32_t shard) const;
     uint64_t tensor_file_offset(const GGUFTensor & t) const;
 

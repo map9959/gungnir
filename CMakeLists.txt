@@ -179,6 +179,10 @@ if(TARGET gungnir-concurrent)
     add_test(NAME concurrent-http COMMAND gungnir-concurrent-http-test)
 endif()
 
+add_executable(gungnir-gguf-mapping-test tests/cpu/gguf_mapping_test.cpp)
+target_link_libraries(gungnir-gguf-mapping-test PRIVATE gungnir_gguf)
+add_test(NAME gguf-mapping COMMAND gungnir-gguf-mapping-test)
+
 add_executable(gungnir-dflash2-gguf-test tests/cpu/dflash2_gguf_test.cpp)
 target_link_libraries(gungnir-dflash2-gguf-test PRIVATE gungnir_gguf)
 add_test(NAME dflash2-gguf COMMAND gungnir-dflash2-gguf-test

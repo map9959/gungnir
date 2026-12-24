@@ -29,11 +29,18 @@ int main(int argc, char ** argv) try {
         return gungnir::load_qwen4_dflash2(path);
     };
     {
-        auto         file = load(header);
-        const auto & fc   = file.tensor("fc.weight");
+        auto file = load(header);
+        if (!file.is_single_file()) {
+            throw std::runtime_error("expected single DFlash2 bank");
+        }
+        const auto & fc = file.tensor("fc.weight");
         if (file.payload_span_bytes() != 420172800 || fc.nbytes != 22282240 ||
             file.tensor_bytes(fc) != file.mapped_data() + 5984 + 135643136) {
             throw std::runtime_error("incorrect DFlash2 tensor mapping");
+        }
+        file.release_shard0();
+        if (file.mapped_data() || file.shard_fd(0) != -1 || file.tensor("fc.weight").offset != 135643136) {
+            throw std::runtime_error("incorrect DFlash2 lifetime after upload");
         }
     }
     auto reject = [&](const std::string & field, size_t skip, auto value, const std::string & error) {

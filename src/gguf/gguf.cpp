@@ -166,6 +166,44 @@ GGUFValue read_value(Cursor & c, uint32_t type) {
     return v;
 }
 
+GGUFTensor read_tensor(Cursor & c, uint32_t shard) {
+    GGUFTensor t;
+    t.shard              = shard;
+    t.name               = c.read_string();
+    const uint32_t ndims = c.read<uint32_t>();
+    if (ndims == 0 || ndims > 4) {
+        throw std::runtime_error("invalid tensor rank in GGUF: " + t.name);
+    }
+    t.dims.resize(ndims);
+    for (auto & dim : t.dims) {
+        dim = c.read<uint64_t>();
+    }
+    t.type   = c.read<uint32_t>();
+    t.offset = c.read<uint64_t>();
+    uint64_t block_elems, block_bytes;
+    ggml_type_info(t.type, block_elems, block_bytes);
+    if (t.dims[0] % block_elems != 0) {
+        throw std::runtime_error("tensor row width not divisible by quant block size: " + t.name);
+    }
+    t.nbytes = block_bytes;
+    for (uint32_t d = 0; d < ndims; ++d) {
+        const uint64_t count = d == 0 ? t.dims[d] / block_elems : t.dims[d];
+        if (!count || count > c.size / t.nbytes) {
+            throw std::runtime_error("invalid GGUF tensor size: " + t.name);
+        }
+        t.nbytes *= count;
+    }
+    return t;
+}
+
+uint64_t checked_end(const GGUFTensor & t, uint64_t data_offset, uint64_t file_size) {
+    if (data_offset > file_size || t.offset > file_size - data_offset ||
+        t.nbytes > file_size - data_offset - t.offset) {
+        throw std::runtime_error("GGUF tensor exceeds file size: " + t.name);
+    }
+    return t.offset + t.nbytes;
+}
+
 void append_json_escaped(std::string & out, const std::string & s) {
     out.push_back('"');
     for (unsigned char ch : s) {
@@ -354,7 +392,7 @@ const std::vector<bool> & GGUFValue::as_bool_array() const {
 }
 
 GGUFFile::GGUFFile(const std::string & path) {
-    fd_ = ::open(path.c_str(), O_RDONLY);
+    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd_ < 0) {
         throw std::runtime_error("failed to open GGUF: " + path);
     }
@@ -403,28 +441,7 @@ GGUFFile::GGUFFile(const std::string & path) {
         tensors_.reserve(static_cast<size_t>(n_tensors));
         tensor_index_.reserve(static_cast<size_t>(n_tensors));
         for (uint64_t i = 0; i < n_tensors; ++i) {
-            GGUFTensor t;
-            t.name               = c.read_string();
-            const uint32_t ndims = c.read<uint32_t>();
-            if (ndims == 0 || ndims > 4) {
-                throw std::runtime_error("invalid tensor rank in GGUF: " + t.name);
-            }
-            t.dims.resize(ndims);
-            uint64_t rows = 1;
-            for (uint32_t d = 0; d < ndims; ++d) {
-                t.dims[d] = c.read<uint64_t>();
-                if (d > 0) {
-                    rows *= t.dims[d];
-                }
-            }
-            t.type               = c.read<uint32_t>();
-            t.offset             = c.read<uint64_t>();
-            uint64_t block_elems = 0, block_bytes = 0;
-            ggml_type_info(t.type, block_elems, block_bytes);
-            if (t.dims[0] % block_elems != 0) {
-                throw std::runtime_error("tensor row width not divisible by quant block size: " + t.name);
-            }
-            t.nbytes = (t.dims[0] / block_elems) * block_bytes * rows;
+            auto t = read_tensor(c, 0);
             tensor_index_.emplace(t.name, tensors_.size());
             tensors_.push_back(std::move(t));
         }
@@ -433,11 +450,7 @@ GGUFFile::GGUFFile(const std::string & path) {
         data_offset_       = rem ? (c.pos + (alignment_ - rem)) : c.pos;
         payload_span_      = 0;
         for (const auto & t : tensors_) {
-            const uint64_t end = t.offset + t.nbytes;
-            if (data_offset_ + end > file_size_) {
-                throw std::runtime_error("GGUF tensor exceeds file size: " + t.name);
-            }
-            payload_span_ = std::max(payload_span_, end);
+            payload_span_ = std::max(payload_span_, checked_end(t, data_offset_, file_size_));
         }
 
         // Auto-discover and mmap additional GGUF split shards (e.g., -00002-of-00002.gguf).
@@ -463,8 +476,9 @@ GGUFFile::GGUFFile(const std::string & path) {
 }
 
 void GGUFFile::load_extra_shard(const std::string & path, uint32_t shard_idx) {
-    Shard sh{};
-    sh.fd = ::open(path.c_str(), O_RDONLY);
+    // Register ownership before acquiring resources so constructor cleanup covers all failures.
+    auto & sh = extra_shards_.emplace_back();
+    sh.fd     = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (sh.fd < 0) {
         throw std::runtime_error("failed to open GGUF split shard: " + path);
     }
@@ -472,17 +486,14 @@ void GGUFFile::load_extra_shard(const std::string & path, uint32_t shard_idx) {
     struct stat st {};
 
     if (::fstat(sh.fd, &st) != 0 || st.st_size < 24) {
-        ::close(sh.fd);
         throw std::runtime_error("invalid GGUF split shard size: " + path);
     }
     sh.file_size = static_cast<uint64_t>(st.st_size);
     void * ptr   = ::mmap(nullptr, static_cast<size_t>(sh.file_size), PROT_READ, MAP_PRIVATE, sh.fd, 0);
     if (ptr == MAP_FAILED) {
-        ::close(sh.fd);
         throw std::runtime_error("mmap failed for GGUF split shard: " + path);
     }
     sh.mapped = static_cast<uint8_t *>(ptr);
-    extra_shards_.push_back(sh);
 
     Cursor c{ sh.mapped, sh.file_size, 0 };
     c.require_bytes(4);
@@ -510,43 +521,15 @@ void GGUFFile::load_extra_shard(const std::string & path, uint32_t shard_idx) {
     }
     const size_t first_idx = tensors_.size();
     for (uint64_t i = 0; i < n_tensors; ++i) {
-        GGUFTensor t;
-        t.name               = c.read_string();
-        const uint32_t ndims = c.read<uint32_t>();
-        if (ndims == 0 || ndims > 4) {
-            throw std::runtime_error("invalid tensor rank in GGUF split shard: " + t.name);
-        }
-        t.dims.resize(ndims);
-        uint64_t rows = 1;
-        for (uint32_t d = 0; d < ndims; ++d) {
-            t.dims[d] = c.read<uint64_t>();
-            if (d > 0) {
-                rows *= t.dims[d];
-            }
-        }
-        t.type               = c.read<uint32_t>();
-        t.offset             = c.read<uint64_t>();
-        t.shard              = shard_idx;
-        uint64_t block_elems = 0, block_bytes = 0;
-        ggml_type_info(t.type, block_elems, block_bytes);
-        if (t.dims[0] % block_elems != 0) {
-            throw std::runtime_error("tensor row width not divisible by quant block size: " + t.name);
-        }
-        t.nbytes = (t.dims[0] / block_elems) * block_bytes * rows;
+        auto t = read_tensor(c, shard_idx);
         tensor_index_.emplace(t.name, tensors_.size());
         tensors_.push_back(std::move(t));
     }
-    const uint64_t rem               = c.pos % align;
-    extra_shards_.back().data_offset = rem ? (c.pos + (align - rem)) : c.pos;
-    uint64_t span                    = 0;
+    const uint64_t rem = c.pos % align;
+    sh.data_offset     = rem ? (c.pos + (align - rem)) : c.pos;
     for (size_t i = first_idx; i < tensors_.size(); ++i) {
-        const uint64_t end = tensors_[i].offset + tensors_[i].nbytes;
-        if (extra_shards_.back().data_offset + end > sh.file_size) {
-            throw std::runtime_error("GGUF split tensor exceeds file size: " + tensors_[i].name);
-        }
-        span = std::max(span, end);
+        sh.payload_span = std::max(sh.payload_span, checked_end(tensors_[i], sh.data_offset, sh.file_size));
     }
-    extra_shards_.back().payload_span = span;
 }
 
 GGUFFile::~GGUFFile() {

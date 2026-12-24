@@ -14,7 +14,7 @@ GGUFFile load_qwen4_dflash2(const std::string & path) {
     };
     // The converter uses the draft transformer's architecture, not qwen4exp.
     require(file.version() == 3 && file.kv_string("general.architecture") == "qwen3_dflash2", "architecture");
-    require(file.kv_int("split.count", 1) == 1 && file.tensors().size() == 81, "expected one file with 81 tensors");
+    require(file.is_single_file() && file.tensors().size() == 81, "expected one file with 81 tensors");
     auto check = [&](const char * key, auto expected) {
         const auto & value  = std::get<GGUFValue::Scalar>(file.kv(key).data);
         const auto * actual = std::get_if<decltype(expected)>(&value);
