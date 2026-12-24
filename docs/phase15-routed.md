@@ -29,4 +29,15 @@ traces with the profiling runtime (7.2.1), excluding warmup, measured
 gate/up 575.86 → 359.88 ms and down 319.50 → 220.23 ms across 160
 combined dispatches (895.36 → 580.12 ms). LDS per block fell from
 27,904 B to 18,432 / 17,408 B respectively, with zero scratch.
-Timing covers this 8K shape only.
+
+Additional `--bench` ABBA using the same two binaries, context 4096,
+one warm-up, three timed runs and one output token. The first prompt
+is the printing-press essay; the others use `--prompt-tokens`. Each
+cell lists the two leg medians in execution order for that arm.
+
+| Prompt tokens | Phase 14 TTFT (ms) | Streaming TTFT (ms) |
+|---:|---:|---:|
+| 29 | 74.151 / 74.004 | 65.530 / 65.326 |
+| 256 | 168.568 / 168.343 | 145.577 / 145.350 |
+| 1,024 | 408.867 / 407.321 | 357.271 / 357.746 |
+| 2,048 | 753.661 / 752.132 | 675.673 / 676.152 |
