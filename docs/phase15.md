@@ -39,6 +39,17 @@ full Q6_K head and 878 ms for routed gate/up and down at 8K. The
 reduced essay throughput to 42.23 tok/s. Use unprofiled paired runs
 for decisions.
 
+## Experiment decisions
+
+| Ticket | Outcome |
+|---|---|
+| [359: PLE](phase15-ple-reader.md) | Reuse workers across batches. Changing-prompt C4 rose from 155.10 to 168.83 tok/s in the isolated ABBA. |
+| [360: dense WMMA](phase15-dense.md) | Preserve on `p15-360`. Combined WMMA improved all six KL summaries and gained two forced matches overall but lost one on ledger. |
+| [361: speculation](phase15-depth.md) | Retain the default. Cumulative confidence and wider drafts regressed both the essay and changing-prompt C4. |
+| [362: routed decode](phase15-routed-decode.md) | Stage Q8 words, scales and sums at eight or more rows. Keep the original narrow kernels. |
+| [363: greedy screen](phase15-screen.md) | Opt in with `GUNGNIR_EXPERIMENTAL_TARGET_SCREEN=1`. The extra bank costs 0.267 GiB; full logits and wide verification still use the original head. |
+| [365: routed prefill](phase15-routed.md) | Stream BF16 weight fragments through registers. The isolated candidate improved 8K prefill by 9.90% and reduced TTFT at 29–2,048 tokens. |
+
 ## Qualification
 
 - GUNG-359: PLE read concurrency and overlap. Include changing-prompt
