@@ -155,6 +155,11 @@ Selective routed register reuse gained 0.90% on the warm native essay.
 Queue and Qwen3.6 fixes passed integration. Chunk consistency and independent
 CPU parity remain open.
 
+### Phase 17 — [Qwen4 throughput experiments](phase17.md) (In progress)
+
+Compare four designs per area using measured cycle costs, correctness gates
+and paired wall times. Qualify retained changes together on the HTTP panel.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

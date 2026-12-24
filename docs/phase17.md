@@ -1,0 +1,49 @@
+# Phase 17: Qwen4 throughput experiments (GUNG-386)
+
+Start at [Phase 16](phase16.md) `eac7ac4` on `gfx1151`. Use original
+Qwen4-35B-A3B UD-Q4_K_XL weights, FP16 KV, full Q6_K target, MTP depth
+three, draft prefix 65,536 plus special tokens and zero confidence floor.
+Keep the 32 GiB cap and 2 GiB reserve. The intermediate HTTP goals are
+90 tok/s short decode, 200 tok/s changing-prompt C4 and 3,100 tok/s 8K
+prefill. Establish the control on the same build and machine as the trial.
+
+## Experiment order
+
+Each row lists four consecutive Punctual tickets from left to right.
+Record an independent result or a concrete constraint for each design.
+When a candidate misses, use the limiting resource or regression shape
+to choose the next experiment in that area.
+
+| GUNG | Area | First | Second | Third | Fourth |
+|---|---|---|---|---|---|
+| 387–390 | Routed gate/up | Packed activation reuse | Common fanouts | Cross-wave weight reuse | Reduce idle groups |
+| 391–394 | Routed down | Q5_K/Q6_K streaming | Weighted combine fusion | Narrow output tiling | Wide write order |
+| 395–398 | Dense decode | Q8 weight reuse | GDN projection fusion | Wide WMMA staging | Remove repeated quantization |
+| 399–402 | Hyperconnections | Residual and norm fusion | Projection into post-processing | Prefill intermediates | Multi-row reductions |
+| 403–406 | Target head | Greedy reduction fusion | Q6_K row reuse | Conservative bounds | Survivor compaction |
+| 407–410 | Router and shared expert | BF16 input reuse | Router top-k fusion | Shared down and combine | Shared prefill gate/up |
+| 411–414 | Sparse attention | Pooled key reuse | Partial selection | Consumer occupancy | KV union staging |
+| 415–418 | Dense prefill and GDN | BF16 tile shape | Q8 dequantization pipeline | Convolution and norm | Scan output transfers |
+| 419–422 | Speculation | Marginal C4 yield | Solo depth | Batched catch-up | Proposal readbacks |
+
+## Budgets and gates
+
+* At 299 decoded tokens in 149 cycles, 90 tok/s requires at most 22.30 ms
+  per cycle. The selective native essay at 78.88 tok/s implies 25.44 ms.
+  This 3.14 ms difference guides experiments; HTTP must be measured separately.
+* At 6.60 tokens per four-stream cycle, 200 tok/s needs 33.0 ms per cycle.
+  At 39 ms it needs 7.8 tokens per cycle. Report both factors and actual
+  verified rows. Keep fixed-width replay separate from HTTP overlap.
+* At 8,143 tokens the 3,100 tok/s budget is 2.627 s. Separate cold PLE
+  waits from warm prefill. Recheck 32K for sparse attention changes.
+* Start with the [component traces](phase15-audit.md) and Phase 16 results.
+  Use focused `rocprofv3` captures through `scripts/run_gpu.sh --profile`
+  to compare waves, instructions, waits, LDS and register pressure where
+  available. Distinguish logical traffic from measured memory bandwidth.
+* Require operator checks, frozen greedy/KL checks and affected rollback
+  paths before paired `--bench` ABBA. Preserve integer target arithmetic and
+  FP32 residuals. Keep screening opt-in. Apply [per-workload quality
+  gates](phase13-quality.md) before considering arithmetic changes.
+* Rebuild the combined branch, run CTest, replay widths and corrected FP32
+  controls, then compare the full HTTP panel. Report variation, unresolved
+  accuracy failures and regressions separately.
