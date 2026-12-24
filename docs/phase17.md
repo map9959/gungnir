@@ -105,12 +105,20 @@ cover different widths, prompt lengths and benchmark windows.
 * [399–402: hyperconnections](phase17-399.md). Keep fixed-width Q8
   reductions, including two eight-row tiles at width 16, and fused
   prefill for 48–64 rows. At 64 rows TTFT fell 1.12%.
+* [403–406: target head](phase17-403.md). Keep dense verification by
+  default. `GUNGNIR_EXPERIMENTAL_TARGET_SCREEN=compact` (`9dec5c5`)
+  improved native essay decode by 0.33% against the opt-in mask (`1`).
+  Both options leave exported logits and wide verification dense.
 * [407–410: router and shared expert](phase17-407.md). Keep corrected
   router tests and narrow shared-down fusion (`459672f`). Essay decode
   gained 0.43%; 4K decode gained 0.40% while total latency rose 0.46%.
 * [411–414: sparse attention](phase17-411.md). Keep prefill radix
   selection with fused emission (`7021279`): +0.18% at 8K and +0.36%
   at 32K across both benchmark orders.
+* [415–418: dense prefill and GDN](phase17-415.md). Keep the 64-row
+  KV tile for short prompts (`4b4cfde`) and early Q8 conversion for
+  8,192-output projections (`29a5cfa`). Independent TTFT reductions were
+  0.61% at 256 tokens and 0.23% at 8K. Keep the original GDN scan.
 * [419–422: speculative execution](phase17-419.md). Keep baseline.
   None of the five implementations showed a repeatable throughput gain.
 
@@ -125,3 +133,10 @@ All 21 width replays (seven widths, three repetitions of 96 cycles)
 preserved verified row counts and per-cycle commit sequences. The
 corrected FP32 reports matched byte for byte. The existing 438 of 2,112
 predictions over 0.001 nats remain unresolved.
+
+After integrating both dense prefill changes and compact screening,
+`a825074` passed the same suite, including all three byte comparisons
+and 21 width replays. The model suite used the default dense head.
+See the target head report for separate compact-mode checks. The earlier
+prefill-only run reached the wrapper time limit during reference replay;
+the completed run used a 900-second limit.
