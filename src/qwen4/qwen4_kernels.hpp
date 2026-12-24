@@ -1064,7 +1064,9 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
     }
 }
 
-template <int Type, int MaxT = 4>
+// Full tiles expose all token accumulators to the compiler. The caller
+// must launch exactly one y tile with n_tokens == MaxT in this mode.
+template <int Type, int MaxT = 4, bool Full = false>
 __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
                                                              const int8_t * __restrict__ x_q8,
                                                              const float * __restrict__ x_d,
@@ -1072,7 +1074,7 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
                                                              int n_tokens) {
     __shared__ float sm[4][MaxT];  // [wave][t]
     const int        first = MaxT * int(blockIdx.y);
-    n_tokens               = min(MaxT, n_tokens - first);
+    n_tokens               = Full ? MaxT : min(MaxT, n_tokens - first);
     x_q8 += first * kHCDim;
     x_d += first * (kHCDim / 32);
     out += first * w.rows;

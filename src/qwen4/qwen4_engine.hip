@@ -238,6 +238,26 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                              int                 n_tokens,
                              hipStream_t         stream) {
     if (w_down.cols == kHCDim && (w_down.type == 8 || w_down.type == 100 || w_down.type == 101)) {
+        if (w_down.type == 8) {
+            auto full = [&](auto width) {
+                constexpr int T = decltype(width)::value;
+                hc_down_splitk_kernel<8, T, true><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out, T);
+                hip_check(hipGetLastError(), "hc_down_splitk_full");
+            };
+            // Width 16 runs faster with the dynamic loop.
+            switch (n_tokens) {
+                case 2:
+                    return full(std::integral_constant<int, 2>{});
+                case 3:
+                    return full(std::integral_constant<int, 3>{});
+                case 4:
+                    return full(std::integral_constant<int, 4>{});
+                case 8:
+                    return full(std::integral_constant<int, 8>{});
+                case 12:
+                    return full(std::integral_constant<int, 12>{});
+            }
+        }
         if (n_tokens > 4 && n_tokens <= 16) {
             const dim3 grid(w_down.rows, 1);
             if (w_down.type == 100) {

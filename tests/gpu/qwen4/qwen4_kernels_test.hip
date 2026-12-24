@@ -2081,6 +2081,33 @@ void test_gated_prefill() {
     gated_prefill<8, true><<<dim3(64, 2), 256>>>(hc, {}, x, x, got, rows);
     compare(kDim);
     Matrix                down{ w, 8, kHCDim, kHCDownRows, 1, 0 };
+    // Compare the fixed verification widths to the original reduction
+    // using signed Q8 input bytes and a different scale for each group.
+    auto                  check_down = [&](auto width) {
+        constexpr int      T      = decltype(width)::value;
+        constexpr int      n      = T * kHCDownRows;
+        auto *             codes  = reinterpret_cast<int8_t *>(x);
+        auto *             scales = tmp + 2 * n;
+        std::vector<float> v(2 * n);
+        for (int i = 0; i < T * (kHCDim / 32); ++i) {
+            v[i] = 0.01f * std::fabs(det(i));
+        }
+        check_hip(hipMemcpy(scales, v.data(), T * (kHCDim / 32) * 4, hipMemcpyHostToDevice), "down scales");
+        check_hip(hipMemset(tmp, 0xff, 2 * n * 4), "poison down");
+        hc_down_splitk_kernel<8, (T <= 4 ? 4 : 16)><<<kHCDownRows, 128>>>(down, codes, scales, tmp, T);
+        hc_down_splitk_kernel<8, T, true><<<kHCDownRows, 128>>>(down, codes, scales, tmp + n, T);
+        check_hip(hipMemcpy(v.data(), tmp, 2 * n * 4, hipMemcpyDeviceToHost), "down reduction");
+        for (int i = 0; i < n; ++i) {
+            if (!std::isfinite(v[i]) || v[i] != v[n + i]) {
+                throw std::runtime_error("HC fixed reduction mismatch");
+            }
+        }
+    };
+    check_down(std::integral_constant<int, 2>{});
+    check_down(std::integral_constant<int, 3>{});
+    check_down(std::integral_constant<int, 4>{});
+    check_down(std::integral_constant<int, 8>{});
+    check_down(std::integral_constant<int, 12>{});
     std::vector<uint16_t> packed(input.size());
     for (int t = 0; t < rows; ++t) {
         for (int c = 0; c < kHCDim; ++c) {
