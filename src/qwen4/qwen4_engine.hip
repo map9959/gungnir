@@ -1739,8 +1739,8 @@ struct Qwen4Engine::Impl {
     // tile sizes and solo verification: a rounding change can alter the next Q8
     // quantization and expert selection, including in single-request MTP.
     void project_dense(Matrix w, const int8_t * q, const float * scale, float * out, int rows) {
-        if (w.type == 14 && rows > 4 && rows <= 16) {
-            qwen4_q6k_wmma_kernel<<<(w.rows + 15) / 16, 256, 0, stream>>>(w, q, scale, out, rows);
+        if (w.type == 14 && rows > 4) {
+            dispatch_q6k_wmma(w, q, scale, out, rows, stream);
             return;
         }
         if (w.type == 14 && rows >= 1 && rows <= 4) {

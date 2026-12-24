@@ -1363,7 +1363,7 @@ void test_ple_router_q6k() {
             qwen4_q6k_gemv_kernel<1><<<(wrows + 3) / 4, 128>>>(
                 mw, dxq + size_t(t) * wcols, dxd + size_t(t) * (wcols / 32), dy_ref + size_t(t) * wrows);
         }
-        qwen4_q6k_wmma_kernel<<<(wrows + 15) / 16, 256>>>(mw, dxq, dxd, dy_wmma, wt);
+        dispatch_q6k_wmma(mw, dxq, dxd, dy_wmma, wt, nullptr);
         std::vector<float> yref(wt * wrows), ywmma(wt * wrows);
         check_hip(hipMemcpy(yref.data(), dy_ref, yref.size() * 4, hipMemcpyDeviceToHost), "yrw d2h");
         check_hip(hipMemcpy(ywmma.data(), dy_wmma, ywmma.size() * 4, hipMemcpyDeviceToHost), "yww d2h");

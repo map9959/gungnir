@@ -1,0 +1,264 @@
+#include "m4_quant.hpp"
+#include "qwen4_kernels.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace gungnir;
+using namespace gungnir::qwen4;
+
+constexpr int kQueries = 17;
+constexpr int kParts   = 128;
+
+void check(hipError_t e, const char * what = "hip") {
+    if (e != hipSuccess) {
+        throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+    }
+}
+
+template <class T> struct Buffer {
+    T * ptr = nullptr;
+
+    explicit Buffer(size_t count) { check(hipMalloc(&ptr, count * sizeof(T)), "hipMalloc"); }
+
+    ~Buffer() {
+        if (ptr) {
+            (void) hipFree(ptr);
+        }
+    }
+};
+
+struct ErrorStats {
+    double signal = 0.0, noise = 0.0, peak = 0.0;
+
+    void add(double ref, double value) {
+        const double diff = value - ref;
+        signal += ref * ref;
+        noise += diff * diff;
+        peak = std::max(peak, std::abs(diff));
+    }
+
+    void gate(const char * name, double relative, double absolute) const {
+        const double l2  = (signal > 0.0) ? std::sqrt(noise / signal) : 0.0;
+        const double snr = (l2 > 0.0) ? -20.0 * std::log10(l2) : 160.0;
+        std::printf("%-30s rel_L2=%.8g SNR=%.3f dB max=%.8g\n", name, l2, snr, peak);
+        if (!(l2 <= relative && peak <= absolute)) {
+            throw std::runtime_error(std::string("gate failed: ") + name);
+        }
+    }
+};
+
+void quantize_q8_1_host(const float * src, int8_t * dst_q, float * dst_d, int rows, int cols) {
+    const int groups = cols / 32;
+    for (int t = 0; t < rows; ++t) {
+        for (int g = 0; g < groups; ++g) {
+            const float * p  = src + size_t(t) * cols + g * 32;
+            float         mx = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                mx = std::max(mx, std::fabs(p[i]));
+            }
+            const float d                 = mx / 127.0f;
+            const float id                = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            dst_d[size_t(t) * groups + g] = d;
+            int8_t * q                    = dst_q + size_t(t) * cols + g * 32;
+            for (int i = 0; i < 32; ++i) {
+                int v = int(std::nearbyint(p[i] * id));
+                v     = std::max(-127, std::min(127, v));
+                q[i]  = int8_t(v);
+            }
+        }
+    }
+}
+
+void run_correctness(int rows, int cols) {
+    std::mt19937         rng(348);
+    const int            blocks = cols / 256;
+    const int            groups = cols / 32;
+    std::vector<uint8_t> weights(size_t(rows) * blocks * 210);
+    for (size_t b = 0; b < weights.size(); b += 210) {
+        for (int i = 0; i < 208; ++i) {
+            weights[b + i] = uint8_t(rng());
+        }
+        const uint16_t scale = uint16_t((rng() & 0x83FFu) | 0x0400u);
+        std::memcpy(&weights[b + 208], &scale, 2);
+    }
+    std::vector<float> input(size_t(kQueries) * cols);
+    for (float & v : input) {
+        v = float(int(rng() % 200001) - 100000) / 100000.0f;
+    }
+    std::fill_n(input.data() + 4 * cols, cols, 0.0f);  // exact zero query
+    input[0] = 1.00390625f;
+    input[1] = -1.01171875f;
+
+    if (rows == 19) {
+        std::fill_n(input.data(), cols, 0.0f);
+        input[0] = 1.0f;
+        for (int r = 0; r < rows; ++r) {
+            auto * p = weights.data() + size_t(r) * 210;
+            p[0]     = 1;
+            p[128]   = 2;
+            p[192]   = uint8_t(r >= 17);
+            p[208]   = uint8_t(r == 18);
+            p[209]   = 4;
+        }
+    }
+
+    std::vector<int8_t> h_xq(size_t(kQueries) * cols);
+    std::vector<float>  h_xd(size_t(kQueries) * groups);
+    quantize_q8_1_host(input.data(), h_xq.data(), h_xd.data(), kQueries, cols);
+
+    std::vector<double> x_f32(size_t(cols) * kQueries);
+    std::vector<double> x_q8(size_t(cols) * kQueries);
+    for (int k = 0; k < cols; ++k) {
+        for (int t = 0; t < kQueries; ++t) {
+            x_f32[size_t(k) * kQueries + t] = input[size_t(t) * cols + k];
+            x_q8[size_t(k) * kQueries + t] =
+                double(h_xd[size_t(t) * groups + k / 32]) * double(h_xq[size_t(t) * cols + k]);
+        }
+    }
+
+    std::vector<double> ref_q8(size_t(kQueries) * rows);
+    ErrorStats          q8_round;
+    for (int r = 0; r < rows; ++r) {
+        double full[kQueries]{}, q8[kQueries]{};
+        for (int k = 0; k < cols; ++k) {
+            const auto * p    = weights.data() + (size_t(r) * blocks + k / 256) * 210;
+            const int    half = (k / 128) % 2;
+            const int    grp  = (k / 32) % 4;
+            const int    lane = k % 32;
+            const int    lo   = (p[64 * half + k % 64] >> (k % 128 >= 64 ? 4 : 0)) & 15;
+            const int    hi   = (p[128 + 32 * half + lane] >> (2 * grp)) & 3;
+            _Float16     d;
+            std::memcpy(&d, p + 208, 2);
+            const double w = double(d) * int8_t(p[192 + (k % 256) / 16]) * (lo + 16 * hi - 32);
+            for (int t = 0; t < kQueries; ++t) {
+                full[t] += w * x_f32[size_t(k) * kQueries + t];
+                q8[t] += w * x_q8[size_t(k) * kQueries + t];
+            }
+        }
+        for (int t = 0; t < kQueries; ++t) {
+            q8_round.add(full[t], q8[t]);
+            ref_q8[size_t(t) * rows + r] = q8[t];
+        }
+    }
+
+    std::printf("=== Q6_K Head rows=%d cols=%d ===\n", rows, cols);
+    q8_round.gate("Q8_1 input vs FP32", 0.01, 0.25);
+
+    Buffer<uint8_t> d_w(weights.size());
+    Buffer<int8_t>  d_xq(h_xq.size());
+    Buffer<float>   d_xd(h_xd.size()), d_out(ref_q8.size()), d_val(kQueries * kParts);
+    Buffer<int32_t> d_idx(kQueries * kParts), d_win(kQueries);
+    check(hipMemcpy(d_w.ptr, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    check(hipMemcpy(d_xq.ptr, h_xq.data(), h_xq.size(), hipMemcpyHostToDevice));
+    check(hipMemcpy(d_xd.ptr, h_xd.data(), h_xd.size() * 4, hipMemcpyHostToDevice));
+
+    Matrix             mw{ d_w.ptr, 14, cols, rows, 1, 0 };
+    std::vector<float> gemv_solo(ref_q8.size()), wmma_solo(ref_q8.size()), got(ref_q8.size());
+    ErrorStats         gemv_err, wmma_err, cross_err;
+
+    // 1. Narrow GEMV widths 1..4 vs scalar double Q6_K reference + exact width consistency.
+    auto run_gemv = [&](int first, int n) {
+        check(hipMemset(d_out.ptr, 0xff, size_t(n) * rows * 4));
+        const int    b  = (rows + 3) / 4;
+        const auto * xq = d_xq.ptr + size_t(first) * cols;
+        const auto * xd = d_xd.ptr + size_t(first) * groups;
+        if (n == 1) {
+            qwen4_q6k_gemv_kernel<1><<<b, 128>>>(mw, xq, xd, d_out.ptr);
+        } else if (n == 2) {
+            qwen4_q6k_gemv_kernel<2><<<b, 128>>>(mw, xq, xd, d_out.ptr);
+        } else if (n == 3) {
+            qwen4_q6k_gemv_kernel<3><<<b, 128>>>(mw, xq, xd, d_out.ptr);
+        } else {
+            qwen4_q6k_gemv_kernel<4><<<b, 128>>>(mw, xq, xd, d_out.ptr);
+        }
+        qwen4_argmax_stage1_kernel<<<dim3(kParts, n), 256>>>(d_out.ptr, d_val.ptr, d_idx.ptr, rows);
+        qwen4_argmax_stage2_kernel<<<n, 256>>>(d_val.ptr, d_idx.ptr, d_win.ptr, kParts);
+        check(hipGetLastError(), "q6k_gemv");
+        int32_t ids[4]{};
+        check(hipMemcpy(ids, d_win.ptr, size_t(n) * 4, hipMemcpyDeviceToHost));
+        check(hipMemcpy(got.data(), d_out.ptr, size_t(n) * rows * 4, hipMemcpyDeviceToHost));
+        for (int t = 0; t < n; ++t) {
+            const size_t   off   = size_t(first + t) * rows;
+            const double * begin = ref_q8.data() + off;
+            const int      want  = int(std::max_element(begin, begin + rows) - begin);
+            if (ids[t] != want) {
+                throw std::runtime_error("gemv winner mismatch");
+            }
+            for (int r = 0; r < rows; ++r) {
+                const float y = got[size_t(t) * rows + r];
+                if (n == 1) {
+                    gemv_solo[off + r] = y;
+                    gemv_err.add(begin[r], y);
+                }
+                if (!std::isfinite(y) || y != gemv_solo[off + r] || (first + t == 4 && y != 0.0f)) {
+                    throw std::runtime_error("gemv width consistency mismatch");
+                }
+            }
+        }
+    };
+    for (int i = 0; i < kQueries; ++i) {
+        run_gemv(i, 1);
+    }
+    for (int n = 2; n <= 4; ++n) {
+        run_gemv(0, n);
+    }
+    gemv_err.gate("Narrow GEMV vs Q6_K double", 1e-6, 1e-4);
+
+    // 2. Wide 2-wave cooperative LDS WMMA widths 1..17 vs scalar double Q6_K + narrow GEMV parity.
+    auto run_wmma = [&](int first, int n) {
+        check(hipMemset(d_out.ptr, 0xff, size_t(n) * rows * 4));
+        dispatch_q6k_wmma(mw, d_xq.ptr + size_t(first) * cols, d_xd.ptr + size_t(first) * groups, d_out.ptr, n,
+                          nullptr);
+        qwen4_argmax_stage1_kernel<<<dim3(kParts, n), 256>>>(d_out.ptr, d_val.ptr, d_idx.ptr, rows);
+        qwen4_argmax_stage2_kernel<<<n, 256>>>(d_val.ptr, d_idx.ptr, d_win.ptr, kParts);
+        check(hipGetLastError(), "q6k_wmma");
+        int32_t ids[kQueries]{};
+        check(hipMemcpy(ids, d_win.ptr, size_t(n) * 4, hipMemcpyDeviceToHost));
+        check(hipMemcpy(got.data(), d_out.ptr, size_t(n) * rows * 4, hipMemcpyDeviceToHost));
+        for (int t = 0; t < n; ++t) {
+            const size_t   off   = size_t(first + t) * rows;
+            const double * begin = ref_q8.data() + off;
+            const int      want  = int(std::max_element(begin, begin + rows) - begin);
+            if (ids[t] != want) {
+                throw std::runtime_error("wmma winner mismatch at n=" + std::to_string(n) +
+                                         " t=" + std::to_string(first + t));
+            }
+            for (int r = 0; r < rows; ++r) {
+                const float y = got[size_t(t) * rows + r];
+                if (n == 1) {
+                    wmma_solo[off + r] = y;
+                    wmma_err.add(begin[r], y);
+                    cross_err.add(gemv_solo[off + r], y);
+                }
+                if (!std::isfinite(y) || y != wmma_solo[off + r] || (first + t == 4 && y != 0.0f)) {
+                    throw std::runtime_error("wmma width consistency mismatch at n=" + std::to_string(n) +
+                                             " t=" + std::to_string(first + t));
+                }
+            }
+        }
+    };
+    for (int i = 0; i < kQueries; ++i) {
+        run_wmma(i, 1);
+    }
+    for (int n = 2; n <= kQueries; ++n) {
+        run_wmma(0, n);
+    }
+    wmma_err.gate("2w LDS WMMA vs Q6_K double", 1e-6, 1e-4);
+    cross_err.gate("2w LDS WMMA vs Narrow GEMV", 1e-6, 1e-4);
+}
+}  // namespace
+
+int main() {
+    run_correctness(19, 256);
+    run_correctness(37, 256);
+    run_correctness(248320, 2048);
+    return 0;
+}

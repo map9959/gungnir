@@ -291,6 +291,7 @@ gungnir_add_gpu_test(dflash gungnir-dflash-test tests/gpu/mtp/dflash_test.hip)
 target_link_libraries(gungnir-dflash-test PRIVATE gungnir_mtp gungnir_m2)
 
 gungnir_add_gpu_test(qwen4-kernels gungnir-qwen4-kernels-test tests/gpu/qwen4/qwen4_kernels_test.hip)
+gungnir_add_gpu_test(qwen4-q6k-head gungnir-qwen4-q6k-head-test tests/gpu/qwen4/q6k_head_test.hip)
 gungnir_add_gpu_test(dflash2-kernels gungnir-dflash2-kernels-test tests/gpu/qwen4/dflash2_test.hip)
 target_link_libraries(gungnir-qwen4-kernels-test PRIVATE gungnir_qwen4 gungnir_m4 gungnir_m2)
 

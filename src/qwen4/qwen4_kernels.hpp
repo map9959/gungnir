@@ -2144,128 +2144,197 @@ __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
     }
 }
 
-// WMMA 16x16x16 INT8 Q6_K wide projection for T=5..16 (reads 417 MB Q6_K lm_head ONCE at full bandwidth!).
-// Each 16-element Q6_K sub-block maps 1-to-1 to one 16x16x16 INT8 WMMA.
-// Grid: (w.rows + 15) / 16, Block: 256 (8 waves = 8 superblocks in parallel; 8 KiB LDS).
-__global__ __launch_bounds__(256) void qwen4_q6k_wmma_kernel(Matrix w,
-                                                             const int8_t * __restrict__ x_q8,
-                                                             const float * __restrict__ x_d,
-                                                             float * __restrict__ out,
-                                                             int n_tokens) {
-    const int lane     = int(threadIdx.x) & 31;
-    const int wave     = int(threadIdx.x) >> 5;
-    const int col      = lane & 15;
-    const int plane    = lane >> 4;
-    const int row      = int(blockIdx.x) * 16 + col;
+using Q6kU16x4 = uint16_t __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint64_t q6k_ld8(const unsigned char * p) {
+    const Q6kU16x4 v = *reinterpret_cast<const Q6kU16x4 *>(p);
+    uint64_t       out;
+    std::memcpy(&out, &v, 8);
+    return out;
+}
+
+__device__ __forceinline__ uint16_t q6k_ld2(const unsigned char * p) {
+    return *reinterpret_cast<const uint16_t *>(p);
+}
+
+__device__ __forceinline__ uint2 q6k_decode8_i8(uint64_t ql, uint64_t qh, int sh_l, int sh_h) {
+    const uint32_t ql0 = uint32_t(ql);
+    const uint32_t ql1 = uint32_t(ql >> 32);
+    const uint32_t qh0 = uint32_t(qh);
+    const uint32_t qh1 = uint32_t(qh >> 32);
+    const uint32_t v0  = ((ql0 >> sh_l) & 0x0F0F0F0Fu) | (((qh0 >> sh_h) & 0x03030303u) << 4);
+    const uint32_t v1  = ((ql1 >> sh_l) & 0x0F0F0F0Fu) | (((qh1 >> sh_h) & 0x03030303u) << 4);
+    uint2          res;
+    res.x = ((v0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    res.y = ((v1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    return res;
+}
+
+struct Q6kHalfRaw {
+    uint64_t ql0_0, ql1_0, qhv_0;
+    uint64_t ql0_1, ql1_1, qhv_1;
+    uint16_t sc2_0, dh_0;
+    uint16_t sc2_1, dh_1;
+};
+
+__device__ __forceinline__ Q6kHalfRaw
+q6k_load_half_pair(const unsigned char * r_ptr0, const unsigned char * r_ptr1, int step, int quad8, int sc_idx0) {
+    const int             sb      = step >> 1;
+    const int             h       = step & 1;
+    const size_t          sb_off  = size_t(sb) * 210;
+    const int             ql0_off = (h << 6) + quad8;
+    const int             ql1_off = ql0_off + 32;
+    const int             qh_off  = 128 + (h << 5) + quad8;
+    const int             sc_off  = 192 + (h << 3) + sc_idx0;
+    const unsigned char * p0      = r_ptr0 + sb_off;
+    const unsigned char * p1      = r_ptr1 + sb_off;
+    Q6kHalfRaw            r;
+    r.ql0_0 = q6k_ld8(p0 + ql0_off);
+    r.ql1_0 = q6k_ld8(p0 + ql1_off);
+    r.qhv_0 = q6k_ld8(p0 + qh_off);
+    r.sc2_0 = q6k_ld2(p0 + sc_off);
+    r.dh_0  = q6k_ld2(p0 + 208);
+
+    r.ql0_1 = q6k_ld8(p1 + ql0_off);
+    r.ql1_1 = q6k_ld8(p1 + ql1_off);
+    r.qhv_1 = q6k_ld8(p1 + qh_off);
+    r.sc2_1 = q6k_ld2(p1 + sc_off);
+    r.dh_1  = q6k_ld2(p1 + 208);
+    return r;
+}
+
+// 2-wave/WG (64 threads, 32 vocab rows/WG, zero split-K) cooperative 4-lane/row LDS-staged
+// Q6_K INT8 WMMA wide projection for T >= 5. Double-buffered across half-superblocks (1 barrier/half-SB,
+// 12.16 KiB LDS, 85/93 VGPRs, 0 spills, exact Q8_1 arithmetic matching narrow qwen4_q6k_gemv_kernel).
+// Grid: ((w.rows + 31) / 32, (n_tokens + 15) / 16), Block: 64.
+template <bool Wide16 = true>
+__global__ __launch_bounds__(64) void qwen4_q6k_wmma_kernel(Matrix w,
+                                                            const int8_t * __restrict__ x_q8,
+                                                            const float * __restrict__ x_d,
+                                                            float * __restrict__ out,
+                                                            int n_tokens) {
     const int n_blocks = w.cols >> 8;
-    const int groups   = w.cols >> 5;
-
-    float acc[8] = {};
-    for (int blk = wave; blk < n_blocks; blk += 8) {
-        const unsigned char * p    = static_cast<const unsigned char *>(w.data) + (size_t(row) * n_blocks + blk) * 210;
-        uint16_t              dh16 = 0u;
-        uint32_t              sc_u[4] = {};
-        if (row < w.rows && !plane) {
-            std::memcpy(&dh16, p + 208, 2);
-            uint64_t s0, s1;
-            std::memcpy(&s0, p + 192, 8);
-            std::memcpy(&s1, p + 200, 8);
-            sc_u[0] = uint32_t(s0 & 0xFFFFFFFFull);
-            sc_u[1] = uint32_t(s0 >> 32);
-            sc_u[2] = uint32_t(s1 & 0xFFFFFFFFull);
-            sc_u[3] = uint32_t(s1 >> 32);
-        }
-        const float dw = __half2float(__ushort_as_half(uint16_t(__shfl(int(dh16), col, 32))));
-
-#pragma unroll 1
-        for (int half_idx = 0; half_idx < 2; ++half_idx) {
-            uint32_t qh[4] = {};
-            if (row < w.rows) {
-                uint64_t a, b;
-                std::memcpy(&a, p + 128 + half_idx * 32 + plane * 16, 8);
-                std::memcpy(&b, p + 128 + half_idx * 32 + plane * 16 + 8, 8);
-                qh[0] = uint32_t(a);
-                qh[1] = uint32_t(a >> 32);
-                qh[2] = uint32_t(b);
-                qh[3] = uint32_t(b >> 32);
-            }
-#pragma unroll 1
-            for (int pl4 = 0; pl4 < 4; ++pl4) {
-                uint32_t ql[4] = {};
-                if (row < w.rows) {
-                    const int ql_off = half_idx * 64 + (pl4 & 1) * 32 + plane * 16;
-                    uint64_t  a, b;
-                    std::memcpy(&a, p + ql_off, 8);
-                    std::memcpy(&b, p + ql_off + 8, 8);
-                    ql[0] = uint32_t(a);
-                    ql[1] = uint32_t(a >> 32);
-                    ql[2] = uint32_t(b);
-                    ql[3] = uint32_t(b >> 32);
-                }
-                const int g   = half_idx * 4 + pl4;
-                const int grp = blk * 8 + g;
-
-                Q4WmmaI4 input = {};
-                float    sx    = 0.0f;
-                if (col < n_tokens) {
-                    const size_t xgrp = size_t(col) * groups + grp;
-                    const uint4  xv   = reinterpret_cast<const uint4 *>(x_q8 + xgrp * 32)[plane];
-                    input             = Q4WmmaI4{ int(xv.x), int(xv.y), int(xv.z), int(xv.w) };
-                    if (!plane) {
-                        sx = x_d[xgrp];
-                    }
-                }
-                float sx_shfl[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    sx_shfl[i] = __shfl(sx, 2 * i + plane, 32);
-                }
-
-                const int lo_sh = 4 * (pl4 >> 1);
-                const int hi_sh = 2 * pl4;
-                Q4WmmaI4  w_sub;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const unsigned v = ((ql[j] >> lo_sh) & 0x0f0f0f0fu) | (((qh[j] >> hi_sh) & 0x03030303u) << 4);
-                    w_sub[j]         = int(((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-                }
-                const uint32_t sc_word = uint32_t(__shfl(int(sc_u[g >> 1]), col, 32));
-#pragma unroll 1
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int src = col + sub * 16;
-                    Q4WmmaI4  a, b;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        a[j] = __shfl(w_sub[j], src, 32);
-                        b[j] = __shfl(input[j], src, 32);
-                    }
-                    const Q4WmmaI8 dot =
-                        __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, Q4WmmaI8{}, false);
-                    const int   sc_b   = ((g & 1) * 2 + sub) * 8;
-                    const int   sc     = int(int8_t((sc_word >> sc_b) & 0xFFu));
-                    const float wscale = dw * float(sc);
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        acc[i] = fmaf(wscale * sx_shfl[i], float(dot[i]), acc[i]);
-                    }
-                }
-            }
-        }
+    if (w.rows <= 0 || n_tokens <= 0 || n_blocks <= 0) {
+        return;
     }
 
-    __shared__ float partial[8][8][32];
+    constexpr int                 kRowsPerWG = 32;
+    constexpr int                 kAcc       = Wide16 ? 8 : 4;
+    alignas(16) __shared__ int8_t lds_b[2][kRowsPerWG][144];
+    alignas(16) __shared__ float  lds_sc[2][kRowsPerWG][9];
+    alignas(16) __shared__ float  lds_xd[2][16][5];
+
+    const int    tid       = int(threadIdx.x);
+    const int    lane      = tid & 31;
+    const int    wave      = tid >> 5;
+    const int    r_sub     = lane >> 2;
+    const int    quad      = lane & 3;
+    const int    quad8     = quad << 3;
+    const int    sc_idx0   = quad << 1;
+    const int    sc_idx1   = sc_idx0 + 1;
+    const int    hw        = lane >> 4;
+    const int    col       = lane & 15;
+    const int    w_row0    = wave << 4;
+    const int    w_col     = w_row0 + col;
+    const int    n_base    = int(blockIdx.x) * kRowsPerWG + w_row0;
+    const int    out_col   = n_base + col;
+    const int    t_base    = int(blockIdx.y) * 16;
+    const int    t_safe    = (t_base + col < n_tokens) ? (t_base + col) : 0;
+    const int    n_steps   = n_blocks << 1;
+    const int    groups    = w.cols >> 5;
+    const size_t row_bytes = size_t(n_blocks) * 210;
+
+    const int             g_row0 = (n_base + r_sub < w.rows) ? (n_base + r_sub) : (w.rows - 1);
+    const int             g_row1 = (n_base + r_sub + 8 < w.rows) ? (n_base + r_sub + 8) : (w.rows - 1);
+    const auto *          w_base = static_cast<const unsigned char *>(w.data);
+    const unsigned char * r_ptr0 = w_base + size_t(g_row0) * row_bytes;
+    const unsigned char * r_ptr1 = w_base + size_t(g_row1) * row_bytes;
+    const int8_t *        x_row  = x_q8 + size_t(t_safe) * w.cols;
+    const int             lr0    = w_row0 + r_sub;
+    const int             lr1    = lr0 + 8;
+    const int             xt     = tid >> 2;
+    const int             xg     = tid & 3;
+
+    auto unpack_to_buf = [&](int buf, int step, const Q6kHalfRaw & raw) {
+        const int grp0      = step << 2;
+        lds_xd[buf][xt][xg] = (t_base + xt < n_tokens) ? x_d[size_t(t_base + xt) * groups + grp0 + xg] : 0.0f;
+
+        const float df_0                                         = __half2float(__ushort_as_half(raw.dh_0));
+        lds_sc[buf][lr0][sc_idx0]                                = float(int8_t(raw.sc2_0 & 0xFFu)) * df_0;
+        lds_sc[buf][lr0][sc_idx1]                                = float(int8_t(raw.sc2_0 >> 8)) * df_0;
+        *reinterpret_cast<uint2 *>(&lds_b[buf][lr0][quad8 + 0])  = q6k_decode8_i8(raw.ql0_0, raw.qhv_0, 0, 0);
+        *reinterpret_cast<uint2 *>(&lds_b[buf][lr0][quad8 + 32]) = q6k_decode8_i8(raw.ql1_0, raw.qhv_0, 0, 2);
+        *reinterpret_cast<uint2 *>(&lds_b[buf][lr0][quad8 + 64]) = q6k_decode8_i8(raw.ql0_0, raw.qhv_0, 4, 4);
+        *reinterpret_cast<uint2 *>(&lds_b[buf][lr0][quad8 + 96]) = q6k_decode8_i8(raw.ql1_0, raw.qhv_0, 4, 6);
+
+        const float df_1                                         = __half2float(__ushort_as_half(raw.dh_1));
+        lds_sc[buf][lr1][sc_idx0]                                = float(int8_t(raw.sc2_1 & 0xFFu)) * df_1;
+        lds_sc[buf][lr1][sc_idx1]                                = float(int8_t(raw.sc2_1 >> 8)) * df_1;
+        *reinterpret_cast<uint2 *>(&lds_b[buf][lr1][quad8 + 0])  = q6k_decode8_i8(raw.ql0_1, raw.qhv_1, 0, 0);
+        *reinterpret_cast<uint2 *>(&lds_b[buf][lr1][quad8 + 32]) = q6k_decode8_i8(raw.ql1_1, raw.qhv_1, 0, 2);
+        *reinterpret_cast<uint2 *>(&lds_b[buf][lr1][quad8 + 64]) = q6k_decode8_i8(raw.ql0_1, raw.qhv_1, 4, 4);
+        *reinterpret_cast<uint2 *>(&lds_b[buf][lr1][quad8 + 96]) = q6k_decode8_i8(raw.ql1_1, raw.qhv_1, 4, 6);
+    };
+
+    float acc[kAcc]   = {};
+    auto  compute_buf = [&](int buf, int step) {
+        const int k_half = step << 7;
+#pragma unroll 1
+        for (int g2 = 0; g2 < 4; ++g2) {
+            const int      k0   = k_half + (g2 << 5);
+            const Q4WmmaI4 b0   = *reinterpret_cast<const Q4WmmaI4 *>(&lds_b[buf][w_col][g2 * 32]);
+            const Q4WmmaI4 b1   = *reinterpret_cast<const Q4WmmaI4 *>(&lds_b[buf][w_col][g2 * 32 + 16]);
+            const Q4WmmaI4 a0   = *reinterpret_cast<const Q4WmmaI4 *>(x_row + k0);
+            const Q4WmmaI4 a1   = *reinterpret_cast<const Q4WmmaI4 *>(x_row + k0 + 16);
+            const Q4WmmaI8 dot0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, Q4WmmaI8{}, false);
+            const Q4WmmaI8 dot1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, Q4WmmaI8{}, false);
+            const float    sc0  = lds_sc[buf][w_col][g2 * 2];
+            const float    sc1  = lds_sc[buf][w_col][g2 * 2 + 1];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        partial[wave][i][lane] = acc[i];
+            for (int i = 0; i < kAcc; ++i) {
+                const float xd  = lds_xd[buf][2 * i + hw][g2];
+                const float sum = fmaf(float(dot0[i]), sc0, float(dot1[i]) * sc1);
+                acc[i]          = fmaf(xd, sum, acc[i]);
+            }
+        }
+    };
+
+    Q6kHalfRaw cur = q6k_load_half_pair(r_ptr0, r_ptr1, 0, quad8, sc_idx0);
+    unpack_to_buf(0, 0, cur);
+#pragma unroll 1
+    for (int step = 0; step < n_steps - 1; ++step) {
+        const int buf      = step & 1;
+        const int next_buf = buf ^ 1;
+        __syncthreads();
+        const Q6kHalfRaw next = q6k_load_half_pair(r_ptr0, r_ptr1, step + 1, quad8, sc_idx0);
+        compute_buf(buf, step);
+        unpack_to_buf(next_buf, step + 1, next);
     }
     __syncthreads();
-    const int token = 2 * wave + plane;
-    if (token < n_tokens && row < w.rows) {
-        const float p0                    = partial[0][wave][lane] + partial[4][wave][lane];
-        const float p1                    = partial[1][wave][lane] + partial[5][wave][lane];
-        const float p2                    = partial[2][wave][lane] + partial[6][wave][lane];
-        const float p3                    = partial[3][wave][lane] + partial[7][wave][lane];
-        out[size_t(token) * w.rows + row] = (p0 + p2) + (p1 + p3);
+    compute_buf((n_steps - 1) & 1, n_steps - 1);
+
+    if (out_col < w.rows) {
+#pragma unroll
+        for (int i = 0; i < kAcc; ++i) {
+            const int tok = t_base + 2 * i + hw;
+            if (tok < n_tokens) {
+                out[size_t(tok) * w.rows + out_col] = acc[i];
+            }
+        }
+    }
+}
+
+inline void dispatch_q6k_wmma(Matrix         w,
+                              const int8_t * x_q8,
+                              const float *  x_d,
+                              float *        out,
+                              int            n_tokens,
+                              hipStream_t    stream) {
+    const dim3 grid((w.rows + 31) / 32, (n_tokens + 15) / 16);
+    if (n_tokens <= 8) {
+        qwen4_q6k_wmma_kernel<false><<<grid, 64, 0, stream>>>(w, x_q8, x_d, out, n_tokens);
+    } else {
+        qwen4_q6k_wmma_kernel<true><<<grid, 64, 0, stream>>>(w, x_q8, x_d, out, n_tokens);
     }
 }
 
