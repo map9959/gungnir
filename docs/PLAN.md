@@ -149,10 +149,11 @@ Concurrent PLE reads, wide routed decode and BF16 register-streaming prefill
 cleared the four HTTP throughput milestones. Bounded narrow greedy screening
 remains opt-in. Loom throughput and independent CPU parity remain open.
 
-### Phase 16 — [Component comparisons and repeated decode costs](phase16.md) (In progress)
+### Phase 16 — [Component comparisons and repeated decode costs](phase16.md) (Complete)
 
-Isolate the remaining comparison gaps and test routed decode, hyperconnections,
-sparse attention, scheduling and GDN changes alongside a forensic bug review.
+Selective routed register reuse gained 0.90% on the warm native essay.
+Queue and Qwen3.6 fixes passed integration. Chunk consistency and independent
+CPU parity remain open.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

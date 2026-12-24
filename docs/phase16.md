@@ -5,7 +5,18 @@ Qwen4-35B-A3B UD-Q4_K_XL, FP16 KV on `gfx1151`. Compare the installed
 Loom 0.3.0 card on the same system. Use the 65,536 draft prefix and
 default zero confidence floor unless a control explicitly changes them.
 
-## Measurement questions (GUNG-373)
+**Retained:** register reuse in routed Q4_K and Q5_K gate/up at verification
+widths three and four, plus the scheduler and Qwen3.6 fixes. The selective
+candidate raised warm native essay throughput from 78.17 to 78.88 tok/s
+(+0.90%, mean of ABBA leg medians) with 149 cycles and 150 accepted drafts
+in every leg. This comparison isolates the kernel change against `95e2c5c`.
+The full HTTP panel was not repeated for the combined branch.
+
+## Component assessments (GUNG-373)
+
+Paired component figures below list Gungnir first and Loom second. The
+profiles use different capture tools and workloads; see each report for
+the comparable operations and the limits of each estimate.
 
 | Ticket | Question |
 |---|---|
@@ -19,18 +30,17 @@ default zero confidence floor unless a control explicitly changes them.
 
 | Ticket | Focus |
 |---|---|
-| [GUNG-380](phase16-routed.md) | The blanket narrow trial improved essay throughput 0.56% but increased width-two latency 0.99%. Rejected. |
+| [GUNG-380](phase16-routed.md) | Restricting register reuse to widths three and four cut their latency by 0.66% and 1.80%, avoiding the broad trial's 0.99% width-two regression. |
 | [GUNG-381](phase16-hc.md) | Removing one barrier gained 0.063% in warm ABBA, within variation. Reverted. |
-| GUNG-382 | Sparse scoring and KV reuse at 8K and 32K |
-| GUNG-383 | Verification scheduling with measured draft widths |
+| [GUNG-382](phase16-qsa.md) | Eight-block scoring and KV grid reordering moved prefill throughput by at most 0.07% at 8K and 32K. Kept baseline. |
+| [GUNG-383](phase16-spec.md) | Recent-hit drafting raised tokens per stream call 10.1% but required 11.8% more verified rows. C4 171.22 → 170.37 tok/s. Reverted. |
 | [GUNG-384](phase16-gdn.md) | FP32 restored agreement at the 64-row boundary at a 5.4–13.6% latency cost. Tiny tails diverge before recurrence. Defaults unchanged. |
 | [GUNG-385](phase16-bugs.md) | Fixed cancelled queue entries, Qwen3.6 validation and unnecessary prefill storage and readbacks. |
 
-Use isolated branches for candidates. Report profiled dispatch time separately
-from unprofiled generation. For scheduling, keep the changing-prompt four-stream
-window distinct from fixed-width native replay. Gate correctness before timing;
-apply the [per-workload numerical criteria](phase13-quality.md) to arithmetic
-changes. Recheck combined results before attributing an end-to-end speedup.
+The [scheduling diagnostic](phase16-spec.md) matched 256/256 four-stream
+tokens between arms. Both first diverged from solo at token 34 on the
+rain lesson. Its cause remains open. Keep the [per-workload numerical
+criteria](phase13-quality.md) for future arithmetic changes.
 
 ## Integration checks
 
@@ -48,3 +58,9 @@ row totals and per-cycle commit counts for all 96-cycle replays. All three
 corrected FP32 reports were byte-identical to the frozen reports. Story,
 source and ledger retained 690, 700 and 700 forced matches out of 704 each.
 438 of 2,112 predictions still exceed 0.001 nats.
+
+After integrating selective routed dispatch (`6ed5b4a`), the combined build
+again passed 42/42 CTests, mixed QSA, four sparse rollbacks, wide MTP and
+716/716 frozen tokens. The 96-cycle replay counts and all three FP32 reports
+again matched their respective controls. Source and test hashes matched the
+integration branch.
