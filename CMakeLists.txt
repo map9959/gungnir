@@ -165,6 +165,12 @@ target_link_libraries(gungnir-batch-test PRIVATE gungnir_engine Threads::Threads
 
 enable_testing()
 
+add_executable(gungnir-batch-queue-test tests/cpu/batch_queue_test.cpp src/engine/batch.cpp)
+target_include_directories(gungnir-batch-queue-test PRIVATE ${GUNGNIR_INCLUDE_DIRS})
+target_link_libraries(gungnir-batch-queue-test PRIVATE toks::toks Threads::Threads)
+add_test(NAME batch-queue COMMAND gungnir-batch-queue-test)
+set_tests_properties(batch-queue PROPERTIES TIMEOUT 15)
+
 add_executable(gungnir-concurrent-window-test tests/concurrent_window.cpp)
 target_compile_features(gungnir-concurrent-window-test PRIVATE cxx_std_20)
 add_test(NAME concurrent-window COMMAND gungnir-concurrent-window-test)

@@ -100,6 +100,17 @@ struct BatchScheduler::Impl {
         owner.join();
     }
 
+    void cancel(const Job & job) {
+        job->cancelled = true;
+        // The owner may be busy or have no free slots. Release queue capacity
+        // now; only the owner can retire an already admitted request.
+        std::lock_guard lock(mu);
+        auto            it = std::find(waiting.begin(), waiting.end(), job);
+        if (it != waiting.end()) {
+            waiting.erase(it);
+        }
+    }
+
     void publish(Job & job, int token) {
         auto & r = *job;
         bool   finished;
@@ -352,11 +363,13 @@ struct BatchScheduler::Impl {
             for (auto & j : active) {
                 if (j) {
                     j->finish(failure);
+                    j.reset();
                 }
             }
             for (auto & j : waiting) {
                 j->finish(failure);
             }
+            waiting.clear();
         }
     }
 };
@@ -423,10 +436,10 @@ GenerationResult BatchScheduler::generate(const std::vector<int32_t> &  prompt,
             }
         }
     } catch (...) {
-        j->cancelled = true;
+        impl_->cancel(j);
         throw;
     }
-    j->cancelled = true;
+    impl_->cancel(j);
     std::lock_guard  lock(j->mu);
     GenerationResult partial;
     partial.prompt_tokens = int(prompt.size());
