@@ -1035,6 +1035,8 @@ struct Qwen4Engine::Impl {
         output_hc_up   = maybe_repack(mat_from_shard0("output_hc_up.weight", kHCLowRank, kHCDim));
 
         std::vector<uint16_t> router_pack_buf(size_t(256) * kDim);
+        std::vector<float>    router_f32_buf(size_t(256) * kDim);
+        std::vector<float>    sh_router_f32_buf(kDim);
         auto load_layer = [&](int i, Qwen4LayerWeights & lw, bool is_attn, bool is_ple, bool is_mtp = false) {
             const std::string p = "blk." + std::to_string(i) + ".";
             lw.is_attn          = is_attn;
@@ -1080,12 +1082,22 @@ struct Qwen4Engine::Impl {
             lw.router        = mat_from_shard0(p + "ffn_gate_inp.weight", kDim, 256);
             lw.shared_router = mat_from_shard0(p + "ffn_gate_inp_shexp.weight", kDim, 1);
             {
-                const auto &  tr = gguf.tensor(p + "ffn_gate_inp.weight");
-                const auto &  ts = gguf.tensor(p + "ffn_gate_inp_shexp.weight");
-                const float * host_r =
-                    (tr.type == GGML_TYPE_F32) ? reinterpret_cast<const float *>(src + tr.offset) : nullptr;
-                const float * host_s =
-                    (ts.type == GGML_TYPE_F32) ? reinterpret_cast<const float *>(src + ts.offset) : nullptr;
+                const auto &  tr     = gguf.tensor(p + "ffn_gate_inp.weight");
+                const auto &  ts     = gguf.tensor(p + "ffn_gate_inp_shexp.weight");
+                const float * host_r = nullptr;
+                const float * host_s = nullptr;
+                if (tr.type == GGML_TYPE_F32) {
+                    hip_check(hipMemcpy(router_f32_buf.data(), lw.router.data, router_f32_buf.size() * sizeof(float),
+                                        hipMemcpyDeviceToHost),
+                              "copy router f32 for bf16 check");
+                    host_r = router_f32_buf.data();
+                }
+                if (ts.type == GGML_TYPE_F32) {
+                    hip_check(hipMemcpy(sh_router_f32_buf.data(), lw.shared_router.data,
+                                        sh_router_f32_buf.size() * sizeof(float), hipMemcpyDeviceToHost),
+                              "copy shared_router f32 for bf16 check");
+                    host_s = sh_router_f32_buf.data();
+                }
                 qwen4_try_pack_router_bf16_inplace(lw.router, host_r, lw.shared_router, host_s, router_pack_buf.data());
             }
             lw.exp_gate = mat_from_shard0(p + "ffn_gate_exps.weight", kDim, 512, 256);
