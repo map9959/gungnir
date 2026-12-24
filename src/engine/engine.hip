@@ -530,6 +530,9 @@ struct Engine::Impl {
     size_t  scratch_hidden_rows = 0;
 
     float * alloc_scratch_hidden(int rows) {
+        if (rows > cfg.capacity) {
+            throw std::logic_error("prefill hidden scratch exceeds slot capacity");
+        }
         if (static_cast<size_t>(rows) > scratch_hidden_rows) {
             scratch_hidden_     = alloc<float>(size_t(cfg.capacity) * dim);
             scratch_hidden_rows = static_cast<size_t>(cfg.capacity);
@@ -773,7 +776,24 @@ void Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, int32_t
             const auto & s      = spans[k];
             const bool   retain = e.mtp_ready && s.slot < e.speculative_slots;
             if (retain && s.slot) {
-                scratch_need += s.count + (s.position ? 1 : 0);
+                // A single span always fits: its boundary row replaces a consumed
+                // prompt row. Split before packing more than one slab of histories.
+                const int need = s.count + (s.position ? 1 : 0);
+                if (scratch_need + need > e.cfg.capacity) {
+                    // The first sub-batch validates its own IDs before any writes.
+                    // Validate the suffix too before advancing any of the slots.
+                    for (int i = k; i < n_spans; ++i) {
+                        const auto & tail = spans[i];
+                        if (std::any_of(tail.tokens, tail.tokens + tail.count,
+                                        [&](int t) { return t < 0 || t >= e.vocab; })) {
+                            throw std::invalid_argument("invalid multi-prefill token");
+                        }
+                    }
+                    batch_prefill_multi(spans, k, out_seeds);
+                    batch_prefill_multi(spans + k, n_spans - k, out_seeds + k);
+                    return;
+                }
+                scratch_need += need;
             }
         }
         float * scratch_cur = scratch_need ? e.alloc_scratch_hidden(scratch_need) : nullptr;

@@ -679,16 +679,11 @@ void prefill_select_slot(PrefillHandle * h, int slot, int position) {
     h->position = position;
 }
 
-void prefill_run(PrefillHandle * h,
-                 const int *     tokens,
-                 int             rows,
-                 int             base,
-                 float *         hidden,
-                 float *         logits,
-                 float *         trace) {
+static void
+run_segment(PrefillHandle * h, const int * tokens, int rows, int base, float * hidden, float * logits, float * trace) {
     using namespace prefill;
     valid(h);
-    require(h->ready && !h->poisoned && tokens && hidden && rows > 0 && base == h->position && base >= 0 &&
+    require(h->ready && !h->poisoned && tokens && rows > 0 && base == h->position && base >= 0 &&
                 rows <= h->capacity - base,
             "invalid prefill run/position/capacity");
     for (int i = 0; i < rows; ++i) {
@@ -817,8 +812,10 @@ void prefill_run(PrefillHandle * h,
             }
             mark(t_head, [&] {
                 norm_rows(fb->x, h->norm, fb->norm, n);
-                check(hipMemcpyAsync(hidden + size_t(first) * 2048, fb->norm, size_t(n) * 2048 * sizeof(float),
-                                     hipMemcpyDeviceToDevice));
+                if (hidden) {
+                    check(hipMemcpyAsync(hidden + size_t(first) * 2048, fb->norm, size_t(n) * 2048 * sizeof(float),
+                                         hipMemcpyDeviceToDevice));
+                }
                 if (logits && first + n == rows) {
                     if (h->head.type == 100 || h->head.type == 101) {
                         prefill_fast::cast_f32_to_bf16(fb->norm + size_t(n - 1) * 2048, fb->x_bf16, 2048);
@@ -931,8 +928,10 @@ void prefill_run(PrefillHandle * h,
             }
         }
         norm_rows(b->x, h->norm, b->norm, n);
-        check(hipMemcpyAsync(hidden + size_t(first) * 2048, b->norm, size_t(n) * 2048 * sizeof(float),
-                             hipMemcpyDeviceToDevice));
+        if (hidden) {
+            check(hipMemcpyAsync(hidden + size_t(first) * 2048, b->norm, size_t(n) * 2048 * sizeof(float),
+                                 hipMemcpyDeviceToDevice));
+        }
         if (logits && first + n == rows) {
             quantize_q8_1_hip(b->norm + (n - 1) * 2048, b->quant, b->scale, b->sum, 2048, 1);
             prefill::project(h->head, b->quant, b->scale, logits, 1);
@@ -942,6 +941,17 @@ void prefill_run(PrefillHandle * h,
     check(hipStreamSynchronize(nullptr));
     h->position = base + rows;
     h->poisoned = false;
+}
+
+void prefill_run(PrefillHandle * h,
+                 const int *     tokens,
+                 int             rows,
+                 int             base,
+                 float *         hidden,
+                 float *         logits,
+                 float *         trace) {
+    prefill::require(hidden, "missing prefill hidden output");
+    run_segment(h, tokens, rows, base, hidden, logits, trace);
 }
 
 void prefill_run_multi(PrefillHandle * h, const PrefillSegment * segs, int n_segs, float * logits) {
@@ -964,8 +974,8 @@ void prefill_run_multi(PrefillHandle * h, const PrefillSegment * segs, int n_seg
             const auto & s = segs[k];
             prefill_select_slot(h, s.slot, s.base);
             float * seg_logits = (logits && s.want_logits) ? (logits + size_t(fin++) * h->head.rows) : nullptr;
-            float * seg_hidden = s.hidden ? s.hidden : (h->fb ? h->fb->norm : h->b->norm);
-            prefill_run(h, s.tokens, s.count, s.base, seg_hidden, seg_logits, nullptr);
+            // Output is optional. The block-local norm buffer cannot hold a whole segment.
+            run_segment(h, s.tokens, s.count, s.base, s.hidden, seg_logits, nullptr);
         }
         return;
     }

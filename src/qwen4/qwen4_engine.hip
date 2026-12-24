@@ -735,7 +735,7 @@ struct Qwen4Engine::Impl {
     float *                    d_mtp_emb        = nullptr;  // [2048]
     int8_t *                   d_mtp_eh_q8      = nullptr;  // [4, 4096]
     float *                    d_mtp_eh_d       = nullptr;  // [4, 128]
-    float *                    d_trunk_last     = nullptr;  // [dec, 8192] saved trunk res_hc for MTP
+    float *                    d_trunk_last     = nullptr;  // [max(dec, parallel), 8192] MTP or prefill seeds
     int *                      d_draft_pos      = nullptr;  // [3, kMaxARRows] multi-round draft positions
     // Logits & argmax
     float *                    d_logits         = nullptr;  // [dec, vocab]
@@ -1226,7 +1226,7 @@ struct Qwen4Engine::Impl {
         d_mtp_emb    = alloc<float>(kDim);
         d_mtp_eh_q8  = alloc<int8_t>(4 * 4096);
         d_mtp_eh_d   = alloc<float>(4 * 128);
-        d_trunk_last = alloc<float>(dec * kHCDim);
+        d_trunk_last = alloc<float>(std::max(dec, size_t(cfg.parallel)) * kHCDim);
         d_draft_pos  = alloc<int>(3 * kMaxARRows);
         d_logits     = alloc<float>(dec * vocab);
         if (has_mtp_block && cfg.parallel == 1 && head.type == 14 &&
@@ -3775,28 +3775,29 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
                              offsets[k]);
         }
     }
-    if (n_fin > 0) {
-        hip_check(hipMemcpyAsync(e.d_res_hc, e.d_trunk_last, size_t(n_fin) * kHCDim * sizeof(float),
+    // All resident prompts can finish together even when decode has fewer rows.
+    // Keep the shared trunk pass and tile only the output head.
+    int32_t fin_seeds[kMaxARRows]{};
+    for (int off = 0; off < n_fin; off += int(e.decode_rows)) {
+        const int n = std::min(n_fin - off, int(e.decode_rows));
+        hip_check(hipMemcpyAsync(e.d_res_hc, e.d_trunk_last + size_t(off) * kHCDim, size_t(n) * kHCDim * sizeof(float),
                                  hipMemcpyDeviceToDevice, e.stream),
                   "multi copy fin res");
-        m4::Control ctrl{};
-        ctrl.tokens = (n_fin - 1) % 4 + 1;
-        hip_check(hipMemcpyAsync(e.d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, e.stream), "multi ctrl");
-        e.run_hc_mix_decode(e.output_hc_norm, e.output_hc_down, e.output_hc_up, false, false, n_fin);
-        e.target_head(n_fin);
-        std::vector<int32_t> fin_seeds(static_cast<size_t>(n_fin));
-        hip_check(hipMemcpyAsync(fin_seeds.data(), e.d_argmax, size_t(n_fin) * sizeof(int32_t), hipMemcpyDeviceToHost,
-                                 e.stream),
-                  "multi seeds d2h");
-        hip_check(hipStreamSynchronize(e.stream), "multi prefill sync");
-        for (int f = 0; f < n_fin; ++f) {
-            const int k   = fin_idx[f];
-            out_seeds[k]  = fin_seeds[f];
-            auto & seq    = e.slots[spans[k].slot];
-            seq.mtp_token = seq.mtp_h ? fin_seeds[f] : -1;
-        }
-    } else {
-        hip_check(hipStreamSynchronize(e.stream), "multi prefill sync");
+        hip_check(
+            hipMemcpyAsync(e.d_ctrl, e.d_ctrl_k + (n - 1) % 4, sizeof(m4::Control), hipMemcpyDeviceToDevice, e.stream),
+            "multi ctrl");
+        e.run_hc_mix_decode(e.output_hc_norm, e.output_hc_down, e.output_hc_up, false, false, n);
+        e.target_head(n);
+        hip_check(
+            hipMemcpyAsync(fin_seeds + off, e.d_argmax, size_t(n) * sizeof(int32_t), hipMemcpyDeviceToHost, e.stream),
+            "multi seeds d2h");
+    }
+    hip_check(hipStreamSynchronize(e.stream), "multi prefill sync");
+    for (int f = 0; f < n_fin; ++f) {
+        const int k   = fin_idx[f];
+        out_seeds[k]  = fin_seeds[f];
+        auto & seq    = e.slots[spans[k].slot];
+        seq.mtp_token = seq.mtp_h ? fin_seeds[f] : -1;
     }
 }
 

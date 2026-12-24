@@ -517,6 +517,78 @@ void stalled_client(Engine & engine) {
                 other.spec_drafted);
 }
 
+// Drive the engine directly so admission timing cannot split the reproducer.
+void prefill_bounds(Engine & engine, bool fallback) {
+    const auto & cfg = engine.config();
+    if (cfg.enable_mtp && !engine.has_mtp()) {
+        throw std::runtime_error("prefill bounds test requires an MTP model with --mtp");
+    }
+    // Six 64-row spans finish on a four-row decode workspace. On Qwen3.5
+    // slots 1..5 need 320 rows, then 325 including the previous chunk tails.
+    // The fallback case forces each unretained span through multiple blocks.
+    const int            chunk  = cfg.prefill_chunk;
+    const int            length = fallback ? chunk : 2 * chunk;
+    std::vector<Request> requests;
+    for (int i = 0; i < cfg.parallel; ++i) {
+        const char name[] = { char('A' + i), '\0' };
+        requests.emplace_back(name, cfg.parallel - 1 - i, length, 1);
+    }
+    auto next = [&](int slot, int seed) {
+        int out[2]{}, n = 1;
+        if (cfg.enable_mtp) {
+            n = engine.batch_speculate(slot, seed, length, 2, out);
+            if (n < 1 || n > 2) {
+                throw std::runtime_error("invalid speculative output count");
+            }
+        } else {
+            engine.batch_decode(&slot, &seed, &length, 1, out);
+        }
+        return std::vector<int>(out, out + n);
+    };
+    std::vector<std::vector<int>> expected;
+    for (auto & r : requests) {
+        engine.batch_reset(r.slot);
+        for (int pos = 0; pos < length; pos += chunk) {
+            r.greedy[0] = engine.batch_prefill(r.slot, r.prompt.data() + pos, chunk, pos, pos + chunk == length);
+        }
+        expected.push_back(next(r.slot, r.greedy[0]));
+        engine.batch_reset(r.slot);
+    }
+    std::vector<int32_t> seeds(requests.size(), -2);
+    for (int pos = 0; pos < length; pos += chunk) {
+        const bool                        last = pos + chunk == length;
+        std::vector<gungnir::PrefillSpan> spans;
+        for (auto & r : requests) {
+            spans.push_back({ r.slot, r.prompt.data() + pos, chunk, pos, last });
+        }
+        if (!pos && cfg.enable_mtp) {
+            // An invalid ID in the second group must leave the first group retryable.
+            const int saved                = requests.back().prompt.front();
+            requests.back().prompt.front() = -1;
+            try {
+                engine.batch_prefill_multi(spans.data(), int(spans.size()), seeds.data());
+                throw std::runtime_error("invalid trailing token accepted");
+            } catch (const std::invalid_argument &) {
+            }
+            requests.back().prompt.front() = saved;
+        }
+        engine.batch_prefill_multi(spans.data(), int(spans.size()), seeds.data());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const auto & r = requests[i];
+            if (last) {
+                check_token(r, 0, seeds[i], engine.vocab_size());
+                if (next(r.slot, seeds[i]) != expected[i]) {
+                    throw std::runtime_error(r.name + ": post-prefill output mismatch");
+                }
+            } else if (seeds[i] != -1) {
+                throw std::runtime_error("unfinished span returned a seed");
+            }
+        }
+    }
+    std::printf("PASS: multi-prefill bounds parallel=%d rows=%d block=%d mtp=%d\n", cfg.parallel, cfg.max_batch_rows,
+                cfg.prefill_block_rows, int(cfg.enable_mtp));
+}
+
 void long_context(Engine & engine) {
     Request a("long", 0, 2050, 9), b("short", 1, 59, 9);
     isolate(engine, a);
@@ -547,7 +619,7 @@ int main(int argc, char ** argv) try {
     if (argc < 2 || std::string(argv[1]) == "--help") {
         std::fprintf(stderr,
                      "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--four|--wide] "
-                     "[--mtp] [--long] [--scheduler] [--check-reserve]\n",
+                     "[--mtp] [--long] [--scheduler] [--check-reserve] [--prefill-bounds|--prefill-fallback]\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
     }
@@ -559,6 +631,7 @@ int main(int argc, char ** argv) try {
     cfg.prefill_chunk      = 32;
     bool extended          = false;
     bool stress            = false;
+    bool bounds = false, fallback = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--check-reserve") {
@@ -574,6 +647,10 @@ int main(int argc, char ** argv) try {
                 return 0;
             }
             throw std::runtime_error("admitted impossible single-stream reserve");
+        } else if (arg == "--prefill-bounds") {
+            bounds = true;
+        } else if (arg == "--prefill-fallback") {
+            fallback = true;
         } else if (arg == "--scheduler") {
             stress = true;
         } else if (arg == "--cooperative") {
@@ -597,10 +674,32 @@ int main(int argc, char ** argv) try {
             throw std::invalid_argument("unknown or incomplete option: " + arg);
         }
     }
+    if (fallback && (bounds || cfg.enable_mtp)) {
+        throw std::invalid_argument("--prefill-fallback needs unretained spans; omit --mtp and --prefill-bounds");
+    }
+    if (bounds || fallback) {
+        cfg.capacity           = 256;
+        cfg.parallel           = fallback ? 2 : 6;
+        cfg.max_batch_rows     = 4;
+        cfg.prefill_chunk      = fallback ? 160 : 64;
+        cfg.prefill_block_rows = 512;
+        if (fallback) {
+            for (int block : { 64, 128 }) {
+                cfg.prefill_block_rows = block;
+                Engine engine(cfg);
+                prefill_bounds(engine, true);
+            }
+            return 0;
+        }
+    }
     if (cfg.enable_mtp) {
         cfg.speculative_slots = std::min(cfg.parallel, 8);
     }
     Engine engine(cfg);
+    if (bounds) {
+        prefill_bounds(engine, false);
+        return 0;
+    }
     if (stress) {
         stalled_client(engine);
         return 0;
