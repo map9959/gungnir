@@ -121,10 +121,15 @@ class Engine {
                          int *       out,
                          float *     logits    = nullptr,
                          bool        prefer_m3 = false);
-    int     batch_speculate(int slot, int token, int position, int rows, int * out);
+    int     batch_speculate(int slot, int token, int position, int rows, int * out, int * verified_rows = nullptr);
     // Shared batched speculative verification across multiple slots in one trunk pass.
     // out_tokens has stride 4 per request (reqs[i] writes out_counts[i] tokens at out_tokens + 4*i).
-    void    batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts);
+    // Optional verified_rows reports actual widths including anchors, in request order, after confidence stops.
+    void    batch_speculate_multi(const SpecRequest * reqs,
+                                  int                 count,
+                                  int *               out_tokens,
+                                  int *               out_counts,
+                                  int *               verified_rows = nullptr);
 
     GenerationResult generate_m3(const std::vector<int32_t> & prompt_tokens,
                                  int                          max_tokens,

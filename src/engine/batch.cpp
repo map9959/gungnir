@@ -235,31 +235,34 @@ struct BatchScheduler::Impl {
                 if (n_spec > 0) {
                     int spec_out[64]{};
                     int spec_counts[16]{};
+                    int verified_rows[16]{};
+                    if (n_spec == 1) {
+                        spec_counts[0] =
+                            engine.batch_speculate(spec_reqs[0].slot, spec_reqs[0].token, spec_reqs[0].position,
+                                                   spec_reqs[0].rows, spec_out, verified_rows);
+                    } else {
+                        engine.batch_speculate_multi(spec_reqs, n_spec, spec_out, spec_counts, verified_rows);
+                    }
                     int total_spec_rows = 0;
                     for (int i = 0; i < n_spec; ++i) {
-                        total_spec_rows += spec_reqs[i].rows;
-                    }
-                    if (n_spec == 1) {
-                        spec_counts[0] = engine.batch_speculate(spec_reqs[0].slot, spec_reqs[0].token,
-                                                                spec_reqs[0].position, spec_reqs[0].rows, spec_out);
-                    } else {
-                        engine.batch_speculate_multi(spec_reqs, n_spec, spec_out, spec_counts);
+                        total_spec_rows += verified_rows[i];
                     }
                     for (int idx = 0; idx < n_spec; ++idx) {
                         const auto & r = spec_reqs[idx];
                         auto &       j = active[r.slot];
                         const int    n = spec_counts[idx];
-                        if (n < 1 || n > r.rows) {
+                        const int    width = verified_rows[idx];
+                        if (n < 1 || n > width || width > r.rows) {
                             throw std::runtime_error("invalid speculative result count");
                         }
                         ++j->result.spec_cycles;
                         j->result.peak_batch_rows = std::max(j->result.peak_batch_rows, total_spec_rows);
-                        j->result.spec_drafted += r.rows - 1;
+                        j->result.spec_drafted += width - 1;
                         j->result.spec_accepted += n - 1;
                         j->cursor += n;
                         j->speculative = spec_keep[idx];
-                        if (live > 1 && r.rows > 1) {
-                            if (n == r.rows) {
+                        if (live > 1 && width > 1) {
+                            if (n == width) {
                                 j->draft_depth = std::min(depth, j->draft_depth + 1);
                             } else {
                                 j->draft_depth = std::max(1, j->draft_depth - 1);

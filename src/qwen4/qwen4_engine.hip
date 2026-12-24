@@ -3905,7 +3905,7 @@ void Qwen4Engine::batch_decode(const int * slots,
     std::copy_n(results, count, out);
 }
 
-int Qwen4Engine::batch_speculate(int slot, int token, int position, int rows, int * out) {
+int Qwen4Engine::batch_speculate(int slot, int token, int position, int rows, int * out, int * verified_rows) {
     auto & e = *impl_;
     e.check_span(slot, &token, 1, position);
     auto & seq = e.slots[slot];
@@ -3950,10 +3950,13 @@ int Qwen4Engine::batch_speculate(int slot, int token, int position, int rows, in
     // Async commit / kv_fill / save_mtp_hidden overlap with host token publication on the single stream.
     std::copy_n(verified, committed, out);
     seq.mtp_token = out[committed - 1];
+    if (verified_rows) {
+        *verified_rows = actual_rows;
+    }
     return committed;
 }
 
-void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts) {
+void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts, int * verified_rows) {
     auto & e = *impl_;
     if (!reqs || !out_tokens || !out_counts || count < 1 || count > e.cfg.parallel) {
         throw std::invalid_argument("invalid Qwen4 multi-slot speculative request");
@@ -3978,7 +3981,7 @@ void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int
     if (count == 1 || total_rows > e.cfg.max_batch_rows || total_rows - count > e.max_snaps) {
         for (int i = 0; i < count; ++i) {
             out_counts[i] =
-                batch_speculate(reqs[i].slot, reqs[i].token, reqs[i].position, reqs[i].rows, out_tokens + i * 4);
+                batch_speculate(reqs[i].slot, reqs[i].token, reqs[i].position, reqs[i].rows, out_tokens + i * 4, verified_rows ? verified_rows + i : nullptr);
         }
         return;
     }
@@ -4042,6 +4045,9 @@ void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int
         const auto & sp        = spans[i];
         auto &       seq       = *sp.seq;
         const int    sp_rows   = sp.rows;
+        if (verified_rows) {
+            verified_rows[idx] = sp_rows;
+        }
         const int    depth     = sp_rows - 1;
         int          committed = 1;
         while (committed < sp_rows &&

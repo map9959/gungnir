@@ -892,7 +892,7 @@ void Engine::batch_decode(const int * slots,
     }
 }
 
-int Engine::batch_speculate(int slot, int token, int position, int rows, int * out) {
+int Engine::batch_speculate(int slot, int token, int position, int rows, int * out, int * verified_rows) {
     auto & e = *impl_;
     if (e.cfg.parallel < 2 || slot < 0 || slot >= e.speculative_slots || !e.can_speculate[slot] || !out || token < 0 ||
         token >= vocab_size() || position != e.consumed[slot] || position < 1 || rows < 1 || rows > 4 ||
@@ -900,7 +900,7 @@ int Engine::batch_speculate(int slot, int token, int position, int rows, int * o
         throw std::invalid_argument("invalid speculative span");
     }
     if (e.qwen4) {
-        const int emitted = e.qwen4->batch_speculate(slot, token, position, rows, out);
+        const int emitted = e.qwen4->batch_speculate(slot, token, position, rows, out, verified_rows);
         e.consumed[slot] += emitted;
         return emitted;
     }
@@ -921,22 +921,30 @@ int Engine::batch_speculate(int slot, int token, int position, int rows, int * o
         hip_check(hipMemcpy(e.d_verify[slot].inputs, &token, sizeof(int), hipMemcpyHostToDevice), "batch anchor");
     }
     prev = e.verify_cycle(position, rows, prev, e.tok.eos_id(), slot);
+    if (verified_rows) {
+        *verified_rows = rows;
+    }
     std::copy_n(prev.emitted, prev.emitted_count, out);
     e.consumed[slot] = prev.next_position;
     return prev.emitted_count;
 }
 
-void Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts) {
+void Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * out_tokens, int * out_counts, int * verified_rows) {
     auto & e = *impl_;
     if (!reqs || !out_tokens || !out_counts || count < 1 || count > e.speculative_slots) {
         throw std::invalid_argument("invalid multi-slot speculative request");
     }
     if (e.qwen4) {
-        e.qwen4->batch_speculate_multi(reqs, count, out_tokens, out_counts);
+        e.qwen4->batch_speculate_multi(reqs, count, out_tokens, out_counts, verified_rows);
         for (int i = 0; i < count; ++i) {
             e.consumed[reqs[i].slot] += out_counts[i];
         }
         return;
+    }
+    if (verified_rows) {
+        for (int i = 0; i < count; ++i) {
+            verified_rows[i] = reqs[i].rows;
+        }
     }
     if (count == 1 || e.cfg.batch_cooperative) {
         for (int i = 0; i < count; ++i) {

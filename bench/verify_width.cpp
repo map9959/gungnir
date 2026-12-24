@@ -61,17 +61,19 @@ int main(int argc, char ** argv) try {
             }
             const auto before = gungnir::bench::MemoryStats::capture();
             int        total  = 0;
+            int        verified = 0;
             double     ms     = 0;
             for (int j = 0; j < cycles; j++) {
-                int        out[16]{}, counts[4]{};
+                int        out[16]{}, counts[4]{}, widths[4]{};
                 const auto t0 = Clock::now();
-                e.batch_speculate_multi(req, slots, out, counts);
+                e.batch_speculate_multi(req, slots, out, counts, widths);
                 ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 for (int i = 0; i < slots; i++) {
                     int n = counts[i];
-                    if (n < 1 || n > rows) {
+                    if (n < 1 || n > widths[i] || widths[i] > rows || (!min_prob && widths[i] != rows)) {
                         throw std::runtime_error("invalid commit count");
                     }
+                    verified += widths[i];
                     for (int k = 0; k < n; k++) {
                         const auto token = out[i * 4 + k];
                         if (token < 0 || token >= e.vocab_size()) {
@@ -104,8 +106,8 @@ int main(int argc, char ** argv) try {
                 throw std::runtime_error("replay mismatch");
             }
             std::cout << "{\"width\":" << width << ",\"slots\":" << slots << ",\"rep\":" << rep
-                      << ",\"cycles\":" << cycles << ",\"committed\":" << total << ",\"ms_per_cycle\":" << ms / cycles
-                      << ",\"tps\":" << total * 1000 / ms << ",\"counts\":\"";
+                      << ",\"cycles\":" << cycles << ",\"verified\":" << verified << ",\"committed\":" << total
+                      << ",\"ms_per_cycle\":" << ms / cycles << ",\"tps\":" << total * 1000 / ms << ",\"counts\":\"";
             for (int c : commits) {
                 std::cout << c;
             }
