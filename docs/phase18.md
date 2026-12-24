@@ -189,3 +189,141 @@ other workloads. Wide verification still uses the dense head.
    A fusion must improve projection time too. Compare a resident
    cooperative tile with pre-barrier weight loads against split dispatch;
    preserve FP32 residuals and guarantee grid residency.
+
+## Dispatch and traffic experiments (GUNG-424)
+
+### How much time is inside the target graph?
+
+On a scratch copy of `fa9b864`, record one HIP event on the execution
+stream just before `hipGraphLaunch` in `decode_batch`, one just after,
+then read elapsed time after `read_tokens` has synchronized. No extra
+fence. Reuse the existing `verify_start` to `commit_start` interval.
+The instrumented library passed the 300-token oracle with zero prompt
+KL and maximum error. Under `--bench` the same essay ran at 82.169
+tok/s [82.123–82.490] with 149 cycles and 150 accepts. Exclude warmup.
+
+| Width | Warm cycles | Graph ms | Entire verify ms | Outside graph µs |
+|---:|---:|---:|---:|---:|
+| 1 | 3 | 17.831 | 17.956 | 125.2 |
+| 2 | 105 | 20.065 | 20.116 | 50.8 |
+| 3 | 219 | 22.443 | 22.495 | 51.6 |
+| 4 | 120 | 24.479 | 24.530 | 51.0 |
+| All | 447 | 22.400 | 22.452 | 51.7 |
+
+Only about 0.23% of warm verification lies outside the event interval.
+That interval can include GPU idle time while the host submits work.
+The result limits the opportunity in setup and readback around the
+graph for this workload. It does not bound cold PLE stalls or HTTP batching.
+
+### Synthetic controls
+
+Build the optional `gungnir-graph-cost` target. `graph` accepts six
+whitespace-separated integers per line: grid thread counts x/y/z then
+workgroup dimensions x/y/z. On the full trace the first width 2/3/4
+target embeddings were dispatches 2277/1560/3851 respectively. Use the
+embedding through stage-two argmax inclusive. Example for width three:
+
+```sh
+scripts/run_build.sh -- cmake --build build --target gungnir-graph-cost
+sqlite3 -separator ' ' full/*/*results.db \
+  'SELECT grid_x,grid_y,grid_z,workgroup_x,workgroup_y,workgroup_z
+   FROM kernels WHERE dispatch_id BETWEEN 1560 AND 2223 ORDER BY dispatch_id' > shapes
+scripts/run_gpu.sh --bench -- bash -c 'build/gungnir-graph-cost graph < shapes'
+scripts/run_gpu.sh --bench -- build/gungnir-graph-cost copy
+```
+
+Each test uses one warmup, then 11 event samples. Capture a sequential
+graph of empty kernels, replacing even the runtime copy dispatch with
+an empty grid. This reproduces dispatch dimensions only. It omits
+real kernel arguments, resource requirements, dependencies on memory
+and different code objects. Node counts are checked after capture.
+
+| Input width | One empty wave ms | 664 one-wave nodes ms | 664 original grids ms |
+|---:|---:|---:|---:|
+| 2 | 0.0080 | 1.131 | 1.359 |
+| 3 | 0.0080 | 1.129 | 1.390 |
+| 4 | 0.0080 | 1.129 | 1.426 |
+
+The one-wave slope is about 1.69 µs/node. The 1.390 ms synthetic
+result must not be subtracted from the 22.443 ms live graph: dispatch
+can overlap execution and inherited memory waits can change after fusion.
+
+### Marginal cost inside the live graph
+
+Use the same scratch library with event markers for both arms. In B
+insert one empty wave at four points in each layer: entry, after the
+attention HC mix, before the FFN HC mix and after it. A skips all 160
+insertions. The extra kernels neither read nor write model buffers.
+The B path matched the frozen essay 300/300 with zero initial KL and
+logit error. Each ABBA leg had 447 warm measured cycles, 150 accepts
+per essay and the usual 149 cycles/request.
+
+| Leg | Mean graph ms | Mean verify ms | Median tok/s [range] |
+|---|---:|---:|---:|
+| A1 | 22.4273 | 22.4804 | 82.061 [82.023–82.359] |
+| B1 | 22.6648 | 22.7171 | 81.333 [81.314–81.504] |
+| B2 | 22.6976 | 22.7505 | 81.251 [81.146–81.380] |
+| A2 | 22.3966 | 22.4486 | 82.219 [82.215–82.386] |
+
+The graph increased by 0.2375 and 0.3010 ms, averaging **1.68 µs
+per inserted dispatch**. Both arms spent about 53 µs outside the graph.
+The live incremental cost agrees with the empty-graph slope. If a fused
+HC kernel removed two nodes at each of 78 interior boundaries, the
+equivalent dispatch budget would be about 0.26 ms. That would explain
+only part of the 0.626 ms HC comparison. Measure any fusion directly:
+register pressure, synchronization and data movement can erase the saving.
+
+### Calibration on the same GPU and runtime
+
+`copy` streams `uint4` arrays using either a full copy or a read with
+one 32-bit checksum per wave. Check the last output in both modes.
+Run `--profile` separately with `--pmc FETCH_SIZE` and `--pmc WRITE_SIZE`;
+select `stream_copy` and `stream_read` only. Unprofiled median event
+times and mean counters over all 12 dispatches per size:
+
+| Input MiB | Copy ms | Read ms | Fetch MiB (both) | Copy write MiB | Checksum write MiB |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 0.581 | 0.284 | 32 | 31.55 | 0.242 |
+| 128 | 1.157 | 0.559 | 64 | 63.56 | 0.492 |
+| 256 | 2.310 | 1.109 | 128 | 127.56 | 0.992 |
+| 512 | 4.613 | 2.204 | 256 | 255.56 | 1.992 |
+
+Fetch was exactly half the known input every time. The copy write
+slope was also one half, with a roughly 0.44 MiB deficit. The 512 MiB
+case sustained 232.7 GB/s counting both copy directions and 243.5 GB/s
+counting only the read input. These are achieved payload rates on these
+grids. They do not establish sustained bandwidth on arbitrary gathers.
+
+For a streaming estimate, multiply the raw traffic sums by two and
+divide by device time from the separate trace. From SQLite on the
+40-token timing database, attach matching counter databases:
+
+```sql
+ATTACH 'fetch-results.db' AS fetch_db;
+ATTACH 'write-results.db' AS write_db;
+.read scripts/qwen4_solo.sql
+.read scripts/qwen4_traffic.sql
+```
+
+The query checks counter types, dispatch count, IDs and names. These
+rates are diagnostic: counter and timing passes are separate and the
+scaling on cache hits, tiny stores or non-streaming work is uncertain.
+
+| Estimated GB/s | Width 2 (3 cycles) | Width 3 (10) | Width 4 (5) |
+|---|---:|---:|---:|
+| Full head | 236.3 | 234.9 | 233.5 |
+| Dense | 200.1 | 197.7 | 197.3 |
+| Routed down | 186.1 | 190.4 | 189.2 |
+| Routed gate/up | 138.6 | 157.8 | 163.3 |
+| HC including normalization | 140.2 | 136.9 | 134.0 |
+
+At width three the dense head reads 417.18 MB in about 1.82 ms,
+already 229 GB/s by logical weight bytes alone. Saving material time
+requires reading fewer bytes, consistent with the compact ABBA. By
+contrast, routed gate/up moved an estimated 856 MB in 5.423 ms. At
+190 GB/s that would take 4.51 ms, a **0.92 ms opportunity** if traffic
+stays constant and down-like efficiency is achievable. The kernels
+perform different math; this is a target for a controlled trial.
+Q4_K at width two was particularly weak (122.6 GB/s vs Q5_K 164.5).
+At width three HC down reached 185.2 GB/s, post/up 152.4 and combine/norm
+only 21.7. A single bandwidth number for the whole block hides this split.

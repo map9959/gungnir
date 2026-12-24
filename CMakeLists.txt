@@ -141,6 +141,9 @@ target_link_libraries(gungnir-bench PRIVATE gungnir_engine)
 target_compile_options(gungnir-bench PRIVATE ${GUNGNIR_FLAGS})
 
 # Manual Qwen4 verification sweep; requires the original model and four slots.
+add_executable(gungnir-graph-cost EXCLUDE_FROM_ALL bench/graph_cost.hip)
+target_compile_options(gungnir-graph-cost PRIVATE ${GUNGNIR_FLAGS})
+
 add_executable(gungnir-verify-width EXCLUDE_FROM_ALL bench/verify_width.cpp)
 target_link_libraries(gungnir-verify-width PRIVATE gungnir_engine)
 target_compile_options(gungnir-verify-width PRIVATE ${GUNGNIR_FLAGS})
