@@ -17,6 +17,15 @@ namespace gungnir::prefill_fast {
 using B16 = short __attribute__((ext_vector_type(16)));
 using F8  = float __attribute__((ext_vector_type(8)));
 
+struct U32x8 {
+    uint32_t v[8];
+};
+
+struct U4x2 {
+    uint4 lo;
+    uint4 hi;
+};
+
 inline constexpr int MaxBlockRows = 4096;
 inline constexpr int MaxExperts   = 256;
 inline constexpr int TopK         = 8;
@@ -976,6 +985,429 @@ __global__ __launch_bounds__(256, 2) void moe_down_bf16_128_bk64(Matrix w,
                     }
                 }
         }
+}
+
+// Each half-wave decodes one K16 fragment. For lhs=W, WMMA reads even
+// channels from half 0 and odd channels from half 1. XORing the load index
+// with channel parity puts the low K16 first, then xor16 supplies the high K16.
+__device__ __forceinline__ B16 make_b16(uint4 lo, uint4 hi) {
+    return __builtin_bit_cast(B16, U4x2{ lo, hi });
+}
+
+__device__ __forceinline__ uint4 load_u4_unaligned(const unsigned char * p) {
+    uint4 v;
+    std::memcpy(&v, p, 16);
+    return v;
+}
+
+__device__ __forceinline__ void frag_pair_nocnd(const U32x8 & own, B16 & w0, B16 & w1) {
+    U32x8 peer;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        peer.v[i] = __shfl_xor(own.v[i], 16, 32);
+    }
+    w0 = __builtin_bit_cast(B16, own);
+    w1 = __builtin_bit_cast(B16, peer);
+}
+
+// Load one K256 Q4_K (144 B) or Q5_K (176 B) superblock slice for half-wave fc_w in {0, 1}.
+template <int Type>
+__device__ __forceinline__ void load_qk_sb_reg(const unsigned char * __restrict__ row_ptr,
+                                               int     sb,
+                                               int     fc_w,
+                                               uint4 & hdr,
+                                               uint4 & high,
+                                               uint4   pkts[4]) {
+    constexpr size_t      kSbBytes = (Type == 13) ? 176 : 144;
+    const unsigned char * p        = row_ptr + size_t(sb) * kSbBytes;
+    hdr                            = *reinterpret_cast<const uint4 *>(p);
+    if constexpr (Type == 13) {
+        high = *reinterpret_cast<const uint4 *>(p + 16 + fc_w * 16);
+    } else {
+        high = make_uint4(0, 0, 0, 0);
+    }
+    const unsigned char * q_base = p + ((Type == 13) ? 48 : 16) + fc_w * 16;
+#pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        pkts[st] = *reinterpret_cast<const uint4 *>(q_base + st * 32);
+    }
+}
+
+// Decode 16 BF16 weights for Q4_K (Type=12) or Q5_K (Type=13) sub-block (stage in 0..3, part in 0..1).
+template <int Type>
+__device__ __forceinline__ U32x8 decode_qk16_bf16(uint4 hdr, uint4 high, const uint4 pkts[4], int stage, int part) {
+    const int      g     = stage * 2 + part;
+    const float    d     = __half2float(__ushort_as_half(uint16_t(hdr.x & 0xFFFFu)));
+    const float    dm    = __half2float(__ushort_as_half(uint16_t(hdr.x >> 16)));
+    const int      shift = (g & 3) * 8;
+    const uint32_t a     = hdr.y >> shift;
+    const uint32_t b     = hdr.z >> shift;
+    const uint32_t c     = hdr.w >> shift;
+    const uint32_t sc    = (g < 4) ? (a & 63u) : ((c & 15u) | ((a >> 2) & 48u));
+    const uint32_t mn    = (g < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b >> 2) & 48u));
+    const float    ds = d * float(sc), mm = -dm * float(mn);
+    const uint4    pkt   = pkts[stage];
+    const uint32_t lo[4] = { pkt.x, pkt.y, pkt.z, pkt.w };
+    const uint32_t hi[4] = { high.x, high.y, high.z, high.w };
+    const int      nsh   = part * 4;
+    U32x8          out;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t q = (lo[i] >> nsh) & 0x0f0f0f0fu;
+        if constexpr (Type == 13) {
+            q |= ((hi[i] >> g) & 0x01010101u) << 4;
+        }
+        out.v[2 * i]     = pack_bf16x2_rne(fmaf(ds, float(q & 255u), mm), fmaf(ds, float((q >> 8) & 255u), mm));
+        out.v[2 * i + 1] = pack_bf16x2_rne(fmaf(ds, float((q >> 16) & 255u), mm), fmaf(ds, float(q >> 24), mm));
+    }
+    return out;
+}
+
+// Load one 128-element half of a Q6_K superblock (210 B) for half-wave fc_w in {0, 1} (15 weight VGPRs/lane).
+__device__ __forceinline__ void load_q6k_half128_reg(const unsigned char * __restrict__ sb_ptr,
+                                                     int     h128,
+                                                     int     fc_w,
+                                                     uint4 & ql0,
+                                                     uint4 & ql1,
+                                                     uint4 & qh,
+                                                     uint2 & sc8,
+                                                     float & d) {
+    const unsigned char * ql_base = sb_ptr + h128 * 64 + fc_w * 16;
+    ql0                           = load_u4_unaligned(ql_base);
+    ql1                           = load_u4_unaligned(ql_base + 32);
+    qh                            = load_u4_unaligned(sb_ptr + 128 + h128 * 32 + fc_w * 16);
+    std::memcpy(&sc8, sb_ptr + 192 + h128 * 8, 8);
+    d = fp16_at(sb_ptr + 208);
+}
+
+// Decode 16 BF16 weights for group j in 0..3 inside a Q6_K 128-element half for half-wave fc_w in {0, 1}.
+__device__ __forceinline__ U32x8
+decode_q6k16_bf16(uint4 ql0, uint4 ql1, uint4 qh, uint2 sc8, float d, int j, int fc_w) {
+    const uint4    ql_w    = (j & 1) ? ql1 : ql0;
+    const uint32_t ql_a[4] = { ql_w.x, ql_w.y, ql_w.z, ql_w.w };
+    const uint32_t qh_a[4] = { qh.x, qh.y, qh.z, qh.w };
+    const int      sh_l    = (j >> 1) * 4;
+    const int      sh_h    = j * 2;
+    const int      sc_idx  = j * 2 + fc_w;
+    const uint32_t sc_word = (sc_idx < 4) ? sc8.x : sc8.y;
+    const int8_t   sc_i8   = static_cast<int8_t>((sc_word >> ((sc_idx & 3) * 8)) & 0xFFu);
+    const float    ds      = d * float(sc_i8);
+    U32x8          out;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t lo = (ql_a[i] >> sh_l) & 0x0f0f0f0fu;
+        const uint32_t hi = ((qh_a[i] >> sh_h) & 0x03030303u) << 4;
+        const uint32_t q  = lo | hi;
+        out.v[2 * i]      = pack_bf16x2_rne(ds * float(int(q & 255u) - 32), ds * float(int((q >> 8) & 255u) - 32));
+        out.v[2 * i + 1]  = pack_bf16x2_rne(ds * float(int((q >> 16) & 255u) - 32), ds * float(int(q >> 24) - 32));
+    }
+    return out;
+}
+
+// Decode 16 BF16 weights from one Q8_0 32-element block (34 B) for half-wave fc_w in {0, 1}.
+__device__ __forceinline__ U32x8 load_decode_q8_16_bf16(const unsigned char * __restrict__ row_ptr, int blk, int fc_w) {
+    const unsigned char * p     = row_ptr + size_t(blk) * 34;
+    const float           ds    = fp16_at(p);
+    const uint4           q     = load_u4_unaligned(p + 2 + fc_w * 16);
+    const uint32_t        qa[4] = { q.x, q.y, q.z, q.w };
+    U32x8                 out;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t q = qa[i];
+        out.v[2 * i]     = pack_bf16x2_rne(ds * float(int8_t(q)), ds * float(int8_t(q >> 8)));
+        out.v[2 * i + 1] = pack_bf16x2_rne(ds * float(int8_t(q >> 16)), ds * float(int8_t(q >> 24)));
+    }
+    return out;
+}
+
+// BM=128, BK=64. Each wave owns eight gate/up pairs or 16 down channels.
+// Weights stay in registers; the epilogue reuses activation LDS for scatter.
+template <int Type, bool GateUp>
+__global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
+                                                             Matrix w_up,
+                                                             const uint16_t * __restrict__ x,
+                                                             uint16_t * __restrict__ out,
+                                                             const MoERouting * routing) {
+    const int tile_idx = int(blockIdx.y);
+    if (tile_idx >= routing->num_tiles) {
+        return;
+    }
+    const MoETile tile = routing->tiles[tile_idx];
+    const int     live = int(tile.count);
+    const int     n0   = int(blockIdx.x) * (GateUp ? 64 : 128);
+    const int     tid  = int(threadIdx.x);
+    const int     wave = tid >> 5;
+    const int     lane = tid & 31;
+
+    const int  lane_col  = lane & 15;
+    const int  half      = lane >> 4;
+    const bool gate_lane = (lane_col < 8);
+    const int  sub_m     = lane_col & 7;
+    const int  c_half    = sub_m & 1;
+    const int  c_lo      = sub_m >> 1;
+    const int  ch_in_w   = c_half * 4 + c_lo;
+    const int  fc_w      = half ^ (lane_col & 1);
+    const int  w_base    = wave * (GateUp ? 8 : 16);
+    const int  row_ch    = n0 + w_base + (GateUp ? ch_in_w : lane_col);
+    const int  safe_ch   = (row_ch < w.rows) ? row_ch : (w.rows - 1);
+
+    const int row_base = tid >> 3;  // 0..31
+    const int chunk    = tid & 7;   // 0..7
+    const int local_k  = chunk * 8;
+
+    __shared__ union alignas(16) {
+        uint16_t op_v[8][129][8];
+        uint16_t result[GateUp ? 128 : 64][GateUp ? 72 : 136];
+    } u;
+
+    int rids[4];
+#pragma unroll
+    for (int rd = 0; rd < 4; ++rd) {
+        const int row = rd * 32 + row_base;
+        const int sr  = (row < live) ? row : 0;
+        rids[rd]      = routing->sorted_consumers[tile.start + sr];
+    }
+
+    const int cols       = w.cols;
+    const int k64_groups = cols >> 6;
+    uint4     qd[4];
+#pragma unroll
+    for (int rd = 0; rd < 4; ++rd) {
+        if (rd * 32 < live) {
+            const int tok = rids[rd] >> (GateUp ? 3 : 0);
+            qd[rd]        = *reinterpret_cast<const uint4 *>(x + size_t(tok) * cols + local_k);
+        } else {
+            qd[rd] = make_uint4(0, 0, 0, 0);
+        }
+    }
+
+    const unsigned char * w_base_ptr = static_cast<const unsigned char *>(!GateUp || gate_lane ? w.data : w_up.data) +
+                                       size_t(tile.expert) * w.expert_stride;
+    constexpr size_t      kSbBytes   = (Type == 12) ? 144 : (Type == 13) ? 176 : (Type == 14) ? 210 : 34;
+    const size_t          row_stride = (Type == 8) ? (size_t(cols >> 5) * 34) : (size_t(cols >> 8) * kSbBytes);
+    const unsigned char * w_row_ptr  = w_base_ptr + size_t(safe_ch) * row_stride;
+
+    F8 acc[8] = {};
+
+    auto publish_x = [&](const uint4 cur[4]) __attribute__((always_inline)) {
+#pragma unroll
+        for (int rd = 0; rd < 4; ++rd) {
+            if (rd * 32 < live) {
+                const int row                                      = rd * 32 + row_base;
+                *reinterpret_cast<uint4 *>(&u.op_v[chunk][row][0]) = cur[rd];
+            }
+        }
+        __syncthreads();
+    };
+
+    auto prefetch_x = [&](int ngrp, uint4 next_qd[4]) __attribute__((always_inline)) {
+        if (ngrp < k64_groups) {
+            const int nk0 = ngrp * 64 + local_k;
+#pragma unroll
+            for (int rd = 0; rd < 4; ++rd) {
+                if (rd * 32 < live) {
+                    const int tok = rids[rd] >> (GateUp ? 3 : 0);
+                    next_qd[rd]   = *reinterpret_cast<const uint4 *>(x + size_t(tok) * cols + nk0);
+                }
+            }
+        }
+    };
+
+    auto mma_b32 = [&](const U32x8 & packed, int b32) __attribute__((always_inline)) {
+        B16 w0, w1;
+        frag_pair_nocnd(packed, w0, w1);
+        const int fc = b32 * 4;
+#pragma unroll
+        for (int frag = 0; frag < 8; ++frag) {
+            __builtin_amdgcn_sched_barrier(0);
+            if (frag * 16 < live) {
+                const int   row = frag * 16 + lane_col;
+                const uint4 q0  = *reinterpret_cast<const uint4 *>(&u.op_v[fc + 0][row][0]);
+                const uint4 q1  = *reinterpret_cast<const uint4 *>(&u.op_v[fc + 1][row][0]);
+                const uint4 q2  = *reinterpret_cast<const uint4 *>(&u.op_v[fc + 2][row][0]);
+                const uint4 q3  = *reinterpret_cast<const uint4 *>(&u.op_v[fc + 3][row][0]);
+                const B16   x0  = make_b16(q0, q1);
+                const B16   x1  = make_b16(q2, q3);
+                acc[frag]       = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(w0, x0, acc[frag]);
+                acc[frag]       = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(w1, x1, acc[frag]);
+            }
+        }
+    };
+
+    if constexpr (Type == 12 || Type == 13) {
+        const int nsbs = cols >> 8;
+#pragma unroll 1
+        for (int sb = 0; sb < nsbs; ++sb) {
+            uint4 hdr, high, pkts[4];
+            load_qk_sb_reg<Type>(w_row_ptr, sb, fc_w, hdr, high, pkts);
+#pragma unroll
+            for (int stage = 0; stage < 4; ++stage) {
+                publish_x(qd);
+                const U32x8 n0_pre    = decode_qk16_bf16<Type>(hdr, high, pkts, stage, 0);
+                uint4       refill[4] = {};
+                prefetch_x(sb * 4 + stage + 1, refill);
+                mma_b32(n0_pre, 0);
+                const U32x8 n1 = decode_qk16_bf16<Type>(hdr, high, pkts, stage, 1);
+                mma_b32(n1, 1);
+                __syncthreads();
+#pragma unroll
+                for (int rd = 0; rd < 4; ++rd) {
+                    qd[rd] = refill[rd];
+                }
+            }
+        }
+    } else if constexpr (Type == 14) {
+        const int nsbs = cols >> 8;
+#pragma unroll 1
+        for (int sb = 0; sb < nsbs; ++sb) {
+            const unsigned char * sb_ptr = w_row_ptr + size_t(sb) * 210;
+#pragma unroll
+            for (int h128 = 0; h128 < 2; ++h128) {
+                uint4 ql0, ql1, qh;
+                uint2 sc8;
+                float d;
+                load_q6k_half128_reg(sb_ptr, h128, fc_w, ql0, ql1, qh, sc8, d);
+#pragma unroll
+                for (int st = 0; st < 2; ++st) {
+                    publish_x(qd);
+                    const U32x8 n0_pre    = decode_q6k16_bf16(ql0, ql1, qh, sc8, d, st * 2 + 0, fc_w);
+                    uint4       refill[4] = {};
+                    prefetch_x(sb * 4 + h128 * 2 + st + 1, refill);
+                    mma_b32(n0_pre, 0);
+                    const U32x8 n1 = decode_q6k16_bf16(ql0, ql1, qh, sc8, d, st * 2 + 1, fc_w);
+                    mma_b32(n1, 1);
+                    __syncthreads();
+#pragma unroll
+                    for (int rd = 0; rd < 4; ++rd) {
+                        qd[rd] = refill[rd];
+                    }
+                }
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int grp = 0; grp < k64_groups; ++grp) {
+            publish_x(qd);
+            const U32x8 n0_pre    = load_decode_q8_16_bf16(w_row_ptr, grp * 2 + 0, fc_w);
+            uint4       refill[4] = {};
+            prefetch_x(grp + 1, refill);
+            mma_b32(n0_pre, 0);
+            const U32x8 n1 = load_decode_q8_16_bf16(w_row_ptr, grp * 2 + 1, fc_w);
+            mma_b32(n1, 1);
+            __syncthreads();
+#pragma unroll
+            for (int rd = 0; rd < 4; ++rd) {
+                qd[rd] = refill[rd];
+            }
+        }
+    }
+
+    if constexpr (GateUp) {
+        // Epilogue: in-lane SwiGLU (0 shuffles, 32/32 active lanes) -> direct BF16 hidden in u.result
+        const int ch_h = w_base + half * 4;
+#pragma unroll
+        for (int frag = 0; frag < 8; ++frag) {
+            if (frag * 16 < live) {
+                const int row = frag * 16 + lane_col;
+                uint16_t  out4[4];
+#pragma unroll
+                for (int el = 0; el < 4; ++el) {
+                    const float gv = acc[frag][el];
+                    const float uv = acc[frag][el + 4];
+                    out4[el]       = f32_to_bf16_rne((gv / (1.0f + expf(-gv))) * uv);
+                }
+                *reinterpret_cast<uint2 *>(&u.result[row][ch_h]) = *reinterpret_cast<const uint2 *>(out4);
+            }
+        }
+        __syncthreads();
+
+        const int oco  = chunk * 8;
+        const int ocol = n0 + oco;
+        if (ocol + 8 <= w.rows) {
+#pragma unroll
+            for (int rd = 0; rd < 4; ++rd) {
+                const int row = rd * 32 + row_base;
+                if (row < live) {
+                    *reinterpret_cast<uint4 *>(out + size_t(rids[rd]) * w.rows + ocol) =
+                        *reinterpret_cast<const uint4 *>(&u.result[row][oco]);
+                }
+            }
+        }
+    } else {
+        // 2-half BF16 scatter epilogue reusing LDS arena (64 x 136 BF16 = 17,408 B).
+        const int och  = tid & 15;
+        const int orb  = tid >> 4;
+        const int oco  = och * 8;
+        const int ocol = n0 + oco;
+#pragma unroll
+        for (int ho = 0; ho < 2; ++ho) {
+            const int hrb = ho * 64;
+            if (hrb < live) {
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int frag = ho * 4 + sub;
+                    if (frag * 16 < live) {
+                        const int sr = sub * 16 + lane_col;
+#pragma unroll
+                        for (int el = 0; el < 8; ++el) {
+                            const int cl     = w_base + 2 * el + half;
+                            u.result[sr][cl] = f32_to_bf16_rne(acc[frag][el]);
+                        }
+                    }
+                }
+                int erids[4];
+#pragma unroll
+                for (int rd = 0; rd < 4; ++rd) {
+                    const int row  = hrb + rd * 16 + orb;
+                    const int srow = (row < live) ? row : 0;
+                    erids[rd]      = routing->sorted_consumers[tile.start + srow];
+                }
+                __syncthreads();
+                if (ocol + 8 <= w.rows) {
+#pragma unroll
+                    for (int rd = 0; rd < 4; ++rd) {
+                        const int sr  = rd * 16 + orb;
+                        const int row = hrb + sr;
+                        if (row < live) {
+                            *reinterpret_cast<uint4 *>(out + size_t(erids[rd]) * w.rows + ocol) =
+                                *reinterpret_cast<const uint4 *>(&u.result[sr][oco]);
+                        }
+                    }
+                }
+                if (ho == 0 && 64 < live) {
+                    __syncthreads();
+                }
+            }
+        }
+    }
+}
+
+template <bool GateUp>
+inline void launch_moe_regstream(Matrix             w,
+                                 Matrix             up,
+                                 const uint16_t *   x,
+                                 uint16_t *         out,
+                                 const MoERouting * routing,
+                                 int                tiles,
+                                 hipStream_t        stream = nullptr) {
+    constexpr int bn = GateUp ? 64 : 128;
+    const dim3    grid((w.rows + bn - 1) / bn, tiles);
+    switch (w.type) {
+        case 8:
+            moe_bf16_regstream<8, GateUp><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
+            break;
+        case 12:
+            moe_bf16_regstream<12, GateUp><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
+            break;
+        case 13:
+            moe_bf16_regstream<13, GateUp><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
+            break;
+        case 14:
+            moe_bf16_regstream<14, GateUp><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
+            break;
+        default:
+            throw std::invalid_argument("unsupported prefill_fast MoE matrix type");
+    }
 }
 
 [[maybe_unused]] static __global__ void combine_bf16_vec_kernel(float * __restrict__ residual,

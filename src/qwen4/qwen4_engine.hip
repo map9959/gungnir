@@ -165,32 +165,6 @@ void dispatch_dense_bf16(Matrix           w,
     hip_check(hipGetLastError(), "dispatch_dense_bf16");
 }
 
-struct PrefillExperts {
-    const prefill_fast::MoERouting * route;
-    int                              tiles;
-};
-
-template <int T, int BM>
-void launch_moe_gu_impl(Matrix           eg,
-                        Matrix           eu,
-                        const uint16_t * x_bf16,
-                        uint16_t *       ea_bf16,
-                        PrefillExperts   experts,
-                        hipStream_t      stream) {
-    const dim3 grid(512 / 64, experts.tiles);
-    prefill_fast::moe_gate_up_silu_bf16_64<T, BM><<<grid, 256, 0, stream>>>(eg, eu, x_bf16, ea_bf16, experts.route);
-}
-
-template <int T, int BM>
-void launch_moe_down_impl(Matrix           ed,
-                          const uint16_t * ea_bf16,
-                          uint16_t *       eo_bf16,
-                          PrefillExperts   experts,
-                          hipStream_t      stream) {
-    const dim3 grid(kDim / 128, experts.tiles);
-    prefill_fast::moe_down_bf16_128_bk64<T, BM><<<grid, 256, 0, stream>>>(ed, ea_bf16, eo_bf16, experts.route);
-}
-
 void dispatch_hc_up_collapse_decode(Matrix         w_up,
                                     const int8_t * lo_q8,
                                     const float *  lo_d,
@@ -2387,57 +2361,14 @@ struct Qwen4Engine::Impl {
             prefill_fast::shared_router_dot_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(
                 static_cast<const float *>(lw.shared_router.data), d_mixed_bf16, d_sh_router, n_tokens);
         }
-        const int bm = (n_tokens >= 1024) ? 64 : 32;
+        constexpr int bm = 128;
         prefill_fast::moe_build_routing_kernel<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_pf_route, bm);
         // At most one partial tile per expert, and no more tiles than assignments.
-        const int            pairs = 8 * n_tokens;
-        const PrefillExperts experts{ d_pf_route, std::min(pairs, 256 + pairs / bm) };
-
-        // Routed MoE Gate+Up+SiLU -> d_ea_bf16
-        if (bm == 64) {
-            if (lw.exp_gate.type == 12) {
-                launch_moe_gu_impl<12, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
-            } else if (lw.exp_gate.type == 13) {
-                launch_moe_gu_impl<13, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
-            } else if (lw.exp_gate.type == 14) {
-                launch_moe_gu_impl<14, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
-            } else {
-                launch_moe_gu_impl<8, 64>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
-            }
-        } else {
-            if (lw.exp_gate.type == 12) {
-                launch_moe_gu_impl<12, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
-            } else if (lw.exp_gate.type == 13) {
-                launch_moe_gu_impl<13, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
-            } else if (lw.exp_gate.type == 14) {
-                launch_moe_gu_impl<14, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
-            } else {
-                launch_moe_gu_impl<8, 32>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, experts, stream);
-            }
-        }
-
-        // Routed MoE Down -> d_eo_bf16
-        if (bm == 64) {
-            if (lw.exp_down.type == 13) {
-                launch_moe_down_impl<13, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
-            } else if (lw.exp_down.type == 14) {
-                launch_moe_down_impl<14, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
-            } else if (lw.exp_down.type == 12) {
-                launch_moe_down_impl<12, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
-            } else {
-                launch_moe_down_impl<8, 64>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
-            }
-        } else {
-            if (lw.exp_down.type == 13) {
-                launch_moe_down_impl<13, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
-            } else if (lw.exp_down.type == 14) {
-                launch_moe_down_impl<14, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
-            } else if (lw.exp_down.type == 12) {
-                launch_moe_down_impl<12, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
-            } else {
-                launch_moe_down_impl<8, 32>(lw.exp_down, d_ea_bf16, d_eo_bf16, experts, stream);
-            }
-        }
+        const int pairs = 8 * n_tokens;
+        const int tiles = std::min(pairs, 256 + pairs / bm);
+        prefill_fast::launch_moe_regstream<true>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, tiles,
+                                                 stream);
+        prefill_fast::launch_moe_regstream<false>(lw.exp_down, {}, d_ea_bf16, d_eo_bf16, d_pf_route, tiles, stream);
 
         // Shared expert -> d_block_out = gated shared expert, then combine_bf16_vec adds weighted routed experts!
         if (n_tokens > 64 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {

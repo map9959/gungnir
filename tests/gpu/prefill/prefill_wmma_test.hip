@@ -317,6 +317,76 @@ void test_moe_down_accum(int type, int cols, int rows, int tokens, int tile_m) {
     ck(hipFree(d_routing));
 }
 
+// Compare both projections directly with the staged BF16 kernels, including
+// partial and multi-tile experts. The scalar SNR checks above cover the reference.
+template <bool GateUp> void test_regstream(int type, int tokens, bool spread = false) {
+    const int                  experts = spread ? 256 : 8;
+    constexpr int              cols = GateUp ? 2048 : 512, rows = GateUp ? 512 : 2048;
+    std::vector<unsigned char> weights, up;
+    fill_quant_bytes(weights, type, cols, rows, experts);
+    if constexpr (GateUp) {
+        fill_quant_bytes(up, type, cols, rows, experts);
+    }
+    std::vector<float> x(size_t(tokens) * cols * (GateUp ? 1 : 8));
+    for (float & v : x) {
+        v = rand_f32();
+    }
+    std::vector<int> ids(tokens * 8);
+    for (int t = 0; t < tokens; ++t) {
+        for (int i = 0; i < 8; ++i) {
+            ids[t * 8 + i] = spread ? (t * 7 + i * 31) % experts : i;
+        }
+    }
+    void *                     dw = nullptr, *du = nullptr;
+    float *                    dx = nullptr;
+    uint16_t *                 xb = nullptr, *out = nullptr;
+    int *                      di    = nullptr;
+    prefill_fast::MoERouting * route = nullptr;
+    std::vector<uint16_t>      ref(ids.size() * rows), got(ref.size());
+    ck(hipMalloc(&dw, weights.size()));
+    ck(hipMemcpy(dw, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    if constexpr (GateUp) {
+        ck(hipMalloc(&du, up.size()));
+        ck(hipMemcpy(du, up.data(), up.size(), hipMemcpyHostToDevice));
+    }
+    ck(hipMalloc(&dx, x.size() * 4));
+    ck(hipMalloc(&xb, x.size() * 2));
+    ck(hipMalloc(&di, ids.size() * 4));
+    ck(hipMalloc(&route, sizeof(*route)));
+    ck(hipMalloc(&out, got.size() * 2));
+    ck(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice));
+    ck(hipMemcpy(di, ids.data(), ids.size() * 4, hipMemcpyHostToDevice));
+    prefill_fast::cast_f32_to_bf16(dx, xb, x.size());
+    Matrix w{ dw, type, cols, rows, experts, weights.size() / experts },
+        u{ du, type, cols, rows, experts, up.size() / experts };
+    prefill_fast::moe_build_routing_kernel<<<1, 256>>>(di, tokens, route, 64);
+    const int tiles = 256 + tokens * 8 / 64;
+    if constexpr (GateUp) {
+        prefill_fast::moe_gate_up_silu_bf16(w, u, xb, out, route, tiles);
+    } else {
+        prefill_fast::moe_down_to_bf16(w, xb, out, route, tiles);
+    }
+    ck(hipMemcpy(ref.data(), out, ref.size() * 2, hipMemcpyDeviceToHost));
+    ck(hipMemset(out, 0xff, got.size() * 2));
+    prefill_fast::moe_build_routing_kernel<<<1, 256>>>(di, tokens, route, 128);
+    prefill_fast::launch_moe_regstream<GateUp>(w, u, xb, out, route, std::min(tokens * 8, 256 + tokens * 8 / 128));
+    ck(hipMemcpy(got.data(), out, got.size() * 2, hipMemcpyDeviceToHost));
+    std::printf("  regstream %s type=%d tokens=%d spread=%d\n", GateUp ? "GU" : "Down", type, tokens, spread);
+    for (size_t i = 0; i < got.size(); ++i) {
+        need((got[i] & 0x7f80) != 0x7f80, "nonfinite output");
+        need(got[i] == ref[i] || ((got[i] | ref[i]) & 0x7fff) == 0, "BF16 regstream mismatch");
+    }
+    ck(hipFree(dw));
+    if constexpr (GateUp) {
+        ck(hipFree(du));
+    }
+    ck(hipFree(dx));
+    ck(hipFree(xb));
+    ck(hipFree(di));
+    ck(hipFree(route));
+    ck(hipFree(out));
+}
+
 }  // namespace
 
 int main() {
@@ -331,6 +401,17 @@ int main() {
         test_moe_fused_gu(12, 2048, 512, 97, 64);
         test_moe_down_accum(13, 512, 2048, 128, 32);
         test_moe_down_accum(14, 512, 2048, 97, 64);
+        for (int b : { 1, 16, 17, 32, 33, 64, 65, 127, 128, 129, 257 }) {
+            test_regstream<true>(12, b);
+            test_regstream<false>(14, b);
+        }
+        for (int type : { 8, 12, 13, 14 }) {
+            test_regstream<true>(type, 193);
+            test_regstream<false>(type, 193);
+            test_regstream<true>(type, 257, true);
+            test_regstream<false>(type, 257, true);
+        }
+
         std::printf("prefill_wmma_test: ALL PASSED\n");
         return 0;
     } catch (const std::exception & e) {
