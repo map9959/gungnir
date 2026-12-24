@@ -14,7 +14,30 @@ measured 189.63, 177.61 and 168.57 committed tok/s at widths 8, 12 and 16.
 These are native measurements; HTTP concurrency remains to be measured.
 
 `c5b3f5d` adds the compact draft head. Its isolated 78.38 tok/s essay
-result used a different build. Integrated qualification is pending.
+result used a different build. The combination passed the initial 38 tests
+and frozen essay but failed sustained replay at width 8, slot 3, token 144.
+
+### Deferred GDN synchronization (`b3dd39f`)
+
+Late waves could read an updated ring count and append at a different
+offset or skip a fold. Delaying seven waves reproduced a Q8 mismatch at
+step 1. Synchronizing count reads in commit, recurrence and flush restored
+zero ULP error in that test. Two 96-cycle runs on the equivalent fix
+`b4ca8dd` passed all 42 rows with identical acceptance counts across runs.
+
+| Width | Committed per 96 cycles | Median native tok/s (four warm samples) |
+|---:|---:|---:|
+| 1 | 96 | 56.14 |
+| 2 | 163 | 77.07 |
+| 3 | 193 | 78.56 |
+| 4 | 202 | 72.41 |
+| 8 | 645 | 176.37 |
+| 12 | 756 | 163.70 |
+| 16 | 841 | 152.64 |
+
+All warm samples had zero major faults. Width eight remains the fastest
+four-stream setting on this panel. Compare like cycle counts: acceptance
+changes as generation progresses.
 
 ## Experiments excluded from integration
 
