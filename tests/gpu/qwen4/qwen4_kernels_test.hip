@@ -455,6 +455,72 @@ void test_ple_gate_dilated_conv() {
     (void) hipFree(d_hist);
 }
 
+// Compare each packed fanout against the independent sparse union path.
+template <int Type> void test_routed_gu() {
+    constexpr int              bytes  = m4::device::Format<Type>::bytes;
+    constexpr int              stride = 512 * 8 * bytes;
+    std::vector<unsigned char> weights(2 * stride);
+    for (int i = 0; i < int(weights.size()); ++i) {
+        weights[i] = uint8_t(127 * (1 + det(i)));
+    }
+    for (int i = 0; i < int(weights.size()); i += bytes) {
+        const __half scales[] = { __float2half_rn(0.0005f), __float2half_rn(0.003f) };
+        std::memcpy(weights.data() + i, scales, sizeof(scales));
+    }
+    std::vector<int8_t> x(4 * kDim);
+    std::vector<float>  d(x.size() / 32);
+    for (int i = 0; i < int(x.size()); ++i) {
+        x[i] = int8_t(127 * det(i + 31));
+    }
+    for (int i = 0; i < int(d.size()); ++i) {
+        d[i] = 0.002f * (2 + det(i));
+    }
+    auto upload = [](const auto * p, size_t size) {
+        std::remove_const_t<std::remove_pointer_t<decltype(p)>> * device;
+        check_hip(hipMalloc(&device, size), "allocate routed");
+        check_hip(hipMemcpy(device, p, size, hipMemcpyHostToDevice), "upload routed");
+        return device;
+    };
+    auto * w = upload(weights.data(), weights.size());
+    Matrix gate{ w, Type, kDim, 512, 1, stride }, up{ w + stride, Type, kDim, 512, 1, stride };
+    auto * q     = upload(x.data(), x.size());
+    auto * scale = upload(d.data(), d.size() * sizeof(float));
+    for (int n = 1; n <= 4; ++n) {
+        m4::ExpertUnion u{};
+        ExpertGroups    groups{};
+        u.count = groups.count = 1;
+        for (int t = 0; t < n; ++t) {
+            u.entries[0].token_mask |= 1u << t;
+            u.entries[0].slot[t] = 7 - t;
+            groups.entries[0].token_mask |= 1u << t;
+            groups.entries[0].slot[t] = 8 * t + 7 - t;
+        }
+        auto *              du = upload(&u, sizeof(u));
+        auto *              dg = upload(&groups, sizeof(groups));
+        std::vector<int8_t> y(2 * 32 * 512);
+        std::vector<float>  s(2 * 32 * 16);
+        auto *              dy = upload(y.data(), y.size());
+        auto *              ds = upload(s.data(), s.size() * sizeof(float));
+        qwen4_moe_gu_silu_quant_kernel<Type, 1><<<16, 256>>>(gate, up, q, scale, nullptr, du, nullptr, dy, ds, 4);
+        qwen4_moe_gu_silu_quant_kernel<Type, 2, true>
+            <<<16, 256>>>(gate, up, q, scale, nullptr, nullptr, dg, dy + 32 * 512, ds + 32 * 16, 4);
+        check_hip(hipMemcpy(y.data(), dy, y.size(), hipMemcpyDeviceToHost), "routed q");
+        check_hip(hipMemcpy(s.data(), ds, s.size() * sizeof(float), hipMemcpyDeviceToHost), "routed scales");
+        if (!std::equal(y.begin(), y.begin() + 32 * 512, y.begin() + 32 * 512) ||
+            !std::equal(s.begin(), s.begin() + 32 * 16, s.begin() + 32 * 16) ||
+            !std::all_of(s.begin(), s.end(), [](float v) { return std::isfinite(v); }) || s[7 * 16] == 0) {
+            throw std::runtime_error("packed routed gate/up mismatch");
+        }
+        hipFree(dy);
+        hipFree(ds);
+        hipFree(du);
+        hipFree(dg);
+    }
+    hipFree(q);
+    hipFree(scale);
+    hipFree(w);
+}
+
 void test_router() {
     float input[8 * 256]{}, weights[64];
     int   ids[64];
@@ -3002,6 +3068,8 @@ void test_compact_mtp_q4_0_head() {
 }  // namespace
 
 int main() {
+    test_routed_gu<12>();
+    test_routed_gu<13>();
     test_bf16_splitk8_projections();
     test_gated_prefill();
     test_iq4nl_embed_hc();

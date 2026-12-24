@@ -2425,16 +2425,16 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    template <int Mode>
+    template <int Mode, bool Stage = false>
     void dispatch_moe_gu_fused(Matrix wg, Matrix wu, const int8_t * q, const float * d, int n_tokens, int max_entries) {
         const dim3 grid(16, max_entries);
         switch (wg.type) {
             case 12:
-                qwen4_moe_gu_silu_quant_kernel<12, Mode>
+                qwen4_moe_gu_silu_quant_kernel<12, Mode, Stage>
                     <<<grid, 256, 0, stream>>>(wg, wu, q, d, d_top_ids, d_union, d_groups, d_ea_q8, d_ea_d, n_tokens);
                 break;
             case 13:
-                qwen4_moe_gu_silu_quant_kernel<13, Mode>
+                qwen4_moe_gu_silu_quant_kernel<13, Mode, Stage>
                     <<<grid, 256, 0, stream>>>(wg, wu, q, d, d_top_ids, d_union, d_groups, d_ea_q8, d_ea_d, n_tokens);
                 break;
             case 14:
@@ -2483,8 +2483,13 @@ struct Qwen4Engine::Impl {
                 }
             }
             if (lw.exp_gate.type == lw.exp_up.type) {
-                dispatch_moe_gu_fused<2>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens,
-                                         std::min(128, n_tokens * 8));
+                // Separate instantiations keep the LDS and register cost out of narrow verification.
+                const int entries = std::min(128, n_tokens * 8);
+                if (n_tokens >= 8) {
+                    dispatch_moe_gu_fused<2, true>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens, entries);
+                } else {
+                    dispatch_moe_gu_fused<2>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens, entries);
+                }
             } else {
                 project_groups<false>(lw.exp_gate, d_mixed_q8, d_mixed_d, d_eg, n_tokens);
                 project_groups<false>(lw.exp_up, d_mixed_q8, d_mixed_d, d_eu, n_tokens);

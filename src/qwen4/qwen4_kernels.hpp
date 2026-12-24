@@ -3243,10 +3243,61 @@ __device__ __forceinline__ void q4_kquant_pair_dot_t1(Matrix         wg,
     u_out = q4_wave_sum(ua);
 }
 
+// One lane's Q8 contribution to a Q4_K/Q5_K plane. Keep the integer sum
+// separate: folding the scale into it would move a rounding boundary.
+struct alignas(16) RoutedInput {
+    unsigned lo, hi;
+    int      sum;
+    float    scale;
+};
+
+template <int Type, int N>
+__device__ __forceinline__ void routed_staged_dot(Matrix              w,
+                                                  int                 expert,
+                                                  int                 row,
+                                                  const RoutedInput * inputs,
+                                                  float *             acc) {
+    using F = m4::device::Format<Type>;
+    static_assert(F::lanes == 16 && F::block == 256);
+    const int    lane = threadIdx.x & 31;
+    const int    sub  = lane & 15;
+    const auto * p = static_cast<const unsigned char *>(w.data) + size_t(expert) * w.expert_stride + row * 8 * F::bytes;
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        acc[t] = 0;
+    }
+#pragma unroll 1
+    for (int b = 0; b < 4; ++b) {
+        const m4::device::Fragment<Type> f(p + (2 * b + lane / 16) * F::bytes, sub);
+        float                            sd[N] = {}, sm[N] = {};
+#pragma unroll
+        for (int plane = 0; plane < 2; ++plane) {
+            const int      g  = 2 * (sub / 4) + plane;
+            const unsigned lo = f.packed(g, 0), hi = f.packed(g, 1);
+#pragma unroll
+            for (int t = 0; t < N; ++t) {
+                const auto v   = inputs[t * 256 + plane * 128 + b * 32 + lane];
+                int        dot = __builtin_amdgcn_sudot4(false, lo, true, v.lo, 0, false);
+                dot            = __builtin_amdgcn_sudot4(false, hi, true, v.hi, dot, false);
+                sd[t] += v.scale * float(dot * f.sc(g));
+                sm[t] += v.scale * float(v.sum * f.mn(g));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            acc[t] += f.scale(0) * sd[t] - f.scale(2) * sm[t];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        acc[t] = q4_wave_sum(acc[t]);
+    }
+}
+
 // Fused Routed MoE Gate + Up + SiLU*mul + Q8_1 Quantize (eliminates d_eg, d_eu DRAM & silu launch!).
 // Mode 0: solo; Mode 1: ExpertUnion fallback; Mode 2: packed ExpertGroups (T=2..16).
 // Grid: dim3(16, max_entries), Block: 256 (8 waves x 4 rows = 32 rows = 1 exact Q8_1 group!).
-template <int Type, int Mode>
+template <int Type, int Mode, bool Stage = false>
 __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_gate,
                                                                       Matrix w_up,
                                                                       const int8_t * __restrict__ x_q8,
@@ -3309,36 +3360,78 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
     const int lane = int(threadIdx.x) & 31;
     const int r0   = grp * 32;
 
-    for (int ri = 0; ri < 4; ++ri) {
-        const int r_in = wave * 4 + ri;
-        const int row  = r0 + r_in;
-        float     g_acc[C], u_acc[C];
-        if constexpr (Mode == 0) {
-            float gv, uv;
-            q4_kquant_pair_dot_t1<Type>(w_gate, w_up, x_q8, x_d, expert_id, row, gv, uv);
-            if (lane == 0) {
-                sm_val[0][r_in] = (gv / (1.0f + expf(-gv))) * uv;
-            }
-        } else {
-            const int pop = __popc(mask);
-            if (pop == 1) {
-                const int t0    = __ffs(mask) - 1;
-                int       s1[1] = { Packed ? slots[t0] : (t0 * 8 + slots[t0]) };
-                float     g1[1], u1[1];
-                q4_kquant_dot_reg<Type, 1, true>(w_gate, x_q8, x_d, 1, expert_id, 1u, s1, false, row, g1);
-                q4_kquant_dot_reg<Type, 1, true>(w_up, x_q8, x_d, 1, expert_id, 1u, s1, false, row, u1);
-                if (lane == 0) {
-                    sm_val[t0][r_in] = (g1[0] / (1.0f + expf(-g1[0]))) * u1[0];
-                }
-            } else {
-                q4_kquant_dot_reg<Type, 4, Packed>(w_gate, x_q8, x_d, tok_lim, expert_id, mask, slots, false, row,
-                                                   g_acc);
-                q4_kquant_dot_reg<Type, 4, Packed>(w_up, x_q8, x_d, tok_lim, expert_id, mask, slots, false, row, u_acc);
+    static_assert(!Stage || (Packed && (Type == 12 || Type == 13)));
+    if constexpr (Stage) {
+        // Each packed entry has a contiguous prefix of live slots. Transpose
+        // into wave order once for all 32 rows and both projections.
+        __shared__ RoutedInput inputs[4 * 256];
+        const int              i     = threadIdx.x;
+        const int              group = 2 * ((i % 128) / 4) + i / 128;
+        for (int t = 0; t < tok_lim; ++t) {
+            const int    index  = (slots[t] / 8) * 64 + group;
+            const auto * x      = reinterpret_cast<const unsigned *>(x_q8) + index * 8 + i % 4;
+            int          sum    = __builtin_amdgcn_sudot4(false, 0x01010101, true, x[0], 0, false);
+            sum                 = __builtin_amdgcn_sudot4(false, 0x01010101, true, x[4], sum, false);
+            inputs[t * 256 + i] = { x[0], x[4], sum, x_d[index] };
+        }
+        __syncthreads();
+        auto project = [&](auto count) {
+            constexpr int N = decltype(count)::value;
+#pragma unroll 1
+            for (int ri = 0; ri < 4; ++ri) {
+                const int r = wave + ri * 8;
+                float     g[N], u[N];
+                routed_staged_dot<Type, N>(w_gate, expert_id, r0 + r, inputs, g);
+                routed_staged_dot<Type, N>(w_up, expert_id, r0 + r, inputs, u);
                 if (lane == 0) {
 #pragma unroll
-                    for (int t = 0; t < 4; ++t) {
-                        if (t < tok_lim && (mask & (1u << t))) {
-                            sm_val[t][r_in] = (g_acc[t] / (1.0f + expf(-g_acc[t]))) * u_acc[t];
+                    for (int t = 0; t < N; ++t)
+                        sm_val[t][r] = (g[t] / (1.0f + expf(-g[t]))) * u[t];
+                }
+            }
+        };
+        if (tok_lim == 1) {
+            project(std::integral_constant<int, 1>{});
+        } else if (tok_lim == 2) {
+            project(std::integral_constant<int, 2>{});
+        } else if (tok_lim == 3) {
+            project(std::integral_constant<int, 3>{});
+        } else {
+            project(std::integral_constant<int, 4>{});
+        }
+    } else {
+        for (int ri = 0; ri < 4; ++ri) {
+            const int r_in = wave * 4 + ri;
+            const int row  = r0 + r_in;
+            float     g_acc[C], u_acc[C];
+            if constexpr (Mode == 0) {
+                float gv, uv;
+                q4_kquant_pair_dot_t1<Type>(w_gate, w_up, x_q8, x_d, expert_id, row, gv, uv);
+                if (lane == 0) {
+                    sm_val[0][r_in] = (gv / (1.0f + expf(-gv))) * uv;
+                }
+            } else {
+                const int pop = __popc(mask);
+                if (pop == 1) {
+                    const int t0    = __ffs(mask) - 1;
+                    int       s1[1] = { Packed ? slots[t0] : (t0 * 8 + slots[t0]) };
+                    float     g1[1], u1[1];
+                    q4_kquant_dot_reg<Type, 1, true>(w_gate, x_q8, x_d, 1, expert_id, 1u, s1, false, row, g1);
+                    q4_kquant_dot_reg<Type, 1, true>(w_up, x_q8, x_d, 1, expert_id, 1u, s1, false, row, u1);
+                    if (lane == 0) {
+                        sm_val[t0][r_in] = (g1[0] / (1.0f + expf(-g1[0]))) * u1[0];
+                    }
+                } else {
+                    q4_kquant_dot_reg<Type, 4, Packed>(w_gate, x_q8, x_d, tok_lim, expert_id, mask, slots, false, row,
+                                                       g_acc);
+                    q4_kquant_dot_reg<Type, 4, Packed>(w_up, x_q8, x_d, tok_lim, expert_id, mask, slots, false, row,
+                                                       u_acc);
+                    if (lane == 0) {
+#pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            if (t < tok_lim && (mask & (1u << t))) {
+                                sm_val[t][r_in] = (g_acc[t] / (1.0f + expf(-g_acc[t]))) * u_acc[t];
+                            }
                         }
                     }
                 }
