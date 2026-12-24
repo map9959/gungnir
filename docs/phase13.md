@@ -70,6 +70,10 @@ the internal regression checks passing.
 | [Full BF16 head](phase13-head.md) | Width eight saved 0.49 ms, but widths one through four cost an extra 0.54–0.64 ms. |
 | [Asynchronous PLE staging](phase13-ple.md) | The slowest completed candidate first encounter took 85.72 s with 11.11 GB read and 42.08 s of full memory pressure. One candidate and two control processes timed out. Preloading the next chunk did not resolve the stall. |
 
+The [post-phase Q4_K investigation](after13-synthesis.md) tests the
+32-channel wave mapping, interleaved weights, packed dequantization and
+load scheduling against this release.
+
 ## HTTP scorecard
 
 Use the original Qwen4-35B-A3B-UD-Q4_K_XL shards, FP16 KV, full 248,320-row
