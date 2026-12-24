@@ -162,6 +162,11 @@ Completed 36 experiments across nine areas. HTTP short decode improved
 8K prefill was flat within variation (2,721.77 → 2,717.96 tok/s).
 The 90/200/3,100 goals and independent accuracy discrepancies remain open.
 
+### Phase 18 — [Qwen4 execution cost investigation](phase18.md) (In progress)
+
+Separate verification width, accepted tokens and per-cycle cost. Use
+matched workload controls to prioritize architectural changes.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
