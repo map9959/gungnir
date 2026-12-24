@@ -706,7 +706,6 @@ struct Qwen4Engine::Impl {
     float *                    d_attn_k     = nullptr;  // [ub, 512]
     float *                    d_attn_v     = nullptr;  // [ub, 512]
     float *                    d_attn_q     = nullptr;  // [attn_rows, 4096]
-    float *                    d_attn_gate  = nullptr;  // [attn_rows, 4096]
     float *                    d_attn_out   = nullptr;  // [dec, 4096]
     float *                    d_attn_work  = nullptr;  // flash_attention / splitkv workspace
     float *                    d_attn_norm  = nullptr;  // [dec, 4608]
@@ -1393,17 +1392,14 @@ struct Qwen4Engine::Impl {
         dense.take(d_attn_work, attn_work_fl);
         if (cfg.capacity >= kQSATopK + kQSARatio) {
             attn.take(d_attn_q, span * 4096);
-            if (prefill) {
-                attn.take(d_attn_gate, span * 4096);
-            }
             attn.take(d_qsa_sel, span * (kQSATopK + kQSARatio));
             attn.take(d_qsa_cnt, span);
             // Selection finishes before grouped union or split-KV pass 1.
             auto scores = attn;
             scores.take(d_qsa_scores, span * (cfg.capacity / kQSARatio));
-            attn.take(d_sparse_work, prefill ? std::min(attn_work_fl, ((span + 15) / 16) *
-                                                                          (2 * size_t(cfg.capacity / kQSARatio) + 1)) :
-                                               attn_work_fl);
+            const size_t blocks = (size_t(cfg.capacity) + kQSARatio - 1) / kQSARatio;
+            attn.take(d_sparse_work,
+                      prefill ? std::min(attn_work_fl, ((span + 15) / 16) * (2 * blocks + 1)) : attn_work_fl);
             attn.offset = std::max(attn.offset, scores.offset);
         }
 
@@ -2260,10 +2256,15 @@ struct Qwen4Engine::Impl {
             return;
         }
 
-        // Norm + RoPE + KV store + gate split (for QSA sparse path n_kv > 2051)
+        const int    n_groups  = (n_tokens + 15) / 16;
+        const int    max_blks  = (n_kv + kQSARatio - 1) / kQSARatio;
+        const size_t need_work = size_t(n_groups) * (2 * size_t(max_blks) + 1);
+        const bool   grouped   = n_tokens >= 16 && need_work <= attn_work_fl;
+        // Store the shared-KV kernel's scaled FP16 queries directly. Gates stay in the projection.
+        auto *       scaled_q  = grouped && !cfg.kv_q8 ? reinterpret_cast<_Float16 *>(d_attn_q) : nullptr;
         qwen4_attn_prep_kv_kernel<<<dim3(18, n_tokens), 256, 0, stream>>>(
             d_qkv_split + row * 8192, d_attn_k + row * 512, d_attn_v + row * 512, lw.q_norm, lw.k_norm, d_attn_q,
-            d_attn_gate, st.kc, st.vc, base_pos, cfg.capacity, n_tokens, cfg.kv_q8, freq_base, rms_eps);
+            scaled_q, st.kc, st.vc, base_pos, cfg.capacity, n_tokens, cfg.kv_q8, freq_base, rms_eps);
 
         // QSA Sparse Attention path (n_kv > 2051): pool newly completed 4-token blocks, score, select top-512 blocks!
         const int complete_blks = n_kv / kQSARatio;
@@ -2284,22 +2285,25 @@ struct Qwen4Engine::Impl {
         qsa_select_topk_kernel<<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, base_pos, n_tokens,
                                                              complete_blks);
         uint16_t *   out_bf16  = d_out4k_bf16 + size_t(row) * 4096;
-        const int    n_groups  = (n_tokens + 15) / 16;
-        const int    max_blks  = (n_kv + kQSARatio - 1) / kQSARatio;
-        const size_t need_work = size_t(n_groups) * (2 * size_t(max_blks) + 1);
-        if (n_tokens >= 16 && need_work <= attn_work_fl) {
-            auto * u_blks  = reinterpret_cast<int32_t *>(d_sparse_work);
-            auto * u_masks = reinterpret_cast<uint32_t *>(u_blks + size_t(n_groups) * max_blks);
-            auto * u_cnt   = reinterpret_cast<int32_t *>(u_masks + size_t(n_groups) * max_blks);
-            qsa_group_union_kernel<<<n_groups, 256, 0, stream>>>(d_qsa_sel, d_qsa_cnt, u_blks, u_masks, u_cnt, n_tokens,
-                                                                 max_blks);
+        if (grouped) {
+            auto *       u_blks     = reinterpret_cast<int32_t *>(d_sparse_work);
+            auto *       u_masks    = reinterpret_cast<uint32_t *>(u_blks + size_t(n_groups) * max_blks);
+            auto *       u_cnt      = reinterpret_cast<int32_t *>(u_masks + size_t(n_groups) * max_blks);
+            const size_t mask_bytes = ((max_blks + 1) / 2) * sizeof(uint32_t);
+            if (mask_bytes <= 16384) {
+                qsa_group_union_kernel<true><<<n_groups, 256, mask_bytes, stream>>>(d_qsa_sel, d_qsa_cnt, u_blks,
+                                                                                    u_masks, u_cnt, n_tokens, max_blks);
+            } else {
+                qsa_group_union_kernel<false>
+                    <<<n_groups, 256, 0, stream>>>(d_qsa_sel, d_qsa_cnt, u_blks, u_masks, u_cnt, n_tokens, max_blks);
+            }
             if (cfg.kv_q8) {
                 qsa_sparse_grouped_wmma_prefill<true><<<dim3(4, n_groups), 256, 0, stream>>>(
                     d_attn_q, d_qkv_split + size_t(row) * 8192, st.kc, st.vc, u_blks, u_masks, u_cnt, out_bf16,
                     base_pos, cfg.capacity, n_tokens, max_blks);
             } else {
                 qsa_shared_kv_prefill<<<dim3(2, n_groups), 512, 0, stream>>>(
-                    d_attn_q, d_qkv_split + size_t(row) * 8192, st.kc, st.vc, u_blks, u_masks, u_cnt, out_bf16,
+                    scaled_q, d_qkv_split + size_t(row) * 8192, st.kc, st.vc, u_blks, u_masks, u_cnt, out_bf16,
                     base_pos, cfg.capacity, n_tokens, max_blks);
             }
         } else if (cfg.kv_q8) {

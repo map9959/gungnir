@@ -755,8 +755,22 @@ void test_mtp_prefill_and_snapshot() {
         check_hip(hipMemset(vc_ref, 0, kv_sz), "zero vc_ref");
         check_hip(hipMemset(kc_got, 0, kv_sz), "zero kc_got");
         check_hip(hipMemset(vc_got, 0, kv_sz), "zero vc_got");
-        qwen4_attn_prep_kv_kernel<<<dim3(18, T), 256>>>(d_qg, d_kr, d_vr, d_qn, d_kn, d_qo, d_go, kc_ref, vc_ref, base,
-                                                        cap, T, kv_q8, 10000000.0f, 1.e-6f);
+        qwen4_attn_prep_kv_kernel<<<dim3(18, T), 256>>>(d_qg, d_kr, d_vr, d_qn, d_kn, d_qo, nullptr, kc_ref, vc_ref,
+                                                        base, cap, T, kv_q8, 10000000.0f, 1.e-6f);
+        if (!kv_q8) {
+            auto * scaled = reinterpret_cast<_Float16 *>(d_go);
+            qwen4_attn_prep_kv_kernel<<<dim3(18, T), 256>>>(d_qg, d_kr, d_vr, d_qn, d_kn, nullptr, scaled, kc_ref,
+                                                            vc_ref, base, cap, T, false, 10000000.0f, 1.e-6f);
+            std::vector<float>    raw(T * 4096);
+            std::vector<_Float16> packed(raw.size());
+            check_hip(hipMemcpy(raw.data(), d_qo, raw.size() * 4, hipMemcpyDeviceToHost), "raw Q");
+            check_hip(hipMemcpy(packed.data(), scaled, packed.size() * 2, hipMemcpyDeviceToHost), "scaled Q");
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (!std::isfinite(raw[i]) || packed[i] != static_cast<_Float16>(raw[i] * 0.0625f)) {
+                    throw std::runtime_error("scaled Q mismatch");
+                }
+            }
+        }
         qwen4_kv_store_only_kernel<true>
             <<<dim3(2, T), 256>>>(d_kr, d_vr, d_kn, kc_got, vc_got, 0, d_pos, cap, T, kv_q8, 10000000.0f, 1.e-6f);
         check_hip(hipMemcpy(h_ref.data(), kc_ref, kv_sz, hipMemcpyDeviceToHost), "kc_ref d2h");
@@ -1091,8 +1105,12 @@ void test_gdn_512_and_qsa_splitkv() {
     qsa_sparse_gqa_kernel<<<dim3(2, TG), 256>>>(dg_q, d_kc, d_vc, dg_sel, dg_cnt, dg_ao, cap, TG, false);
     qwen4_attn_gate_quant_kernel<<<dim3(16, TG), 256>>>(dg_ao, dg_g, nullptr, nullptr, dg_b1, TG);
     qsa_group_union_kernel<<<g_groups, 256>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
-    qsa_shared_kv_prefill<<<dim3(2, g_groups), 512>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base, cap,
-                                                      TG, g_blks);
+    std::vector<_Float16> scaled(gq.size());
+    std::transform(gq.begin(), gq.end(), scaled.begin(), [](float v) { return static_cast<_Float16>(v * 0.0625f); });
+    auto * dg_scaled = reinterpret_cast<_Float16 *>(dg_g);
+    check_hip(hipMemcpy(dg_scaled, scaled.data(), scaled.size() * 2, hipMemcpyHostToDevice), "scaled Q");
+    qsa_shared_kv_prefill<<<dim3(2, g_groups), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base,
+                                                      cap, TG, g_blks);
     std::vector<uint16_t> gb1(TG * 4096), gb2(TG * 4096);
     std::vector<float>    gf1(TG * 4096), gf2(TG * 4096);
     check_hip(hipMemcpy(gb1.data(), dg_b1, gb1.size() * 2, hipMemcpyDeviceToHost), "gb1");
@@ -1125,8 +1143,10 @@ void test_gdn_512_and_qsa_splitkv() {
     qsa_group_union_kernel<<<g_groups, 256>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
     qsa_sparse_grouped_wmma_prefill<false>
         <<<dim3(4, g_groups), 256>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b1, g_base, cap, TG, g_blks);
-    qsa_shared_kv_prefill<<<dim3(2, g_groups), 512>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base, cap,
-                                                      TG, g_blks);
+    qsa_group_union_kernel<true>
+        <<<g_groups, 256, ((g_blks + 1) / 2) * sizeof(uint32_t)>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
+    qsa_shared_kv_prefill<<<dim3(2, g_groups), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base,
+                                                      cap, TG, g_blks);
     check_hip(hipMemcpy(gb1.data(), dg_b1, gb1.size() * 2, hipMemcpyDeviceToHost), "striped reference");
     check_hip(hipMemcpy(gb2.data(), dg_b2, gb2.size() * 2, hipMemcpyDeviceToHost), "striped shared");
     for (size_t i = 0; i < gb1.size(); ++i) {

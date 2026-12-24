@@ -4627,6 +4627,7 @@ __global__ __launch_bounds__(256) void qsa_sparse_splitkv_reduce_quant(const flo
 // Build per-16-query-token union of selected QSA blocks (4 tokens/block) and 16-bit per-query masks.
 // Output buffers occupy d_attn_work: union_blks [n_groups, max_blks], union_masks [n_groups, max_blks], union_cnt [n_groups].
 // Grid: n_groups, Block: 256.
+template <bool Local = false>
 __global__ __launch_bounds__(256) void qsa_group_union_kernel(const int32_t * __restrict__ sel_kv,
                                                               const int32_t * __restrict__ sel_counts,
                                                               int32_t * __restrict__ union_blks,
@@ -4646,8 +4647,15 @@ __global__ __launch_bounds__(256) void qsa_group_union_kernel(const int32_t * __
     uint32_t * g_mask = union_masks + size_t(g) * max_blks;
     int32_t *  g_blks = union_blks + size_t(g) * max_blks;
 
-    for (int b = tid; b < max_blks; b += 256) {
-        g_mask[b] = 0u;
+    // Two 16-query masks per LDS word. Keep global scratch for very long contexts.
+    extern __shared__ uint32_t local_masks[];
+    const int                  words = Local ? (max_blks + 1) / 2 : max_blks;
+    for (int b = tid; b < words; b += 256) {
+        if constexpr (Local) {
+            local_masks[b] = 0u;
+        } else {
+            g_mask[b] = 0u;
+        }
     }
     __syncthreads();
 
@@ -4660,7 +4668,11 @@ __global__ __launch_bounds__(256) void qsa_group_union_kernel(const int32_t * __
             const int idx = min(j * kQSARatio, cnt - 1);
             const int b   = idxs[idx] >> 2;
             if (b >= 0 && b < max_blks) {
-                atomicOr(&g_mask[b], bit);
+                if constexpr (Local) {
+                    atomicOr(&local_masks[b >> 1], bit << ((b & 1) * 16));
+                } else {
+                    atomicOr(&g_mask[b], bit);
+                }
             }
         }
     }
@@ -4675,8 +4687,8 @@ __global__ __launch_bounds__(256) void qsa_group_union_kernel(const int32_t * __
 
     // Compact non-zero masks in ascending block order; g_mask[slot] <= g_mask[b] since slot <= b.
     for (int base = 0; base < max_blks; base += 256) {
-        const int      b    = base + tid;
-        const uint32_t m    = (b < max_blks) ? g_mask[b] : 0u;
+        const int      b = base + tid;
+        const uint32_t m = b >= max_blks ? 0u : Local ? (local_masks[b >> 1] >> ((b & 1) * 16)) & 0xffffu : g_mask[b];
         const bool     take = (m != 0u);
         const unsigned bmsk = unsigned(__ballot(take));
         if (lane == 0) {
@@ -4717,7 +4729,7 @@ template <bool Max> __device__ __forceinline__ float qsa_reduce(float x) {
     return merge(x, __builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, false));
 }
 
-__global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const float * __restrict__ q_all,
+__global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __restrict__ q_all,
                                                              const float * __restrict__ qgate,
                                                              const void * __restrict__ kc,
                                                              const void * __restrict__ vc,
@@ -4763,17 +4775,9 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const float * __res
     const auto *        masks = union_masks + size_t(g) * max_blks;
     H16                 q[16];
 
-    const auto * src = reinterpret_cast<const float4 *>(q_all);
 #pragma unroll
     for (int j = 0; j < 16; j++) {
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            float4 a        = qr < n_tokens ? src[(size_t(qr) * 16 + h) * 64 + j * 4 + i] : make_float4(0, 0, 0, 0);
-            q[j][4 * i + 0] = static_cast<_Float16>(a.x * 0.0625f);
-            q[j][4 * i + 1] = static_cast<_Float16>(a.y * 0.0625f);
-            q[j][4 * i + 2] = static_cast<_Float16>(a.z * 0.0625f);
-            q[j][4 * i + 3] = static_cast<_Float16>(a.w * 0.0625f);
-        }
+        q[j] = qr < n_tokens ? load(q_all + (size_t(qr) * 16 + h) * 256 + j * 16) : H16{};
         __builtin_amdgcn_sched_barrier(0);
     }
     if (tid < 128) {
@@ -5497,7 +5501,7 @@ __global__ __launch_bounds__(256) void qwen4_attn_prep_kv_kernel(const float * _
                                                                  const float * __restrict__ q_norm,
                                                                  const float * __restrict__ k_norm,
                                                                  float * __restrict__ q_out,
-                                                                 float * __restrict__ gate_out,
+                                                                 _Float16 * __restrict__ scaled_q,
                                                                  void * __restrict__ kc,
                                                                  void * __restrict__ vc,
                                                                  int   base_pos,
@@ -5518,10 +5522,9 @@ __global__ __launch_bounds__(256) void qwen4_attn_prep_kv_kernel(const float * _
     const int pos  = base_pos + t;
 
     if (blk < 16) {
-        const float * qp                           = q_full + size_t(t) * 8192 + size_t(blk * 2) * 256;
-        const float   v                            = qp[d];
-        gate_out[(size_t(t) * 16 + blk) * 256 + d] = qp[256 + d];
-        float ss                                   = q4_wave_sum(v * v);
+        const float * qp = q_full + size_t(t) * 8192 + size_t(blk * 2) * 256;
+        const float   v  = qp[d];
+        float         ss = q4_wave_sum(v * v);
         if (lane == 0) {
             sm[wave] = ss;
         }
@@ -5537,7 +5540,12 @@ __global__ __launch_bounds__(256) void qwen4_attn_prep_kv_kernel(const float * _
             const float x0 = vec[pair], x1 = vec[pair + 32];
             out = (d < 32) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
         }
-        q_out[(size_t(t) * 16 + blk) * 256 + d] = out;
+        const size_t idx = (size_t(t) * 16 + blk) * 256 + d;
+        if (scaled_q) {
+            scaled_q[idx] = static_cast<_Float16>(out * 0.0625f);
+        } else {
+            q_out[idx] = out;
+        }
     } else {
         const int     kvh = blk - 16;
         const float * kp  = k_raw + (size_t(t) * 2 + kvh) * 256;

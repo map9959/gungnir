@@ -50,6 +50,7 @@ changed arithmetic. Each set has 704 positions.
 | Phase 12 | .004567 / .024818 / 690 | .001632 / .006448 / 700 | .005494 / .015935 / 700 |
 | GUNG-351 routed WMMA | .003938 / .020751 / 688 | .001596 / .005128 / 698 | .004398 / .016445 / 699 |
 | GUNG-352 dense WMMA | .003094 / .016565 / 692 | .001254 / .004921 / 701 | .004419 / .014618 / 699 |
+| GUNG-354 BF16 prefill | .005424 / .027509 / 691 | .001559 / .007450 / 701 | .004183 / .017703 / 701 |
 | GUNG-356 prefill MoE | .004844 / .025612 / 687 | .001656 / .005367 / 702 | .005212 / .015074 / 699 |
 
 - **GUNG-351:** Width-eight median cycle time fell from 37.154 to
@@ -74,8 +75,33 @@ changed arithmetic. Each set has 704 positions.
   before the first mismatch. The oracle's top-k KL measures only the
   prompt's final logits. All four configurations passed wide rollback
   with zero post-rollback AR KL.
+- **GUNG-354:** The first essay token changed from 760 to 332 before
+  speculative decoding. Zeroing or poisoning scratch had no effect.
+  An independent HC calculation reproduced the logits. BF16 rounding
+  alone exceeded the KL threshold. The FP32-only 2,048-row workspace
+  passed the frozen and held-out checks and saved 0.282 GiB, but lost
+  all four 8K pairs (median TTFT 3,357 to 3,517 ms). See `94bcf0c` on
+  `p14-354` for the isolation results.
+- **GUNG-355:** Isolating four-query attention, WMMA scoring, C32 GDN
+  and fused C32 GDN gave frozen 16K prefixes of 12, 5, 5 and 5 out of 32
+  respectively. Both controls matched all 32.
 - **GUNG-356:** Median native TTFT fell from 3,353 to 3,003 ms at 8K
   and 15,344 to 13,801 ms at 32K. Story regressed on all three metrics,
   source mean KL rose and ledger lost one match. The frozen essay
   matched 48/300. Detailed ABBA/BAAB results are in
   `docs/phase14-prefill-moe.md` on `p14-356` (`d5bc765`).
+
+## Reduced sparse attention candidate (GUNG-355)
+
+`6f9981c` preserves scoring, 16-query reduction order and GDN. It packs
+union masks in LDS where they fit, stores scaled FP16 queries directly
+and removes an unused gate copy. The isolated branch matched the essay,
+16K fixture and all three FP32 traces. The 8K ABBA result was mixed
+(+0.35% overall). For 33,370 input tokens, one warm-up and one timed
+sample per leg, all four pairs favored the candidate without major faults
+or disk reads. Control and candidate rates in tok/s:
+
+| Order | Control | Candidate |
+|---|---|---|
+| ABBA | 2187.177, 2187.854 | 2197.763, 2193.959 |
+| BAAB | 2192.548, 2187.700 | 2202.948, 2195.446 |
