@@ -89,3 +89,39 @@ For each specialization, divide total VALU instructions by total waves.
 Each time is amortized over all 19 cycles, including cycles where the
 specialization did not run. For example the width-three head ran ten
 times, costing about 1.80 ms per actual call.
+
+## Decisions by area
+
+These measurements isolate one change at a time against the control.
+Use combined results for overall throughput; the individual percentages
+cover different widths, prompt lengths and benchmark windows.
+
+* [391–394: routed down](phase17-391.md). Keep Q5_K/Q6_K register
+  streaming (`9865c19`). The native essay gained 2.64%, and grouped
+  verification cycle times fell 2.21–5.87%.
+* [395–398: dense decode](phase17-395.md). Keep two-plane native Q8
+  WMMA through eight rows (`0c8baf4`). Width eight saved 0.31 ms/cycle.
+  Width 16 took the original path and measured 0.24% slower.
+* [399–402: hyperconnections](phase17-399.md). Keep fixed-width Q8
+  reductions, including two eight-row tiles at width 16, and fused
+  prefill for 48–64 rows. At 64 rows TTFT fell 1.12%.
+* [407–410: router and shared expert](phase17-407.md). Keep corrected
+  router tests and narrow shared-down fusion (`459672f`). Essay decode
+  gained 0.43%; 4K decode gained 0.40% while total latency rose 0.46%.
+* [411–414: sparse attention](phase17-411.md). Keep prefill radix
+  selection with fused emission (`7021279`): +0.18% at 8K and +0.36%
+  at 32K across both benchmark orders.
+* [419–422: speculative execution](phase17-419.md). Keep baseline.
+  None of the five implementations showed a repeatable throughput gain.
+
+## Integration checks
+
+At `99f9475` the combined routed down, Q8 WMMA, hyperconnection,
+shared-down and sparse selection changes passed 42/42 CTests, six-slot
+prefill and cancellation/reuse on both models, mixed sparse contexts,
+four sparse rollbacks and wide MTP. Five frozen controls matched 716/716
+greedy tokens with zero prompt-final top-k KL and maximum logit error.
+All 21 width replays (seven widths, three repetitions of 96 cycles)
+preserved verified row counts and per-cycle commit sequences. The
+corrected FP32 reports matched byte for byte. The existing 438 of 2,112
+predictions over 0.001 nats remain unresolved.
