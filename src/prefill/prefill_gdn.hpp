@@ -8,6 +8,10 @@ namespace gungnir {
 // Workspace needs rows * (2*key_heads + 2*value_heads)*128 floats.
 // Buffers must be disjoint; history/state describe exactly the prefix at base.
 // base/capacity validate bounds only: caller owns prefix/reset bookkeeping.
+// For spans above 64 rows the WMMA scan starts a new 16-row tile at
+// each call. Split on a tile boundary to preserve the contiguous solve;
+// a partial tile commits its state before the next call. Spans of 64
+// rows or fewer use a different recurrence.
 size_t prefill_gdn_workspace_floats(GDNConfig c, int rows);
 void   prefill_gdn_ordered(GDNConfig     c,
                            const float * qkv,
