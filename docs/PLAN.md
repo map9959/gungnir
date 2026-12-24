@@ -162,10 +162,12 @@ Completed 36 experiments across nine areas. HTTP short decode improved
 8K prefill was flat within variation (2,721.77 → 2,717.96 tok/s).
 The 90/200/3,100 goals and independent accuracy discrepancies remain open.
 
-### Phase 18 — [Qwen4 execution cost investigation](phase18.md) (In progress)
+### Phase 18 — [Qwen4 execution cost investigation](phase18.md) (Investigation complete)
 
-Separate verification width, accepted tokens and per-cycle cost. Use
-matched workload controls to prioritize architectural changes.
+The [combined comparison](phase18.md#combined-result-gung-426) reached
+85.16 native solo tok/s, 181.87 changing-prompt HTTP C4 and 2,724 native
+8K prefill. The three retained changes improve narrow decode. Wider
+verification, prefill and independent numerical parity remain open.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

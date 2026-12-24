@@ -10,6 +10,57 @@ Changing the weight loads raised default native solo throughput from
 82.156 to 83.796 tok/s in a paired comparison. The baseline measurements
 below precede that change.
 
+## Combined result (GUNG-426)
+
+Keep [word-aligned routed loads](phase18-432.md), [one Q/K/V grid](phase18-436.md)
+and [router overlap](phase18-433.md). Compare `1d89102` (B) with `8ed2680`
+(A) on the same gfx1151, ROCm Clang 22 Release. Both use the original
+weights, dense head, FP16 KV, M4 depth three and 65,536 draft prefix.
+The solo improvement held up in combination. Neither C4 nor prefill
+showed a repeatable improvement.
+
+| Unprofiled tok/s | A1 | B1 | B2 | A2 | Change |
+|---|---:|---:|---:|---:|---:|
+| Native essay | 83.677 | 85.148 | 85.171 | 83.589 | +1.83% |
+| Native 8K prefill | 2730.77 | 2728.14 | 2719.51 | 2721.46 | −0.08% |
+| Changing-prompt HTTP C4 | 182.10 | 181.72 | 182.01 | 184.32 | −0.73% |
+
+One `--bench` lock, one native warmup then three timed requests per
+leg. Compare means of leg medians. The 300-output essay retained 149
+cycles, 150/301 accepts and 24.007 GiB. All six B timings (85.032–85.421)
+exceeded the six A timings (83.435–83.755). Native prefill used 8,143
+input tokens, context 9,216 and one output. Two timed C4 windows per
+leg. Since both first-order C4 pairs lost, repeat C4 in reverse order:
+B3/A3/A4/B4 = 180.92/181.73/180.68/182.83 (+0.37%). Across both orders
+**182.207 → 181.869 tok/s (−0.19%)**, 16/16 valid windows. The main
+width-eight verification path does not use the three new schedules.
+
+| HTTP decode | Integrated median [range] | Earlier Loom 0.3.0 |
+|---|---:|---:|
+| Short | 84.99 [84.97–85.01] | 98.00 |
+| 2K | 88.35 [87.07–88.43] | 101.28 |
+| 32K | 77.06 [75.82–77.23] | 92.11 |
+
+Same panel as [Phase 17](phase17.md), three repetitions per row, all
+valid, zero additional storage reads and process major faults. The
+Loom measurements are historical. With compact screening explicitly
+enabled, B matched the 300-token oracle and measured **87.625**
+[87.610–87.646] native essay tok/s, 149 cycles, 150 accepts, 24.275 GiB.
+This separate run leaves the [adverse survivor caveat](phase18-430.md)
+and dense default in place.
+
+### Qualification
+
+Build the default targets and explicitly build `gungnir-verify-width`.
+All 43 CTests passed. Five frozen fixtures matched 716/716 tokens with
+zero prompt-final top-k KL and maximum error. All 21 standard and nine
+two-slot mixed-width 96-cycle replays matched verified rows and commit
+counts. Scheduler cancellation, stalled-reader reuse, prefill bounds,
+wide and long MTP, and four sparse rollbacks passed. The corrected
+story/source/ledger FP32 reports were byte-identical to the controls.
+This preserves the existing 438/2,112 positions above 0.001 nats.
+Independent CPU parity and short GDN tails remain unresolved.
+
 ## Parallel investigations (GUNG-426)
 
 Use `8ed2680` as the common control. Each investigation starts with
@@ -24,7 +75,7 @@ precision and screening policies separate from default-path comparisons.
 | [GUNG-430](phase18-430.md) | Does exact compact screening survive different prompts and high survivor counts? |
 | [GUNG-431](phase18-431.md) | Which prefill matrix tiles and expert groups limit 8K throughput? |
 | [GUNG-432](phase18-432.md) | Which routed weight-loading changes transfer to other projections? |
-| GUNG-433 | Which graph boundaries can be removed with guaranteed residency? |
+| [GUNG-433](phase18-433.md) | Which graph boundaries can be removed with guaranteed residency? |
 | [GUNG-434](phase18-434.md) | Where does attention spend time as the KV history grows? |
 | [GUNG-435](phase18-435.md) | Which GDN scan operations cause chunk sensitivity? |
 | [GUNG-436](phase18-436.md) | Which dense projections can use the memory system more efficiently? |
