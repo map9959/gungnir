@@ -23,6 +23,21 @@ struct Fixture {
 };
 
 int main() {
+    GGUFTensor weight, ple, extra;
+    weight.name   = "output.weight";
+    weight.nbytes = 4096;
+    ple.name      = "per_layer_token_embd.weight";
+    ple.offset    = weight.nbytes;
+    ple.nbytes    = uint64_t(11) << 30;
+    extra.shard   = 1;
+    extra.nbytes  = uint64_t(20) << 30;
+    if (qwen4::resident_weight_span({ ple, extra, weight }) != weight.nbytes) {
+        return 1;
+    }
+    weight.offset = ple.offset + ple.nbytes;
+    if (qwen4::resident_weight_span({ weight, ple }) != weight.offset + weight.nbytes) {
+        return 1;
+    }
     Fixture{}.validate();
     Fixture fallback;
     fallback.table.type     = GGML_TYPE_F32;

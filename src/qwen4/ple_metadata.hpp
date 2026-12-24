@@ -9,6 +9,18 @@ namespace gungnir::qwen4 {
 
 inline constexpr int kPleMaxNgram = 8;
 
+// Keep file-relative offsets for all resident weights. A trailing PLE table
+// is served entirely by pread; an interior table cannot be elided this way.
+inline uint64_t resident_weight_span(const std::vector<GGUFTensor> & tensors) {
+    uint64_t end = 0;
+    for (const auto & t : tensors) {
+        if (t.shard == 0 && t.name != "per_layer_token_embd.weight") {
+            end = std::max(end, t.offset + t.nbytes);
+        }
+    }
+    return end;
+}
+
 inline void validate_ple_metadata(const GGUFTensor &            table,
                                   int                           embedding_dim,
                                   int64_t                       ngram,

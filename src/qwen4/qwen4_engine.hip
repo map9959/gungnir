@@ -920,12 +920,11 @@ struct Qwen4Engine::Impl {
 
         // Stream shard 0 contiguous weight bank (~23.02 GiB) to GPU in 64 MiB chunks via pread
         // and drop host page cache immediately so Linux host VmRSS stays <1 GiB.
-        const uint64_t span     = gguf.payload_span_bytes();
+        const bool ple_on_shard0 = has_ple && gguf.tensor("per_layer_token_embd.weight").shard == 0;
+        const uint64_t span = ple_on_shard0 ? resident_weight_span(gguf.tensors()) : gguf.payload_span_bytes();
         const uint64_t data_off = gguf.tensor_data_offset();
         device_weights          = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
         memory.weights          = allocated_bytes;
-        const bool ple_on_shard0 =
-            gguf.has_tensor("per_layer_token_embd.weight") && gguf.tensor("per_layer_token_embd.weight").shard == 0;
         gguf.unmap_shard(0, /*drop_cache=*/false, /*close_fd=*/false);
         const int fd0 = gguf.shard_fd(0);
         if (fd0 < 0) {
