@@ -186,6 +186,65 @@ template <int T> void test_screen() {
     }
 }
 
+// Exercise the production 1024-part reduction and a full survivor list.
+// One flat query forces the union open even when the other three are selective.
+void test_compact_union() {
+    constexpr int   rows = 248320, stride = 8 * 210, width = 4;
+    Buffer<uint8_t> weights(rows * stride), bank(rows * 1152);
+    Buffer<float>   radius(rows), scratch(20), scales(width * 64), scores(width * rows);
+    Buffer<int8_t>  input(width * 2048);
+    Buffer<int32_t> ids(width), list(rows + 2);
+    Matrix          mw{ weights.ptr, 14, 2048, rows, 1, 0 };
+    TargetScreen    screen{
+           { bank.ptr, rows, rows, 0 },
+           radius.ptr, nullptr, scratch.ptr, list.ptr
+    };
+    Buffer<float>      pv(width * screen.bank.chunks());
+    Buffer<int32_t>    pi(width * screen.bank.chunks());
+    std::vector<float> d(width * 64, 1.f);
+    check(hipMemcpy(scales.ptr, d.data(), d.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMemset(weights.ptr, 0, rows * stride));
+    // Two exactly tied maxima at the end of the vocabulary.
+    std::vector<uint8_t> maxima(2 * stride);
+    for (int b = 0; b < 16; ++b) {
+        auto * p = maxima.data() + b * 210;
+        std::fill_n(p, 192, 255);
+        std::fill_n(p + 192, 16, 127);
+        p[209] = 4;
+    }
+    check(hipMemcpy(weights.ptr + (rows - 2) * stride, maxima.data(), maxima.size(), hipMemcpyHostToDevice));
+    qwen4_prepare_mtp_q4_0_head_kernel<true><<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
+    check(hipMemset(list.ptr, 0xff, (rows + 2) * sizeof(int32_t)));
+    for (bool flat : { true, false }) {
+        check(hipMemset(input.ptr, 127, width * 2048));
+        if (flat) {
+            check(hipMemset(input.ptr + 2048, 0, 2048));
+        }
+        screen_target<width>(screen, mw, input.ptr, scales.ptr, scores.ptr, pv.ptr, pi.ptr, ids.ptr, nullptr);
+        int32_t winners[width];
+        check(hipMemcpy(winners, ids.ptr, sizeof(winners), hipMemcpyDeviceToHost));
+        for (int t = 0; t < width; ++t) {
+            if (winners[t] != (flat && t == 1 ? 0 : rows - 2)) {
+                throw std::runtime_error("compact union tie failure");
+            }
+        }
+        std::vector<int32_t> result(rows + 2);
+        check(hipMemcpy(result.data(), list.ptr, result.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        const int count = flat ? rows : 2;
+        if (result[0] != count || result.back() != -1) {
+            throw std::runtime_error("compact union count or canary failure");
+        }
+        std::vector<bool> seen(rows);
+        for (int j = 1; j <= count; ++j) {
+            const int i = result[j];
+            if (i < rows - count || i >= rows || seen[i]) {
+                throw std::runtime_error("compact union invalid or duplicate row");
+            }
+            seen[i] = true;
+        }
+    }
+}
+
 void run_correctness(int rows, int cols) {
     std::mt19937         rng(348);
     const int            blocks = cols / 256;
@@ -370,6 +429,7 @@ int main() {
     test_screen<2>();
     test_screen<3>();
     test_screen<4>();
+    test_compact_union();
     run_correctness(19, 256);
     run_correctness(37, 256);
     run_correctness(248320, 2048);
