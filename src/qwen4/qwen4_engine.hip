@@ -98,10 +98,16 @@ void launch_dense_bf16_impl(Matrix           w,
     if (use_128) {
         const dim3 grid((w.rows + 127) / 128, (tokens + 127) / 128);
         if constexpr (Type == 8 && Ep == 0) {
+            // Spread short or narrow grids over more CUs without splitting K.
+            if (w.cols == kDim && w.rows == 512 && tokens <= 256) {
+                prefill_fast::dense_bf16_wmma_128x128<Type, Ep, true, false, 64>
+                    <<<dim3(grid.x, (tokens + 63) / 64), 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
+                return;
+            }
             // Larger K projections benefit from retaining both LDS stages.
             if (w.cols <= kDim && tokens >= 1024) {
                 if (w.cols == kDim && w.rows == 8192) {
-                    prefill_fast::dense_bf16_wmma_128x128<Type, Ep, true, false, true>
+                    prefill_fast::dense_bf16_wmma_128x128<Type, Ep, true, false, 128, true>
                         <<<grid, 256, 0, stream>>>(w, x_bf16, y, gate, tokens);
                     return;
                 }

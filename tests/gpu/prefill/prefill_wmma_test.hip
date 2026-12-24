@@ -156,11 +156,17 @@ void test_dense(int type, int cols, int rows, int tokens) {
         need(got == ref, "Q8 register prefetch changed the dense output");
         if (cols == 2048) {
             ck(hipMemset(d_y, 0xff, got.size() * sizeof(float)));
-            prefill_fast::dense_bf16_wmma_128x128<8, 0, true, false, true>
+            prefill_fast::dense_bf16_wmma_128x128<8, 0, true, false, 128, true>
                 <<<grid, 256>>>(m, d_xb, d_y, nullptr, tokens);
             ck(hipGetLastError());
             ck(hipMemcpy(got.data(), d_y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
             need(got == ref, "Q8 early decode changed the dense output");
+            ck(hipMemset(d_y, 0xff, got.size() * sizeof(float)));
+            prefill_fast::dense_bf16_wmma_128x128<8, 0, true, false, 64>
+                <<<dim3(grid.x, (tokens + 63) / 64), 256>>>(m, d_xb, d_y, nullptr, tokens);
+            ck(hipGetLastError());
+            ck(hipMemcpy(got.data(), d_y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+            need(got == ref, "Q8 64-row tile changed the dense output");
         }
     }
 
@@ -401,6 +407,7 @@ int main() {
     try {
         test_dense(0, 2048, 256, 137);
         test_dense(8, 2048, 512, 137);
+        test_dense(8, 2048, 1152, 65);
         test_dense(8, 4096, 2048, 129);
         test_dense(12, 2048, 512, 131);
         test_dense(13, 512, 2048, 131);

@@ -343,7 +343,12 @@ __device__ __forceinline__ void load_w_tile_64x64_bf16(const unsigned char * __r
 //   2 = gated residual add y[m, n] += acc * sigmoid(gate[m])
 //   3 = gated store (128x128 only)
 // ============================================================================
-template <int Type, int Epilogue, bool Prefetch = false, bool PackedX = false, bool EarlyDecode = false>
+template <int  Type,
+          int  Epilogue,
+          bool Prefetch    = false,
+          bool PackedX     = false,
+          int  TileM       = 128,
+          bool EarlyDecode = false>
 __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                                                                const uint16_t * __restrict__ x_bf16,
                                                                float * __restrict__ y,
@@ -351,13 +356,16 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                                                                int tokens) {
     // Q8 register prefetch needs only one LDS stage (20 KiB).
     __shared__ uint16_t w_s[Prefetch ? 1 : 2][128][40];
-    __shared__ uint16_t x_s[Prefetch ? 1 : 2][128][40];
+    static_assert(TileM == 128 || (TileM == 64 && Prefetch));
+    static_assert(!EarlyDecode || (Prefetch && TileM == 128));
+    constexpr int       WaveM = TileM / 2;
+    __shared__ uint16_t x_s[Prefetch ? 1 : 2][TileM][40];
 
     // 2D MALL/L2-aware block swizzle:
     //   - For K>=4096 (X=32MB at M=4096), tile M in chunks of MH=16 (<=16MB X fits in 32MiB MALL) and W=4 (~2.2MB W in L2).
     //   - For K<=2048 (X<=16MB even at M=4096), keep MH=32 so W is streamed ONCE across all 4096 tokens with W=8!
     const int W     = (w.cols >= 4096) ? 4 : 8;
-    const int MH    = (w.cols >= 4096) ? 16 : 32;
+    const int MH    = (w.cols >= 4096 ? 2048 : 4096) / TileM;
     const int gn    = int(gridDim.x);
     const int gm    = int(gridDim.y);
     const int lin   = int(blockIdx.y) * gn + int(blockIdx.x);
@@ -371,14 +379,14 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
     const int bm    = m_blk * MH + (n_rem / ww);
 
     const int n0   = bn * 128;
-    const int m0   = bm * 128;
+    const int m0   = bm * TileM;
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int wave = tid >> 5;
     const int wn   = wave & 3;
     const int wm   = wave >> 2;
 
-    F8 acc[4][2] = {};
+    F8 acc[WaveM / 16][2] = {};
 
     const unsigned char * w_base = static_cast<const unsigned char *>(w.data);
     const int             r128   = tid >> 1;
@@ -404,19 +412,17 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
         for (int ks = 0; ks < 32; ks += 16) {
             const B16 a0 = *reinterpret_cast<const B16 *>(&w_s[buf][wn * 32 + 0 + l16][ks]);
             const B16 a1 = *reinterpret_cast<const B16 *>(&w_s[buf][wn * 32 + 16 + l16][ks]);
-            const B16 b0 = *reinterpret_cast<const B16 *>(&x_s[buf][wm * 64 + 0 + l16][ks]);
-            const B16 b1 = *reinterpret_cast<const B16 *>(&x_s[buf][wm * 64 + 16 + l16][ks]);
-            const B16 b2 = *reinterpret_cast<const B16 *>(&x_s[buf][wm * 64 + 32 + l16][ks]);
-            const B16 b3 = *reinterpret_cast<const B16 *>(&x_s[buf][wm * 64 + 48 + l16][ks]);
+            B16       b[WaveM / 16];
+#pragma unroll
+            for (int tm = 0; tm < WaveM / 16; ++tm) {
+                b[tm] = *reinterpret_cast<const B16 *>(&x_s[buf][wm * WaveM + tm * 16 + l16][ks]);
+            }
             __builtin_amdgcn_sched_barrier(0);
-            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc[0][0]);
-            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a1, acc[0][1]);
-            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a0, acc[1][0]);
-            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a1, acc[1][1]);
-            acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b2, a0, acc[2][0]);
-            acc[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b2, a1, acc[2][1]);
-            acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, a0, acc[3][0]);
-            acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, a1, acc[3][1]);
+#pragma unroll
+            for (int tm = 0; tm < WaveM / 16; ++tm) {
+                acc[tm][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b[tm], a0, acc[tm][0]);
+                acc[tm][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b[tm], a1, acc[tm][1]);
+            }
         }
     };
 
@@ -426,10 +432,13 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
         static_assert(Type == 8);
         // Clamp inactive rows so VMEM can issue without divergent branches.
         // The epilogue discards all outputs that depend on those rows.
-        const auto * wp = w_base + size_t(min(n0 + r128, w.rows - 1)) * (w.cols >> 5) * 34;
-        const auto * xp = x_bf16 + size_t(min(tok, tokens - 1)) * (PackedX ? 32 : w.cols) + half * 16;
-        auto *       xd = reinterpret_cast<uint4 *>(&x_s[0][r128][half * 16]);
-        auto *       wd = reinterpret_cast<uint32_t *>(&w_s[0][r128][half * 16]);
+        const auto *  wp    = w_base + size_t(min(n0 + r128, w.rows - 1)) * (w.cols >> 5) * 34;
+        // Share each activation row across four loaders on the smaller tile.
+        constexpr int LoadX = TileM * 32 / 256;
+        const int     xr = tid / (32 / LoadX), xc = tid % (32 / LoadX) * LoadX;
+        const auto *  xp = x_bf16 + size_t(min(m0 + xr, tokens - 1)) * (PackedX ? 32 : w.cols) + xc;
+        auto *        xd = reinterpret_cast<uint4 *>(&x_s[0][xr][xc]);
+        auto *        wd = reinterpret_cast<uint32_t *>(&w_s[0][r128][half * 16]);
         for (int k = 0; k < w.cols; k += 32) {
             const auto * p = wp + (k >> 5) * 34;
             uint32_t     q[4];
@@ -437,7 +446,11 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
             uint16_t scale;
             std::memcpy(&scale, p, 2);
             const auto * xs = reinterpret_cast<const uint4 *>(xp + size_t(k) * (PackedX ? tokens : 1));
-            const uint4  x0 = xs[0], x1 = xs[1];
+            const uint4  x0 = xs[0];
+            uint4        x1;
+            if constexpr (LoadX == 16) {
+                x1 = xs[1];
+            }
             __builtin_amdgcn_sched_barrier(0);
             if (k != 0) {
                 compute_stage(0);
@@ -447,7 +460,9 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
             }
             if constexpr (!EarlyDecode) {
                 xd[0] = x0;
-                xd[1] = x1;
+                if constexpr (LoadX == 16) {
+                    xd[1] = x1;
+                }
             }
             uint32_t    decoded[8];
             auto *      dst = EarlyDecode ? decoded : wd;
@@ -490,10 +505,10 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
     const int n_lane = lane & 15;
     const int m_half = lane >> 4;
 #pragma unroll
-    for (int tm = 0; tm < 4; ++tm) {
+    for (int tm = 0; tm < WaveM / 16; ++tm) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int out_m = m0 + wm * 64 + tm * 16 + 2 * i + m_half;
+            const int out_m = m0 + wm * WaveM + tm * 16 + 2 * i + m_half;
             if (out_m < tokens) {
                 float sig = 1.0f;
                 if constexpr (Epilogue == 2 || Epilogue == 3) {
