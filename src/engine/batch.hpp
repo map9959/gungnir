@@ -15,6 +15,7 @@ class BatchScheduler {
   public:
     BatchScheduler(Engine & engine, int depth);
     ~BatchScheduler();
+    bool             healthy() const;
     GenerationResult generate(const std::vector<int32_t> &  prompt,
                               int                           max_tokens,
                               const TokenCallback &         on_token  = {},

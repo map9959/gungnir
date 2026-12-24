@@ -459,6 +459,8 @@ class Generator {
         }
     }
 
+    bool healthy() const { return !batch || batch->healthy(); }
+
     GenerationResult generate(const std::vector<int32_t> &  prompt,
                               int                           limit,
                               const TokenCallback &         callback,
@@ -581,6 +583,10 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
         return;
     }
     if (method == "GET" && path == "/health") {
+        if (!scheduler.healthy()) {
+            send_json(fd, 503, "Service Unavailable", "{\"status\":\"error\",\"error\":\"batch scheduler stopped\"}");
+            return;
+        }
         send_json(fd, 200, "OK",
                   std::string("{\"status\":\"ok\",\"mode\":\"") + (cfg.enable_mtp ? "m4" : "m3") + "\",\"capacity\":" +
                       std::to_string(cfg.capacity) + ",\"parallel\":" + std::to_string(cfg.parallel) + "}");

@@ -365,6 +365,11 @@ BatchScheduler::BatchScheduler(Engine & e, int d) : impl_(std::make_unique<Impl>
 
 BatchScheduler::~BatchScheduler() = default;
 
+bool BatchScheduler::healthy() const {
+    std::lock_guard lock(impl_->mu);
+    return !impl_->failure;
+}
+
 GenerationResult BatchScheduler::generate(const std::vector<int32_t> &  prompt,
                                           int                           limit,
                                           const TokenCallback &         callback,
