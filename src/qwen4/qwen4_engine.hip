@@ -11,6 +11,7 @@
 #include "prefill_gdn.hpp"
 #include "prefill_wmma.hpp"
 #include "qwen4_depth.hpp"
+#include "qwen4_down.hpp"
 #include "qwen4_engine.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_prefill.hpp"
@@ -2384,10 +2385,18 @@ struct Qwen4Engine::Impl {
                 grouped_projection<12, Down><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
                 break;
             case 13:
-                grouped_projection<13, Down><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
+                if constexpr (Down) {
+                    stream_down<13><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
+                } else {
+                    grouped_projection<13, false><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
+                }
                 break;
             case 14:
-                grouped_projection<14, Down><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
+                if constexpr (Down) {
+                    stream_down<14><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
+                } else {
+                    grouped_projection<14, false><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
+                }
                 break;
             default:
                 throw std::logic_error("unsupported grouped expert type");

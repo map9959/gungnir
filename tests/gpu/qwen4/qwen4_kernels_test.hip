@@ -1,4 +1,5 @@
 #include "m4_quant.hpp"
+#include "qwen4_down.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_prefill.hpp"
 #include "repack.hpp"
@@ -518,6 +519,78 @@ template <int Type, bool Stage> void test_routed_gu() {
     }
     hipFree(q);
     hipFree(scale);
+    hipFree(w);
+}
+
+// Compare packed down with singleton rows for the same absolute token/rank slots.
+// The first four tokens give fanouts 1..4; later tokens split hot experts.
+template <int Type> void test_routed_down() {
+    constexpr int              bytes   = m4::device::Format<Type>::bytes;
+    constexpr int              stride  = kDim * 2 * bytes;
+    constexpr int              experts = 16;
+    std::vector<unsigned char> weights(experts * stride);
+    for (int i = 0; i < int(weights.size()); ++i) {
+        weights[i] = uint8_t(127 * (1 + det(i)));
+    }
+    for (int i = 0; i < int(weights.size()); i += bytes) {
+        const __half scales[] = { __float2half_rn(0.0005f * (2 + det(i))), __float2half_rn(0.003f) };
+        std::memcpy(weights.data() + i + (Type == 14 ? 208 : 0), scales, Type == 14 ? 2 : 4);
+    }
+    std::vector<int8_t> x(128 * 512);
+    std::vector<float>  d(x.size() / 32);
+    for (int i = 0; i < int(x.size()); ++i) {
+        x[i] = int8_t(127 * det(i + 31));
+    }
+    for (int i = 0; i < int(d.size()); ++i) {
+        d[i] = 0.002f * (2 + det(i));
+    }
+    auto upload = [](const auto & v) {
+        typename std::decay_t<decltype(v)>::value_type * p;
+        const auto                                       size = v.size() * sizeof(*p);
+        check_hip(hipMalloc(&p, size), "down allocation");
+        check_hip(hipMemcpy(p, v.data(), size, hipMemcpyHostToDevice), "down upload");
+        return p;
+    };
+    auto *         w     = upload(weights);
+    auto *         q     = upload(x);
+    auto *         scale = upload(d);
+    Matrix         down{ w, Type, 512, kDim, experts, stride };
+    ExpertGroups * groups;
+    check_hip(hipMalloc(&groups, 2 * sizeof(ExpertGroups)), "down groups");
+    std::vector<float> y(2 * 128 * kDim);
+    auto *             dy = upload(y);
+    for (int tokens : { 2, 3, 4, 8, 12, 16 }) {
+        ExpertGroups host[2]{};
+        int          counts[experts]{}, last[experts]{};
+        for (int i = tokens * 8 - 1; i >= 0; --i) {
+            const int id                     = (i % 8 + i / 8) % experts;
+            host[0].entries[host[0].count++] = { id, 1, { i } };
+            const int t                      = counts[id]++ % 4;
+            if (!t) {
+                last[id] = host[1].count++;
+            }
+            auto & e = host[1].entries[last[id]];
+            e.id     = id;
+            e.token_mask |= 1u << t;
+            e.slot[t] = i;
+        }
+        check_hip(hipMemcpy(groups, host, sizeof(host), hipMemcpyHostToDevice), "down routing");
+        const int size = tokens * 8 * kDim;
+        check_hip(hipMemset(dy, 0xff, 2 * size * sizeof(float)), "poison down");
+        const dim3 grid(kDim / kDownStripe, tokens * 8);
+        grouped_projection<Type, true><<<grid, 128>>>(down, q, scale, dy, groups);
+        stream_down<Type><<<grid, 128>>>(down, q, scale, dy + size, groups + 1);
+        check_hip(hipMemcpy(y.data(), dy, 2 * size * sizeof(float), hipMemcpyDeviceToHost), "down output");
+        for (int i = 0; i < size; ++i) {
+            if (!std::isfinite(y[i]) || y[i] != y[size + i]) {
+                throw std::runtime_error("packed routed down mismatch");
+            }
+        }
+    }
+    hipFree(dy);
+    hipFree(groups);
+    hipFree(scale);
+    hipFree(q);
     hipFree(w);
 }
 
@@ -3081,6 +3154,8 @@ int main() {
     test_routed_gu<13, false>();
     test_routed_gu<12, true>();
     test_routed_gu<13, true>();
+    test_routed_down<13>();
+    test_routed_down<14>();
     test_bf16_splitk8_projections();
     test_gated_prefill();
     test_iq4nl_embed_hc();
