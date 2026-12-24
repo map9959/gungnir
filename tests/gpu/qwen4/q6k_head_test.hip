@@ -99,7 +99,7 @@ template <int T> void test_screen() {
     Buffer<uint8_t> weights(w.size()), bank(rows * 1152), open(rows);
     Buffer<float>   radius(rows), scratch(20), scales(T * 64), scores(T * rows), pv(T * kParts);
     Buffer<int8_t>  input(T * 2048);
-    Buffer<int32_t> pi(T * kParts), ids(T);
+    Buffer<int32_t> pi(T * kParts), ids(T), list(rows + 1);
     Matrix          mw{ weights.ptr, 14, 2048, rows, 1, 0 };
     TargetScreen    screen{
            { bank.ptr, rows, rows, 0 },
@@ -155,6 +155,24 @@ template <int T> void test_screen() {
         std::vector<uint8_t> mask(rows);
         check(hipMemcpy(mask.data(), open.ptr, rows, hipMemcpyDeviceToHost));
         const int count = std::count(mask.begin(), mask.end(), 1);
+        auto      compact = screen;
+        compact.list      = list.ptr;
+        compact.open      = nullptr;
+        screen_target<T>(compact, mw, input.ptr, scales.ptr, scores.ptr, pv.ptr, pi.ptr, ids.ptr, nullptr);
+        std::vector<int32_t> winners(T);
+        check(hipMemcpy(winners.data(), ids.ptr, T * 4, hipMemcpyDeviceToHost));
+        std::vector<int32_t> survivors(rows + 1);
+        check(hipMemcpy(survivors.data(), list.ptr, (rows + 1) * 4, hipMemcpyDeviceToHost));
+        if (winners != ref || survivors[0] != count) {
+            throw std::runtime_error("compact winner/count mismatch");
+        }
+        auto remaining = mask;
+        for (int j = 1; j <= count; ++j) {
+            if (!remaining.at(survivors[j])) {
+                throw std::runtime_error("unexpected survivor");
+            }
+            remaining[survivors[j]] = 0;
+        }
         if ((mode < 2 && (count == rows || !mask[1] || !mask[512] || ref[0] != 1)) ||
             (mode >= 3 && mode <= 6 && count != rows) || (mode == 7 && (ref[0] != 512 || !mask[512]))) {
             throw std::runtime_error("screen tie or fallback failure");

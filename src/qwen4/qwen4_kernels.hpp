@@ -2762,38 +2762,14 @@ __global__ void qwen4_draft_ids(const float * logits, int32_t * ids, int prefix,
     }
 }
 
-// Fast Q6_K GEMV for T=1..4 dense/lm_head projections: 0 LDS, 32-bit memcpy loads, sudot4.
-// Grid: (w.rows + 3) / 4, Block: 128 (4 waves = 4 output rows/CTA).
-template <int T, bool Gather = false, bool Screen = false>
-__global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
-                                                             const int8_t * __restrict__ x_q8,
-                                                             const float * __restrict__ x_d,
-                                                             float * __restrict__ out,
-                                                             const int32_t * ids    = nullptr,
-                                                             int             prefix = 0,
-                                                             const uint8_t * open   = nullptr) {
-    const int wave = int(threadIdx.x) >> 5;
-    const int lane = int(threadIdx.x) & 31;
-    const int row  = int(blockIdx.x) * 4 + wave;
-    if (row >= w.rows) {
-        return;
-    }
-    if constexpr (Screen) {
-        if (!open[row]) {
-            if (lane == 0) {
-                for (int t = 0; t < T; ++t) {
-                    out[t * w.rows + row] = -INFINITY;
-                }
-            }
-            return;
-        }
-    }
+// Keep the same plane, block and wave reduction order for every narrow head.
+template <int T>
+__device__ __forceinline__ void q6k_score(Matrix w, int row, const int8_t * x_q8, const float * x_d, float (&acc)[T]) {
+    const int             lane     = int(threadIdx.x) & 31;
     const int             n_blocks = w.cols >> 8;
     const int             groups   = w.cols >> 5;
-    const unsigned char * row_ptr  = static_cast<const unsigned char *>(w.data) +
-                                    size_t(Gather && row >= prefix ? ids[row - prefix] : row) * n_blocks * 210;
+    const unsigned char * row_ptr  = static_cast<const unsigned char *>(w.data) + size_t(row) * n_blocks * 210;
 
-    float acc[T] = {};
     for (int blk = 0; blk < n_blocks; ++blk) {
         const unsigned char * p = row_ptr + size_t(blk) * 210;
         // Each lane owns the same low word for both planes. Adjacent
@@ -2829,9 +2805,76 @@ __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
     }
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-        const float sum = q4_wave_sum(acc[t]);
+        acc[t] = q4_wave_sum(acc[t]);
+    }
+}
+
+template <int T, bool Gather = false, bool Screen = false>
+__global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
+                                                             const int8_t * __restrict__ x_q8,
+                                                             const float * __restrict__ x_d,
+                                                             float * __restrict__ out,
+                                                             const int32_t * ids    = nullptr,
+                                                             int             prefix = 0,
+                                                             const uint8_t * open   = nullptr) {
+    const int lane = int(threadIdx.x) & 31;
+    const int row  = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    if (row >= w.rows) {
+        return;
+    }
+    if constexpr (Screen) {
+        if (!open[row]) {
+            if (lane == 0) {
+                for (int t = 0; t < T; ++t) {
+                    out[t * w.rows + row] = -INFINITY;
+                }
+            }
+            return;
+        }
+    }
+    float sum[T] = {};
+    q6k_score(w, Gather && row >= prefix ? ids[row - prefix] : row, x_q8, x_d, sum);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
         if (lane == 0) {
-            out[size_t(t) * w.rows + row] = sum;
+            out[size_t(t) * w.rows + row] = sum[t];
+        }
+    }
+}
+
+// List order varies across waves. Resolve ties by original ID at both stages.
+template <int T>
+__global__ __launch_bounds__(128) void q6k_greedy_parts(Matrix          w,
+                                                        const int8_t *  q,
+                                                        const float *   d,
+                                                        float *         pv,
+                                                        int32_t *       pi,
+                                                        const int32_t * list) {
+    const int part  = blockIdx.x * 4 + threadIdx.x / 32;
+    const int parts = gridDim.x * 4;
+    float     best[T];
+    int       id[T] = {};
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        best[t] = -INFINITY;
+    }
+    const int count = list[0];
+    for (int pos = part; pos < count; pos += parts) {
+        const int row    = list[pos + 1];
+        float     sum[T] = {};
+        q6k_score(w, row, q, d, sum);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (sum[t] > best[t] || (sum[t] == best[t] && row < id[t])) {
+                best[t] = sum[t];
+                id[t]   = row;
+            }
+        }
+    }
+    if (threadIdx.x % 32 == 0) {
+        for (int t = 0; t < T; ++t) {
+            pv[t * parts + part] = best[t];
+            pi[t * parts + part] = id[t];
         }
     }
 }
@@ -6672,9 +6715,10 @@ struct TargetScreen {
     float *       radius  = nullptr;
     uint8_t *     open    = nullptr;
     float *       scratch = nullptr;  // [T,T] gathered scores followed by T activation norms
+    int32_t *     list    = nullptr;  // count followed by up to bank.rows original IDs
 };
 
-__global__ void screen_q8_norm(const int8_t * q, const float * d, float * norms) {
+__global__ void screen_q8_norm(const int8_t * q, const float * d, float * norms, int32_t * list) {
     const int lane = threadIdx.x;
     float     ss   = 0;
     for (int g = lane; g < 64; g += 32) {
@@ -6695,24 +6739,40 @@ __global__ void screen_q8_norm(const int8_t * q, const float * d, float * norms)
     ss = q4_wave_sum(ss);
     if (!lane) {
         norms[blockIdx.x] = sqrtf(ss) * (1.f + 0x1p-14f);
+        if (list && !blockIdx.x) {
+            list[0] = 0;
+        }
     }
 }
 
 template <int T> __global__ void screen_candidates(TargetScreen screen, const float * coarse) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= screen.bank.rows) {
-        return;
-    }
+    const int i    = blockIdx.x * blockDim.x + threadIdx.x;
     bool keep = false;
-    for (int t = 0; t < T; ++t) {
-        const float a = screen.scratch[t * T + t];
-        const float x = screen.scratch[T * T + t];
-        const float c = coarse[t * screen.bank.rows + i];
-        // One RN operation is monotone against the representable anchor.
-        const float u = fmaf(screen.radius[i], x, c);
-        keep |= !isfinite(a) || !isfinite(c) || !isfinite(u) || !(u < a);
+    if (i < screen.bank.rows) {
+        for (int t = 0; t < T; ++t) {
+            const float a = screen.scratch[t * T + t];
+            const float x = screen.scratch[T * T + t];
+            const float c = coarse[t * screen.bank.rows + i];
+            // One RN operation is monotone against the representable anchor.
+            const float u = fmaf(screen.radius[i], x, c);
+            keep |= !isfinite(a) || !isfinite(c) || !isfinite(u) || !(u < a);
+        }
+        if (screen.open) {
+            screen.open[i] = keep;
+        }
     }
-    screen.open[i] = keep;
+    if (screen.list) {
+        const unsigned bits = __ballot(keep);
+        const unsigned lane = threadIdx.x & 31;
+        int            base = 0;
+        if (!lane && bits) {
+            base = atomicAdd(screen.list, __popc(bits));
+        }
+        base = __shfl(base, 0);
+        if (keep) {
+            screen.list[1 + base + __popc(bits & ((1u << lane) - 1))] = i;
+        }
+    }
 }
 
 template <int T>
@@ -6732,8 +6792,15 @@ inline void screen_target(TargetScreen   screen,
     Matrix anchors = w;
     anchors.rows   = T;
     qwen4_q6k_gemv_kernel<T, true><<<1, 128, 0, stream>>>(anchors, q, d, screen.scratch, ids);
-    screen_q8_norm<<<T, 32, 0, stream>>>(q, d, screen.scratch + T * T);
+    screen_q8_norm<<<T, 32, 0, stream>>>(q, d, screen.scratch + T * T, screen.list);
     screen_candidates<T><<<(w.rows + 255) / 256, 256, 0, stream>>>(screen, logits);
+    if (screen.list) {
+        // Reuse coarse scratch (at least 128 slots per query for argmax).
+        const int parts = chunks >= 1024 ? 1024 : 128;
+        q6k_greedy_parts<T><<<parts / 4, 128, 0, stream>>>(w, q, d, pv, pi, screen.list);
+        qwen4_argmax_stage2_kernel<<<T, 256, 0, stream>>>(pv, pi, ids, parts);
+        return;
+    }
     qwen4_q6k_gemv_kernel<T, false, true>
         <<<(w.rows + 3) / 4, 128, 0, stream>>>(w, q, d, logits, nullptr, 0, screen.open);
 }

@@ -1290,11 +1290,16 @@ struct Qwen4Engine::Impl {
             hip_check(hipStreamSynchronize(stream), "prepare mtp q4_0 head sync");
         }
         const char * opt = std::getenv("GUNGNIR_EXPERIMENTAL_TARGET_SCREEN");
-        if (opt && !std::strcmp(opt, "1") && mtp_q4_head.data && head.type == 14 && vocab == 248320 &&
+        const bool   compact = opt && !std::strcmp(opt, "compact");
+        if (opt && (compact || !std::strcmp(opt, "1")) && mtp_q4_head.data && head.type == 14 && vocab == 248320 &&
             cfg.draft_vocab_limit == 65536 && cfg.dflash2_path.empty()) {
             screen.bank    = { alloc_bytes(size_t(vocab) * 1152), vocab, vocab, 0 };
             screen.radius  = alloc<float>(vocab);
-            screen.open    = alloc<uint8_t>(vocab);
+            if (compact) {
+                screen.list = alloc<int32_t>(vocab + 1);
+            } else {
+                screen.open = alloc<uint8_t>(vocab);
+            }
             screen.scratch = alloc<float>(20);
             memory.weights += size_t(vocab) * (1152 + sizeof(float));
             qwen4_prepare_mtp_q4_0_head_kernel<true><<<vocab, 64, 0, stream>>>(
@@ -2803,6 +2808,9 @@ struct Qwen4Engine::Impl {
                 case 4:
                     screened_head<4>();
                     break;
+            }
+            if (screen.list) {
+                return;  // Compact rescoring has already reduced the exact survivors.
             }
         } else {
             project_dense(head, d_mixed_q8, d_mixed_d, d_logits, rows);
