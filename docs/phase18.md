@@ -18,18 +18,20 @@ precision and screening policies separate from default-path comparisons.
 
 | Ticket | Question |
 |---|---|
-| GUNG-427 | Can HC projections or fusion reduce the cost beyond dispatch savings? |
-| GUNG-428 | Where do residency, storage traffic or power limit sustained performance? |
-| GUNG-429 | What determines throughput with four changing prompts in flight? |
-| GUNG-430 | Does exact compact screening survive different prompts and high survivor counts? |
-| GUNG-431 | Which prefill matrix tiles and expert groups limit 8K throughput? |
-| GUNG-432 | Which routed weight-loading changes transfer to other projections? |
+| [GUNG-427](phase18-427.md) | Can HC projections or fusion reduce the cost beyond dispatch savings? |
+| [GUNG-428](phase18-428.md) | Where do residency, storage traffic or power limit sustained performance? |
+| [GUNG-429](phase18-429.md) | What determines throughput with four changing prompts in flight? |
+| [GUNG-430](phase18-430.md) | Does exact compact screening survive different prompts and high survivor counts? |
+| [GUNG-431](phase18-431.md) | Which prefill matrix tiles and expert groups limit 8K throughput? |
+| [GUNG-432](phase18-432.md) | Which routed weight-loading changes transfer to other projections? |
 | GUNG-433 | Which graph boundaries can be removed with guaranteed residency? |
-| GUNG-434 | Where does attention spend time as the KV history grows? |
-| GUNG-435 | Which GDN scan operations cause chunk sensitivity? |
-| GUNG-436 | Which dense projections can use the memory system more efficiently? |
-| GUNG-437 | Can speculation save verification cycles after charging for draft work? |
-| GUNG-438 | Where do independent CPU and FP32 comparisons first diverge? |
+| [GUNG-434](phase18-434.md) | Where does attention spend time as the KV history grows? |
+| [GUNG-435](phase18-435.md) | Which GDN scan operations cause chunk sensitivity? |
+| [GUNG-436](phase18-436.md) | Which dense projections can use the memory system more efficiently? |
+| [GUNG-437](phase18-437.md) | Can speculation save verification cycles after charging for draft work? |
+| [GUNG-438](phase18-438.md) | Where do independent CPU and FP32 comparisons first diverge? |
+| [GUNG-439](phase18-439.md) | How much of the wide Q6 head's apparent excess traffic is avoidable? |
+| [GUNG-440](phase18-440.md) | How much native error originates in the head when both references agree closely? |
 
 For integration, check operator results, frozen tokens, mixed-width
 replay, rollback and the three corrected FP32 reports. Compare the
@@ -37,6 +39,41 @@ combined build directly with the control under the same GPU lock.
 Use native essay, changing-prompt HTTP C4 and native 8K prefill as
 separate metrics. Recheck affected long-context and HTTP workloads.
 Keep the earlier Loom measurements labeled by workload and interface.
+
+### HTTP control at `8ed2680`
+
+Fresh Release build, `qwen4-kernels` passed and 300/300 essay tokens
+matched with zero prompt-final top-k KL and maximum error. Phase 17
+short HTTP client, three warmup/measurement pairs on one server:
+83.16, 83.95 and 83.96 tok/s (**83.95 median**). Each measured request
+returned 300 events and 300 tokens. Median sampled power was 85.09 W,
+with zero additional process storage reads or major faults after readiness.
+The earlier Loom HTTP median was 98.00 tok/s. This leaves 16.7% throughput
+to recover; the separate native control was 83.796 tok/s.
+
+### Direct C4 participation check
+
+In a scratch `batch.cpp` at the same revision, time the speculative
+engine call through the verified-row sum with `steady_clock`. Log the
+start time, duration, live slots, participating slots, verified rows
+and committed tokens after the call. Run the changing-prompt HTTP client
+under `--bench`, with three warmups and two measured windows. Each group
+has one early single-slot call before the second prefill. Exclude it and
+the tail after the first completion.
+
+| Rep | Four-slot calls | Verified rows | Committed | Engine ms/call | Gap to next call µs | Client tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 235 | 1,879 | 1,571 | 37.064 | 17.0 | 180.40 |
+| 2 | 233 | 1,863 | 1,545 | 36.428 | 13.3 | 182.09 |
+
+All four slots participated throughout both windows. Of 468 calls,
+466 verified eight rows and two verified seven. The early slot finished
+first both times; subtract its initial solo call when reconstructing
+cycles from `399 - accepted`. Client windows include one extra boundary
+token each. The observed gaps include logging and publication, excluding
+any waits inside the engine. Even removing them entirely would save
+less than 0.05% of cycle time. This supports [keeping the scheduler](phase18-429.md).
+The instrumented 181.24 tok/s is a diagnostic, separate from qualification.
 
 ## Cycle count and width
 
