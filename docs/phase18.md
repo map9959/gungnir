@@ -74,6 +74,58 @@ differ. These are leads for experiments, not additive attribution of
 the 3.575 ms. In particular Loom screens the target with a heuristic
 margin and uses different routed and residual arithmetic.
 
+## Reconciling the rest of the cycle
+
+The four largest target families account for 19.849 of 24.573 traced
+ms/cycle (80.78%). The other **4.724 ms** include proposal and catch-up
+(1.789), shared expert and combine (0.917), GDN convolution and recurrence
+(0.892), routing (0.545), attention and indexing (0.285), PLE (0.202)
+and commit, copies, fills and embedding (0.093). Individual figures
+are rounded. These are Gungnir costs; the other engine also pays for
+these operations.
+
+To compare complete traces use [Loom's forced-MTP request totals](loom-audit-spec.md#41-short-decode-300-output-tokens--1-prefill--299-decoded-tokens)
+divided by 146 and the full Gungnir sums divided by 149. Do not sum the
+earlier table's component medians or mix them with reweighted means.
+For example the Loom head median is 0.805 ms, but its request mean is
+136.97 / 146 = 0.938 ms. This comparison keeps each run's own width mix.
+
+| Traced GPU work (mean ms/cycle) | Gungnir | Loom | Gungnir minus Loom |
+|---|---:|---:|---:|
+| Target body including embedding | 20.873 | 18.879 | +1.994 |
+| Target head and selection | 1.821 | 0.938 | +0.882 |
+| Draft and catch-up | 1.789 | 2.089 | −0.300 |
+| Commit and copies | 0.090 | 0.086 | +0.003 |
+| **All dispatches** | **24.573** | **21.993** | **+2.580** |
+
+The last two rows of work use approximate boundaries. Loom groups PLE
+begin with warm-up and acceptance with commit. Gungnir groups all runtime
+copy/fill kernels together regardless of phase. The sums include them
+once. The traced difference is about 0.995 ms smaller than the unprofiled
+3.575 ms difference. This discrepancy cannot identify a missing kernel or
+a host stall. Loom's traced GPU sum alone exceeds its unprofiled wall time
+by 1.103 ms/cycle; Gungnir's exceeds its own by 0.108 ms. The difference
+between those two measurement shifts accounts for the discrepancy
+arithmetically. Profiling, runtime choice and session variation are
+confounded. No unprofiled Loom per-stage timings are available here.
+
+### Independent unprofiled wall check
+
+Across all 894 cycles in the six timed Phase 17 B requests, the mean of
+`(total_ms - ttft_ms) / 149` is **24.4533 ms**. This uses arithmetic means
+instead of converting throughput medians. The engine's existing wall
+timers give 1.9354 ms drafting, 22.5069 ms verifying and 0.0108 ms
+submitting commit work. The difference is about 0.0002 ms/cycle at the
+precision of the logs. Deferred GPU work can fall into the following
+draft interval. Waits, graph launches and CPU work inside these intervals
+are already charged. A small remainder does not bound their cost.
+
+For an architecture decision, isolate time **inside** verification:
+capture the same routes, inputs and widths, compare a normal graph with
+one replaying selected segments, and check the resulting device times
+against uninstrumented wall time. Counting launches alone cannot show
+how much time fusion would save.
+
 ## Traffic cross-check
 
 Repeat the trace with 40 outputs; collect separate `--pmc FETCH_SIZE`

@@ -55,6 +55,13 @@ INSERT INTO sanity SELECT cycles, sum(instr(name,'ple_cache_plan_kernel')>0),
 SELECT cycles, count(*) AS dispatches, round(sum(ns)/1e6/cycles,3) AS ms_per_cycle FROM solo,totals;
 SELECT family,round(count(*)*1.0/cycles,2) AS calls_per_cycle,round(sum(ns)/1e6/cycles,3) AS ms_per_cycle
 FROM solo,totals GROUP BY family ORDER BY sum(ns) DESC;
+-- Use all cycles for the request-level comparison. These groups exhaust
+-- the trace, including post-head work that has no following target width.
+SELECT CASE WHEN family IN ('copy/fill','commit') THEN 'commit and copies'
+            WHEN family IN ('target head','draft/catch-up') THEN family
+            ELSE 'target body' END AS phase,
+       count(*) AS dispatches,round(sum(ns)/1e6/cycles,5) AS ms_per_cycle
+FROM solo,totals GROUP BY phase;
 SELECT width, count(*)/40 AS cycles, round(sum(ns)/1e6*40/count(*),3) AS routed_gate_ms
 FROM solo WHERE family='routed gate/up' GROUP BY width;
 
