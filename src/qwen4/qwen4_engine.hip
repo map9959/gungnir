@@ -15,6 +15,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_prefill.hpp"
 #include "repack.hpp"
+#include "weight_upload.hpp"
 
 #include <fcntl.h>
 #include <hip/hip_runtime.h>
@@ -922,56 +923,9 @@ struct Qwen4Engine::Impl {
         // and drop host page cache immediately so Linux host VmRSS stays <1 GiB.
         const bool ple_on_shard0 = has_ple && gguf.tensor("per_layer_token_embd.weight").shard == 0;
         const uint64_t span = ple_on_shard0 ? resident_weight_span(gguf.tensors()) : gguf.payload_span_bytes();
-        const uint64_t data_off = gguf.tensor_data_offset();
         device_weights          = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
         memory.weights          = allocated_bytes;
-        gguf.unmap_shard(0, /*drop_cache=*/false, /*close_fd=*/false);
-        const int fd0 = gguf.shard_fd(0);
-        if (fd0 < 0) {
-            throw std::runtime_error("missing shard 0 file descriptor");
-        }
-        {
-            constexpr uint64_t chunk       = uint64_t(64) << 20;
-            const size_t       stage_bytes = static_cast<size_t>(std::min(chunk, span));
-            uint8_t *          stage       = nullptr;
-            bool               pinned      = false;
-            if (stage_bytes > 0) {
-                if (hipHostMalloc(&stage, stage_bytes) == hipSuccess) {
-                    pinned = true;
-                } else {
-                    stage = new uint8_t[stage_bytes];
-                }
-            }
-
-            struct StageGuard {
-                uint8_t * ptr;
-                bool      is_pinned;
-
-                ~StageGuard() {
-                    if (ptr) {
-                        if (is_pinned) {
-                            (void) hipHostFree(ptr);
-                        } else {
-                            delete[] ptr;
-                        }
-                    }
-                }
-            } guard{ stage, pinned };
-
-            for (uint64_t off = 0; off < span; off += chunk) {
-                const uint64_t n = std::min(chunk, span - off);
-                pread_exact(fd0, stage, static_cast<size_t>(n), data_off + off);
-                hip_check(hipMemcpy(device_weights + off, stage, static_cast<size_t>(n), hipMemcpyHostToDevice),
-                          "qwen4 weight upload");
-                (void) ::posix_fadvise(fd0, static_cast<off_t>(data_off + off), static_cast<off_t>(n),
-                                       POSIX_FADV_DONTNEED);
-            }
-        }
-        if (ple_on_shard0) {
-            gguf.unmap_shard(0, /*drop_cache=*/true, /*close_fd=*/false);
-        } else {
-            gguf.release_shard0();
-        }
+        upload_weight_bank(gguf, device_weights, span, ple_on_shard0);
 
         // PLE raw-fd table metadata (unmap shard 1 VMA; read deduplicated misses via pread + POSIX_FADV_RANDOM).
         if (has_ple) {

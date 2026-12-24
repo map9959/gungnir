@@ -7,6 +7,7 @@
 #include "prefill.hpp"
 #include "qwen4_engine.hpp"
 #include "repack.hpp"
+#include "weight_upload.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -255,19 +256,10 @@ struct Engine::Impl {
             throw std::runtime_error("unexpected qwen35moe model dimensions");
         }
 
-        // Single canonical GPU weight bank: upload full GGUF tensor payload once in 256 MiB chunks,
-        // then unmap and drop Shard 0 host page cache immediately.
         const uint64_t span      = gguf.payload_span_bytes();
         device_weights           = static_cast<uint8_t *>(alloc_bytes(static_cast<size_t>(span)));
         memory.weights           = span;
-        const uint8_t *    src   = gguf.mapped_data() + gguf.tensor_data_offset();
-        constexpr uint64_t chunk = uint64_t(256) << 20;
-        for (uint64_t off = 0; off < span; off += chunk) {
-            const uint64_t n = std::min(chunk, span - off);
-            hip_check(hipMemcpy(device_weights + off, src + off, static_cast<size_t>(n), hipMemcpyHostToDevice),
-                      "weight upload");
-        }
-        gguf.release_shard0();
+        upload_weight_bank(gguf, device_weights, span);
 
         embedding   = mat("token_embd.weight", { uint64_t(dim), uint64_t(vocab) });
         head        = mat("output.weight", { uint64_t(dim), uint64_t(vocab) });
