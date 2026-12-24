@@ -59,6 +59,12 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
+[Phase 15](docs/phase15.md) measured **78.21 tok/s** on short HTTP decode,
+**169.31 tok/s** across four streams and **2,705/2,361 tok/s** for 8K/32K
+prefill with original Q4_K_XL weights and FP16 KV. The optional
+[greedy screen](docs/phase15-screen.md) reached 80.26 tok/s on the native
+essay at an extra 0.267 GiB. The HTTP panel used default verification.
+
 [Phase 14 qualification](docs/phase14-qualification.md) measured **78.19 tok/s**
 on the native essay (+11.7% vs Phase 13), **78.01 tok/s** on HTTP short
 decode and **146.60 tok/s** across four HTTP streams. The 32K HTTP run

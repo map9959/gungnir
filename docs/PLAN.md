@@ -143,11 +143,11 @@ target verification remains enabled. Short HTTP decode reached 78.01 tok/s.
 Four-stream throughput, prefill, CPU accuracy and [Loom](loom-audit-summary.md)
 parity remain open.
 
-### Phase 15 — [Qwen4 residual performance gaps](phase15.md) (In progress)
+### Phase 15 — [Qwen4 residual performance gaps](phase15.md) (Complete)
 
-Measure PLE miss latency, routed and dense projections, speculative depth,
-bounded greedy verification and routed prefill independently. Recheck
-qualifying combinations against Phase 14 and the same-hardware Loom control.
+Concurrent PLE reads, wide routed decode and BF16 register-streaming prefill
+cleared the four HTTP throughput milestones. Bounded narrow greedy screening
+remains opt-in. Loom throughput and independent CPU parity remain open.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
