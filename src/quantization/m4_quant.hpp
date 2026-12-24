@@ -4,6 +4,8 @@
 
 #include <hip/hip_fp16.h>
 
+#include <cstring>
+
 namespace gungnir::m4 {
 // All control and map pointers are DEVICE pointers. Producers must publish them
 // before consumers (same stream, or a cooperative-grid barrier). No host readback.
@@ -202,20 +204,47 @@ template <> struct Fragment<8> {
 };
 
 // Native-word Q4/Q5 schedule from the isolated exact union proof. Each of
-// the 36/44 words has one owner; both nibble planes reuse these registers.
-template <int Type> struct KFragment {
-    __device__ static unsigned loaded_bytes(int sub) { return 4 * (2 + (sub < 4) + (Type == 13 && sub < 8)); }
+// the 36/44 words has one owner by default. Streamed gate/up duplicates
+// the header request across lanes; both planes still share the registers.
+template <int Type, bool StreamGate = false> struct KFragment {
+    __device__ static unsigned loaded_bytes(int sub) {
+        return 4 * (2 + (StreamGate ? 4 : int(sub < 4)) + (Type == 13 && sub < 8));
+    }
 
     unsigned dh, a, b, c, q[2], h[2];
 
     __device__ KFragment(const unsigned char * bytes, int sub) {
-        const auto *   p    = reinterpret_cast<const unsigned *>(bytes);
-        const unsigned meta = sub < 4 ? p[sub] : 0;
-        dh                  = __shfl(meta, 0, 16);
-        a                   = __shfl(meta, 1, 16);
-        b                   = __shfl(meta, 2, 16);
-        c                   = __shfl(meta, 3, 16);
-        unsigned high       = 0;
+        const auto * p = reinterpret_cast<const unsigned *>(bytes);
+        if constexpr (StreamGate) {
+            // All lanes in a half-wave request the same 16-byte header.
+            uint4 header;
+            std::memcpy(&header, p, sizeof(header));
+            dh = header.x;
+            a  = header.y;
+            b  = header.z;
+            c  = header.w;
+        } else {
+            const unsigned meta = sub < 4 ? p[sub] : 0;
+            dh                  = __shfl(meta, 0, 16);
+            a                   = __shfl(meta, 1, 16);
+            b                   = __shfl(meta, 2, 16);
+            c                   = __shfl(meta, 3, 16);
+        }
+        if constexpr (StreamGate && Type == 12) {
+            // Load consecutive pairs, then recover the original dot-product
+            // order. Both words must be available to every shuffle source.
+            uint2 pair;
+            std::memcpy(&pair, p + 4 + 2 * sub, sizeof(pair));
+            const int owner = (sub / 4) * 4 + (sub % 4) / 2;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const unsigned lo = __shfl(pair.x, owner + 2 * j, 16);
+                const unsigned hi = __shfl(pair.y, owner + 2 * j, 16);
+                q[j]              = (sub & 1) ? hi : lo;
+            }
+            return;
+        }
+        unsigned high = 0;
         if constexpr (Type == 13) {
             high = sub < 8 ? p[4 + sub] : 0;
         }

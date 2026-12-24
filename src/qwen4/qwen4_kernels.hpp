@@ -3501,9 +3501,9 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
                     const auto * p = static_cast<const unsigned char *>(w.data) + size_t(expert_id) * w.expert_stride;
 #pragma unroll
                     for (int ri = 0; ri < 4; ++ri) {
-                        const int                        row = r0 + wave + ri * 8;
-                        const m4::device::Fragment<Type> f(p + (row * 8 + block) * F::bytes, sub);
-                        float                            sd[N] = {}, sm[N] = {};
+                        const int                               row = r0 + wave + ri * 8;
+                        const m4::device::KFragment<Type, true> f(p + (row * 8 + block) * F::bytes, sub);
+                        float                                   sd[N] = {}, sm[N] = {};
 #pragma unroll
                         for (int plane = 0; plane < 2; ++plane) {
                             const int      g  = 2 * (sub / 4) + plane;

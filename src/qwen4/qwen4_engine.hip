@@ -2513,11 +2513,11 @@ struct Qwen4Engine::Impl {
                 }
             }
             if (lw.exp_gate.type == lw.exp_up.type) {
-                // Isolate wide LDS staging and width 3–7 register pressure.
+                // At width two, four-row activation reuse pays for Q4_K only.
                 const int entries = std::min(128, n_tokens * 8);
                 if (n_tokens >= 8) {
                     dispatch_moe_gu_fused<2, true>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens, entries);
-                } else if (n_tokens >= 3) {
+                } else if (n_tokens >= 3 || lw.exp_gate.type == 12) {
                     dispatch_moe_gu_fused<2, false, true>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens,
                                                           entries);
                 } else {

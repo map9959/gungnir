@@ -456,6 +456,49 @@ void test_ple_gate_dilated_conv() {
     (void) hipFree(d_hist);
 }
 
+// Compare every loaded word before the dot product or quantization can
+// mask a lane permutation. Each half-wave reads a different block.
+template <int Type> __global__ void check_gate_words(const unsigned char * data, unsigned * errors) {
+    const int                               lane = threadIdx.x % 16;
+    const auto *                            p    = data + (threadIdx.x / 16) * m4::device::Format<Type>::bytes;
+    const m4::device::KFragment<Type>       ref(p, lane);
+    const m4::device::KFragment<Type, true> got(p, lane);
+    bool mismatch = ref.dh != got.dh || ref.a != got.a || ref.b != got.b || ref.c != got.c;
+    for (int j = 0; j < 2; ++j) {
+        mismatch |= ref.q[j] != got.q[j];
+        if constexpr (Type == 13) {
+            mismatch |= ref.h[j] != got.h[j];
+        }
+    }
+    if (mismatch) {
+        atomicAdd(errors, 1u);
+    }
+}
+
+template <int Type> void test_gate_words() {
+    std::vector<unsigned char> bytes(16 * m4::device::Format<Type>::bytes + 4);
+    for (int i = 0; i < int(bytes.size()); ++i) {
+        bytes[i] = uint8_t(127 * (1 + det(i)));
+    }
+    unsigned char * data;
+    unsigned *      errors;
+    check_hip(hipMalloc(&data, bytes.size()), "gate words");
+    check_hip(hipMemcpy(data, bytes.data(), bytes.size(), hipMemcpyHostToDevice), "gate bytes");
+    check_hip(hipMalloc(&errors, sizeof(unsigned)), "gate errors");
+    check_hip(hipMemset(errors, 0, sizeof(unsigned)), "clear gate errors");
+    for (int offset : { 0, 4 }) {
+        check_gate_words<Type><<<1, 256>>>(data + offset, errors);
+        check_hip(hipGetLastError(), "check gate words");
+    }
+    unsigned count;
+    check_hip(hipMemcpy(&count, errors, sizeof(count), hipMemcpyDeviceToHost), "gate result");
+    check_hip(hipFree(errors), "free gate errors");
+    check_hip(hipFree(data), "free gate bytes");
+    if (count) {
+        throw std::runtime_error("streamed gate weight word mismatch");
+    }
+}
+
 // Compare each packed fanout against the independent sparse union path.
 template <int Type, bool Stage> void test_routed_gu() {
     constexpr int              bytes  = m4::device::Format<Type>::bytes;
@@ -3267,6 +3310,8 @@ void test_compact_mtp_q4_0_head() {
 }  // namespace
 
 int main() {
+    test_gate_words<12>();
+    test_gate_words<13>();
     test_routed_gu<12, false>();
     test_routed_gu<13, false>();
     test_routed_gu<12, true>();

@@ -5,6 +5,11 @@ Same `gfx1151` system, Qwen4 UD-Q4_K_XL, FP16 KV, depth three, 65,536
 draft prefix plus special tokens. Compare with the recorded [Loom 0.3.0
 forced-MTP essay](loom-audit-spec.md), separate from its auto mode.
 
+Follow-up: [isolating routed gate/up (GUNG-425)](phase18-gate.md).
+Changing the weight loads raised default native solo throughput from
+82.156 to 83.796 tok/s in a paired comparison. The baseline measurements
+below precede that change.
+
 ## Cycle count and width
 
 Both runs decoded 299 tokens after the first token. Gungnir spent
