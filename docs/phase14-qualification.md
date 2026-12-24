@@ -29,10 +29,15 @@ changed arithmetic. Each set has 704 positions.
 | GUNG-356 prefill MoE | .004844 / .025612 / 687 | .001656 / .005367 / 702 | .005212 / .015074 / 699 |
 
 - **GUNG-351:** Width-eight median cycle time fell from 37.154 to
-  31.770 ms in the 24-cycle screen. Forced matches declined on all
-  three sets and ledger p95 increased. The recovered benchmark and
-  replay logs predate the archived worktree (`p14-351`, `0bd2417`);
-  exact correspondence to that snapshot is unverified.
+  31.770 ms in the earlier 24-cycle screen. A fresh build of `0bd2417`
+  reproduced the quality table above. On the same binary, setting
+  `GUNGNIR_QWEN4_MOE_WMMA=0` reproduced every Phase 12 trace and `=1`
+  reproduced every earlier candidate trace. Fixture hashes passed.
+  Mean KL fell on all three sets. Ledger p95 increased. Across 2,112
+  positions, the candidate gained 8 forced matches and lost 13; two
+  other predictions changed while both paths disagreed with the reference.
+  The source greedy prefix shortened from 367 to 164. This cached
+  single-token test exercises a different kernel from wide verification.
 - **GUNG-356:** Median native TTFT fell from 3,353 to 3,003 ms at 8K
   and 15,344 to 13,801 ms at 32K. Story regressed on all three metrics,
   source mean KL rose and ledger lost one match. The frozen essay
