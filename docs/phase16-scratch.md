@@ -56,7 +56,8 @@ Ten target layers plus one predictor cost 254.375 / 864.875 MiB per
 predictor-equipped slot at C10240 / C34816. At the [Loom audit](loom-audit-mem-prefill.md)
 C33792 this gives 839.44 MiB versus Loom's reported 686.4 + 68.8 MiB;
 the old Gungnir total undercounts KV. Include predictor state explicitly
-when reconciling `memory.histories`, which misses the separate MTP loop.
+when reconciling the server breakdown. `BatchMemory::histories` is defined
+as trunk history only; the MTP loop contributes to resident `other`.
 
 ## Decode: live through the target head
 

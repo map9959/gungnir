@@ -13,7 +13,7 @@ default zero confidence floor unless a control explicitly changes them.
 | [GUNG-375](phase16-shared.md) | Shared expert and combine: 1.005 vs 0.895 ms at narrow widths. The larger gap is 8K gate/up: 87.2 vs 50.4 ms. |
 | [GUNG-376](phase16-ple.md) | Solo PLE projections: 0.189 vs 0.202 ms. The 32K trace shows 1.43 s between layer 0 and publication across chunks. |
 | GUNG-377 | How much wall time is spent submitting graphs, waiting for results and handling new shapes? |
-| GUNG-378 | Which scratch buffers are simultaneously live, and how large is the working set? |
+| [GUNG-378](phase16-scratch.md) | The 578 MiB prefill arena is shared. Width 16 writes 38.12 MiB of captures. Target transfers before reducing the reservation. |
 
 ## Experiments and correctness (GUNG-379)
 
