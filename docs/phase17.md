@@ -48,6 +48,18 @@ to choose the next experiment in that area.
   controls, then compare the full HTTP panel. Report variation, unresolved
   accuracy failures and regressions separately.
 
+## HTTP control
+
+Three repetitions per primary target on `eac7ac4` with the Phase 15
+HTTP client and the default runtime. Each row ran under its own benchmark
+lock. All three had zero process major faults.
+
+| Workload | Control tok/s | Goal tok/s | Required gain | Median W |
+|---|---:|---:|---:|---:|
+| Short essay | 79.14 | 90 | 13.7% | 85.09 |
+| Changing-prompt C4 | 170.13 | 200 | 17.6% | 84.99 |
+| 8K prefill | 2,721.77 | 3,100 | 13.9% | 86.58 |
+
 ## Solo baseline
 
 The 40-token printing-press essay took 19 cycles with 20 of 38 proposals
