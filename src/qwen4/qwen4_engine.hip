@@ -2302,6 +2302,11 @@ struct Qwen4Engine::Impl {
                 w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
             return;
         }
+        if (n_tokens >= 48 && n_tokens <= 64 && w_up.type == 8) {
+            hc_short_prefill<<<kDim / 16, 128, 0, stream>>>(w_up, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
+            hip_check(hipGetLastError(), "hc_short_prefill");
+            return;
+        }
         dispatch_dense_bf16(w_up, d_lo_bf16, d_hc_gate, nullptr, n_tokens, 0, stream);
         hc_pre_gated_bf16_kernel<<<dim3(kDim / 1024, n_tokens), 256, 0, stream>>>(d_xn_bf16, d_hc_gate, d_mixed_bf16,
                                                                                   n_tokens);

@@ -2076,6 +2076,15 @@ void test_gated_prefill() {
         }
     };
     Matrix hc{ w, 8, kHCLowRank, kHCDim, 1, 0 };
+    for (int t : { 48, 53, 64 }) {
+        check_hip(hipMemset(ref, 0, rows * kDim * 2), "clear reference");
+        check_hip(hipMemset(got, 0, rows * kDim * 2), "clear trial");
+        check_hip(hipMemset(got, 0xff, t * kDim * 2), "poison trial");
+        prefill_fast::dense_bf16_wmma_64x64<8, 0><<<dim3(128, 1), 128>>>(hc, x, tmp, nullptr, t);
+        hc_pre_gated_bf16_kernel<<<dim3(2, t), 256>>>(x, tmp, ref, t);
+        hc_short_prefill<<<128, 128>>>(hc, x, x, got, t);
+        compare(kDim);
+    }
     prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(64, 2), 256>>>(hc, x, tmp, nullptr, rows);
     hc_pre_gated_bf16_kernel<<<dim3(2, rows), 256>>>(x, tmp, ref, rows);
     gated_prefill<8, true><<<dim3(64, 2), 256>>>(hc, {}, x, x, got, rows);

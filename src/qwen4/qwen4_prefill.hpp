@@ -86,6 +86,52 @@ __global__ __launch_bounds__(B * 2) void q8_projection(const unsigned char * __r
     }
 }
 
+// Short HC prompts: one wave per 16 tokens, four 16-feature weight
+// strips per CTA. Retain all four gates for the ordered FP32 collapse.
+__global__ __launch_bounds__(128) void hc_short_prefill(Matrix           w,
+                                                        const uint16_t * x,
+                                                        const uint16_t * xn,
+                                                        uint16_t *       out,
+                                                        int              tokens) {
+    using namespace prefill_fast;
+    __shared__ uint16_t ws[64][40], xs[64][40];
+    const int           tid = threadIdx.x, lane = tid & 31, row = tid / 2, half = tid % 2;
+    const int           base = 16 * blockIdx.x, wave = tid / 32;
+    const int           first    = base + (row / 16) * (kDim - 16);
+    F8                  acc[kHC] = {};
+#pragma unroll 1
+    for (int k = 0; k < kHCLowRank; k += 32) {
+        load_w_tile_rx32_bf16<8, 64>(static_cast<const unsigned char *>(w.data), kHCLowRank, kHCDim, first, k, ws);
+        *reinterpret_cast<B16 *>(&xs[row][half * 16]) =
+            row < tokens ? *reinterpret_cast<const B16 *>(x + row * kHCLowRank + k + half * 16) : B16{};
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 32; h += 16) {
+            const B16 b = *reinterpret_cast<const B16 *>(&xs[wave * 16 + (lane & 15)][h]);
+#pragma unroll
+            for (int s = 0; s < kHC; s++) {
+                const B16 a = *reinterpret_cast<const B16 *>(&ws[s * 16 + (lane & 15)][h]);
+                acc[s]      = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b, a, acc[s]);
+            }
+        }
+        __syncthreads();
+    }
+    const int c = base + (lane & 15);
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int t = wave * 16 + 2 * i + lane / 16;
+        if (t < tokens) {
+            float sum = 0;
+#pragma unroll
+            for (int s = 0; s < kHC; s++) {
+                float v = __uint_as_float(uint32_t(xn[t * kHCDim + s * kDim + c]) << 16);
+                sum     = fmaf(v, 1.f / (1.f + expf(-acc[s][i])), sum);
+            }
+            out[t * kDim + c] = f32_to_bf16_rne(0.25f * sum);
+        }
+    }
+}
+
 // Project 128 tokens by 128 rows. Assign all projections for a given
 // (token, channel) to one wave so the epilogue can consume FP32 accumulators
 // directly. HC groups four 32-row strips; shared gate/up groups two 64-row strips.
