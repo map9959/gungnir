@@ -149,6 +149,11 @@ Concurrent PLE reads, wide routed decode and BF16 register-streaming prefill
 cleared the four HTTP throughput milestones. Bounded narrow greedy screening
 remains opt-in. Loom throughput and independent CPU parity remain open.
 
+### Phase 16 — [Component comparisons and repeated decode costs](phase16.md) (In progress)
+
+Isolate the remaining comparison gaps and test routed decode, hyperconnections,
+sparse attention, scheduling and GDN changes alongside a forensic bug review.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
