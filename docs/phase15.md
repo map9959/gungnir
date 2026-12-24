@@ -1,5 +1,8 @@
 # Phase 15: Qwen4 performance experiments
 
+The [follow-up audit](phase15-audit.md) breaks down the remaining Loom
+gap, traces the two greedy discrepancies and measures peak loader RSS.
+
 ## Final HTTP panel
 
 On `gfx1151`, Release, original Q4_K_XL, FP16 KV and default verification,
