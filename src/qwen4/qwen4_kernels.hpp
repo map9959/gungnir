@@ -3518,6 +3518,8 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
         g_s[tid]              = expf(sp * decay_a[h]);
         b_s[tid]              = 1.0f / (1.0f + expf(-beta_raw));
     }
+    // All waves must sample the same count before wave 0 can clear it on a flush.
+    const int rc = r_cnt ? r_cnt[h] : 0;
     __syncthreads();
 
     float4 *  sp_base = reinterpret_cast<float4 *>(state + size_t(h) * 128 * 128);
@@ -3531,7 +3533,6 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
     }
 
     // Phase 1.5: Fold any committed deferred ring entries in registers; lazily flush committed base state if rc >= 5.
-    const int rc = r_cnt ? r_cnt[h] : 0;
     if (rc > 0) {
         const float4 * rk_base = reinterpret_cast<const float4 *>(r_k + size_t(kh) * 128) + lane;
         const float *  rv_base = r_v + size_t(h) * 128 + c0;
@@ -3779,6 +3780,8 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommi
 
     // 2. Append to deferred ring if it fits; otherwise fold ring + accepted tokens directly into gdn_state.
     const int rc = r_cnt[part * 8];
+    // Wave 0 advances this same counter. Late waves must not append at the new offset.
+    __syncthreads();
     if (rc + n <= kGdnRingCap) {
         for (int t = 0; t < n; ++t) {
             const float * src_k                    = l_conv + size_t(roff + t) * 8192 + 2048 + size_t(part) * 512;
@@ -3896,6 +3899,7 @@ __global__ __launch_bounds__(512) void qwen4_gdn_ring_flush_kernel(float * __res
     const int layer = int(blockIdx.y);
     int *     r_cnt = ring_cnt_bank + size_t(layer) * 32;
     const int rc    = r_cnt[h];
+    __syncthreads();  // Read the count in every wave before thread 0 resets it.
     if (rc <= 0) {
         return;
     }
