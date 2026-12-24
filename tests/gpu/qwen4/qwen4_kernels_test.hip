@@ -1357,9 +1357,11 @@ void test_router_bf16_fused() {
     // Keep full FP32 precision (non-zero low 16 bits) in activations x.
     std::vector<float> h_x1(kMaxARRows * kDim), h_x2(kMaxARRows * kDim);
     for (size_t i = 0; i < h_x1.size(); ++i) {
-        h_x1[i] = 0.5f * det(int(i) + 37) + 1.234567e-3f * float((i % 17) - 8);
-        h_x2[i] = -0.35f * det(int(i) + 73) + 2.345678e-3f * float((i % 19) - 9);
+        h_x1[i] = 0.5f * det(int(i) + 37) + 1.234567e-3f * float(int(i % 17) - 8);
+        h_x2[i] = -0.35f * det(int(i) + 73) + 2.345678e-3f * float(int(i % 19) - 9);
     }
+    // Exercise the lowest-ID tie break in every specialization.
+    std::fill_n(h_x2.begin(), kDim, 0.f);
 
     float *        d_wr_ref = nullptr, *d_ws_ref = nullptr;
     float *        d_wr_pack = nullptr, *d_ws_pack = nullptr;
@@ -1494,6 +1496,13 @@ void test_router_bf16_fused() {
                 check_hip(hipMemcpy(got_s.data(), d_os_got, size_t(width) * 4, hipMemcpyDeviceToHost), "got s");
                 check_hip(hipMemcpy(got_id.data(), d_id_got, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "got id");
                 check_hip(hipMemcpy(got_w.data(), d_w_got, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "got w");
+                if (pass == 1) {
+                    for (int k = 0; k < 8; ++k) {
+                        if (got_id[k] != k || got_w[k] != 0.125f) {
+                            throw std::runtime_error("fused router uniform tie mismatch");
+                        }
+                    }
+                }
 
                 if (std::memcmp(ref_r.data(), got_r.data(), size_t(width) * 256 * 4) != 0) {
                     throw std::runtime_error("fused BF16 router logits not 0-ULP exact at width " +
