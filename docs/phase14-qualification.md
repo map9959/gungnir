@@ -49,6 +49,7 @@ changed arithmetic. Each set has 704 positions.
 |---|---|---|---|
 | Phase 12 | .004567 / .024818 / 690 | .001632 / .006448 / 700 | .005494 / .015935 / 700 |
 | GUNG-351 routed WMMA | .003938 / .020751 / 688 | .001596 / .005128 / 698 | .004398 / .016445 / 699 |
+| GUNG-352 dense WMMA | .003094 / .016565 / 692 | .001254 / .004921 / 701 | .004419 / .014618 / 699 |
 | GUNG-356 prefill MoE | .004844 / .025612 / 687 | .001656 / .005367 / 702 | .005212 / .015074 / 699 |
 
 - **GUNG-351:** Width-eight median cycle time fell from 37.154 to
@@ -61,6 +62,18 @@ changed arithmetic. Each set has 704 positions.
   other predictions changed while both paths disagreed with the reference.
   The source greedy prefix shortened from 367 to 164. This cached
   single-token test exercises a different kernel from wide verification.
+- **GUNG-352:** All six KL metrics improved and overall forced matches
+  rose from 2,090 to 2,092. Ledger lost one net match. The two new
+  misses picked the FP32 runner-up at the fifth- and sixth-smallest
+  margins. Exploratory ABBA showed +3.3% essay and +6.2% width-eight
+  throughput with acceptance changes and some major faults. See
+  `docs/GUNG-352.md` on `p14-352` (`ddf6ba9`).
+- **GDN fix cross-check:** Applying `b4ca8dd` independently to both
+  WMMA branches reproduced the frozen essay prefixes: 31/300 routed,
+  48/300 dense, 300/300 with each selector disabled. These are lengths
+  before the first mismatch. The oracle's top-k KL measures only the
+  prompt's final logits. All four configurations passed wide rollback
+  with zero post-rollback AR KL.
 - **GUNG-356:** Median native TTFT fell from 3,353 to 3,003 ms at 8K
   and 15,344 to 13,801 ms at 32K. Story regressed on all three metrics,
   source mean KL rose and ledger lost one match. The frozen essay
