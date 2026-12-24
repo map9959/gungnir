@@ -9,9 +9,9 @@ default zero confidence floor unless a control explicitly changes them.
 
 | Ticket | Question |
 |---|---|
-| GUNG-374 | How much does MTP proposal cost per round, including the head and KV catch-up? |
-| GUNG-375 | What is the cost of the shared expert after separating fused router and combine work? |
-| GUNG-376 | How much PLE work is exposed to decode on warm and changing prompts? |
+| [GUNG-374](phase16-draft.md) | Solo MTP proposal: 0.871 vs 0.901 ms/round. Both banks contain the same 65,812 IDs. |
+| [GUNG-375](phase16-shared.md) | Shared expert and combine: 1.005 vs 0.895 ms at narrow widths. The larger gap is 8K gate/up: 87.2 vs 50.4 ms. |
+| [GUNG-376](phase16-ple.md) | Solo PLE projections: 0.189 vs 0.202 ms. The 32K trace shows 1.43 s between layer 0 and publication across chunks. |
 | GUNG-377 | How much wall time is spent submitting graphs, waiting for results and handling new shapes? |
 | GUNG-378 | Which scratch buffers are simultaneously live, and how large is the working set? |
 

@@ -62,12 +62,14 @@ cannot supply the missing M4 round time.
   adding the immediately following stage 2 gives the table values.
   Both grids have 515 groups of 256 threads. `mode-mtp.json` reports
   `draft_vocab=65536`; that setting and launch geometry alone cannot
-  establish the exact special-token set. Installed Loom `mtp_compact_head`
-  uses 65,812 physical Q4_0 rows (65,536 common + 276 tail, 1,152 bytes
-  each). Its greedy M1/M4 kernels produce partials; `head.loom` launches
+  establish the exact special-token set. Cross-checking `special_start`
+  in `qwen4_engine.hip` against installed `mtp_compact_head_weights.loom`
+  confirms both banks use IDs 0–65,535 and 248,044–248,319: 65,812 physical
+  Q4_0 rows of 1,152 bytes each. Loom's greedy M1/M4 kernels produce
+  partials; `head.loom` launches
   a separate reduction for winner and probability. The audit does not
-  itemize that reduction. Equal vocabulary, confidence work and reduction
-  boundaries remain unverified. Target LM heads and load-time conversion
+  itemize that reduction. Confidence work and reduction boundaries remain
+  unmatched. Target LM heads and load-time conversion
   are outside these draft figures.
 
 ## Longer control and provenance
