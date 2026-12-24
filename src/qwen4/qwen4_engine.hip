@@ -784,7 +784,9 @@ struct Qwen4Engine::Impl {
     CompactQ4Head mtp_q4_head{};  // Load-time 75.8 MB Q4_0 MTP shortlist (target head untouched)
     TargetScreen  screen{};
 
-    hipStream_t    stream = nullptr;
+    hipStream_t    stream        = nullptr;
+    hipStream_t    router_stream = nullptr;
+    hipEvent_t     router_ready{}, router_finished{};
     TileGraph      tile_graphs[32]{};
     TileGraph      draft_graphs[32]{};
     unsigned       last_dense_mask        = 0;
@@ -943,6 +945,9 @@ struct Qwen4Engine::Impl {
         }
         slots.resize(cfg.parallel);
         hip_check(hipStreamCreate(&stream), "hipStreamCreate");
+        hip_check(hipStreamCreateWithFlags(&router_stream, hipStreamNonBlocking), "router stream");
+        hip_check(hipEventCreateWithFlags(&router_ready, hipEventDisableTiming), "router ready");
+        hip_check(hipEventCreateWithFlags(&router_finished, hipEventDisableTiming), "router finished");
 
         rms_eps             = static_cast<float>(gguf.kv_double("qwen4exp.attention.layer_norm_rms_epsilon", 1.0e-6));
         freq_base           = static_cast<float>(gguf.kv_double("qwen4exp.rope.freq_base", 10000000.0));
@@ -1641,6 +1646,9 @@ struct Qwen4Engine::Impl {
         if (stream) {
             (void) hipStreamSynchronize(stream);
             (void) hipStreamDestroy(stream);
+            (void) hipStreamDestroy(router_stream);
+            (void) hipEventDestroy(router_ready);
+            (void) hipEventDestroy(router_finished);
         }
         for (int b = 0; b < 2; ++b) {
             if (ple_uploaded[b]) {
@@ -2517,7 +2525,7 @@ struct Qwen4Engine::Impl {
             <<<kDim / 8, 256, 0, stream>>>(w, d_sa_q8, d_sa_d, d_block_out, {}, nullptr, d_eo, d_top_w, d_sh_router);
     }
 
-    void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens) {
+    void run_ffn_decode(const Qwen4LayerWeights & lw, int n_tokens, bool overlap_router = false) {
         auto supported = [](Matrix w) {
             return w.type >= 12 && w.type <= 14;
         };
@@ -2525,7 +2533,7 @@ struct Qwen4Engine::Impl {
         const bool fused_bf16_router = (lw.router.type == GGML_TYPE_BF16 && lw.shared_router.type == GGML_TYPE_BF16 &&
                                         n_tokens >= 1 && n_tokens <= kMaxARRows);
         if (grouped) {
-            run_ffn_tile(lw, 0, n_tokens, true);
+            run_ffn_tile(lw, 0, n_tokens, true, overlap_router);
             if (!fused_bf16_router) {
                 if (n_tokens <= 8) {
                     route_and_group<<<1, n_tokens * 32, 0, stream>>>(d_router, d_top_ids, d_top_w, d_groups);
@@ -2566,12 +2574,12 @@ struct Qwen4Engine::Impl {
                 d_eo, d_top_w, d_so, d_sh_router, d_block_out, n_tokens);
         } else {
             for (int r = 0; r < n_tokens; r += 4) {
-                run_ffn_tile(lw, r, std::min(4, n_tokens - r), false);
+                run_ffn_tile(lw, r, std::min(4, n_tokens - r), false, false);
             }
         }
     }
 
-    void run_ffn_tile(const Qwen4LayerWeights & lw, int first, int n_tokens, bool grouped) {
+    void run_ffn_tile(const Qwen4LayerWeights & lw, int first, int n_tokens, bool grouped, bool overlap_router) {
         const auto * ctrl  = tile_control(n_tokens);
         const auto * mixed = d_mixed + first * kDim;
         const auto * q     = d_mixed_q8 + first * kDim;
@@ -2584,10 +2592,22 @@ struct Qwen4Engine::Impl {
         const bool fused_t1          = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
         const bool fused_bf16_router = (lw.router.type == GGML_TYPE_BF16 && lw.shared_router.type == GGML_TYPE_BF16 &&
                                         n_tokens >= 1 && n_tokens <= kMaxARRows);
+        // Both branches consume the completed HC mix. Router outputs and arrival counters
+        // are separate from shared gate/up scratch. Rejoin before routed gate/up reads groups.
+        const bool fork = overlap_router && grouped && fused_bf16_router && n_tokens <= 4 && lw.sh_gate.type == 8 &&
+                          lw.sh_up.type == 8 && combine_shared_down(lw.sh_down, n_tokens);
+        if (fork) {
+            hip_check(hipEventRecord(router_ready, stream), "router fork");
+            hip_check(hipStreamWaitEvent(router_stream, router_ready, 0), "router wait");
+        }
         if (fused_bf16_router) {
             if (grouped) {
                 launch_qwen4_router_bf16_fused<true>(lw.router, lw.shared_router, mixed, d_router, d_sh_router,
-                                                     d_top_ids, d_top_w, d_groups, d_router_done, n_tokens, stream);
+                                                     d_top_ids, d_top_w, d_groups, d_router_done, n_tokens,
+                                                     fork ? router_stream : stream);
+                if (fork) {
+                    hip_check(hipEventRecord(router_finished, router_stream), "router done");
+                }
             } else {
                 launch_qwen4_router_bf16_fused<false>(lw.router, lw.shared_router, mixed, d_router, d_sh_router,
                                                       d_top_ids, d_top_w, nullptr, d_router_done, n_tokens, stream);
@@ -2634,6 +2654,9 @@ struct Qwen4Engine::Impl {
             project_dense(lw.sh_up, q, scale, d_su, n_tokens);
             qwen4_silu_mul_quant_kernel<<<(n_tokens * 16 + 7) / 8, 256, 0, stream>>>(d_sg, d_su, d_sa_q8, d_sa_d,
                                                                                      n_tokens * 16);
+        }
+        if (fork) {
+            hip_check(hipStreamWaitEvent(stream, router_finished, 0), "router join");
         }
         if (!grouped || !combine_shared_down(lw.sh_down, n_tokens)) {
             project_dense(lw.sh_down, d_sa_q8, d_sa_d, d_so, n_tokens);
@@ -2956,7 +2979,7 @@ struct Qwen4Engine::Impl {
             }
 
             run_hc_mix_decode(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, true, n_tokens);
-            run_ffn_decode(lw, n_tokens);
+            run_ffn_decode(lw, n_tokens, !tile && want_logits && deferred_gdn);
 
             // PLE and the trunk snapshot need the raw update before the next mix.
             if (i + 1 == n_layers || layers[i + 1].has_ple) {
