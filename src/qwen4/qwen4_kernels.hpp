@@ -2762,18 +2762,29 @@ __global__ void qwen4_draft_ids(const float * logits, int32_t * ids, int prefix,
 
 // Fast Q6_K GEMV for T=1..4 dense/lm_head projections: 0 LDS, 32-bit memcpy loads, sudot4.
 // Grid: (w.rows + 3) / 4, Block: 128 (4 waves = 4 output rows/CTA).
-template <int T, bool Gather = false>
+template <int T, bool Gather = false, bool Screen = false>
 __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
                                                              const int8_t * __restrict__ x_q8,
                                                              const float * __restrict__ x_d,
                                                              float * __restrict__ out,
                                                              const int32_t * ids    = nullptr,
-                                                             int             prefix = 0) {
+                                                             int             prefix = 0,
+                                                             const uint8_t * open   = nullptr) {
     const int wave = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int row  = int(blockIdx.x) * 4 + wave;
     if (row >= w.rows) {
         return;
+    }
+    if constexpr (Screen) {
+        if (!open[row]) {
+            if (lane == 0) {
+                for (int t = 0; t < T; ++t) {
+                    out[t * w.rows + row] = -INFINITY;
+                }
+            }
+            return;
+        }
     }
     const int             n_blocks = w.cols >> 8;
     const int             groups   = w.cols >> 5;
@@ -5884,11 +5895,13 @@ struct CompactQ4Head {
 
 // Load-time Q6_K -> split-scale 16B-aligned Q4_0 conversion for the MTP draft shortlist.
 // Grid: total_rows, Block: 64 (1 thread per 32-element block of K = 2,048).
+template <bool Screen = false>
 __global__ __launch_bounds__(64) void qwen4_prepare_mtp_q4_0_head_kernel(const unsigned char * __restrict__ src_q6k,
                                                                          unsigned char * __restrict__ dst_q4,
-                                                                         int total_rows,
-                                                                         int prefix_rows,
-                                                                         int skip_rows) {
+                                                                         int     total_rows,
+                                                                         int     prefix_rows,
+                                                                         int     skip_rows,
+                                                                         float * radius = nullptr) {
     const int row = int(blockIdx.x);
     const int b   = int(threadIdx.x);
     if (row >= total_rows || b >= 64) {
@@ -5939,6 +5952,30 @@ __global__ __launch_bounds__(64) void qwen4_prepare_mtp_q4_0_head_kernel(const u
     std::memcpy(&p4, packed, 16);
     *reinterpret_cast<uint4 *>(row_dst + size_t(b) * 16)          = p4;
     *reinterpret_cast<uint16_t *>(row_dst + 1024 + size_t(b) * 2) = __half_as_ushort(dh);
+    if constexpr (Screen) {
+        // Include the actual rounded half scale and packed codes. Bound the
+        // unsigned-dot + offset expansion by (15 + 8) * |dh| per element.
+        float err = 0, mag = 0;
+        for (int j = 0; j < 32; ++j) {
+            const int   code = (packed[j & 15] >> (j >= 16 ? 4 : 0)) & 15;
+            const float diff = v[j] - (code - 8) * dh_f;
+            err += diff * diff;
+            mag += v[j] * v[j];
+        }
+        mag += 32.f * 529.f * dh_f * dh_f;
+        __shared__ float2 halves[2];
+        err = q4_wave_sum(err);
+        mag = q4_wave_sum(mag);
+        if (!(b & 31)) {
+            halves[b >> 5] = make_float2(err, mag);
+        }
+        __syncthreads();
+        if (!b) {
+            const float e = sqrtf(halves[0].x + halves[1].x);
+            const float m = sqrtf(halves[0].y + halves[1].y);
+            radius[row]   = (e + 0x1p-17f * m) * (1.f + 0x1p-14f);
+        }
+    }
 }
 
 __device__ __forceinline__ int q4_0_dot32_s8(uint4 packed, const uint32_t x_lo[4], const uint32_t x_hi[4]) {
@@ -5983,13 +6020,14 @@ __device__ __forceinline__ void q4_0_merge_row(float &   best_val,
 // Fused M=1..4 split-scale Q4_0 compact MTP draft head + online-softmax argmax stage 1.
 // Eliminates global logit write/readback and separate argmax_stage1 launch.
 // Grid: (total_rows + 127) / 128, Block: 256 (8 waves x 16 rows/wave = 128 rows/WG).
-template <int T, bool ComputeProb>
+template <int T, bool ComputeProb, bool Screen = false>
 __global__ __launch_bounds__(256) void qwen4_mtp_q4_0_head_argmax_kernel(CompactQ4Head head,
                                                                          const int8_t * __restrict__ x_q8,
                                                                          const float * __restrict__ x_d,
                                                                          float * __restrict__ part_val,
                                                                          int32_t * __restrict__ part_idx,
-                                                                         float * __restrict__ part_sum) {
+                                                                         float * __restrict__ part_sum,
+                                                                         float * coarse = nullptr) {
     static_assert(T >= 1 && T <= 4, "T must be 1..4");
     const int    tid      = int(threadIdx.x);
     const int    wave     = tid >> 5;
@@ -6056,6 +6094,9 @@ __global__ __launch_bounds__(256) void qwen4_mtp_q4_0_head_argmax_kernel(Compact
                 const float part  = fmaf(dw1, fmaf(float(dot1), dx1, off1), v0);
                 const float logit = q4_wave_sum(part);
                 if (lane == 0) {
+                    if constexpr (Screen) {
+                        coarse[wave_row + r] = logit;
+                    }
                     q4_0_merge_row<ComputeProb>(best_val, best_id, sum_exp, logit, wave_row + r);
                 }
                 p0   = np0;
@@ -6082,6 +6123,9 @@ __global__ __launch_bounds__(256) void qwen4_mtp_q4_0_head_argmax_kernel(Compact
                 const float           part  = fmaf(dw1, fmaf(float(dot1), dx1, off1), v0);
                 const float           logit = q4_wave_sum(part);
                 if (lane == 0) {
+                    if constexpr (Screen) {
+                        coarse[row] = logit;
+                    }
                     q4_0_merge_row<ComputeProb>(best_val, best_id, sum_exp, logit, row);
                 }
             }
@@ -6218,6 +6262,8 @@ __global__ __launch_bounds__(256) void qwen4_mtp_q4_0_head_argmax_kernel(Compact
                 val += __shfl_xor(val, 1, 32);
             }
             if (bt_lead) {
+                if constexpr (Screen)
+                    coarse[bt_tok * head.rows + row] = val;
                 q4_0_merge_row<ComputeProb>(best_val, best_id, sum_exp, val, row);
             }
         };
@@ -6344,6 +6390,78 @@ inline void dispatch_mtp_q4_0_head_argmax(CompactQ4Head  head,
     }
     qwen4_argmax_stage2_kernel<ComputeProb><<<n_tokens, 256, 0, stream>>>(
         part_val, part_idx, out_id, chunks, ComputeProb ? part_sum : nullptr, ComputeProb ? out_prob : nullptr);
+}
+
+// Greedy verification only. See docs/phase15-screen.md for the error budget.
+struct TargetScreen {
+    CompactQ4Head bank{};
+    float *       radius  = nullptr;
+    uint8_t *     open    = nullptr;
+    float *       scratch = nullptr;  // [T,T] gathered scores followed by T activation norms
+};
+
+__global__ void screen_q8_norm(const int8_t * q, const float * d, float * norms) {
+    const int lane = threadIdx.x;
+    float     ss   = 0;
+    for (int g = lane; g < 64; g += 32) {
+        const int      b    = blockIdx.x * 64 + g;
+        const float    s    = fabsf(d[b]);
+        // Bit test also catches subnormal scales in flush-to-zero mode.
+        const unsigned bits = __float_as_uint(d[b]) & 0x7fffffff;
+        if (bits && (bits < __float_as_uint(0x1p-40f) || bits > __float_as_uint(0x1p40f))) {
+            ss = INFINITY;
+        }
+        int sq = 0;
+        for (int j = 0; j < 32; ++j) {
+            const int v = q[b * 32 + j];
+            sq += v * v;
+        }
+        ss += s * s * float(sq);
+    }
+    ss = q4_wave_sum(ss);
+    if (!lane) {
+        norms[blockIdx.x] = sqrtf(ss) * (1.f + 0x1p-14f);
+    }
+}
+
+template <int T> __global__ void screen_candidates(TargetScreen screen, const float * coarse) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= screen.bank.rows) {
+        return;
+    }
+    bool keep = false;
+    for (int t = 0; t < T; ++t) {
+        const float a = screen.scratch[t * T + t];
+        const float x = screen.scratch[T * T + t];
+        const float c = coarse[t * screen.bank.rows + i];
+        // One RN operation is monotone against the representable anchor.
+        const float u = fmaf(screen.radius[i], x, c);
+        keep |= !isfinite(a) || !isfinite(c) || !isfinite(u) || !(u < a);
+    }
+    screen.open[i] = keep;
+}
+
+template <int T>
+inline void screen_target(TargetScreen   screen,
+                          Matrix         w,
+                          const int8_t * q,
+                          const float *  d,
+                          float *        logits,
+                          float *        pv,
+                          int32_t *      pi,
+                          int32_t *      ids,
+                          hipStream_t    stream) {
+    const int chunks = screen.bank.chunks();
+    qwen4_mtp_q4_0_head_argmax_kernel<T, false, true>
+        <<<chunks, 256, 0, stream>>>(screen.bank, q, d, pv, pi, nullptr, logits);
+    qwen4_argmax_stage2_kernel<<<T, 256, 0, stream>>>(pv, pi, ids, chunks);
+    Matrix anchors = w;
+    anchors.rows   = T;
+    qwen4_q6k_gemv_kernel<T, true><<<1, 128, 0, stream>>>(anchors, q, d, screen.scratch, ids);
+    screen_q8_norm<<<T, 32, 0, stream>>>(q, d, screen.scratch + T * T);
+    screen_candidates<T><<<(w.rows + 255) / 256, 256, 0, stream>>>(screen, logits);
+    qwen4_q6k_gemv_kernel<T, false, true>
+        <<<(w.rows + 3) / 4, 128, 0, stream>>>(w, q, d, logits, nullptr, 0, screen.open);
 }
 
 __global__ __launch_bounds__(32) void qwen4_scatter_draft_tokens_kernel(const int32_t * __restrict__ src,

@@ -77,6 +77,97 @@ void quantize_q8_1_host(const float * src, int8_t * dst_q, float * dst_d, int ro
     }
 }
 
+template <int T> void test_screen() {
+    constexpr int        rows = 513, blocks = 8, stride = blocks * 210;
+    std::mt19937         rng(363);
+    std::vector<uint8_t> w(rows * stride);
+    for (int b = 0; b < rows * blocks; ++b) {
+        auto * p = w.data() + b * 210;
+        for (int j = 0; j < 208; ++j) {
+            p[j] = uint8_t(rng());
+        }
+        p[208] = 0;
+        p[209] = 4;
+    }
+    // Two equal, well-separated maxima across different argmax partitions.
+    for (int b = 0; b < blocks; ++b) {
+        auto * p = w.data() + stride + b * 210;
+        std::fill_n(p, 192, 255);
+        std::fill_n(p + 192, 16, 127);
+    }
+    std::copy_n(w.data() + stride, stride, w.data() + 512 * stride);
+    Buffer<uint8_t> weights(w.size()), bank(rows * 1152), open(rows);
+    Buffer<float>   radius(rows), scratch(20), scales(T * 64), scores(T * rows), pv(T * kParts);
+    Buffer<int8_t>  input(T * 2048);
+    Buffer<int32_t> pi(T * kParts), ids(T);
+    Matrix          mw{ weights.ptr, 14, 2048, rows, 1, 0 };
+    TargetScreen    screen{
+           { bank.ptr, rows, rows, 0 },
+           radius.ptr, open.ptr, scratch.ptr
+    };
+    check(hipMemcpy(weights.ptr, w.data(), w.size(), hipMemcpyHostToDevice));
+    qwen4_prepare_mtp_q4_0_head_kernel<true><<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
+    for (int mode = 0; mode < 8; ++mode) {
+        std::vector<int8_t> q(T * 2048, 127);
+        std::vector<float>  d(T * 64, mode == 1 ? 3.f : 1.f);
+        if (mode == 2) {
+            for (auto & v : q) {
+                v = int8_t(rng());
+            }
+        }
+        if (mode == 3) {
+            std::fill(q.begin(), q.end(), 0);
+        }
+        if (mode == 4) {
+            d[0] = 0x1p-50f;
+        }
+        if (mode == 5) {
+            d[0] = 0x1p50f;
+        }
+        if (mode == 6) {
+            d[0] = NAN;
+        }
+        if (mode == 7) {
+            // 31 -> 30 rounds to the same Q4 code. The smaller ID wins
+            // the coarse tie but must lose when the survivor is rescored.
+            --w[stride];
+            check(hipMemcpy(weights.ptr, w.data(), w.size(), hipMemcpyHostToDevice));
+            qwen4_prepare_mtp_q4_0_head_kernel<true><<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
+        }
+        check(hipMemcpy(input.ptr, q.data(), q.size(), hipMemcpyHostToDevice));
+        check(hipMemcpy(scales.ptr, d.data(), d.size() * 4, hipMemcpyHostToDevice));
+        auto argmax = [&] {
+            qwen4_argmax_stage1_kernel<<<dim3(kParts, T), 256>>>(scores.ptr, pv.ptr, pi.ptr, rows);
+            qwen4_argmax_stage2_kernel<<<T, 256>>>(pv.ptr, pi.ptr, ids.ptr, kParts);
+            std::vector<int32_t> result(T);
+            check(hipMemcpy(result.data(), ids.ptr, T * 4, hipMemcpyDeviceToHost));
+            return result;
+        };
+        qwen4_q6k_gemv_kernel<T><<<(rows + 3) / 4, 128>>>(mw, input.ptr, scales.ptr, scores.ptr);
+        const auto         ref = argmax();
+        std::vector<float> exact(T * rows), got(T * rows);
+        check(hipMemcpy(exact.data(), scores.ptr, exact.size() * 4, hipMemcpyDeviceToHost));
+        screen_target<T>(screen, mw, input.ptr, scales.ptr, scores.ptr, pv.ptr, pi.ptr, ids.ptr, nullptr);
+        if (argmax() != ref) {
+            throw std::runtime_error("screen winner mismatch");
+        }
+        check(hipMemcpy(got.data(), scores.ptr, got.size() * 4, hipMemcpyDeviceToHost));
+        std::vector<uint8_t> mask(rows);
+        check(hipMemcpy(mask.data(), open.ptr, rows, hipMemcpyDeviceToHost));
+        const int count = std::count(mask.begin(), mask.end(), 1);
+        if ((mode < 2 && (count == rows || !mask[1] || !mask[512] || ref[0] != 1)) ||
+            (mode >= 3 && mode <= 6 && count != rows) || (mode == 7 && (ref[0] != 512 || !mask[512]))) {
+            throw std::runtime_error("screen tie or fallback failure");
+        }
+        for (int i = 0; i < T * rows; ++i) {
+            const float want = mask[i % rows] ? exact[i] : -INFINITY;
+            if (got[i] != want && !(std::isnan(want) && std::isnan(got[i]))) {
+                throw std::runtime_error("screen survivor mismatch");
+            }
+        }
+    }
+}
+
 void run_correctness(int rows, int cols) {
     std::mt19937         rng(348);
     const int            blocks = cols / 256;
@@ -257,6 +348,10 @@ void run_correctness(int rows, int cols) {
 }  // namespace
 
 int main() {
+    test_screen<1>();
+    test_screen<2>();
+    test_screen<3>();
+    test_screen<4>();
     run_correctness(19, 256);
     run_correctness(37, 256);
     run_correctness(248320, 2048);

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -745,6 +746,7 @@ struct Qwen4Engine::Impl {
     int32_t *                  d_argmax         = nullptr;  // [dec]
 
     CompactQ4Head mtp_q4_head{};  // Load-time 75.8 MB Q4_0 MTP shortlist (target head untouched)
+    TargetScreen  screen{};
 
     hipStream_t    stream = nullptr;
     TileGraph      tile_graphs[32]{};
@@ -1285,7 +1287,20 @@ struct Qwen4Engine::Impl {
             hip_check(hipGetLastError(), "prepare mtp q4_0 head");
             hip_check(hipStreamSynchronize(stream), "prepare mtp q4_0 head sync");
         }
-        const int amx_parts = std::max(kHeadParts, mtp_q4_head.chunks());
+        const char * opt = std::getenv("GUNGNIR_EXPERIMENTAL_TARGET_SCREEN");
+        if (opt && !std::strcmp(opt, "1") && mtp_q4_head.data && head.type == 14 && vocab == 248320 &&
+            cfg.draft_vocab_limit == 65536 && cfg.dflash2_path.empty()) {
+            screen.bank    = { alloc_bytes(size_t(vocab) * 1152), vocab, vocab, 0 };
+            screen.radius  = alloc<float>(vocab);
+            screen.open    = alloc<uint8_t>(vocab);
+            screen.scratch = alloc<float>(20);
+            memory.weights += size_t(vocab) * (1152 + sizeof(float));
+            qwen4_prepare_mtp_q4_0_head_kernel<true><<<vocab, 64, 0, stream>>>(
+                static_cast<const unsigned char *>(head.data), static_cast<unsigned char *>(screen.bank.data), vocab,
+                vocab, 0, screen.radius);
+            hip_check(hipStreamSynchronize(stream), "prepare target screen");
+        }
+        const int amx_parts = std::max({ kHeadParts, mtp_q4_head.chunks(), screen.bank.chunks() });
         d_amx_val           = alloc<float>(dec * amx_parts);
         d_amx_idx           = alloc<int32_t>(dec * amx_parts);
         d_amx_sum           = alloc<float>(dec * amx_parts);
@@ -2724,8 +2739,29 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    void target_head(int rows) {
-        project_dense(head, d_mixed_q8, d_mixed_d, d_logits, rows);
+    template <int T> void screened_head() {
+        screen_target<T>(screen, head, d_mixed_q8, d_mixed_d, d_logits, d_amx_val, d_amx_idx, d_argmax, stream);
+    }
+
+    void target_head(int rows, bool greedy_verify = false) {
+        if (greedy_verify && screen.bank.data && rows <= 4) {
+            switch (rows) {
+                case 1:
+                    screened_head<1>();
+                    break;
+                case 2:
+                    screened_head<2>();
+                    break;
+                case 3:
+                    screened_head<3>();
+                    break;
+                case 4:
+                    screened_head<4>();
+                    break;
+            }
+        } else {
+            project_dense(head, d_mixed_q8, d_mixed_d, d_logits, rows);
+        }
         qwen4_argmax_stage1_kernel<<<dim3(kHeadParts, rows), 256, 0, stream>>>(d_logits, d_amx_val, d_amx_idx, vocab);
         qwen4_argmax_stage2_kernel<<<rows, 256, 0, stream>>>(d_amx_val, d_amx_idx, d_argmax, kHeadParts);
     }
@@ -2860,7 +2896,8 @@ struct Qwen4Engine::Impl {
 
         if (want_logits) {
             run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, n_tokens);
-            target_head(n_tokens);
+            // Only deferred speculative graphs consume just winner IDs.
+            target_head(n_tokens, deferred_gdn);
         }
     }
 
