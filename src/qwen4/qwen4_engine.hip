@@ -2213,8 +2213,8 @@ struct Qwen4Engine::Impl {
                                                                                   n_tokens, freq_base, rms_eps);
         qsa_score_blocks_kernel<<<dim3((complete_blks + 15) / 16, n_tokens), 128, 0, stream>>>(
             idx_q, st.idx_k_blk, d_qsa_scores, base_pos, n_tokens, complete_blks);
-        qsa_select_topk_kernel<<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, base_pos, n_tokens,
-                                                             complete_blks);
+        qsa_select_topk_kernel<true, true>
+            <<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, base_pos, n_tokens, complete_blks);
         uint16_t *   out_bf16  = d_out4k_bf16 + size_t(row) * 4096;
         if (grouped) {
             auto *       u_blks     = reinterpret_cast<int32_t *>(d_sparse_work);

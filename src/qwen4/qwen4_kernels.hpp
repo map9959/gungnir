@@ -4287,6 +4287,7 @@ __global__ __launch_bounds__(128) void qsa_score_blocks_kernel(const float * __r
 
 // Select top-512 complete blocks per query token via 4-pass 8-bit LDS radix histogram (bit-exact kth key +
 // deterministic ascending block-ID tie breaking). Shared by prefill (host base_pos) and graphed decode (*d_base_pos).
+template <bool Fuse = false, bool Parallel = false>
 __device__ __forceinline__ void qsa_select_topk_impl(const float * __restrict__ scores,
                                                      int32_t * __restrict__ sel_kv,
                                                      int32_t * __restrict__ sel_counts,
@@ -4337,7 +4338,38 @@ __device__ __forceinline__ void qsa_select_topk_impl(const float * __restrict__ 
             }
         }
         __syncthreads();
-        if (tid == 0) {
+        if constexpr (Parallel) {
+            // Each lane in wave zero owns eight descending bins. Only the
+            // lane straddling the requested rank publishes a digit.
+            if (wave == 0) {
+                const int hi = 255 - 8 * lane;
+                int       bins[8], sum = 0;
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    bins[i] = hist[hi - i];
+                    sum += bins[i];
+                }
+                int scan = sum;
+#pragma unroll
+                for (int offset = 1; offset < 32; offset *= 2) {
+                    const int add = __shfl_up(scan, offset);
+                    if (lane >= offset) {
+                        scan += add;
+                    }
+                }
+                int rank = remaining - (scan - sum);
+                if (rank > 0 && rank <= sum) {
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        if (rank > 0 && rank <= bins[i]) {
+                            counts[0] = hi - i;
+                            counts[1] = rank;
+                        }
+                        rank -= bins[i];
+                    }
+                }
+            }
+        } else if (tid == 0) {
             int acc    = 0;
             int chosen = 0;
             for (int k = 255; k >= 0; --k) {
@@ -4358,6 +4390,53 @@ __device__ __forceinline__ void qsa_select_topk_impl(const float * __restrict__ 
         __syncthreads();
     }
     const uint32_t threshold = prefix;
+
+    // After the final radix digit, remaining is exactly the number of
+    // threshold ties needed. Emit both partitions in a single stable scan.
+    if constexpr (Fuse) {
+        __shared__ int ties[8], tie_base;
+        if (!tid) {
+            total_selected = 0;
+            tie_base       = kQSAMaxBlks - remaining;
+        }
+        __syncthreads();
+        for (int base = 0; base < complete; base += 256) {
+            const int      b   = base + tid;
+            const uint32_t key = b < complete ? __float_as_uint(sc[b]) & 0x7fffffffu : 0u;
+            const unsigned gt  = unsigned(__ballot(b < complete && key > threshold));
+            const unsigned eq  = unsigned(__ballot(b < complete && key == threshold));
+            if (!lane) {
+                counts[wave] = __popc(gt);
+                ties[wave]   = __popc(eq);
+            }
+            __syncthreads();
+            if (!tid) {
+                for (int w = 0; w < 8; ++w) {
+                    const int g = counts[w], e = ties[w];
+                    counts[w] = total_selected;
+                    ties[w]   = tie_base;
+                    total_selected += g;
+                    tie_base += e;
+                }
+            }
+            __syncthreads();
+            const unsigned before = (1u << lane) - 1;
+            const int slot = key > threshold ? counts[wave] + __popc(gt & before) : ties[wave] + __popc(eq & before);
+            if (b < complete && key >= threshold && slot < kQSAMaxBlks) {
+                for (int j = 0; j < kQSARatio; ++j) {
+                    out[slot * kQSARatio + j] = b * kQSARatio + j;
+                }
+            }
+            __syncthreads();
+        }
+        if (!tid) {
+            for (int j = 0; j < tail_len; ++j) {
+                out[kQSATopK + j] = complete * kQSARatio + j;
+            }
+            sel_counts[t] = kQSATopK + tail_len;
+        }
+        return;
+    }
 
     // Emit in stable block order, then fill ties by ascending block ID.
     if (!tid) {
@@ -4406,13 +4485,14 @@ __device__ __forceinline__ void qsa_select_topk_impl(const float * __restrict__ 
     }
 }
 
+template <bool Fuse = false, bool Parallel = false>
 __global__ __launch_bounds__(256) void qsa_select_topk_kernel(const float * __restrict__ scores,
                                                               int32_t * __restrict__ sel_kv,
                                                               int32_t * __restrict__ sel_counts,
                                                               int base_pos,
                                                               int n_tokens,
                                                               int n_blks) {
-    qsa_select_topk_impl(scores, sel_kv, sel_counts, base_pos, n_tokens, n_blks);
+    qsa_select_topk_impl<Fuse, Parallel>(scores, sel_kv, sel_counts, base_pos, n_tokens, n_blks);
 }
 
 // Device-parameterized QSA kernels for HIP Graph capture above 2,051 tokens (T=1..4 sequential decode).

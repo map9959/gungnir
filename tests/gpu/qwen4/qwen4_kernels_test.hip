@@ -743,7 +743,8 @@ void test_qsa_topk_selection() {
     float *   d_sc  = nullptr;
     int32_t * d_sel = nullptr;
     int32_t * d_cnt = nullptr;
-    check_hip(hipMalloc(&d_sc, h_scores.size() * 4), "qsa sc");
+    constexpr int long_blocks = 8343;
+    check_hip(hipMalloc(&d_sc, long_blocks * 4), "qsa sc");
     check_hip(hipMemcpy(d_sc, h_scores.data(), h_scores.size() * 4, hipMemcpyHostToDevice), "qsa sc h2d");
     check_hip(hipMalloc(&d_sel, size_t(kQSATopK + kQSARatio) * 4), "qsa sel");
     check_hip(hipMalloc(&d_cnt, 4), "qsa cnt");
@@ -771,6 +772,33 @@ void test_qsa_topk_selection() {
         const int expected = i < 4 ? 2396 + i : (i < 2048 ? i - 4 : 2400 + i - 2048);
         if (sel[i] != expected) {
             throw std::runtime_error("unstable QSA tie or tail ordering");
+        }
+    }
+    // Interleave winners with threshold ties spanning several CTA scans.
+    for (int b = 0; b < n_blks; ++b) {
+        h_scores[b] = b % 3 == 0 ? 2.f : (b % 2 ? -0.f : 0.f);
+    }
+    for (int pattern = 0; pattern < 4; ++pattern) {
+        if (pattern) {
+            h_scores.resize(long_blocks);
+            for (int b = 0; b < long_blocks; b++) {
+                h_scores[b] = pattern == 1 ? std::fabs(det(b + 37)) : pattern == 2 ? 0.f : float((b * 59) % 997);
+            }
+        }
+        const int blocks = int(h_scores.size());
+        check_hip(hipMemcpy(d_sc, h_scores.data(), h_scores.size() * 4, hipMemcpyHostToDevice), "mixed scores");
+        for (int tail = 0; tail < 4; ++tail) {
+            const int pos = blocks * 4 + tail - 1;
+            qsa_select_topk_kernel<<<1, 256>>>(d_sc, d_sel, d_cnt, pos, 1, blocks);
+            check_hip(hipMemcpy(sel.data(), d_sel, sel.size() * 4, hipMemcpyDeviceToHost), "reference partition");
+            std::vector<int32_t> fused(sel.size());
+            check_hip(hipMemset(d_sel, 0xff, sel.size() * 4), "poison partition");
+            qsa_select_topk_kernel<true, true><<<1, 256>>>(d_sc, d_sel, d_cnt, pos, 1, blocks);
+            check_hip(hipMemcpy(fused.data(), d_sel, sel.size() * 4, hipMemcpyDeviceToHost), "fused partition");
+            check_hip(hipMemcpy(&cnt, d_cnt, 4, hipMemcpyDeviceToHost), "partition count");
+            if (cnt != kQSATopK + tail || !std::equal(sel.begin(), sel.begin() + cnt, fused.begin())) {
+                throw std::runtime_error("QSA fused partition mismatch");
+            }
         }
     }
     (void) hipFree(d_sc);
