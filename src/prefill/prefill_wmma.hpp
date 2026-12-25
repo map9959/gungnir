@@ -27,11 +27,13 @@ struct U4x2 {
     uint4 hi;
 };
 
-inline constexpr int MaxBlockRows = 4096;
+inline constexpr int MaxBlockRows = 8192;
 inline constexpr int MaxExperts   = 256;
 inline constexpr int TopK         = 8;
-inline constexpr int MaxPairs     = MaxBlockRows * TopK;         // 32768
-inline constexpr int MaxMoETiles  = MaxExperts + MaxPairs / 32;  // <= 1280
+inline constexpr int MaxPairs     = MaxBlockRows * TopK;
+inline constexpr int MaxMoETiles  = MaxExperts + MaxPairs / 32;
+// Only nonempty tiles store a start. The one-past-end offset stays in int.
+static_assert(MaxPairs - 1 <= 65535);
 
 struct MoETile {
     uint16_t expert;

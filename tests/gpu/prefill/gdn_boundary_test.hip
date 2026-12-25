@@ -34,7 +34,7 @@ constexpr int history_size = channels * 3, state_size = values * 128;
 int main() try {
     // A workspace sized for long, ordered scans must also fit every
     // shorter continuation, including the separate raw gate at 64.
-    for (int n : { 64, 65, 80, 96, 3840, 4047, 4096 }) {
+    for (int n : { 64, 65, 80, 96, 3840, 4047, 4096, 8143, 8192 }) {
         const auto capacity = gungnir::prefill_gdn_workspace_floats({}, n);
         if (capacity < 64 * (channels + values) || capacity < size_t(n) * channels ||
             (n >= 96 && capacity != size_t(n) * channels)) {

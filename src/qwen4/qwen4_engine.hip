@@ -1040,7 +1040,7 @@ struct Qwen4Engine::Impl {
         freq_base           = static_cast<float>(gguf.kv_double("qwen4exp.rope.freq_base", 10000000.0));
         vocab               = int(gguf.tensor("token_embd.weight").dims[1]);
         const int cap_bound = cfg.parallel > 1 ? std::max(cfg.capacity, 1024) : cfg.capacity;
-        prefill_ub          = std::min(cap_bound, std::min(cfg.prefill_block_rows, prefill_fast::MaxBlockRows));
+        prefill_ub          = std::min(cap_bound, std::min(cfg.prefill_block_rows, 4096));
         if (prefill_ub < 64) {
             prefill_ub = 64;
         }
@@ -1274,6 +1274,21 @@ struct Qwen4Engine::Impl {
             hip_check(hipStreamSynchronize(stream), "qwen4 repack sync");
         }
 
+        // Merge pairs of full-size single-stream chunks only with room for
+        // the larger arena plus PLE, draft head, screen and decode scratch.
+        // The ordinary per-allocation cap and reserve checks still apply.
+        constexpr int large = prefill_fast::MaxBlockRows;
+        if (cfg.parallel == 1 && cfg.capacity >= large && cfg.prefill_block_rows >= large && cfg.dflash2_path.empty() &&
+            !cfg.kv_q8) {
+            size_t available, total;
+            hip_check(hipMemGetInfo(&available, &total), "Qwen4 long prefill memory");
+            const size_t need = bind_workspace(large, true) + (size_t(1) << 30);
+            if ((!cfg.memory_cap_bytes ||
+                 (need <= cfg.memory_cap_bytes && allocated_bytes <= cfg.memory_cap_bytes - need)) &&
+                need <= available && available - need >= cfg.memory_reserve_bytes) {
+                prefill_ub = large;
+            }
+        }
         // Allocate shared workspaces
         const size_t ub         = static_cast<size_t>(prefill_ub);
         // Verification packs several rows per predictor, even with only two clients.
@@ -1323,7 +1338,6 @@ struct Qwen4Engine::Impl {
         d_out4k_q8    = alloc<int8_t>(dec * 4096);
         d_out4k_d     = alloc<float>(dec * 128);
         d_out4k_sum   = alloc<float>(dec * 128);
-        d_pf_route    = alloc<prefill_fast::MoERouting>(1);
         d_groups      = alloc<ExpertGroups>(1);
         d_router_done = alloc<uint32_t>(1, true);
         d_eg          = alloc<float>(dec * 8 * 512);
@@ -1591,6 +1605,9 @@ struct Qwen4Engine::Impl {
         ffn.take(d_top_ids, rows * 8);
         ffn.take(d_top_w, rows * 8);
         ffn.take(d_ea_bf16, rows * 8 * 512);
+        if (prefill) {
+            ffn.take(d_pf_route, 1);
+        }
         // Fused routed HC reads the expert rows while writing packed X.
         // The weights precede X; keep expert rows beyond its other end.
         if (prefill && rows >= kPackProjectionRows) {
@@ -4095,6 +4112,15 @@ struct Qwen4Engine::Impl {
         return rows;
     }
 
+    int chunk_rows(int remaining) const {
+        // Keep partial second chunks on their original dispatch, including
+        // tiny decode tails and short GDN recurrences.
+        if (prefill_ub > 4096 && remaining < 4096 + kPackProjectionRows) {
+            return std::min(remaining, 4096);
+        }
+        return std::min(remaining, prefill_ub);
+    }
+
     int32_t run_prefill_all(const std::vector<int32_t> & prompt,
                             bool                         fill_mtp     = false,
                             int *                        last_row_out = nullptr,
@@ -4106,13 +4132,14 @@ struct Qwen4Engine::Impl {
         }
         slots[0].token_history = prompt;
         int last_cnt           = 0;
-        for (int off = 0; off < n; off += prefill_ub) {
-            const int cnt = std::min(prefill_ub, n - off);
+        for (int off = 0; off < n;) {
+            const int cnt = chunk_rows(n - off);
             prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
             if (fill_draft && off + cnt > n - 2048) {
                 warm_draft(off, cnt);
             }
             last_cnt = cnt;
+            off += cnt;
         }
         const int row = use_decode_prefill(n - last_cnt, last_cnt) ? (last_cnt - 1) : 0;
         if (last_row_out) {
@@ -4226,10 +4253,9 @@ int32_t Qwen4Engine::batch_prefill(int slot, const int32_t * tokens, int count, 
     history.insert(history.end(), tokens, tokens + count);
     int        seed     = -1;
     // Admission controls chunk size; the kernel only needs its workspace bound.
-    const int  limit    = e.prefill_ub;
     const bool fill_mtp = (seq.mtp_h != nullptr);
     for (int off = 0; off < count;) {
-        const int  n      = std::min(limit, count - off);
+        const int  n      = e.chunk_rows(count - off);
         const bool finish = last && off + n == count;
         e.prefill_chunk(tokens + off, position + off, n, finish, slot, fill_mtp);
         if (finish) {

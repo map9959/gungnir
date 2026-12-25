@@ -663,7 +663,7 @@ void check() {
 
 size_t prefill_gdn_workspace_floats(GDNConfig c, int rows) {
     if (c.head_dim != 128 || c.key_heads < 1 || c.key_heads > 32 || c.value_heads < 1 || c.value_heads > 64 ||
-        c.value_heads % c.key_heads || c.conv_width < 1 || c.conv_width > 16 || rows < 1 || rows > 4096) {
+        c.value_heads % c.key_heads || c.conv_width < 1 || c.conv_width > 16 || rows < 1 || rows > 8192) {
         throw std::invalid_argument("unsupported bounded prefill GDN shape");
     }
     // Only the short recurrence materializes raw values. Size for any

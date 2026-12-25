@@ -298,7 +298,7 @@ struct Engine::Impl {
         memory.histories      = allocated_bytes - memory.weights;
         // Initialize M3 megakernel + standalone prefiller.
         mk                    = mk_create(cfg.capacity);
-        int       pb          = cfg.prefill_block_rows;
+        int       pb          = std::min(cfg.prefill_block_rows, 4096);
         const int block_limit = cfg.parallel > 1 ? std::max(cfg.prefill_chunk, 1024) : cfg.capacity;
         while (pb > block_limit && pb > 64) {
             pb >>= 1;

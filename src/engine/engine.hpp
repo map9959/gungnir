@@ -15,7 +15,7 @@ struct EngineConfig {
     std::string model_path;
     std::string tokenizer_path;  // Optional explicit tokenizer.json; empty = load from GGUF metadata via toks
     int         capacity           = 8448;
-    int         prefill_block_rows = 4096;
+    int         prefill_block_rows = 8192;      // Upper bound; backend and memory limits may lower it.
     int         prefill_attn_mode  = 1;         // 0 = exact, 1 = flash
     int         prefill_gdn_mode   = 1;         // 0 = step, 1 = ordered batch
     bool        enable_mtp         = false;     // Load blk.40 + M4 trunk/predictor if present
