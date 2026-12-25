@@ -2655,21 +2655,21 @@ struct Qwen4Engine::Impl {
     }
 
     template <bool Down> void project_groups(Matrix w, const int8_t * q, const float * d, float * out, int tokens) {
-        const dim3 grid = Down && w.type != 12 ? dim3(kDim / kDownStripe, 8 * tokens) : dim3(1280);
+        const dim3 grid(1280);
         switch (w.type) {
             case 12:
                 grouped_projection<12, Down><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
                 break;
             case 13:
                 if constexpr (Down) {
-                    stream_down<13><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
+                    launch_stream_down<13>(w, q, d, out, d_groups, tokens, stream);
                 } else {
                     grouped_projection<13, false><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
                 }
                 break;
             case 14:
                 if constexpr (Down) {
-                    stream_down<14><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
+                    launch_stream_down<14>(w, q, d, out, d_groups, tokens, stream);
                 } else {
                     grouped_projection<14, false><<<grid, 128, 0, stream>>>(w, q, d, out, d_groups);
                 }

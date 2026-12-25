@@ -846,7 +846,7 @@ template <int Type> void test_routed_down() {
         check_hip(hipMemset(dy, 0xff, 2 * size * sizeof(float)), "poison down");
         const dim3 grid(kDim / kDownStripe, tokens * 8);
         grouped_projection<Type, true><<<grid, 128>>>(down, q, scale, dy, groups);
-        stream_down<Type><<<grid, 128>>>(down, q, scale, dy + size, groups + 1);
+        launch_stream_down<Type>(down, q, scale, dy + size, groups + 1, tokens, nullptr);
         check_hip(hipMemcpy(y.data(), dy, 2 * size * sizeof(float), hipMemcpyDeviceToHost), "down output");
         for (int i = 0; i < size; ++i) {
             if (!std::isfinite(y[i]) || y[i] != y[size + i]) {
