@@ -175,6 +175,12 @@ Against `00ca131`, native solo improved 85.21 → 87.39 tok/s, changing-prompt
 HTTP C4 182.21 → 184.14 and native 8K prefill 2,731 → 2,782. Retain FP32
 residuals and the existing reduction order. The 90/200/3,100 goals remain open.
 
+### Phase 20 — [Qwen4 projections](phase20.md) (In progress)
+
+Investigate routed experts, dense input and output projections, the
+router and shared expert, draft projections and long prefill against
+`562beee`. Keep native weights and existing arithmetic.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
