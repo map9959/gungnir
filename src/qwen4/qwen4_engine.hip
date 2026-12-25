@@ -3002,15 +3002,19 @@ struct Qwen4Engine::Impl {
         const bool fused_t1          = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
         const bool fused_bf16_router = (lw.router.type == GGML_TYPE_BF16 && lw.shared_router.type == GGML_TYPE_BF16 &&
                                         n_tokens >= 1 && n_tokens <= kMaxARRows);
-        const bool joined = grouped && fused_bf16_router && lw.sh_gate.type == 8 && lw.sh_up.type == 8 &&
-                            (n_tokens == 8 || (overlap_router && combine_shared_down(lw.sh_down, n_tokens)));
+        const bool join_grouped =
+            grouped && (n_tokens == 8 || (overlap_router && combine_shared_down(lw.sh_down, n_tokens)));
+        const bool joined =
+            (fused_t1 || join_grouped) && fused_bf16_router && lw.sh_gate.type == 8 && lw.sh_up.type == 8;
         if (joined) {
             auto launch = [&](auto width) {
                 qwen4_router_shared_q8_kernel<decltype(width)::value><<<129 + 64, 256, 0, stream>>>(
                     lw.router, lw.shared_router, lw.sh_gate, lw.sh_up, mixed, q, scale, d_router, d_sh_router,
                     d_top_ids, d_top_w, d_groups, d_router_done, d_sg, d_sa_q8, d_sa_d, d_sh_done);
             };
-            if (n_tokens == 8) {
+            if (n_tokens == 1) {
+                launch(std::integral_constant<int, 1>{});
+            } else if (n_tokens == 8) {
                 launch(std::integral_constant<int, 8>{});
             } else if (n_tokens == 2) {
                 launch(std::integral_constant<int, 2>{});

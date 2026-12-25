@@ -99,7 +99,20 @@ the largest mean reduction is 0.035 µs, about 1.4 µs per pass.
 The shared and router weights alone total 3.28 MB per layer, about
 13.5 µs at 243.5 GB/s. Revisit the routing tail if a different shared
 reader exposes more of it. The join alone saves 0.305 ms per one-row
-pass in this replay. Test on M3 where every generated row uses it.
+pass in this replay.
+
+**Keep the one-row join.** Restrict it to BF16 routing, Q8 shared
+gate/up and the fused one-row expert path that consumes selected IDs
+directly. The new test compares both activation sets against the
+separate operators, including uniform ties and counter resets.
+`qwen4-kernels` passed. M3 and M4 each matched all 300 frozen IDs
+with zero top-k KL and maximum error. M3 printing-press essay, 96
+outputs, one warmup, two timed runs per leg under `--bench`, no
+major faults in the final timed runs. ABBA medians were 59.606 /
+60.643 / 60.644 / 59.647 tok/s. Mean leg medians **59.627 → 60.644
+tok/s (+1.71%)**. This improves ordinary autoregressive decode and
+can help during sustained MTP backoff. It has little opportunity on
+the default speculative essay.
 
 ## Predicting the next depth from the previous cycle
 

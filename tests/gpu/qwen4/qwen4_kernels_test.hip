@@ -2123,8 +2123,11 @@ void test_router_bf16_fused() {
             check_hip(hipMemcpy(ref_w.data(), d_w_ref, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "ref w");
 
             // Compare ungrouped, grouped and (where supported) joined dispatch.
-            const int modes = width == 1 ? 0 : (width <= 4 || width == 8) ? 2 : 1;
+            const int modes = (width <= 4 || width == 8) ? 2 : 1;
             for (int do_grp = 0; do_grp <= modes; ++do_grp) {
+                if (width == 1 && do_grp == 1) {
+                    continue;
+                }
                 check_hip(hipMemset(d_or_got, 0xFF, size_t(width) * 256 * 4), "poison r");
                 check_hip(hipMemset(d_os_got, 0xFF, size_t(width) * 4), "poison s");
                 check_hip(hipMemset(d_id_got, 0xFF, size_t(width) * 8 * 4), "poison id");
@@ -2141,7 +2144,9 @@ void test_router_bf16_fused() {
                                                d_id_got, d_w_got, d_grp_got, d_done, trial->scratch, trial->codes[1],
                                                trial->scales[1], trial->done);
                         };
-                        if (width == 8) {
+                        if (width == 1) {
+                            run(std::integral_constant<int, 1>{});
+                        } else if (width == 8) {
                             run(std::integral_constant<int, 8>{});
                         } else if (width == 2) {
                             run(std::integral_constant<int, 2>{});
@@ -2204,7 +2209,7 @@ void test_router_bf16_fused() {
                     throw std::runtime_error("fused BF16 router weights not bit-exact at width " +
                                              std::to_string(width));
                 }
-                if (do_grp) {
+                if (do_grp && width > 1) {
                     ExpertGroups host_grp{};
                     check_hip(hipMemcpy(&host_grp, d_grp_got, sizeof(host_grp), hipMemcpyDeviceToHost), "grp d2h");
                     if (host_grp.count < 8 || host_grp.count > width * 8) {

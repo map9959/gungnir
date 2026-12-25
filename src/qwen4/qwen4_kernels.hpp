@@ -3095,9 +3095,10 @@ __global__ __launch_bounds__(256) void qwen4_router_shared_q8_kernel(Matrix     
                                                                      int8_t *       out,
                                                                      float *        scale,
                                                                      int *          sh_done) {
-    static_assert((T >= 2 && T <= 4) || T == 8);
+    static_assert((T >= 1 && T <= 4) || T == 8);
     if (blockIdx.x < 129) {
-        router_bf16_block<T, true, true, 256, true>(r, h, x, logits, gate, ids, weights, groups, done, T);
+        // A single row consumes the selected IDs directly, without grouping.
+        router_bf16_block<T, true, (T > 1), 256, true>(r, h, x, logits, gate, ids, weights, groups, done, T);
     } else {
         shared_gu_block<8, T, true, T, 8>(blockIdx.x - 129, g, u, q, d, sg, out, scale, sh_done, T);
     }
