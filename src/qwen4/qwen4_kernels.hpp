@@ -3433,6 +3433,45 @@ __device__ __forceinline__ void q4_q8_gemv_row(int    row,
                                                const float * weights = nullptr,
                                                const float * gate    = nullptr);
 
+// Native GDN and attention output: 2048 complete rows of 128 Q8_0 blocks.
+// Each quartet reads the same scale directly, avoiding a masked load and
+// broadcast. Keep the 16 dependent FP32 updates in the generic lane order.
+template <int T>
+__global__ __launch_bounds__(128) void qwen4_output_q8_kernel(const uint8_t * __restrict__ w,
+                                                              const int8_t * __restrict__ x,
+                                                              const float * __restrict__ d,
+                                                              float * out) {
+    const int row  = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32, sub = lane % 4;
+    float     acc[T] = {};
+#pragma unroll 1
+    for (int j = 0; j < 16; ++j) {
+        const int    g     = j * 8 + lane / 4;
+        const auto * block = w + (row * 128 + g) * 34;
+        uint16_t     h;
+        int2         weight;
+        std::memcpy(&h, block, 2);
+        std::memcpy(&weight, block + 2 + sub * 8, 8);
+        const float dw = __half2float(__ushort_as_half(h));
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int b = t * 128 + g;
+            int2      input;
+            std::memcpy(&input, x + b * 32 + sub * 8, 8);
+            int dot = __builtin_amdgcn_sudot4(true, weight.x, true, input.x, 0, false);
+            dot     = __builtin_amdgcn_sudot4(true, weight.y, true, input.y, dot, false);
+            acc[t]  = fmaf(dw * d[b], float(dot), acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = q4_wave_sum(acc[t]);
+        if (!lane) {
+            out[t * kDim + row] = sum;
+        }
+    }
+}
+
 // Append K and V to Q's grid. All three consume the same quantized activation.
 template <int T>
 __global__ __launch_bounds__(128) void qwen4_qkv_gemv_kernel(Matrix         q,

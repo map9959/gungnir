@@ -2476,12 +2476,26 @@ template <int T> void test_decode_qkv(Matrix k, Matrix v, const int8_t * x, cons
     qwen4_qkv_gemv_kernel<T><<<2304, 128>>>(q, k, v, x, d, got, got + T * 8192, got + T * 8704);
     std::vector<float> data(2 * n);
     check_hip(hipMemcpy(data.data(), ref, data.size() * sizeof(float), hipMemcpyDeviceToHost), "QKV results");
-    check_hip(hipFree(ref), "free QKV");
-    check_hip(hipFree(w), "free Q");
     for (int i = 0; i < n; ++i) {
         if (!std::isfinite(data[i]) || data[i] != data[n + i]) {
             throw std::runtime_error("decode QKV mismatch");
         }
+    }
+    // Reuse the first half of the Q tiles as 2048 rows of 4096 columns.
+    Matrix output{ w, 8, 4096, kDim, 1, 8 * bytes };
+    check_hip(hipMemset(got, 0xff, n * sizeof(float)), "poison block output");
+    qwen4_q8_gemv_kernel<T><<<kDim / 4, 128>>>(output, x, d, ref);
+    qwen4_output_q8_kernel<T><<<kDim / 4, 128>>>(w, x, d, got);
+    check_hip(hipMemcpy(data.data(), ref, data.size() * sizeof(float), hipMemcpyDeviceToHost), "block outputs");
+    check_hip(hipFree(ref), "free QKV");
+    check_hip(hipFree(w), "free Q");
+    for (int i = 0; i < T * kDim; ++i) {
+        if (!std::isfinite(data[i]) || data[i] != data[n + i]) {
+            throw std::runtime_error("decode Q8 block output mismatch");
+        }
+    }
+    if (!std::isnan(data[n + T * kDim])) {
+        throw std::runtime_error("decode Q8 block output overrun");
     }
 }
 

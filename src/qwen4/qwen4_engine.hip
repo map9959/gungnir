@@ -2106,6 +2106,22 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    void project_block_output(Matrix w, int rows) {
+        if (w.type != 8 || w.cols != 4096 || w.rows != kDim || rows < 1 || rows > 4) {
+            return project_dense(w, d_out4k_q8, d_out4k_d, d_block_out, rows);
+        }
+        const auto * weights = static_cast<const uint8_t *>(w.data);
+        if (rows == 1) {
+            qwen4_output_q8_kernel<1><<<kDim / 4, 128, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
+        } else if (rows == 2) {
+            qwen4_output_q8_kernel<2><<<kDim / 4, 128, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
+        } else if (rows == 3) {
+            qwen4_output_q8_kernel<3><<<kDim / 4, 128, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
+        } else {
+            qwen4_output_q8_kernel<4><<<kDim / 4, 128, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
+        }
+    }
+
     // Run Full Attention + QSA Sparse Indexer for a layer (shared between prefill and decode!).
     void run_attention(const Qwen4LayerWeights & lw,
                        Qwen4LayerState &         st,
@@ -2221,7 +2237,7 @@ struct Qwen4Engine::Impl {
         } else if (&lw == &mtp_layer && n_tokens == 1 && lw.wo.type == 13) {
             draft_q5_kernel<4096><<<kDim / 4, 128, 0, stream>>>(d_out4k_q8, d_out4k_d, lw.wo, d_block_out);
         } else {
-            project_dense(lw.wo, d_out4k_q8, d_out4k_d, d_block_out, n_tokens);
+            project_block_output(lw.wo, n_tokens);
         }
     }
 
@@ -3044,7 +3060,7 @@ struct Qwen4Engine::Impl {
                         conv_buf, qkv_buf, ba_buf, lw.dt_bias, lw.decay_a, lw.ssm_norm, states[i].gdn_state, nullptr,
                         d_out4k_q8, d_out4k_d, n_tokens, upd, rms_eps, states[i].ring);
                 }
-                project_dense(lw.ssm_out, d_out4k_q8, d_out4k_d, d_block_out, n_tokens);
+                project_block_output(lw.ssm_out, n_tokens);
             } else {
                 run_attention(lw, states[i], base_pos, n_tokens, false, tile, i);
             }
