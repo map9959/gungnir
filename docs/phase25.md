@@ -49,3 +49,33 @@ four. Even removing the entire one-row pair would save under 0.04%
 of total decode time. Also test the last router block's top-eight
 selection and grouping at the common widths. Each microsecond
 saved across all 40 layers is about 0.19% of the average solo cycle.
+
+## Predicting the next depth from the previous cycle
+
+Reuse the [Phase 24 proposal capture](phase24-504.md#cost-and-proposal-replay)
+to check whether acceptance history can replace a mid-chain probability
+decision. The archived file contains 375 records per request: **124**
+complete triples followed by a pair and a singleton. The earlier report
+described 125 complete triples. Check position and depth on each triple;
+score the first 121 anchors with three reserved for lookahead. Advance by
+one plus the accepted prefix, charging a proportional final cycle at the
+boundary. Use 17.10/18.10/20.90/23.45 ms for depths 0/1/2/3. Compare to
+`DraftDepth` on those same anchors. Positive numbers indicate faster
+modeled decode; means weight each of the five prompts equally.
+
+| Next-cycle policy | Development | Short holdout |
+|---|---:|---:|
+| Always one after initial depth two | −8.44% | −5.36% |
+| Always two | +1.01% | −0.10% |
+| Always three after initial depth two | +0.20% | −4.29% |
+| Floor the normal suggestion at two | +0.03% | −0.97% |
+| Three after full acceptance, otherwise two | +0.61% | −1.48% |
+| Also require last accepted probability above 0.8 for three | +0.84% | −0.78% |
+| One on a total miss, three on any hit | −0.40% | −2.11% |
+| Cap at two after a full hit below 0.5 probability | +0.31% | +0.02% |
+
+Reject these shortcuts. Even with free probability readback the strongest
+holdout mean buys under 0.01 ms per cycle. Live multi-hit predictor KV
+can differ from this one-anchor capture. Require evidence on longer
+outputs and include any extra probability or synchronization costs
+before promoting a policy.
