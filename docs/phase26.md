@@ -6,15 +6,20 @@ verification and the 32 GiB cap with 2 GiB reserve.
 
 | Ticket | Question |
 |---|---|
-| GUNG-526 | Which errors explain the corrected FP32 divergence across positions? |
+| [GUNG-526](phase26-526.md) | Matching reference expert membership cut mean KL 81–95% on 34 sampled positions. Both GDN buffers carried routing differences forward. |
 | GUNG-527 | Can solo drafting improve sustained yield across prompt types? |
-| GUNG-528 | Can changing-prompt C4 exceed 230 tok/s without hurting fairness? |
+| [GUNG-528](phase26-528.md) | No change. Seven extra accepts in 880 proposals failed to cover the larger draft head. Fixed replay fell 0.05%; 230 tok/s sustained remains open. |
 | GUNG-529 | How do the engines compare beyond the printing press and lighthouse prompts? |
 
 Keep the frozen IDs and 0.001-nat limit. Compare mean and p95 KL and
 forced top-1 separately for each corrected reference. The baseline
 exceeds the limit at 438 of 2,112 positions. Throughput measurements
 cannot establish output quality or rank Loom's logits.
+
+The expert intervention requires external data. The originating
+activation discrepancy remains unresolved. Bypassing head input
+quantization with a scalar reference raised story p95 by 3.05% and
+increased overall threshold failures to 439. Reject that change.
 
 ## Additional HTTP comparison
 
@@ -28,3 +33,56 @@ engine on each prompt, using their arithmetic mean. Record completion
 counts and retries; exclude incomplete panels. Different templates
 and generated sequences can affect throughput. The fixed prompt order
 controls for placement between engines but does not isolate order effects.
+
+### Phase 25 engine, client `0e82fb1`
+
+Client SHA-256 `4419ee0acce1ce9338271438e0714d0cab1607a54101d60245984cd82b6c9f00`.
+All 24 samples reported usage and 512 completions on the first attempt.
+Loom reported zero cached tokens; Gungnir did not report cache counts.
+Loom's template added 11 prompt tokens on every request. Rates below
+exclude first text and use usage counts, not event counts.
+
+| Sample | Gungnir tok/s | Loom auto tok/s | Relative |
+|---|---:|---:|---:|
+| 0 C++ cache | 120.11 / 121.10 | 138.45 / 141.53 | −13.85% |
+| 1 Museum scheduling | 117.95 / 117.53 | 162.36 / 164.30 | −27.91% |
+| 2 Fiction | 87.32 / 87.21 | 87.32 / 88.56 | −0.77% |
+| 3 French | 87.14 / 87.29 | 88.66 / 90.15 | −2.45% |
+| 4 Chinese | 60.14 / 60.10 | 58.03 / 58.95 | +2.78% |
+| 5 JSON | 104.82 / 104.65 | 106.68 / 106.31 | −1.65% |
+
+The six requests took 33.671 versus 31.841 seconds of decode on
+average, **5.43% lower aggregate throughput** for Gungnir. Peak
+sampled VRAM plus GTT was 25.412 versus 28.819 GiB. The earlier
+[Phase 25](phase25.md) results do not establish a general lead.
+
+Both Loom legs added 3,365 decode tokens, 1,610 traversals and 1,762
+accepted inputs from 3,552 proposed, including the warmup. Under the
+[prior accounting](loom-audit-spec.md), that leaves 1,603 decode passes
+and seven prefills. Loom sent 153 and 123 nonempty events for C++ and
+scheduling respectively. At one event per pass plus first text, the
+latter would require 511 / 122 = 4.19 tokens per pass, above the
+four-token maximum of depth-three MTP. Treat event-based estimates
+as diagnostics; batching of events and different outputs can affect them.
+
+### Confidence on varied short prompts
+
+Repeat the panel with `--request-stats` in ABBA order using the
+[Phase 25 length-gate experiment](phase25-524.md). A disables confidence,
+B uses sequential confidence with joint floor 0.4. Counts were identical
+in both legs of each policy. Timers change execution cost, so compare
+within this run only.
+
+| Request | Cycles A → B | Accepted / verified A → B | Mean tok/s A → B |
+|---|---:|---:|---:|
+| C++ | 187 → 176 | 324/479 → 335/476 | 123.81 → 128.86 |
+| Scheduling | 194 → 183 | 317/481 → 328/495 | 121.07 → 123.66 |
+| Fiction | 279 → 258 | 232/528 → 253/512 | 89.95 → 93.36 |
+| French | 282 → 260 | 229/524 → 251/540 | 89.30 → 92.38 |
+| Chinese | 482 → 444 | 29/138 → 67/286 | 61.50 → 62.69 |
+| JSON | 230 → 219 | 281/474 → 292/470 | 107.35 → 108.89 |
+
+Decode time fell from 32.821 to 31.950 s (+2.73% throughput). On
+Chinese the extra 38 accepts cost 148 additional verified proposals.
+The same floor [lost 1.18%](phase25-524.md) on the repeated native
+essay. Keep short-prompt defaults unchanged.
