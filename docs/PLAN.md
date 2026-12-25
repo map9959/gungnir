@@ -212,6 +212,12 @@ reached Loom's rates at both lengths. Default solo and C4 stayed flat.
 The 32+1 rain lesson now matches across slots. Overall decode and
 numerical parity remain open. See the [rejection log](phase24.md#rejection-log).
 
+### Phase 25 — [Qwen4 decode parity](phase25.md) (In progress)
+
+Starting from `23a1a95`, measure solo and changing-prompt C4 decode
+against Loom 0.3.0. Preserve prefill throughput, residency limits,
+exact verification and rollback.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
