@@ -48,7 +48,7 @@ operator must still improve the unprofiled workload.
 | GUNG-509 | FP32 and CPU reference differences | 438/2,112 corrected FP32 positions above 0.001 nats. Preserve fixtures and thresholds. |
 | GUNG-510 | Chunk and batch divergence | Reproduce boundary and slot differences before proposing fixes. |
 | GUNG-511 | GDN convolution and scan | 220 and 642 ms at 32K. Preserve history, state and C16 boundaries. |
-| GUNG-512 | Larger single-stream prefill chunks | Test whether fewer weight passes justify extra workspace. |
+| GUNG-512 | [Larger single-stream prefill chunks](phase24-512.md) | Test whether fewer weight passes justify extra workspace. |
 
 The 8K trace attributes 32.60 + 1.98 ms to Q8 weight packing and
 3.96 ms to HC weight expansion. Even removing these calls entirely
@@ -71,6 +71,13 @@ the workload, control, measured change, correctness gates and specific
 condition for retesting. Keep unmeasured hypotheses and invalid runs
 separate from measured losses. Preserve reports even for branches
 that contribute no production code.
+
+* [Concurrent scheduling](phase24-506.md): pruning a single row
+  increased replay time from 28.82 to 31.14 ms. Revisit after
+  six- and seven-row dispatches beat width eight. A second candidate
+  gave at most 7.023 vs 6.547 commits per cycle before accounting for
+  verification cost. Rejected drafts contributed only 15 unique
+  forecasts in 558 misses. Keep the existing scheduler.
 
 ## Qualification
 
