@@ -374,7 +374,7 @@ void test_moe_down_accum(int type, int cols, int rows, int tokens, int tile_m) {
 
 // Compare both projections directly with the staged BF16 kernels, including
 // partial and multi-tile experts. The scalar SNR checks above cover the reference.
-template <bool GateUp> void test_regstream(int type, int tokens, bool spread = false) {
+template <bool GateUp, int BM = 128> void test_regstream(int type, int tokens, bool spread = false) {
     const int                  experts = spread ? 256 : 8;
     constexpr int              cols = GateUp ? 2048 : 512, rows = GateUp ? 512 : 2048;
     std::vector<unsigned char> weights, up;
@@ -423,8 +423,8 @@ template <bool GateUp> void test_regstream(int type, int tokens, bool spread = f
     }
     ck(hipMemcpy(ref.data(), out, ref.size() * 2, hipMemcpyDeviceToHost));
     ck(hipMemset(out, 0xff, got.size() * 2));
-    prefill_fast::moe_build_routing_kernel<<<1, 256>>>(di, tokens, route, 128);
-    prefill_fast::launch_moe_regstream<GateUp>(w, u, xb, out, route, std::min(tokens * 8, 256 + tokens * 8 / 128));
+    prefill_fast::moe_build_routing_kernel<<<1, 256>>>(di, tokens, route, BM);
+    prefill_fast::launch_moe_regstream<GateUp, BM>(w, u, xb, out, route, std::min(tokens * 8, 256 + tokens * 8 / BM));
     ck(hipMemcpy(got.data(), out, got.size() * 2, hipMemcpyDeviceToHost));
     std::printf("  regstream %s type=%d tokens=%d spread=%d\n", GateUp ? "GU" : "Down", type, tokens, spread);
     for (size_t i = 0; i < got.size(); ++i) {
@@ -466,6 +466,8 @@ int main() {
         for (int type : { 8, 12, 13, 14 }) {
             test_regstream<true>(type, 193);
             test_regstream<false>(type, 193);
+            test_regstream<true, 160>(type, 161);
+            test_regstream<false, 160>(type, 161);
             test_regstream<true>(type, 257, true);
             test_regstream<false>(type, 257, true);
         }

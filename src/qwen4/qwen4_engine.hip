@@ -2714,14 +2714,23 @@ struct Qwen4Engine::Impl {
             prefill_fast::shared_router_dot_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(
                 static_cast<const float *>(lw.shared_router.data), d_mixed_bf16, d_sh_router, n_tokens);
         }
-        constexpr int bm = 128;
-        prefill_fast::moe_build_routing_kernel<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_pf_route, bm);
-        // At most one partial tile per expert, and no more tiles than assignments.
-        const int pairs = 8 * n_tokens;
-        const int tiles = std::min(pairs, 256 + pairs / bm);
-        prefill_fast::launch_moe_regstream<true>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route, tiles,
-                                                 stream);
-        prefill_fast::launch_moe_regstream<false>(lw.exp_down, {}, d_ea_bf16, d_eo_bf16, d_pf_route, tiles, stream);
+        // Amortize weight decoding over more assignments on large chunks.
+        auto routed = [&](auto tile) {
+            constexpr int bm = decltype(tile)::value;
+            prefill_fast::moe_build_routing_kernel<<<1, 256, 0, stream>>>(d_top_ids, n_tokens, d_pf_route, bm);
+            // At most one partial tile per expert, and no more tiles than assignments.
+            const int pairs = 8 * n_tokens;
+            const int tiles = std::min(pairs, 256 + pairs / bm);
+            prefill_fast::launch_moe_regstream<true, bm>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route,
+                                                         tiles, stream);
+            prefill_fast::launch_moe_regstream<false, bm>(lw.exp_down, {}, d_ea_bf16, d_eo_bf16, d_pf_route, tiles,
+                                                          stream);
+        };
+        if (n_tokens >= 3840) {
+            routed(std::integral_constant<int, 160>{});
+        } else {
+            routed(std::integral_constant<int, 128>{});
+        }
 
         // d_block_out receives the gated shared expert in FP32.
         // Routed down has finished reading d_ea_bf16. Its 4096 elements per token

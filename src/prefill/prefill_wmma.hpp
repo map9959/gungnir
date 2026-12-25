@@ -1343,15 +1343,17 @@ __device__ __forceinline__ U32x8 load_decode_q8_16_bf16(const unsigned char * __
     return out;
 }
 
-// BM=128, BK=64. Each wave owns eight gate/up pairs or 16 down channels.
+// BK=64. Each wave owns eight gate/up pairs or 16 down channels.
 // Weights stay in registers; the epilogue reuses activation LDS for scatter.
-template <int Type, bool GateUp>
+template <int Type, bool GateUp, int BM>
 __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
                                                              Matrix w_up,
                                                              const uint16_t * __restrict__ x,
                                                              uint16_t * __restrict__ out,
                                                              const MoERouting * routing) {
-    const int tile_idx = int(blockIdx.y);
+    static_assert(BM == 128 || BM == 160);
+    constexpr int Loads = BM / 32, Frags = BM / 16;
+    const int     tile_idx = int(blockIdx.y);
     if (tile_idx >= routing->num_tiles) {
         return;
     }
@@ -1379,13 +1381,13 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
     const int local_k  = chunk * 8;
 
     __shared__ union alignas(16) {
-        uint16_t op_v[8][129][8];
-        uint16_t result[GateUp ? 128 : 64][GateUp ? 72 : 136];
+        uint16_t op_v[8][BM + 1][8];
+        uint16_t result[GateUp ? BM : 64][GateUp ? 72 : 136];
     } u;
 
-    int rids[4];
+    int rids[Loads];
 #pragma unroll
-    for (int rd = 0; rd < 4; ++rd) {
+    for (int rd = 0; rd < Loads; ++rd) {
         const int row = rd * 32 + row_base;
         const int sr  = (row < live) ? row : 0;
         rids[rd]      = routing->sorted_consumers[tile.start + sr];
@@ -1393,9 +1395,9 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
 
     const int cols       = w.cols;
     const int k64_groups = cols >> 6;
-    uint4     qd[4];
+    uint4     qd[Loads];
 #pragma unroll
-    for (int rd = 0; rd < 4; ++rd) {
+    for (int rd = 0; rd < Loads; ++rd) {
         if (rd * 32 < live) {
             const int tok = rids[rd] >> (GateUp ? 3 : 0);
             qd[rd]        = *reinterpret_cast<const uint4 *>(x + size_t(tok) * cols + local_k);
@@ -1410,11 +1412,11 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
     const size_t          row_stride = (Type == 8) ? (size_t(cols >> 5) * 34) : (size_t(cols >> 8) * kSbBytes);
     const unsigned char * w_row_ptr  = w_base_ptr + size_t(safe_ch) * row_stride;
 
-    F8 acc[8] = {};
+    F8 acc[Frags] = {};
 
-    auto publish_x = [&](const uint4 cur[4]) __attribute__((always_inline)) {
+    auto publish_x = [&](const uint4 cur[Loads]) __attribute__((always_inline)) {
 #pragma unroll
-        for (int rd = 0; rd < 4; ++rd) {
+        for (int rd = 0; rd < Loads; ++rd) {
             if (rd * 32 < live) {
                 const int row                                      = rd * 32 + row_base;
                 *reinterpret_cast<uint4 *>(&u.op_v[chunk][row][0]) = cur[rd];
@@ -1423,11 +1425,11 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
         __syncthreads();
     };
 
-    auto prefetch_x = [&](int ngrp, uint4 next_qd[4]) __attribute__((always_inline)) {
+    auto prefetch_x = [&](int ngrp, uint4 next_qd[Loads]) __attribute__((always_inline)) {
         if (ngrp < k64_groups) {
             const int nk0 = ngrp * 64 + local_k;
 #pragma unroll
-            for (int rd = 0; rd < 4; ++rd) {
+            for (int rd = 0; rd < Loads; ++rd) {
                 if (rd * 32 < live) {
                     const int tok = rids[rd] >> (GateUp ? 3 : 0);
                     next_qd[rd]   = *reinterpret_cast<const uint4 *>(x + size_t(tok) * cols + nk0);
@@ -1441,7 +1443,7 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
         frag_pair_nocnd(packed, w0, w1);
         const int fc = b32 * 4;
 #pragma unroll
-        for (int frag = 0; frag < 8; ++frag) {
+        for (int frag = 0; frag < Frags; ++frag) {
             __builtin_amdgcn_sched_barrier(0);
             if (frag * 16 < live) {
                 const int   row = frag * 16 + lane_col;
@@ -1466,15 +1468,15 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
 #pragma unroll
             for (int stage = 0; stage < 4; ++stage) {
                 publish_x(qd);
-                const U32x8 n0_pre    = decode_qk16_bf16<Type>(hdr, high, pkts, stage, 0);
-                uint4       refill[4] = {};
+                const U32x8 n0_pre        = decode_qk16_bf16<Type>(hdr, high, pkts, stage, 0);
+                uint4       refill[Loads] = {};
                 prefetch_x(sb * 4 + stage + 1, refill);
                 mma_b32(n0_pre, 0);
                 const U32x8 n1 = decode_qk16_bf16<Type>(hdr, high, pkts, stage, 1);
                 mma_b32(n1, 1);
                 __syncthreads();
 #pragma unroll
-                for (int rd = 0; rd < 4; ++rd) {
+                for (int rd = 0; rd < Loads; ++rd) {
                     qd[rd] = refill[rd];
                 }
             }
@@ -1493,15 +1495,15 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
 #pragma unroll
                 for (int st = 0; st < 2; ++st) {
                     publish_x(qd);
-                    const U32x8 n0_pre    = decode_q6k16_bf16(ql0, ql1, qh, sc8, d, st * 2 + 0, fc_w);
-                    uint4       refill[4] = {};
+                    const U32x8 n0_pre        = decode_q6k16_bf16(ql0, ql1, qh, sc8, d, st * 2 + 0, fc_w);
+                    uint4       refill[Loads] = {};
                     prefetch_x(sb * 4 + h128 * 2 + st + 1, refill);
                     mma_b32(n0_pre, 0);
                     const U32x8 n1 = decode_q6k16_bf16(ql0, ql1, qh, sc8, d, st * 2 + 1, fc_w);
                     mma_b32(n1, 1);
                     __syncthreads();
 #pragma unroll
-                    for (int rd = 0; rd < 4; ++rd) {
+                    for (int rd = 0; rd < Loads; ++rd) {
                         qd[rd] = refill[rd];
                     }
                 }
@@ -1511,15 +1513,15 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
 #pragma unroll 1
         for (int grp = 0; grp < k64_groups; ++grp) {
             publish_x(qd);
-            const U32x8 n0_pre    = load_decode_q8_16_bf16(w_row_ptr, grp * 2 + 0, fc_w);
-            uint4       refill[4] = {};
+            const U32x8 n0_pre        = load_decode_q8_16_bf16(w_row_ptr, grp * 2 + 0, fc_w);
+            uint4       refill[Loads] = {};
             prefetch_x(grp + 1, refill);
             mma_b32(n0_pre, 0);
             const U32x8 n1 = load_decode_q8_16_bf16(w_row_ptr, grp * 2 + 1, fc_w);
             mma_b32(n1, 1);
             __syncthreads();
 #pragma unroll
-            for (int rd = 0; rd < 4; ++rd) {
+            for (int rd = 0; rd < Loads; ++rd) {
                 qd[rd] = refill[rd];
             }
         }
@@ -1529,7 +1531,7 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
         // Epilogue: in-lane SwiGLU (0 shuffles, 32/32 active lanes) -> direct BF16 hidden in u.result
         const int ch_h = w_base + half * 4;
 #pragma unroll
-        for (int frag = 0; frag < 8; ++frag) {
+        for (int frag = 0; frag < Frags; ++frag) {
             if (frag * 16 < live) {
                 const int row = frag * 16 + lane_col;
                 uint16_t  out4[4];
@@ -1548,7 +1550,7 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
         const int ocol = n0 + oco;
         if (ocol + 8 <= w.rows) {
 #pragma unroll
-            for (int rd = 0; rd < 4; ++rd) {
+            for (int rd = 0; rd < Loads; ++rd) {
                 const int row = rd * 32 + row_base;
                 if (row < live) {
                     *reinterpret_cast<uint4 *>(out + size_t(rids[rd]) * w.rows + ocol) =
@@ -1557,19 +1559,19 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
             }
         }
     } else {
-        // 2-half BF16 scatter epilogue reusing LDS arena (64 x 136 BF16 = 17,408 B).
+        // Scatter in groups of at most 64 rows, reusing the LDS arena.
         const int och  = tid & 15;
         const int orb  = tid >> 4;
         const int oco  = och * 8;
         const int ocol = n0 + oco;
 #pragma unroll
-        for (int ho = 0; ho < 2; ++ho) {
+        for (int ho = 0; ho < (BM + 63) / 64; ++ho) {
             const int hrb = ho * 64;
             if (hrb < live) {
 #pragma unroll
                 for (int sub = 0; sub < 4; ++sub) {
                     const int frag = ho * 4 + sub;
-                    if (frag * 16 < live) {
+                    if (frag < Frags && frag * 16 < live) {
                         const int sr = sub * 16 + lane_col;
 #pragma unroll
                         for (int el = 0; el < 8; ++el) {
@@ -1597,7 +1599,7 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
                         }
                     }
                 }
-                if (ho == 0 && 64 < live) {
+                if ((ho + 1) * 64 < live) {
                     __syncthreads();
                 }
             }
@@ -1605,7 +1607,7 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
     }
 }
 
-template <bool GateUp>
+template <bool GateUp, int BM = 128>
 inline void launch_moe_regstream(Matrix             w,
                                  Matrix             up,
                                  const uint16_t *   x,
@@ -1617,16 +1619,16 @@ inline void launch_moe_regstream(Matrix             w,
     const dim3    grid((w.rows + bn - 1) / bn, tiles);
     switch (w.type) {
         case 8:
-            moe_bf16_regstream<8, GateUp><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
+            moe_bf16_regstream<8, GateUp, BM><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
             break;
         case 12:
-            moe_bf16_regstream<12, GateUp><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
+            moe_bf16_regstream<12, GateUp, BM><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
             break;
         case 13:
-            moe_bf16_regstream<13, GateUp><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
+            moe_bf16_regstream<13, GateUp, BM><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
             break;
         case 14:
-            moe_bf16_regstream<14, GateUp><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
+            moe_bf16_regstream<14, GateUp, BM><<<grid, 256, 0, stream>>>(w, up, x, out, routing);
             break;
         default:
             throw std::invalid_argument("unsupported prefill_fast MoE matrix type");
