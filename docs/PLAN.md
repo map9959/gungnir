@@ -191,9 +191,10 @@ Loom parity remain open. See the [HTTP panel](phase21.md#http-comparison-and-rem
 
 ### Phase 22 — [Qwen4 throughput and kernel fusion](phase22.md) (In progress)
 
-Profile the Phase 21 build, test projection and residual handoffs,
-and measure longer-context attention, speculation and weight traffic.
-Qualify retained changes together against the same HTTP panel.
+Qualified `68e875a` against Phase 21. Native solo 92.19 → 95.33 tok/s,
+changing-prompt HTTP C4 201.27 → 205.68, native 8K 3,037 → 3,099
+and 32K 2,717 → 2,793. Native 8K narrowly missed 3,100. Loom leads
+all six [matched HTTP medians](phase22.md#http-comparison).
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

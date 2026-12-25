@@ -1,4 +1,5 @@
--- SQLite, rocprofv3 kernel trace, one M4 essay, no warmup, dense Q6_K head.
+-- SQLite, rocprofv3 kernel trace, one M4 essay, no warmup, dense Q6_K
+-- or three-bit filter with exact Q6_K anchors and survivor reduction.
 -- Run before optional counter joins. Dispatch IDs are local to one process.
 .bail on
 CREATE TEMP TABLE raw AS
@@ -10,15 +11,25 @@ CREATE UNIQUE INDEX raw_id ON raw(id);
 CREATE TEMP TABLE solo AS
 WITH marks AS (
   SELECT *, lag(name) OVER (ORDER BY id) AS previous,
+          lag(name,2) OVER (ORDER BY id) AS previous_two,
          max(CASE WHEN instr(name,'ple_cache_plan_kernel') THEN id END)
               OVER (ORDER BY id) AS target,
          max(CASE WHEN instr(name,'embed_init_kernel<false>') THEN id END)
               OVER (ORDER BY id) AS draft,
-         min(CASE WHEN head IS NOT NULL THEN id END)
-              OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) AS next_head
+          min(CASE WHEN head IS NOT NULL THEN id END)
+               OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_head,
+          max(CASE WHEN head IS NOT NULL THEN id END)
+               OVER (ORDER BY id ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS last_head
   FROM raw
 ), phases AS (
-  SELECT m.*, h.head AS width FROM marks m LEFT JOIN raw h ON h.id=m.next_head
+  -- The gathered Q6_K anchor marks a screened cycle. The first argmax
+  -- precedes that marker; the norm, list, gather and final argmax follow.
+  SELECT m.*, h.head AS width FROM marks m LEFT JOIN raw h
+    ON h.id=CASE WHEN instr(m.name,'screen_q8_norm') OR instr(m.name,'screen_candidates')
+                   OR instr(m.name,'q6k_greedy_parts')
+                   OR (instr(m.name,'argmax_stage') AND NOT instr(m.previous,'filter_scores')
+                       AND NOT instr(m.previous_two,'filter_scores'))
+                 THEN m.last_head ELSE m.next_head END
   WHERE m.id > (SELECT min(id)+2 FROM raw WHERE head IS NOT NULL)
 )
 SELECT id,name,ns,width,
@@ -26,7 +37,9 @@ SELECT id,name,ns,width,
     WHEN instr(name,'__amd_rocclr') THEN 'copy/fill'
     WHEN instr(name,'gdn_commit') THEN 'commit'
     WHEN coalesce(draft,0)>coalesce(target,0) THEN 'draft/catch-up'
-    WHEN head IS NOT NULL OR instr(name,'argmax_stage') THEN 'target head'
+    WHEN head IS NOT NULL OR instr(name,'argmax_stage') OR instr(name,'filter_scores')
+      OR instr(name,'screen_q8_norm') OR instr(name,'screen_candidates')
+      OR instr(name,'q6k_greedy_parts') THEN 'target head'
     WHEN instr(name,'moe_gu_') THEN 'routed gate/up'
     WHEN instr(name,'stream_down') OR instr(name,'moe_down') OR instr(name,'grouped_projection') THEN 'routed down'
     WHEN instr(name,'hc_') THEN 'HC'
@@ -54,7 +67,7 @@ CREATE TEMP TABLE sanity (
   downs INTEGER CHECK(downs=40*n), unknowns INTEGER CHECK(unknowns=0)
 );
 INSERT INTO sanity SELECT cycles, sum(instr(name,'ple_cache_plan_kernel')>0),
-  sum(family='target head'),sum(family='routed gate/up'),sum(family='routed down'),
+  sum(family='target head')-5*sum(instr(name,'filter_scores')>0),sum(family='routed gate/up'),sum(family='routed down'),
   sum(family='other') FROM solo,totals;
 SELECT cycles, count(*) AS dispatches, round(sum(ns)/1e6/cycles,3) AS ms_per_cycle FROM solo,totals;
 SELECT family,round(count(*)*1.0/cycles,2) AS calls_per_cycle,round(sum(ns)/1e6/cycles,3) AS ms_per_cycle

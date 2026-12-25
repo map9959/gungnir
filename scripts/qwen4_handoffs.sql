@@ -20,7 +20,6 @@ WITH adjacent AS (
   FROM timed WINDOW w AS (ORDER BY id)
 ), boundaries(producer,reader) AS (
   VALUES ('combine_bf16_vec_kernel','hc_combine_norm_quant_kernel'),
-         ('routed_hc_prefill','q8_projection'),
          ('qsa_score_blocks_kernel','qsa_select_topk_kernel'),
          ('qsa_score_select_kernel','qsa_group_union_kernel'),
          ('qsa_select_topk_kernel','qsa_group_union_kernel'),
@@ -33,3 +32,8 @@ SELECT producer,reader,count(*) AS pairs,round(sum(ns)/1e6,3) AS producer_ms,
        round(sum(fetch_mb+next_mb)/1000,3) AS raw_fetch_gb
 FROM adjacent JOIN boundaries ON instr(name,producer) AND instr(consumer,reader)
 GROUP BY producer,reader ORDER BY sum(ns+next_ns) DESC;
+
+-- Weight expansion intervenes before the next projection reads packed X.
+SELECT 'routed_hc_prefill' AS fused,count(*) AS calls,
+       round(sum(ns)/1e6,3) AS fused_ms,round(sum(fetch_mb)/1000,3) AS raw_fetch_gb
+FROM timed WHERE instr(name,'routed_hc_prefill') HAVING count(*)>0;
