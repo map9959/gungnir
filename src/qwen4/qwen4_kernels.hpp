@@ -2455,8 +2455,8 @@ __global__ __launch_bounds__(256) void ple_dilated_conv_add_kernel(const float *
 // each CTA sees exactly one token and never writes a speculative snapshot.
 struct GDNRingRef {
     float * ring_k   = nullptr;  // [kGdnRingCap, 16, 128]
-    float * ring_v   = nullptr;  // [kGdnRingCap, 32, 128]
-    float * ring_gb  = nullptr;  // [kGdnRingCap, 64] ([0..31]=g, [32..63]=b)
+    float * ring_v   = nullptr;  // [kGdnRingCap, 32, 128] verified FP32 delta
+    float * ring_gb  = nullptr;  // [kGdnRingCap, 64] ([0..31]=g, [32..63] unused)
     int *   ring_cnt = nullptr;  // [32]
 };
 
@@ -4352,13 +4352,23 @@ __global__ __launch_bounds__(128) void grouped_projection(Matrix               w
     }
 }
 
+// Same XOR partners as q4_wave_sum (16, 8, 4, 2, 1). Keep the exact tree
+// while moving the recurrence dots off the LDS permute path.
+__device__ __forceinline__ float gdn_wave_sum(float x) {
+    x += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
+    x += __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x), 0xfedcba98, 0x76543210, false, false));
+    x += __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x), 0x32107654, 0xba98fedc, false, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, false));
+    return x + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, false));
+}
+
 // Kernel 2: 0-spill float4-coalesced cooperative GDN Recurrence + RMSNorm + SIGMOID(z) gate + Q8_1 quantize!
 // One block per value head. The narrow solo grid doubles waves per head to expose more independent columns.
 // Supports deferred ring folding in registers + lazy base-state flush when rc >= kGdnLazyFlushMin (5),
 // eliminating 63-755 MB/pass FP32 snapshots and 524 us rollback copies with 0-ULP exact parity.
 template <int Width = 4, int Threads = 512, typename History>
 __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmoid_quant_kernel(
-    const float * __restrict__ conv_out,
+    float * __restrict__ conv_out,
     const float * __restrict__ qkv_gate,
     const float * __restrict__ beta_alpha,
     const float * __restrict__ dt_bias,
@@ -4453,6 +4463,19 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmo
     }
     // All waves must sample the same count before wave 0 can clear it on a flush.
     const int rc = r_cnt ? r_cnt[h] : 0;
+    // Stage once per head alongside the speculative inputs. Each replayed
+    // row only needs the key, decay and previously verified update.
+    __shared__ float4 ring_keys[kGdnRingCap][32];
+    __shared__ float  ring_delta[kGdnRingCap][128], ring_decay[kGdnRingCap];
+    for (int i = tid; i < rc * 128; i += Threads) {
+        ring_delta[i / 128][i % 128] = r_v[(i / 128) * 4096 + h * 128 + i % 128];
+    }
+    if (wid < rc) {
+        ring_keys[wid][lane] = reinterpret_cast<const float4 *>(r_k)[(wid * 16 + kh) * 32 + lane];
+    }
+    if (tid < rc) {
+        ring_decay[tid] = r_gb[tid * 64 + h];
+    }
     __syncthreads();
 
     float4 *  sp_base = reinterpret_cast<float4 *>(state + size_t(h) * 128 * 128);
@@ -4467,24 +4490,18 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmo
 
     // Phase 1.5: Fold any committed deferred ring entries in registers; lazily flush committed base state if rc >= 5.
     if (rc > 0) {
-        const float4 * rk_base = reinterpret_cast<const float4 *>(r_k + size_t(kh) * 128) + lane;
-        const float *  rv_base = r_v + size_t(h) * 128 + c0;
-        const float *  rg_base = r_gb + h;
 #pragma unroll 1
         for (int r = 0; r < rc; ++r) {
-            const float4  kv = rk_base[size_t(r) * (16 * 32)];
-            const float * rv = rv_base + size_t(r) * (32 * 128);
-            const float   g  = rg_base[size_t(r) * 64];
-            const float   b  = rg_base[size_t(r) * 64 + 32];
+            const float4  kv = ring_keys[r][lane];
+            const float * rv = ring_delta[r] + c0;
+            const float   g  = ring_decay[r];
 #pragma unroll
             for (int ci = 0; ci < Columns; ++ci) {
                 s[ci].x *= g;
                 s[ci].y *= g;
                 s[ci].z *= g;
                 s[ci].w *= g;
-                const float sk =
-                    q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
-                const float delta = b * (rv[ci] - sk);
+                const float delta = rv[ci];
                 s[ci].x           = fmaf(delta, kv.x, s[ci].x);
                 s[ci].y           = fmaf(delta, kv.y, s[ci].y);
                 s[ci].z           = fmaf(delta, kv.z, s[ci].z);
@@ -4515,13 +4532,13 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmo
             s[ci].y *= g;
             s[ci].z *= g;
             s[ci].w *= g;
-            const float sk = q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
+            const float sk = gdn_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
             const float delta = b * (v_s[0][col] - sk);
             s[ci].x           = fmaf(delta, kv.x, s[ci].x);
             s[ci].y           = fmaf(delta, kv.y, s[ci].y);
             s[ci].z           = fmaf(delta, kv.z, s[ci].z);
             s[ci].w           = fmaf(delta, kv.w, s[ci].w);
-            const float sq = q4_wave_sum(fmaf(s[ci].x, qv.x, fmaf(s[ci].y, qv.y, fmaf(s[ci].z, qv.z, s[ci].w * qv.w))));
+            const float sq = gdn_wave_sum(fmaf(s[ci].x, qv.x, fmaf(s[ci].y, qv.y, fmaf(s[ci].z, qv.z, s[ci].w * qv.w))));
             if (lane == 0) {
                 raw_s[0][col] = sq;
             }
@@ -4540,15 +4557,18 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmo
                 s[ci].z *= g;
                 s[ci].w *= g;
                 const float sk =
-                    q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
+                    gdn_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
                 const float delta = b * (v_s[t][col] - sk);
                 s[ci].x           = fmaf(delta, kv.x, s[ci].x);
                 s[ci].y           = fmaf(delta, kv.y, s[ci].y);
                 s[ci].z           = fmaf(delta, kv.z, s[ci].z);
                 s[ci].w           = fmaf(delta, kv.w, s[ci].w);
                 const float sq =
-                    q4_wave_sum(fmaf(s[ci].x, qv.x, fmaf(s[ci].y, qv.y, fmaf(s[ci].z, qv.z, s[ci].w * qv.w))));
+                    gdn_wave_sum(fmaf(s[ci].x, qv.x, fmaf(s[ci].y, qv.y, fmaf(s[ci].z, qv.z, s[ci].w * qv.w))));
                 if (lane == 0) {
+                    // Only this wave consumes the column. Reuse its LDS
+                    // slot to coalesce delta stores after the barrier.
+                    v_s[t][col]   = delta;
                     raw_s[t][col] = sq;
                 }
             }
@@ -4576,6 +4596,11 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmo
     __syncthreads();
 
     for (int t = tid / 128; t < n_tokens; t += Threads / 128) {
+        if (!update_state) {
+            // V is private to this head. Leave shared Q/K intact. Commit
+            // takes only the accepted prefix from the capture buffer.
+            conv_out[size_t(t) * 8192 + 4096 + h * 128 + channel] = v_s[t][channel];
+        }
         const float sq = raw_s[t][channel];
         const float ss = q4_wave_sum(sq * sq);
         if (lane == 0) {
@@ -4600,7 +4625,7 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmo
 }
 
 // Single-launch fused deferred GDN + PLE commit kernel across all 30 GDN layers and active spans.
-// Fast path (rc + committed <= 8): shifts conv_hist + appends (k, v, g, b) into the 8-slot deferred ring (~40-120 us).
+// Fast path (rc + committed <= 8): shifts conv_hist + appends (k, delta, g) into the 8-slot deferred ring (~40-120 us).
 // Overflow fallback (rc + committed > 8): folds ring + committed tokens directly into gdn_state and resets ring_cnt=0.
 // Grid: dim3(4, n_spans * n_gdn_layers + (has_ple ? n_spans : 0)), Block: 256 threads.
 struct GdnCommitParams {
@@ -4625,7 +4650,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommi
                                                                         const float * __restrict__ all_dt_bias,
                                                                         const float * __restrict__ all_decay_a,
                                                                         const float * __restrict__ cap_ple_normed) {
-    __shared__ float sg_tok[8], sb_tok[8];
+    __shared__ float sg_tok[8];
     const int        part        = int(blockIdx.x);   // 0..3
     const int        by          = int(blockIdx.y);
     const int        tid         = int(threadIdx.x);  // 0..255
@@ -4726,12 +4751,10 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommi
             const float b_dt = dt_b[h];
             const float d_a  = dec_a[h];
             for (int t = 0; t < n; ++t) {
-                const float beta_raw               = l_ba[size_t(roff + t) * 64 + h];
-                const float alpha_raw              = l_ba[size_t(roff + t) * 64 + 32 + h];
-                const float a_in                   = alpha_raw + b_dt;
-                const float sp_v                   = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
-                r_gb[size_t(rc + t) * 64 + h]      = expf(sp_v * d_a);
-                r_gb[size_t(rc + t) * 64 + 32 + h] = 1.0f / (1.0f + expf(-beta_raw));
+                const float alpha_raw         = l_ba[size_t(roff + t) * 64 + 32 + h];
+                const float a_in              = alpha_raw + b_dt;
+                const float sp_v              = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
+                r_gb[size_t(rc + t) * 64 + h] = expf(sp_v * d_a);
             }
             r_cnt[h] = rc + n;
         }
@@ -4747,12 +4770,10 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommi
         const int kh      = h & 15;
         float4 *  sp_base = reinterpret_cast<float4 *>(g_st + size_t(h) * 128 * 128);
         if (tid < n) {
-            const float beta_raw  = l_ba[size_t(roff + tid) * 64 + h];
             const float alpha_raw = l_ba[size_t(roff + tid) * 64 + 32 + h];
             const float a_in      = alpha_raw + dt_b[h];
             const float sp_v      = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
             sg_tok[tid]           = expf(sp_v * dec_a[h]);
-            sb_tok[tid]           = 1.0f / (1.0f + expf(-beta_raw));
         }
         __syncthreads();
         for (int pass = 0; pass < 4; ++pass) {
@@ -4767,16 +4788,13 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommi
                 const float4  kv = reinterpret_cast<const float4 *>(r_k + (size_t(r) * 16 + kh) * 128)[lane];
                 const float * rv = r_v + (size_t(r) * 32 + h) * 128 + c0;
                 const float   g  = r_gb[size_t(r) * 64 + h];
-                const float   b  = r_gb[size_t(r) * 64 + 32 + h];
 #pragma unroll
                 for (int ci = 0; ci < 4; ++ci) {
                     s[ci].x *= g;
                     s[ci].y *= g;
                     s[ci].z *= g;
                     s[ci].w *= g;
-                    const float sk =
-                        q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
-                    const float delta = b * (rv[ci] - sk);
+                    const float delta = rv[ci];
                     s[ci].x           = fmaf(delta, kv.x, s[ci].x);
                     s[ci].y           = fmaf(delta, kv.y, s[ci].y);
                     s[ci].z           = fmaf(delta, kv.z, s[ci].z);
@@ -4789,16 +4807,13 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommi
                 const float4  kv  = reinterpret_cast<const float4 *>(row + 2048 + size_t(kh) * 128)[lane];
                 const float * rv  = row + 4096 + size_t(h) * 128 + c0;
                 const float   g   = sg_tok[t];
-                const float   b   = sb_tok[t];
 #pragma unroll
                 for (int ci = 0; ci < 4; ++ci) {
                     s[ci].x *= g;
                     s[ci].y *= g;
                     s[ci].z *= g;
                     s[ci].w *= g;
-                    const float sk =
-                        q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
-                    const float delta = b * (rv[ci] - sk);
+                    const float delta = rv[ci];
                     s[ci].x           = fmaf(delta, kv.x, s[ci].x);
                     s[ci].y           = fmaf(delta, kv.y, s[ci].y);
                     s[ci].z           = fmaf(delta, kv.z, s[ci].z);
@@ -4851,7 +4866,6 @@ __global__ __launch_bounds__(512) void qwen4_gdn_ring_flush_kernel(float * __res
         const float4  kv = reinterpret_cast<const float4 *>(r_k + (size_t(r) * 16 + kh) * 128)[lane];
         const float * rv = r_v + (size_t(r) * 32 + h) * 128;
         const float   g  = r_gb[size_t(r) * 64 + h];
-        const float   b  = r_gb[size_t(r) * 64 + 32 + h];
 #pragma unroll
         for (int ci = 0; ci < 8; ++ci) {
             const int col = c0 + ci;
@@ -4859,8 +4873,7 @@ __global__ __launch_bounds__(512) void qwen4_gdn_ring_flush_kernel(float * __res
             s[ci].y *= g;
             s[ci].z *= g;
             s[ci].w *= g;
-            const float sk = q4_wave_sum(fmaf(s[ci].x, kv.x, fmaf(s[ci].y, kv.y, fmaf(s[ci].z, kv.z, s[ci].w * kv.w))));
-            const float delta = b * (rv[col] - sk);
+            const float delta = rv[col];
             s[ci].x           = fmaf(delta, kv.x, s[ci].x);
             s[ci].y           = fmaf(delta, kv.y, s[ci].y);
             s[ci].z           = fmaf(delta, kv.z, s[ci].z);

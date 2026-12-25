@@ -3375,6 +3375,9 @@ void test_deferred_gdn_commit() {
         check_hip(hipMemcpy(dc.data(), def_s[s].conv, dc.size() * 4, hipMemcpyDeviceToHost), "dc d2h");
         check_hip(hipMemcpy(rp.data(), ref_s[s].ple, rp.size() * 4, hipMemcpyDeviceToHost), "rp d2h");
         check_hip(hipMemcpy(dp.data(), def_s[s].ple, dp.size() * 4, hipMemcpyDeviceToHost), "dp d2h");
+        if (rg != dg) {
+            throw std::runtime_error(std::string("deferred GDN state differs from snapshot: ") + tag);
+        }
         float        me_g = 0.f, me_c = 0.f, me_p = 0.f;
         const double sg = snr_db(rg, dg, me_g);
         const double sc = snr_db(rc, dc, me_c);
@@ -3472,6 +3475,11 @@ void test_deferred_gdn_commit() {
         cp.committed[0]  = committed;
         qwen4_gdn_commit_fused_kernel<<<dim3(4, L + 1), 256>>>(cp, d_cap_qkv, d_cap_conv, d_cap_ba, d_dt, d_da,
                                                                d_cap_ple);
+        if (committed == 7) {
+            // Three pending entries plus seven accepted rows overflow the ring.
+            // Compare before another verify can obscure an incorrect replay.
+            verify_slot_parity(0, "overflow with rejected tail");
+        }
         ++step_id;
     }
     verify_slot_parity(0, "single-slot 1..8 schedule");
