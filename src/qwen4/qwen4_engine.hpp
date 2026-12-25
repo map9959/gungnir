@@ -70,6 +70,10 @@ class Qwen4Engine {
     std::vector<float> eval_last_logits(const std::vector<int32_t> & prompt_tokens);
 
   private:
+    friend class ::gungnir::Engine;
+    // Admission only, before capturing any graphs that refer to the cache.
+    bool release_wide_screen();
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

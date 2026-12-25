@@ -641,15 +641,24 @@ Engine::Engine(const EngineConfig & cfg) : impl_(std::make_unique<Impl>()) {
         // The predictor's BF16 prefill slab is allocated lazily (20 KiB/row).
         size_t after = 0;
         hip_check(hipMemGetInfo(&after, &total), "batch memory check");
-        const size_t resident = std::max(gpu_allocated_bytes(), before > after ? before - after : size_t(0));
-        const size_t extra    = impl_->predictor ? size_t(std::min(cfg.capacity, 2048)) * 20480 : 0;
+        size_t       resident       = std::max(gpu_allocated_bytes(), before > after ? before - after : size_t(0));
+        const size_t extra          = impl_->predictor ? size_t(std::min(cfg.capacity, 2048)) * 20480 : 0;
+        auto         exceeds_budget = [&] {
+            return (cfg.memory_cap_bytes && resident + extra > cfg.memory_cap_bytes) ||
+                   after < cfg.memory_reserve_bytes + extra;
+        };
+        // Driver allocations can put an otherwise admissible batch over the
+        // limit even when the optional screen fits the engine's byte count.
+        if (exceeds_budget() && impl_->qwen4 && impl_->qwen4->release_wide_screen()) {
+            hip_check(hipMemGetInfo(&after, &total), "dense batch memory check");
+            resident = std::max(gpu_allocated_bytes(), before > after ? before - after : size_t(0));
+        }
         if (impl_->qwen4) {
             impl_->memory = impl_->qwen4->batch_memory();
         }
         impl_->memory.resident = resident;
         impl_->memory.deferred = extra;
-        if ((cfg.memory_cap_bytes && resident + extra > cfg.memory_cap_bytes) ||
-            after < cfg.memory_reserve_bytes + extra) {
+        if (exceeds_budget()) {
             throw std::runtime_error("batch workspaces require " + std::to_string(resident + extra) +
                                      " bytes before reserve; reduce --parallel or --ctx");
         }

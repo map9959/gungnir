@@ -4194,6 +4194,24 @@ BatchMemory Qwen4Engine::batch_memory() const {
     return impl_->memory;
 }
 
+bool Qwen4Engine::release_wide_screen() {
+    auto & e = *impl_;
+    if (!e.screen.wide) {
+        return false;
+    }
+    auto it = std::find_if(e.owned.begin(), e.owned.end(),
+                           [&](const auto & allocation) { return allocation.first == e.screen.bank.data; });
+    if (it == e.owned.end()) {
+        throw std::logic_error("missing wide screen allocation");
+    }
+    hip_check(hipFree(it->first), "release wide screen");
+    e.allocated_bytes -= it->second;
+    e.memory.weights -= size_t(e.vocab) * (kWideFilterStride + sizeof(float));
+    e.owned.erase(it);
+    e.screen = {};
+    return true;
+}
+
 void Qwen4Engine::reset() {
     impl_->reset();
 }
