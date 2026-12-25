@@ -61,6 +61,21 @@ For 32K decode, the first uncached request delivered 88.30 tok/s with
 Compare the first request separately. Prefill uses prompt tokens divided
 by time to first text, excluding the warmup. Templates differ by engine.
 
+The Phase 20 HTTP control used the same client and documents, one
+warmup and two timed nonce-prefixed requests per size. Gungnir counted
+11 fewer prompt tokens in each case. No server major faults occurred.
+
+| HTTP prefill | Prompt tokens | Timed tok/s | Median tok/s | Median power | Speedup needed |
+|---|---:|---:|---:|---:|---:|
+| 8K | 8,181 | 2,910 / 2,864 | 2,887.10 | 91.08 W | 19.9% |
+| 32K | 33,409 | 2,482 / 2,491 | 2,486.45 | 85.02 W | 23.9% |
+
+The 8K power sample exceeds Loom's session median. The sampling
+windows differ, so these runs cannot establish equal-power efficiency.
+At Gungnir's prompt lengths, matching Loom's rates would require about
+0.47 s and 2.60 s less HTTP time to first text respectively. Keep these
+budgets separate from single-output native measurements.
+
 All twelve timed C4 streams reached 400 outputs. Across the **whole**
 client session including warmups, Loom reported 9,583 decode tokens in
 1,270 traversals (7.55 per traversal), 4,768 accepted inputs out of
