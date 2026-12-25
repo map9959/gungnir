@@ -2443,11 +2443,16 @@ struct Qwen4Engine::Impl {
         }
         qsa_norm_rope_q_kernel<<<dim3(kIdxHeads, n_tokens), kIdxDim, 0, stream>>>(idx_q, lw.idx_q_norm, base_pos,
                                                                                   n_tokens, freq_base, rms_eps);
-        qsa_score_blocks_kernel<<<dim3((complete_blks + kScoreTile - 1) / kScoreTile, n_tokens), 128, 0, stream>>>(
-            idx_q, st.idx_k_blk, d_qsa_scores, base_pos, n_tokens, complete_blks);
-        qsa_select_topk_kernel<true, true>
-            <<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, base_pos, n_tokens, complete_blks);
-        uint16_t *   out_bf16  = d_out4k_bf16 + size_t(row) * 4096;
+        if (is_prefill && n_tokens >= 512 && complete_blks <= kQsaLocalBlocks) {
+            qsa_score_select_kernel<<<n_tokens, 256, complete_blks * sizeof(float), stream>>>(
+                idx_q, st.idx_k_blk, d_qsa_sel, d_qsa_cnt, base_pos, n_tokens);
+        } else {
+            qsa_score_blocks_kernel<<<dim3((complete_blks + kScoreTile - 1) / kScoreTile, n_tokens), 128, 0, stream>>>(
+                idx_q, st.idx_k_blk, d_qsa_scores, base_pos, n_tokens, complete_blks);
+            qsa_select_topk_kernel<true, true>
+                <<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, base_pos, n_tokens, complete_blks);
+        }
+        uint16_t * out_bf16 = d_out4k_bf16 + size_t(row) * 4096;
         if (grouped) {
             auto *       u_blks     = reinterpret_cast<int32_t *>(d_sparse_work);
             auto *       u_masks    = reinterpret_cast<uint32_t *>(u_blks + size_t(n_groups) * max_blks);
@@ -2465,7 +2470,7 @@ struct Qwen4Engine::Impl {
                     d_attn_q, d_qkv_split + size_t(row) * 8192, st.kc, st.vc, u_blks, u_masks, u_cnt, out_bf16,
                     base_pos, cfg.capacity, n_tokens, max_blks);
             } else {
-                qsa_shared_kv_prefill<<<dim3(2, n_groups), 512, 0, stream>>>(
+                qsa_shared_kv_prefill<<<dim3(n_groups, 2), 512, 0, stream>>>(
                     scaled_q, d_qkv_split + size_t(row) * 8192, st.kc, st.vc, u_blks, u_masks, u_cnt, out_bf16,
                     base_pos, cfg.capacity, n_tokens, max_blks);
             }

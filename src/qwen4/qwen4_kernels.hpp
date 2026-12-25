@@ -4972,18 +4972,16 @@ __global__ __launch_bounds__(128) void qsa_norm_rope_q_kernel(float * __restrict
 inline constexpr int kScoreKeys = 3;
 inline constexpr int kScoreTile = 128 / 8 * kScoreKeys;
 
-__global__ __launch_bounds__(128) void qsa_score_blocks_kernel(const float * __restrict__ idx_q,
-                                                               const __half * __restrict__ k_blk_cache,
-                                                               float * __restrict__ scores,
-                                                               int base_pos,
-                                                               int n_tokens,
-                                                               int n_blks) {
-    const int lane     = int(threadIdx.x) & 31;
-    const int i        = lane % 8;
-    const int b        = int(blockIdx.x) * kScoreTile + (int(threadIdx.x) >> 5) * 4 * kScoreKeys + lane / 8;
-    const int t        = int(blockIdx.y);
-    const int complete = min(n_blks, (base_pos + t + 1) / kQSARatio);
-    if (t >= n_tokens || complete <= kQSAMaxBlks || b >= complete) {
+__device__ __forceinline__ void qsa_score_tile(const float *  idx_q,
+                                               const __half * k_blk_cache,
+                                               float *        scores,
+                                               int            t,
+                                               int            offset,
+                                               int            complete) {
+    const int lane = int(threadIdx.x) & 31;
+    const int i    = lane % 8;
+    const int b    = offset + (int(threadIdx.x) >> 5) * 4 * kScoreKeys + lane / 8;
+    if (b >= complete) {
         return;
     }
     float4 q[kIdxHeads][4];
@@ -5026,8 +5024,21 @@ __global__ __launch_bounds__(128) void qsa_score_blocks_kernel(const float * __r
 #pragma unroll
     for (int j = 0; j < kScoreKeys; j++) {
         if (i == 0 && b + j * 4 < complete) {
-            scores[size_t(t) * n_blks + b + j * 4] = total[j];
+            scores[b + j * 4] = total[j];
         }
+    }
+}
+
+__global__ __launch_bounds__(128) void qsa_score_blocks_kernel(const float * __restrict__ idx_q,
+                                                               const __half * __restrict__ k_blk_cache,
+                                                               float * __restrict__ scores,
+                                                               int base_pos,
+                                                               int n_tokens,
+                                                               int n_blks) {
+    const int t        = int(blockIdx.y);
+    const int complete = min(n_blks, (base_pos + t + 1) / kQSARatio);
+    if (t < n_tokens && complete > kQSAMaxBlks) {
+        qsa_score_tile(idx_q, k_blk_cache, scores + size_t(t) * n_blks, t, int(blockIdx.x) * kScoreTile, complete);
     }
 }
 
@@ -5239,6 +5250,28 @@ __global__ __launch_bounds__(256) void qsa_select_topk_kernel(const float * __re
                                                               int n_tokens,
                                                               int n_blks) {
     qsa_select_topk_impl<Fuse, Parallel>(scores, sel_kv, sel_counts, base_pos, n_tokens, n_blks);
+}
+
+// One workgroup owns the complete score row. A zero stride lets the
+// original selector reuse it in LDS, including ascending threshold ties.
+inline constexpr int kQsaLocalBlocks = 8448;
+
+__global__ __launch_bounds__(256) void qsa_score_select_kernel(const float * __restrict__ idx_q,
+                                                               const __half * __restrict__ k_blk_cache,
+                                                               int32_t * __restrict__ sel_kv,
+                                                               int32_t * __restrict__ sel_counts,
+                                                               int base_pos,
+                                                               int n_tokens) {
+    extern __shared__ float local_scores[];
+    const int               t        = int(blockIdx.x);
+    const int               complete = (base_pos + t + 1) / kQSARatio;
+    if (complete > kQSAMaxBlks) {
+        for (int offset = 0; offset < complete; offset += 2 * kScoreTile) {
+            qsa_score_tile(idx_q, k_blk_cache, local_scores, t, offset, complete);
+        }
+        __syncthreads();
+    }
+    qsa_select_topk_impl<true, true>(local_scores, sel_kv, sel_counts, base_pos, n_tokens, 0);
 }
 
 // Device-parameterized QSA kernels for HIP Graph capture above 2,051 tokens (T=1..4 sequential decode).
@@ -5752,8 +5785,8 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
         return v;
     };
 
-    // Two waves per query head, eight heads per KV head. Each wave keeps
-    // Q across the whole union; the workgroup shares one copy of K and V.
+    // Each wave pair owns two consecutive queries across all eight heads
+    // of a KV head. Keep the original 16-query union and tile boundaries.
     __shared__ union {
         _Float16 k[32][264];
         float    score[128][32];
@@ -5765,9 +5798,9 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
     __shared__ int      pos[32];
     __shared__ uint32_t mask[32];
     const int           tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-    const int           head = wave >> 1, half = wave & 1, kv = blockIdx.x;
-    const int           h = kv * 8 + head, g = blockIdx.y, q0 = g * 16;
-    const int           row = lane & 15, qr = q0 + row;
+    const int           pair = wave >> 1, half = wave & 1, kv = blockIdx.y;
+    const int           g = blockIdx.x, q0 = g * 16;
+    const int           row = lane & 15, qr = q0 + pair * 2 + (row >> 3), qh = kv * 8 + (row & 7);
     const auto *        k     = static_cast<const _Float16 *>(kc) + size_t(kv) * capacity * 256;
     const auto *        v     = static_cast<const _Float16 *>(vc) + size_t(kv) * capacity * 256;
     const int           n     = union_cnt[g];
@@ -5777,7 +5810,7 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
 
 #pragma unroll
     for (int j = 0; j < 16; j++) {
-        q[j] = qr < n_tokens ? load(q_all + (size_t(qr) * 16 + h) * 256 + j * 16) : H16{};
+        q[j] = qr < n_tokens ? load(q_all + (size_t(qr) * 16 + qh) * 256 + j * 16) : H16{};
         __builtin_amdgcn_sched_barrier(0);
     }
     // Lanes 0..7 own the running softmax state for the wave's eight rows.
@@ -5803,22 +5836,26 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
             *reinterpret_cast<uint4 *>(&tile.k[t][d]) = key;
         }
         __syncthreads();
-        F8 score = {};
+        // The two queries share their selection masks across heads.
+        // Skip a whole QK half only when neither query uses any column.
+        const unsigned bits  = (mask[lane] >> (pair * 2)) & 3u;
+        const unsigned live  = unsigned(__ballot(bits != 0));
+        F8             score = {};
+        if ((live >> (half * 16)) & 0xffffu) {
 #pragma unroll
-        for (int j = 0; j < 16; j++) {
-            score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q[j], load(&tile.k[half * 16 + row][j * 16]), score);
-            __builtin_amdgcn_sched_barrier(0);
+            for (int j = 0; j < 16; j++) {
+                score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q[j], load(&tile.k[half * 16 + row][j * 16]), score);
+                __builtin_amdgcn_sched_barrier(0);
+            }
         }
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            tile.score[head * 16 + 2 * i + (lane >> 4)][half * 16 + row] = score[i];
+            tile.score[pair * 16 + 2 * i + (lane >> 4)][half * 16 + row] = score[i];
         }
         __syncthreads();
         const int      s          = pos[lane];
-        // For softmax the two waves split query rows (0..7, 8..15),
-        // each reducing all 32 original KV columns in one wave.
-        const uint32_t bits       = mask[lane] >> (half * 8);
+        // Each wave reduces its query's eight heads over all 32 columns.
         const int      next_block = start + 8 + (tid >> 2);
         const bool     fetch      = tid < 32 && next_block < n;
         const int      next_pos   = fetch ? blks[next_block] * 4 + (tid & 3) : -1;
@@ -5826,7 +5863,7 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
 #pragma unroll 2
         for (int i = 0; i < 8; i++) {
             const int  r      = wave * 8 + i;
-            const bool active = ((bits >> i) & 1u) && s <= base_pos + q0 + half * 8 + i;
+            const bool active = ((bits >> half) & 1u) && s <= base_pos + q0 + wave;
             // An empty row leaves the state unchanged, including the initial
             // zero accumulator. Keep both ordered PV steps with zero weights.
             if (!__ballot(active)) {
@@ -5869,13 +5906,13 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
         }
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            const float c = corr[head * 16 + 2 * i + (lane >> 4)];
+            const float c = corr[pair * 16 + 2 * i + (lane >> 4)];
 #pragma unroll
             for (int j = 0; j < 8; j++) {
                 out[j][i] *= c;
             }
         }
-        const H16 p0 = load(&p[head * 16 + row][0]), p1 = load(&p[head * 16 + row][16]);
+        const H16 p0 = load(&p[pair * 16 + row][0]), p1 = load(&p[pair * 16 + row][16]);
 #pragma unroll
         for (int j = 0; j < 8; j++) {
             const int d = half * 128 + j * 16 + row;
@@ -5891,9 +5928,9 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < 8; i++) {
-        const int r = 2 * i + (lane >> 4), t = q0 + r;
+        const int r = 2 * i + (lane >> 4), t = q0 + pair * 2 + (r >> 3), h = kv * 8 + (r & 7);
         if (t < n_tokens) {
-            const float z   = den[head * 16 + r];
+            const float z   = den[pair * 16 + r];
             const float inv = z > 0 ? 1.0f / z : 0;
 #pragma unroll
             for (int j = 0; j < 8; j++) {

@@ -1004,9 +1004,9 @@ void test_gdn_layout() {
     check_hip(hipFree(state), "GDN release");
 }
 
-void test_qsa_prefill_scores() {
-    // Cross the dense cutoff and exercise every partial twelve-block wave.
-    constexpr int       base = kQSATopK, rows = 71, stride = (base + rows) / kQSARatio;
+void test_qsa_prefill_scores(int base) {
+    // Exercise every partial twelve-block wave, including a partial query group.
+    const int           rows = 71, stride = (base + rows) / kQSARatio;
     std::vector<float>  q(rows * kIdxHeads * kIdxDim), scores(rows * stride), ref(rows * stride);
     std::vector<__half> k(stride * kIdxDim);
     for (int i = 0; i < int(q.size()); ++i) {
@@ -1029,18 +1029,22 @@ void test_qsa_prefill_scores() {
     check_hip(hipMemcpy(db, &base, sizeof(base), hipMemcpyHostToDevice), "score base upload");
     // Compare the complete selection and packed union, including the partial
     // final group. Poison unused slots identically on both paths.
-    constexpr int        groups = (rows + 15) / 16, blocks = (base + rows + kQSARatio - 1) / kQSARatio;
-    constexpr int        ids = rows * (kQSATopK + kQSARatio), slots = groups * blocks;
+    const int            groups = (rows + 15) / 16, blocks = (base + rows + kQSARatio - 1) / kQSARatio;
+    const int            ids = rows * (kQSATopK + kQSARatio), slots = groups * blocks;
     std::vector<int32_t> expected(ids + rows + 2 * slots + groups), actual(expected.size());
     int32_t *            out;
     check_hip(hipMalloc(&out, expected.size() * sizeof(int32_t)), "selection scratch");
-    auto select = [&](std::vector<int32_t> & result) {
+    auto select = [&](std::vector<int32_t> & result, bool fused = false) {
         const size_t bytes = result.size() * sizeof(int32_t);
         check_hip(hipMemset(out, 0xff, bytes), "poison selection");
         auto * counts = out + ids;
         auto * blks   = counts + rows;
         auto * masks  = reinterpret_cast<uint32_t *>(blks + slots);
-        qsa_select_topk_kernel<true, true><<<rows, 256>>>(ds, out, counts, base, rows, stride);
+        if (fused) {
+            qsa_score_select_kernel<<<rows, 256, stride * sizeof(float)>>>(dq, dk, out, counts, base, rows);
+        } else {
+            qsa_select_topk_kernel<true, true><<<rows, 256>>>(ds, out, counts, base, rows, stride);
+        }
         qsa_group_union_kernel<true><<<groups, 256, ((blocks + 1) / 2) * sizeof(uint32_t)>>>(
             out, counts, blks, masks, blks + 2 * slots, rows, blocks);
         check_hip(hipMemcpy(result.data(), out, bytes, hipMemcpyDeviceToHost), "score selection");
@@ -1052,9 +1056,13 @@ void test_qsa_prefill_scores() {
     qsa_score_blocks_kernel<<<dim3((stride + kScoreTile - 1) / kScoreTile, rows), 128>>>(dq, dk, ds, base, rows,
                                                                                          stride);
     select(actual);
-    check_hip(hipFree(out), "selection release");
     if (actual != expected) {
         throw std::runtime_error("QSA prefill changed selected IDs or union masks");
+    }
+    select(actual, true);
+    check_hip(hipFree(out), "selection release");
+    if (actual != expected) {
+        throw std::runtime_error("QSA fused scoring changed selected IDs or union masks");
     }
     check_hip(hipMemcpy(scores.data(), ds, scores.size() * sizeof(float), hipMemcpyDeviceToHost), "prefill scores");
     for (int t = 0; t < rows; ++t) {
@@ -1618,7 +1626,7 @@ void test_gdn_512_and_qsa_splitkv() {
     std::transform(gq.begin(), gq.end(), scaled.begin(), [](float v) { return static_cast<_Float16>(v * 0.0625f); });
     auto * dg_scaled = reinterpret_cast<_Float16 *>(dg_g);
     check_hip(hipMemcpy(dg_scaled, scaled.data(), scaled.size() * 2, hipMemcpyHostToDevice), "scaled Q");
-    qsa_shared_kv_prefill<<<dim3(2, g_groups), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base,
+    qsa_shared_kv_prefill<<<dim3(g_groups, 2), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base,
                                                       cap, TG, g_blks);
     std::vector<uint16_t> gb1(TG * 4096), gb2(TG * 4096);
     std::vector<float>    gf1(TG * 4096), gf2(TG * 4096);
@@ -1658,7 +1666,7 @@ void test_gdn_512_and_qsa_splitkv() {
             <<<dim3(4, g_groups), 256>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b1, g_base, cap, TG, g_blks);
         qsa_group_union_kernel<true>
             <<<g_groups, 256, ((g_blks + 1) / 2) * sizeof(uint32_t)>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
-        qsa_shared_kv_prefill<<<dim3(2, g_groups), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2,
+        qsa_shared_kv_prefill<<<dim3(g_groups, 2), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2,
                                                           g_base, cap, TG, g_blks);
         check_hip(hipMemcpy(gb1.data(), dg_b1, gb1.size() * 2, hipMemcpyDeviceToHost), "striped reference");
         check_hip(hipMemcpy(gb2.data(), dg_b2, gb2.size() * 2, hipMemcpyDeviceToHost), "striped shared");
@@ -3895,7 +3903,8 @@ int main() {
     test_ple_gate_dilated_conv();
     test_gdn_layout();
     test_router();
-    test_qsa_prefill_scores();
+    test_qsa_prefill_scores(kQSATopK);
+    test_qsa_prefill_scores(kQsaLocalBlocks * kQSARatio - 71);
     test_qsa_topk_selection();
     test_mtp_prefill_and_snapshot();
     test_gdn_512_and_qsa_splitkv();
