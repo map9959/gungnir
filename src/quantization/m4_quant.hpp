@@ -63,6 +63,17 @@ void project(Matrix               w,
 // K multiple of 32 for Q8_0, 256 for MQ4/RQ8. N need not be tile-aligned.
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
 
+// Qwen4 attention: eight Q8 inputs shared by Q (8192), K and V (512 each).
+void project_qkv_eight(Matrix         wq,
+                       Matrix         wk,
+                       Matrix         wv,
+                       const int8_t * q,
+                       const float *  scale,
+                       float *        out_q,
+                       float *        out_k,
+                       float *        out_v,
+                       hipStream_t    stream);
+
 // Qwen4 GDN: project the same 5–16 inputs into QKV/gate and beta/alpha in one grid.
 void project_gdn(Matrix         w,
                  Matrix         ba,

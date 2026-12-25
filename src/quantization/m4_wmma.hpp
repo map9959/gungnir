@@ -253,26 +253,42 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
     }
 }
 
+enum class DenseSet { Single, GDN, QKV };
+
 // Exactly eight tokens and complete output tiles. Pack two independent
 // eight-code dots into the low/high token rows of each integer WMMA.
-template <bool GDN>
+// Fixed sizes guarantee eight-byte activation alignment at dispatch.
+// The dynamic fallback preserves project_wide's four-byte contract.
+template <int Groups, DenseSet Set = DenseSet::Single>
 __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
                                                         const int8_t * x,
                                                         const float *  dx,
                                                         float *        y,
-                                                        Matrix         ba  = {},
-                                                        float *        aux = nullptr) {
+                                                        Matrix         second = {},
+                                                        float *        aux    = nullptr,
+                                                        Matrix         v      = {},
+                                                        float *        out_v  = nullptr) {
     const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
     const int col = lane % 16, plane = lane / 16;
     int       row = int(blockIdx.x) * 16 + col;
-    if constexpr (GDN) {
+    if constexpr (Set == DenseSet::GDN) {
         if (row >= 12288) {
             row -= 12288;
-            w = ba;
+            w = second;
+            y = aux;
+        }
+    } else if constexpr (Set == DenseSet::QKV) {
+        if (row >= 8704) {
+            row -= 8704;
+            w = v;
+            y = out_v;
+        } else if (row >= 8192) {
+            row -= 8192;
+            w = second;
             y = aux;
         }
     }
-    const int groups    = w.cols / 32;
+    const int groups    = Groups ? Groups : w.cols / 32;
     float     acc[2][8] = {};
 #pragma unroll 1
     for (int g = wave; g < groups; g += 8) {
@@ -293,10 +309,11 @@ __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
             WmmaI4 a;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                a[j] = __shfl(weight[j], col + 16 * h, 32);
+                const int peer = __builtin_amdgcn_permlanex16(0, weight[j], 0x76543210, 0xfedcba98, false, false);
+                a[j]           = h == plane ? weight[j] : peer;
             }
             int2 pair;
-            memcpy(&pair, x + ix * 32 + h * 16 + (col / 8) * 8, 8);
+            memcpy(&pair, __builtin_assume_aligned(x + ix * 32 + h * 16 + (col / 8) * 8, Groups ? 8 : 4), 8);
             const WmmaI4 b = { col < 8 ? pair.x : 0, col < 8 ? pair.y : 0, col >= 8 ? pair.x : 0,
                                col >= 8 ? pair.y : 0 };
             const WmmaI8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, WmmaI8{}, false);

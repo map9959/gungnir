@@ -235,6 +235,24 @@ void run_gdn() {
         m4::project_gdn(main, aux, q.p, d.p, out.p, out.p + tokens * main_rows, t, nullptr);
         require(out.get() == ref.get(), "GDN projection mismatch or tail overwrite");
     }
+    // Distinct weight slices and padded output strides expose K/V swaps and overruns.
+    Matrix                   key{ w.p + 8192 * pitch, 8, cols, 512 }, value{ w.p + 8704 * pitch, 8, cols, 512 };
+    Matrix                   query{ w.p, 8, cols, 8192 };
+    constexpr int            key_offset = 8192 * 8 + 32, value_offset = key_offset + 512 * 8 + 32;
+    const std::vector<float> sentinel(out.n, -1.e30f);
+    ref.put(sentinel);
+    out.put(sentinel);
+    m4::project_wide(query, q.p, d.p, ref.p, 8, nullptr);
+    m4::project_wide(key, q.p, d.p, ref.p + key_offset, 8, nullptr);
+    m4::project_wide(value, q.p, d.p, ref.p + value_offset, 8, nullptr);
+    m4::project_qkv_eight(query, key, value, q.p, d.p, out.p, out.p + key_offset, out.p + value_offset, nullptr);
+    require(out.get() == ref.get(), "QKV projection mismatch or tail overwrite");
+    // project_wide also accepts inputs aligned to just four bytes.
+    HIP(hipMemcpy(q.p + 4, x.data(), 8 * cols, hipMemcpyHostToDevice));
+    out.put(sentinel);
+    m4::project_wide(query, q.p + 4, d.p, out.p, 8, nullptr);
+    const auto expected = ref.get(), actual = out.get();
+    require(std::equal(expected.begin(), expected.begin() + 8192 * 8, actual.begin()), "unaligned Q mismatch");
 }
 
 void run_wide(int type, int rows, int cols) {
@@ -795,6 +813,7 @@ int main(int argc, char ** argv) {
                 run_gdn();
                 run_wide(type, 8192, 2048);
                 run_wide(type, 2048, 4096);
+                run_wide(type, 2048, 512);
             }
             run_wide(type, 7, type == 8 ? 288 : 256);
             run_wide(type, 33, 2048);
