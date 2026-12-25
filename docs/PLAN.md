@@ -204,6 +204,13 @@ The native 3,100 checkpoint passed. [Matched HTTP](phase23.md#matched-http-panel
 C4 was effectively tied; Loom led the other five medians. Parity remains
 open. See [rejected experiments](phase23.md#rejection-log) before retesting.
 
+### Phase 24 — [Qwen4 performance, residency and accuracy](phase24.md) (In progress)
+
+Start at `e003093`. Investigate the remaining projection, attention,
+residual and speculation costs, account for the Loom residency difference,
+and localize numerical discrepancies. Track measured rejections alongside
+paired results and the matched HTTP comparison.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

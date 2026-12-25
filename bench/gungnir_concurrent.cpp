@@ -260,7 +260,8 @@ template <class Wait> void run(const Options & opts, const Request & request, St
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         // Cold long-context requests can exceed 90 s before the first text event.
-        const bool long_context = opts.loom == "32k" || opts.loom == "pf32k" || opts.loom == "pf16k";
+        const bool long_context =
+            opts.loom == "32k" || opts.loom == "32k-doc" || opts.loom == "pf32k" || opts.loom == "pf16k";
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, long_context ? 240L : 90L);
     }
     s.start = wait();
@@ -518,6 +519,14 @@ double c4_pass(const Options & opts, const std::string & essay) {
     return rate;
 }
 
+// Keep the document-only diagnostic separate from the standard essay panel.
+std::string long_prompt(std::string_view row, const std::string & instruction, std::string doc) {
+    if (row == "32k-doc") {
+        return doc;
+    }
+    return "[seed p4 ctx32] " + instruction + "\n\n" + doc;
+}
+
 struct PromptSet {
     std::string essay, instruction[4], heading[4], concurrent_essay, greeting;
 
@@ -544,8 +553,8 @@ struct PromptSet {
             return { essay };
         }
         auto large = document(dir + "/doc_32000.txt");
-        if (row == "32k") {
-            return { "[seed p4 ctx32] " + instruction[0] + "\n\n" + large };
+        if (row == "32k" || row == "32k-doc") {
+            return { long_prompt(row, instruction[0], std::move(large)) };
         }
         auto                     small = document(dir + "/doc_2000.txt");
         std::vector<std::string> prompts;
@@ -709,7 +718,8 @@ int main(int argc, char ** argv) {
                   "[--disconnect] "
                   "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --single\n"
-                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom short|2k|32k|c4|pf{1,2,8,16,32}k "
+                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom "
+                  "short|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
                   "N]\n"
                   "--turns repeats each client's request without a barrier. --tool-tokens approximates tool context.\n"
@@ -729,7 +739,7 @@ int main(int argc, char ** argv) {
             opts.loom = argv[++i];
             opts.data = argv[++i];
             if (!prefill_size(opts.loom) && opts.loom != "short" && opts.loom != "2k" && opts.loom != "32k" &&
-                opts.loom != "c4") {
+                opts.loom != "32k-doc" && opts.loom != "c4") {
                 return usage();
             }
         } else if (arg == "--warmups" && i + 1 < argc) {

@@ -21,6 +21,8 @@ int main() {
     }
     check(section("\n# A\néé\n\nrest", "# A", "12345678") == "# A\néé");
     check(section("\n# A\néé\n\nrest", "# A", "1234é") == "# A\né");
+    check(long_prompt("32k", "Discuss.", "π\n") == "[seed p4 ctx32] Discuss.\n\nπ\n");
+    check(long_prompt("32k-doc", "Discuss.", "π\n") == "π\n");
     auto body = Request{ 0, 300, 0, false, "a\"\\\nπ" }.body();
     check(body.find(R"("enable_thinking":false)") != body.npos);
     check(body.find(R"(a\"\\\u000aπ)") != body.npos);
