@@ -1,0 +1,217 @@
+# Phase 21 plan: Qwen4 wide verification and prefill
+
+Baseline [Phase 20](phase20.md), production `824a833`, qualified at
+`0a85101`. Original Q4_K_XL, FP16 KV, dense full-vocabulary target,
+M4 depth three, 65,536 draft prefix, four predictors, 16 verification
+rows. This is an investigation plan. No dispatch changes are enabled.
+
+## Performance budgets
+
+* Changing-prompt HTTP C4: 188.206 → 200 tok/s requires 5.90% less
+  time per committed token at constant yield. That is about 2.0 ms
+  on a 34 ms cycle. Measure yield and latency together in the HTTP
+  workload before attributing the gap to kernels or scheduling.
+* Native 8K: 8,143 tokens at 2,867.425 → 3,100 tok/s requires about
+  213 ms less prefill time. Track conversion, packing and final stores
+  in every comparison.
+* Protect native solo (92.211 tok/s), HTTP short/2K/32K and the memory
+  reserve. Keep compact screening separate.
+
+The integrated 96-cycle synchronous replay gives these medians across
+three repetitions. This correctness run includes the first repetition
+and uses four fixed essay prompts; it is a sizing estimate for experiments.
+
+| Rows | Commits | ms/cycle | tok/s | ms/cycle to tie width 8 at this yield |
+|---:|---:|---:|---:|---:|
+| 8 | 645 | 34.138 | 196.81 | 34.14 |
+| 12 | 756 | 42.304 | 186.15 | 40.01 |
+| 16 | 841 | 48.507 | 180.60 | 44.51 |
+
+Keep width eight as the four-stream default. Widths 12 and 16 would
+have to save 2.29 and 4.00 ms just to tie today's width eight at these
+commit counts. Recompute this after any width-eight win. Different
+widths advance through different token positions.
+
+## Fresh measurements
+
+Separate rocprofv3 kernel traces and `FETCH_SIZE` passes, on the same
+gfx1151. All dispatch IDs and names matched across runs: 90,669 wide,
+2,966 at 8K, 12,490 at 32K. Fetch figures use raw reported KiB × 1,024;
+they are useful for comparing variants, not a count of physical DRAM
+bytes. See [counter calibration](phase18.md#calibration-on-the-same-gpu-and-runtime).
+
+### Verification
+
+Run `gungnir-verify-width MODEL 2` with its three repetitions. For each
+`embed_init_kernel<true>` at grid Y 8, 12 or 16, sum device durations
+through the following `qwen4_q6k_wmma_kernel` inclusive. Six passes per
+width, 240 gate/up and 240 down calls each. This isolates the target
+from prompt processing, drafts, argmax and rollback. The short replay
+samples only two positions per repetition. It does not estimate HTTP
+latency or the distribution of routes over a long request.
+
+| ms per target pass | 8 | 12 | 16 |
+|---|---:|---:|---:|
+| All target kernels in interval | 28.007 | 33.938 | 38.101 |
+| Routed gate/up | 8.387 | 10.496 | 13.298 |
+| Routed down | 3.916 | 5.125 | 6.331 |
+| Dense wide WMMA | 7.176 | 8.087 | 7.705 |
+| GDN recurrence | 1.834 | 2.094 | 2.246 |
+| Q6_K head | 1.905 | 1.952 | 1.981 |
+| Routed raw fetch MB/pass | 1,084 | 1,483 | 1,966 |
+
+Routed kernels explain 7.326 of the 10.094 ms target increase from
+eight to sixteen rows. At width eight, Q4_K and Q5_K gate/up cost
+4.546 and 3.841 ms. The two staged kernels allocate 96/104 VGPRs,
+16,896 bytes LDS and zero scratch. Q6_K and Q5_K down cost 2.326
+and 1.589 ms. A 10% routed win at width eight would save 1.23 ms;
+reaching 2 ms from routed work alone would require about 16%.
+
+The four-slot draft already shares a head launch across slots. Between
+the preceding non-draft stage-two argmax and the next target embedding,
+generic `project_kernel<13, false, false>` occurs 10/20/30 times per
+pass at 8/12/16, totaling 0.387/0.695/1.466 ms. The interval may include
+catch-up from the preceding pass. The width-eight upper bound is small.
+
+### Prefill
+
+Run `gungnir-bench` with `--mode m4 --depth 3 --draft-vocab 65536
+--max-tokens 1 --warmup 0 --reps 1` on `doc_8000.txt` / `doc_32000.txt`
+at contexts 9,216 / 34,816. Sum all dispatch durations by symbol across
+the single request. The packed projection row includes both packers
+and only the packed-weight WMMA specialization. Rows are selected costs.
+
+| Device ms | 8,143 tokens | 33,370 tokens |
+|---|---:|---:|
+| All dispatches | 2,728.2 | 13,010.9 |
+| Routed `moe_bf16_regstream` | 569.4 | 2,426.3 |
+| Packed dense projection and both packers | 542.3 | 2,257.8 |
+| `hc_combine_norm_quant_kernel` | 290.8 | 1,256.7 |
+| `scan_and_gate_v128_c16` + `conv_norm_parallel` | 255.3 | 1,075.3 |
+| `qsa_shared_kv_prefill` | 208.7 | 1,953.3 |
+| `qsa_score_blocks_kernel` | 31.2 | 610.4 |
+| `qsa_select_topk_kernel` | 4.2 | 84.8 |
+| Shared `gated_prefill<8, false, ...>` | 86.7 | 354.1 |
+| `combine_bf16_vec_kernel` | 80.2 | 327.1 |
+
+Two separate unprofiled 32K runs without warmup measured 2,530.62
+and 2,556.94 tok/s (13.119 s mean TTFT), 24.646 GiB, no major faults
+or storage reads. Establish a paired control for promotion. With 4.10×
+the input, KV time grew 9.36× and score time 19.57×. KV plus scoring
+account for 19.7% of the 32K trace and 8.8% at 8K. Saving 10% on
+both would recover about 256 ms at 32K but only 24 ms at 8K.
+
+## Execution order — GUNG-460
+
+Start with the control captures below. Then develop the three priority
+tracks independently; serialize GPU runs. Estimates are screening
+targets, not forecasts. Do not add savings from overlapping changes.
+
+### 1. Four-stream routed verification
+
+* **GUNG-461 — measure live routes.** Record time and commits per cycle,
+  per-slot proposal and acceptance counts, active rows, expert counts,
+  consumers per expert and splits beyond four consumers. Use changing
+  lighthouse prompts and steady overlap only. Compare with fixed prompts
+  at equal widths. Distinguish expert weight rereads from wasted blocks
+  in the `8 × rows` upper-bound grid and from host gaps. Use these
+  captures to choose the dominant cases for the next two tests.
+* **GUNG-462 — gate/up first.** In `qwen4_moe_gu_silu_quant_kernel`,
+  compare direct register loads for singleton groups, staging just the
+  active planes for small fanout, and adjacent Q5_K rows in the staged
+  layout. If separate kernels are needed, include partition and dispatch
+  costs. Check scalar and vector instruction counts, LDS stalls and
+  register pressure per fanout. Aim for ≥0.8 ms off width eight before
+  HTTP testing. [Narrow Q5_K](phase20-452.md) does not establish a
+  wide win; keep Q4_K and Q5_K decisions independent.
+* **GUNG-463 — down.** `stream_down` already reuses weights within a
+  group of up to four slots. Count duplicate stripes across groups for
+  the same expert. Only test paired groups if the measured duplicate
+  bytes warrant the extra registers. Otherwise compare stripe length,
+  sparse singleton mapping and precomputed slot offsets. Aim for
+  0.3–0.4 ms. Check each expert output before rank-ordered combine.
+
+### 2. Long-context sparse attention
+
+* **GUNG-464 — KV consumer first.** `qsa_shared_kv_prefill` uses 512
+  threads, 256 VGPRs and 49,920 bytes LDS, zero scratch. Raw fetch grew
+  from 7.39 to 105.21 GB. Measure selected versus loaded columns and
+  fully masked subtiles. Keep the original 16-query union and 32-column
+  online softmax order. Compare staging V after K expires, splitting
+  head ownership with smaller tiles, and bypassing empty work only
+  where masks prove it contributes nothing. Check occupancy on compiled
+  code; ≤32 KiB LDS is necessary but insufficient for two blocks per CU.
+  Aim for 10% off this kernel (~195 ms at 32K). [Overlay alone and
+  split Q](phase17-411.md) lost; four-query regrouping changed tokens.
+* **GUNG-465 — scorer.** The 32K scorer uses 40 VGPRs, no LDS and
+  5.21 GB raw fetch in 610 ms. Check VALU, shuffle and wait counters
+  before assuming bandwidth limits. Compare a tile sharing converted
+  pooled keys across multiple query waves, a causal grid that omits
+  future blocks, and interleaved independent scores. Preserve the
+  four-term nested FMAs, XOR order, ReLU, head sum and ascending tie
+  order. Validate selected IDs, masks and tails, then seek ≥60 ms at
+  32K. [WMMA scoring](phase14-qualification.md) broke the frozen prefix.
+  Leave the 85 ms selection stage alone initially.
+
+### 3. 8K activation locality
+
+* **GUNG-466 — HC producer and consumers.** One 4,096-row batch has
+  128 MiB of FP32 residuals and 64 MiB of normalized BF16 activations.
+  `q8_projection` and `gated_prefill` both consume the latter. Compare
+  512/1,024-row producer–consumer tiles inside the full chunk, a packed
+  normalization store matched to both readers, and inverse-RMS replay
+  with identical BF16 rounding. Measure the entire chain. Expand weights
+  once per original chunk; shrinking the engine chunk would disable
+  [Phase 20 packing](phase20-457.md) below 3,840 rows. Keep GDN state
+  boundaries intact. Screen for ≥30 ms at 8K.
+* **GUNG-467 — routed prefill plus combine.** Count useful rows per
+  128-row expert tile and measure gate/up and down separately. Compare
+  64-row tails for sparse experts, grouping tiles by fill, and writing
+  down results in the layout consumed by `combine_bf16_vec_kernel`.
+  Measure the complete path including route construction, shared
+  down and combine. Preserve BF16 expert outputs, rank order and FP32
+  accumulation. A 10% win on routed plus combine would save ~65 ms.
+  If tile waste is small, prioritize the 542 ms packed dense path:
+  fuse activation packing into the producer and measure the extra
+  indexing cost. Both packers together cost just 44.6 ms at 8K.
+
+### Follow-up and integration
+
+* **GUNG-468 — conditional.** Attribute the remaining generic draft calls
+  to matrix shapes. Try fixed four-row Q5_K projections, joined QKV and
+  gate/up, preserving independent slot histories. Revisit the 1.905 ms
+  wide head only with a proof that discarded rows cannot win and measured
+  fallback cost. [Previous wide load changes](phase18-428.md) recovered
+  only ~20 µs at eight. Keep exported logits dense. Do not skip verification
+  rows based on predicted rejection.
+* **GUNG-469 — integration.** Use the gates below. Reprofile after the
+  first retained changes. Even 10% off HC combine, routed plus combine,
+  packed dense and sparse KV plus scoring would cover only ~172 of the
+  required 213 ms at 8K. If still short, inspect GDN scan and convolution
+  together, preserving C16 recurrence and existing short-tail dispatch.
+
+## Experiment rules
+
+1. Capture real inputs in a diagnostic build. For MoE, use the
+   [fixed-route replay](phase18-gate.md) with four independent prompts;
+   also record expert IDs, masks and down inputs. For attention, capture
+   union lengths and masks by layer and context bucket. Measure capture
+   overhead separately. Never time the instrumented build as production.
+2. Screen each approach against the current kernel, including any
+   extra packing and dispatches. Check disassembly, allocated registers,
+   scratch, LDS and counters. Use native wave32, at most 64 KiB LDS/CU,
+   the 32 GiB GPU cap and 2 GiB reserve. Do not infer occupancy from
+   LDS alone.
+3. Require exact integer dots, ordered FP32 reductions, unchanged
+   expert selection, FP32 residuals and BF16 rounding boundaries.
+   Check finite outputs, operator comparisons, frozen greedy and logit
+   fixtures, all three corrected FP32 reports and mixed-width rollback.
+   Preserve the independent 0.001-nat threshold; existing failures are
+   tracked separately. Include sparse cutoff, partial final tiles,
+   multi-span prefill and continuation.
+4. Run builds through `scripts/run_build.sh`, tests through
+   `scripts/run_gpu.sh`, counters through `--profile` and unprofiled
+   comparisons under `--bench`. Use paired ABBA on the affected workload;
+   reverse order for noisy or conflicting results. Reject regressions.
+   Qualify the combined branch against Phase 20 on the same model and
+   hardware. Report observed gains separately from the sizing estimates.
