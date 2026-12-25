@@ -5630,13 +5630,11 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
     __shared__ union {
         _Float16 k[32][264];
         float    score[128][32];
+        _Float16 vt[32][328];
     } tile;
 
-    // One lane writes eight transposed V rows with a 40-half pitch. Pad each
-    // eight-row group by eight halves to distribute stores across LDS banks.
-    __shared__ _Float16 vt[32][328];
     __shared__ _Float16 p[128][40];
-    __shared__ float    m[128], den[128], corr[128];
+    __shared__ float    den[128], corr[128];
     __shared__ int      pos[32];
     __shared__ uint32_t mask[32];
     const int           tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -5655,11 +5653,10 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
         q[j] = qr < n_tokens ? load(q_all + (size_t(qr) * 16 + h) * 256 + j * 16) : H16{};
         __builtin_amdgcn_sched_barrier(0);
     }
-    if (tid < 128) {
-        m[tid]   = -INFINITY;
-        den[tid] = 0;
-    }
-    F8 out[8] = {};
+    // Lanes 0..7 own the running softmax state for the wave's eight rows.
+    // The partner wave only needs the correction and final denominator.
+    float maximum = -INFINITY, denominator = 0;
+    F8    out[8] = {};
     if (tid < 32) {
         const int b = tid >> 2;
         pos[tid]    = b < n ? blks[b] * 4 + (tid & 3) : -1;
@@ -5677,13 +5674,6 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
             const uint4  key   = valid ? *reinterpret_cast<const uint4 *>(k + off) : make_uint4(0, 0, 0, 0);
             values[part]       = valid ? *reinterpret_cast<const uint4 *>(v + off) : make_uint4(0, 0, 0, 0);
             *reinterpret_cast<uint4 *>(&tile.k[t][d]) = key;
-        }
-        using Pair = _Float16 __attribute__((ext_vector_type(2)));
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-            *reinterpret_cast<Pair *>(&vt[lane][i * 40 + wave * 2]) =
-                Pair{ reinterpret_cast<const _Float16 *>(&values[0])[i],
-                      reinterpret_cast<const _Float16 *>(&values[1])[i] };
         }
         __syncthreads();
         F8 score = {};
@@ -5708,20 +5698,41 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
         const uint32_t next_mask  = fetch ? masks[next_block] : 0;
 #pragma unroll 2
         for (int i = 0; i < 8; i++) {
-            const int   r      = wave * 8 + i;
-            const bool  active = ((bits >> i) & 1u) && s <= base_pos + q0 + half * 8 + i;
-            const float val    = active ? tile.score[r][lane] : -INFINITY;
-            const float prev   = m[r];
-            const float next   = fmaxf(prev, qsa_reduce<true>(val));
-            const float c      = isfinite(next) ? expf(prev - next) : 0;
-            const float prob   = isfinite(val) ? expf(val - next) : 0;
-            const float sum    = qsa_reduce<false>(prob);
-            p[r][lane]         = static_cast<_Float16>(prob);
+            const int  r      = wave * 8 + i;
+            const bool active = ((bits >> i) & 1u) && s <= base_pos + q0 + half * 8 + i;
+            // An empty row leaves the state unchanged, including the initial
+            // zero accumulator. Keep both ordered PV steps with zero weights.
+            if (!__ballot(active)) {
+                p[r][lane] = 0;
+                if (lane == 0) {
+                    corr[r] = 1;
+                }
+                continue;
+            }
+            const float val  = active ? tile.score[r][lane] : -INFINITY;
+            const float prev = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(maximum), i));
+            const float next = fmaxf(prev, qsa_reduce<true>(val));
+            const float c    = isfinite(next) ? expf(prev - next) : 0;
+            const float prob = isfinite(val) ? expf(val - next) : 0;
+            const float sum  = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(qsa_reduce<false>(prob))));
+            p[r][lane]       = static_cast<_Float16>(prob);
+            if (lane == i) {
+                maximum     = next;
+                denominator = denominator * c + sum;
+            }
             if (lane == 0) {
-                m[r]    = next;
-                den[r]  = den[r] * c + sum;
                 corr[r] = c;
             }
+        }
+        __syncthreads();
+        // All score readers have finished. Transpose V over the expired tile,
+        // padding each eight-row group by eight halves to spread LDS stores.
+        using Pair = _Float16 __attribute__((ext_vector_type(2)));
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            *reinterpret_cast<Pair *>(&tile.vt[lane][i * 40 + wave * 2]) =
+                Pair{ reinterpret_cast<const _Float16 *>(&values[0])[i],
+                      reinterpret_cast<const _Float16 *>(&values[1])[i] };
         }
         __syncthreads();
         // The PV barrier publishes the next tile after all softmax readers finish.
@@ -5741,12 +5752,16 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
 #pragma unroll
         for (int j = 0; j < 8; j++) {
             const int d = half * 128 + j * 16 + row;
-            out[j]      = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p0, load(&vt[d >> 3][(d & 7) * 40]), out[j]);
-            out[j]      = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p1, load(&vt[d >> 3][(d & 7) * 40 + 16]), out[j]);
+            out[j]      = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p0, load(&tile.vt[d >> 3][(d & 7) * 40]), out[j]);
+            out[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p1, load(&tile.vt[d >> 3][(d & 7) * 40 + 16]), out[j]);
             __builtin_amdgcn_sched_barrier(0);
         }
         __syncthreads();
     }
+    if (lane < 8) {
+        den[wave * 8 + lane] = denominator;
+    }
+    __syncthreads();
 #pragma unroll
     for (int i = 0; i < 8; i++) {
         const int r = 2 * i + (lane >> 4), t = q0 + r;

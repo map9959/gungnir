@@ -1560,32 +1560,37 @@ void test_gdn_512_and_qsa_splitkv() {
     if (snr_g < 45.0) {
         throw std::runtime_error("qsa_grouped_wmma_prefill mismatch");
     }
-    // Disjoint stripes leave whole masked tiles before, between and after
-    // active ones. Keep partial causal tails and an incomplete final group.
-    for (int t = 0; t < TG; ++t) {
-        const int end = g_base + t + 1;
-        int       n   = 0;
-        for (int pos = 0; pos < end; pos++) {
-            if ((pos / 32 + t) % 4 == 0 || pos >= (end / 4) * 4) {
-                gsel[size_t(t) * (kQSATopK + kQSARatio) + n++] = pos;
+    for (bool irregular : { false, true }) {
+        // Disjoint stripes leave whole masked tiles before, between and after
+        // active ones. Keep partial causal tails and an incomplete final group.
+        for (int t = 0; t < TG; ++t) {
+            const int end = g_base + t + 1;
+            int       n   = 0;
+            for (int pos = 0; pos < end; pos++) {
+                // Vary the active lanes within each wave; keep one row dormant until the final tile.
+                const bool selected =
+                    irregular ? (t % 16 == 7 ? pos >= 2048 : (pos / 4 * 13 + t * 5) % 37 < 3) : (pos / 32 + t) % 4 == 0;
+                if (selected || pos >= (end / 4) * 4) {
+                    gsel[size_t(t) * (kQSATopK + kQSARatio) + n++] = pos;
+                }
             }
+            gcnt[t] = n;
         }
-        gcnt[t] = n;
-    }
-    check_hip(hipMemcpy(dg_sel, gsel.data(), gsel.size() * 4, hipMemcpyHostToDevice), "striped selections");
-    check_hip(hipMemcpy(dg_cnt, gcnt.data(), gcnt.size() * 4, hipMemcpyHostToDevice), "striped counts");
-    qsa_group_union_kernel<<<g_groups, 256>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
-    qsa_sparse_grouped_wmma_prefill<false>
-        <<<dim3(4, g_groups), 256>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b1, g_base, cap, TG, g_blks);
-    qsa_group_union_kernel<true>
-        <<<g_groups, 256, ((g_blks + 1) / 2) * sizeof(uint32_t)>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
-    qsa_shared_kv_prefill<<<dim3(2, g_groups), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2, g_base,
-                                                      cap, TG, g_blks);
-    check_hip(hipMemcpy(gb1.data(), dg_b1, gb1.size() * 2, hipMemcpyDeviceToHost), "striped reference");
-    check_hip(hipMemcpy(gb2.data(), dg_b2, gb2.size() * 2, hipMemcpyDeviceToHost), "striped shared");
-    for (size_t i = 0; i < gb1.size(); ++i) {
-        if ((gb1[i] & 0x7f80) == 0x7f80 || (gb1[i] != gb2[i] && ((gb1[i] | gb2[i]) & 0x7fff))) {
-            throw std::runtime_error("shared KV changed grouped QSA reduction");
+        check_hip(hipMemcpy(dg_sel, gsel.data(), gsel.size() * 4, hipMemcpyHostToDevice), "striped selections");
+        check_hip(hipMemcpy(dg_cnt, gcnt.data(), gcnt.size() * 4, hipMemcpyHostToDevice), "striped counts");
+        qsa_group_union_kernel<<<g_groups, 256>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
+        qsa_sparse_grouped_wmma_prefill<false>
+            <<<dim3(4, g_groups), 256>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b1, g_base, cap, TG, g_blks);
+        qsa_group_union_kernel<true>
+            <<<g_groups, 256, ((g_blks + 1) / 2) * sizeof(uint32_t)>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
+        qsa_shared_kv_prefill<<<dim3(2, g_groups), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2,
+                                                          g_base, cap, TG, g_blks);
+        check_hip(hipMemcpy(gb1.data(), dg_b1, gb1.size() * 2, hipMemcpyDeviceToHost), "striped reference");
+        check_hip(hipMemcpy(gb2.data(), dg_b2, gb2.size() * 2, hipMemcpyDeviceToHost), "striped shared");
+        for (size_t i = 0; i < gb1.size(); ++i) {
+            if ((gb1[i] & 0x7f80) == 0x7f80 || (gb1[i] != gb2[i] && ((gb1[i] | gb2[i]) & 0x7fff))) {
+                throw std::runtime_error("shared KV changed grouped QSA reduction");
+            }
         }
     }
     check_hip(hipFree(dg_q), "free gq");
