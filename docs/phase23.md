@@ -16,7 +16,7 @@ outside these rows.
 |---|---:|---:|---|
 | Routed expert GEMMs | 585.56 | 2,473.67 | [GUNG-487](phase23-487.md) |
 | Packed dense WMMA | 528.95 | 2,184.89 | [GUNG-495](phase23-495.md) |
-| Sparse KV attention | 206.60 | 1,838.00 | GUNG-496 |
+| Sparse KV attention | 206.60 | 1,838.00 | [GUNG-496](phase23-496.md) |
 | Routed HC update | 189.84 | 796.11 | [GUNG-492](phase23-492.md) |
 | GDN scan and gate | 184.64 | 757.60 | [GUNG-488](phase23-488.md) |
 
@@ -62,6 +62,10 @@ same Phase 22 traces gives 25.792/33.699/38.439 ms per pass at widths
 * [GDN decode](phase23-488.md): parallel staging and a wider solo grid
   improved 144-output decode from 89.441 to 89.717 tok/s, with 77 cycles
   and 66/147 accepts in every leg.
+* [Sparse prefill](phase23-496.md): scheduling longer groups first,
+  staging masks and skipping empty PV halves saved 215.78 ms at 32K
+  (+1.86%). Replace the first pair because of two control major faults.
+  Both clean pairs improved.
 * [Long decode](phase23-490.md): the new selector and split reduction
   improved 32K decode 108.51 → 109.51 tok/s (+0.92%). The four-row 2K
   selector took 1.15 µs longer; the reduction more than offset that
@@ -69,6 +73,10 @@ same Phase 22 traces gives 25.792/33.699/38.439 ms per pass at widths
 * [Wide screening](phase23-493.md): fixed width-eight throughput rose
   225.779 → 229.493 tok/s (+1.65%) with all slot IDs and counts exact.
   The optional cache adds 288,051,712 bytes. Exported logits stay dense.
+* [Dispatch overlap](phase23-489.md): overlapping the first layer with
+  PLE reads improved changing-prompt HTTP C4 205.55 → 209.29 tok/s.
+  Overlapping the index projection with QKV saved 24.3 µs per solo
+  verification (+0.11%). The second pair's request ranges overlapped.
 * [Q5 gate/up](phase23-491.md): streaming one row at a time reduced
   width-eight replay latency from 30.1841 to 30.0348 ms per cycle.
   Both pairs improved and per-slot tokens and counts matched. Changing
@@ -81,6 +89,39 @@ IDs determine whether to widen the draft scan. The extension costs
 Four 96-output prompts gained 20.20–42.96% in paired trials; four others
 had unchanged cycle counts. All 768 held-out IDs matched. Keep the
 default for general workloads pending longer mixed-language and code tests.
+
+## Effect of the 32K prompt on decode
+
+Use the [GUNG-490](phase23-490.md) build, 34,048 capacity, a 2K document
+warmup and 128 outputs. The native benchmark uses the 32K document as
+the user message. The pinned HTTP client prepends `[seed p4 ctx32] Write
+a long, detailed essay discussing this documentation.` and two newlines.
+Reproduce that change alone in the native benchmark:
+
+| User message | Prompt tokens | Accepted/drafted | Cycles | Decode tok/s |
+|---|---:|---:|---:|---:|
+| Document only, two candidate legs | 33,370 | 77/118 | 50 | 109.51 |
+| With essay instruction, one diagnostic request | 33,389 | 61/125 | 66 | 80.57 |
+
+The additional cycles alone explain much of the difference. Comparing
+the native document-only rate to the HTTP essay rate mixes two workloads.
+Keep the essay request for the standard HTTP panel.
+
+For a separate document-only HTTP check, change only the client's
+32K `render` branch to `return { large };` and use that same binary
+for both servers. Keep the GUNG-490 library on Gungnir, 128 outputs,
+and the same short warmup before each request.
+
+| Server | Prompt tokens | First TTFT | First decode tok/s | Repeats tok/s |
+|---|---:|---:|---:|---|
+| Gungnir | 33,370 | 11.880 s | 102.94 | 109.97, 109.94 |
+| Loom | 33,381 | 11.039 s | 106.76 | Both excluded: 32,768 cached tokens |
+
+Loom reported zero cached tokens on the first request. Gungnir did
+not report cache counts. The client excludes reuse above half the
+prompt. There is only one eligible Loom sample, so the 109.94 Gungnir
+median cannot establish a lead. Both servers decoded the document
+alone faster than the essay request on their first runs.
 
 ## Rejection log
 
@@ -95,7 +136,7 @@ condition changes.
 
 | Experiment | Evidence | Decision and retest condition |
 |---|---|---|
-| [GUNG-489: split graph](phase23-489.md) | First use saved 0.572 ms/cycle but warm replay cost 0.025 ms/cycle more. | Keep the warm path intact pending changing-prompt measurements. |
+| [GUNG-489: split graph, warm replay](phase23-489.md) | First use saved 0.572 ms/cycle but warm replay cost 0.025 ms/cycle more. | Accept this tradeoff for the measured changing-prompt gain. Recheck if repeated prompts dominate. |
 | [GUNG-492: K128 HC layout](phase23-492.md) | The operator chain improved 6.656 → 6.438 ms, but the engine added 7.36 ms at 8K in the two-order comparison. | Revisit with compile-time layout selection and the actual mix of packed and row-major outputs. |
 | [GUNG-487: explicit byte conversion](phase23-487.md) | Q6_K down dropped from 1,719 to 1,544 static vector instructions, but waits increased and latency rose 2.905 → 2.965 ms. | Revisit with independent work to hide the conversion dependency. |
 | [GUNG-487: separate full tiles](phase23-487.md) | All four spill-free variants lost: gate/up 5.098–5.210 vs 4.862 ms, down 2.977–3.021 vs 2.885 ms. | Avoid scanning descriptors twice and preserve locality between each expert's full and partial tiles. |
