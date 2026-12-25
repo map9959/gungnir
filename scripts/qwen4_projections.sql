@@ -14,7 +14,9 @@ WITH branches AS (
          max(0,min(b)-max(a)) AS overlap, sum(b-a) AS work
   FROM branches GROUP BY (seq-1)/2
 )
-SELECT * FROM pairs;
+SELECT * FROM pairs
+UNION ALL
+SELECT NULL,width,width,2,1,ns,0,ns FROM solo WHERE family='router + shared gate/up';
 CREATE TEMP TABLE projection_check(ok INTEGER NOT NULL CHECK(ok=1));
 INSERT INTO projection_check SELECT
   (SELECT count(*) FROM projection_pairs)=40*cycles AND NOT EXISTS (
@@ -33,7 +35,7 @@ WITH ops AS (
          CASE WHEN family<>'dense' THEN family
               WHEN instr(name,'qkv_gemv_kernel') THEN 'attention QKV'
               WHEN instr(name,', true, false>') THEN 'GDN input + controls'
-              WHEN instr(name,', false, false>') THEN 'output'
+              WHEN instr(name,', false, false>') OR instr(name,'qwen4_output_q8_kernel') THEN 'output'
               ELSE 'other dense' END AS op
   FROM solo WHERE family IN ('dense','routed gate/up','routed down')
 )

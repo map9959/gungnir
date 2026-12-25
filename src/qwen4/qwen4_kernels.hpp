@@ -1774,19 +1774,20 @@ __global__ __launch_bounds__(256) void qwen4_shared_gu_silu_quant_kernel(Matrix 
 // Each CTA writes its 4 F32 rows to `d_sg[t * 512 + row]`, releases to GL2, and atomically increments
 // `d_done[grp]` (one counter per 32-row Q8_1 group, 8 CTAs/group). The 8th CTA resets `d_done[grp] = 0`
 // and quantizes the 32 L2-hot values directly to `(out_q8, out_d)` in the same launch (0-ULP exact).
-template <int Type, int MaxT, bool ExactT = true, int ChunkT = (MaxT > 12 ? 8 : MaxT)>
-__global__ __launch_bounds__(128) void qwen4_shared_gu_silu_128cta_kernel(Matrix wg,
-                                                                          Matrix wu,
-                                                                          const int8_t * __restrict__ x_q8,
-                                                                          const float * __restrict__ x_d,
-                                                                          float * __restrict__ d_sg,
-                                                                          int8_t * __restrict__ out_q8,
-                                                                          float * __restrict__ out_d,
-                                                                          int * __restrict__ d_done,
-                                                                          int n_tokens) {
+template <int Type, int MaxT, bool ExactT, int ChunkT, int Waves>
+__device__ __forceinline__ void shared_gu_block(int    block,
+                                                Matrix wg,
+                                                Matrix wu,
+                                                const int8_t * __restrict__ x_q8,
+                                                const float * __restrict__ x_d,
+                                                float * __restrict__ d_sg,
+                                                int8_t * __restrict__ out_q8,
+                                                float * __restrict__ out_d,
+                                                int * __restrict__ d_done,
+                                                int n_tokens) {
     const int wave = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
-    const int row  = int(blockIdx.x) * 4 + wave;
+    const int row  = block * Waves + wave;
     const int g    = lane >> 2;
     const int sub  = lane & 3;
     const int nt   = ExactT ? MaxT : n_tokens;
@@ -1910,8 +1911,8 @@ __global__ __launch_bounds__(128) void qwen4_shared_gu_silu_128cta_kernel(Matrix
 #pragma unroll
     for (int t = 0; t < MaxT; ++t) {
         if (ExactT || t < nt) {
-            const float gv = q4_wave_sum(ga[t]);
-            const float uv = q4_wave_sum(ua[t]);
+            const float gv = Waves == 8 ? qsa_reduce<false>(ga[t]) : q4_wave_sum(ga[t]);
+            const float uv = Waves == 8 ? qsa_reduce<false>(ua[t]) : q4_wave_sum(ua[t]);
             if (lane == 0) {
                 d_sg[size_t(t) * 512 + row] = (gv / (1.0f + expf(-gv))) * uv;
             }
@@ -1924,19 +1925,19 @@ __global__ __launch_bounds__(128) void qwen4_shared_gu_silu_128cta_kernel(Matrix
     __syncthreads();
     if (threadIdx.x == 0) {
         const int old = __hip_atomic_fetch_add(&d_done[grp], 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        s_last        = (old == 7);
+        s_last        = (old == 32 / Waves - 1);
         if (s_last) {
             __hip_atomic_store(&d_done[grp], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
     __syncthreads();
     if (s_last) {
-        for (int t = wave; t < nt; t += 4) {
+        for (int t = wave; t < nt; t += Waves) {
             const size_t   pos  = size_t(t) * 512 + grp * 32 + lane;
             const uint32_t bits = __hip_atomic_load(reinterpret_cast<const uint32_t *>(d_sg + pos), __ATOMIC_RELAXED,
                                                     __HIP_MEMORY_SCOPE_AGENT);
             const float    v    = __uint_as_float(bits);
-            const float    mx   = q4_wave_max(fabsf(v));
+            const float    mx   = Waves == 8 ? qsa_reduce<true>(fabsf(v)) : q4_wave_max(fabsf(v));
             const float    d    = mx / 127.0f;
             out_q8[pos]         = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / d));
             if (lane == 0) {
@@ -1944,6 +1945,19 @@ __global__ __launch_bounds__(128) void qwen4_shared_gu_silu_128cta_kernel(Matrix
             }
         }
     }
+}
+
+template <int Type, int MaxT, bool ExactT = true, int ChunkT = (MaxT > 12 ? 8 : MaxT)>
+__global__ __launch_bounds__(128) void qwen4_shared_gu_silu_128cta_kernel(Matrix         wg,
+                                                                          Matrix         wu,
+                                                                          const int8_t * x,
+                                                                          const float *  d,
+                                                                          float *        sg,
+                                                                          int8_t *       out,
+                                                                          float *        scale,
+                                                                          int *          done,
+                                                                          int            n) {
+    shared_gu_block<Type, MaxT, ExactT, ChunkT, 4>(blockIdx.x, wg, wu, x, d, sg, out, scale, done, n);
 }
 
 template <int Type>
@@ -2898,17 +2912,17 @@ inline bool qwen4_try_pack_router_bf16_inplace(Matrix &      router,
 // runs bit-exact route_wave (+ group_rows when DoGroup=true) directly on L2-hot router logits.
 // BlockThreads=256 (129 WGs, 8 waves) serves T<=8 in 1 epilogue pass; BlockThreads=512 (65 WGs,
 // 16 waves) serves T=9..16 in 1 epilogue pass.
-template <int MaxT, bool ExactT, bool DoGroup, int BlockThreads = 256>
-__global__ __launch_bounds__(BlockThreads) void qwen4_router_bf16_fused_kernel(Matrix w_router,
-                                                                               Matrix w_shared,
-                                                                               const float * __restrict__ x,
-                                                                               float * __restrict__ out_router,
-                                                                               float * __restrict__ out_shared,
-                                                                               int * __restrict__ out_ids,
-                                                                               float * __restrict__ out_weights,
-                                                                               ExpertGroups * __restrict__ groups,
-                                                                               uint32_t * __restrict__ done_counter,
-                                                                               int n_tokens) {
+template <int MaxT, bool ExactT, bool DoGroup, int BlockThreads, bool Joined>
+__device__ __forceinline__ void router_bf16_block(Matrix w_router,
+                                                  Matrix w_shared,
+                                                  const float * __restrict__ x,
+                                                  float * __restrict__ out_router,
+                                                  float * __restrict__ out_shared,
+                                                  int * __restrict__ out_ids,
+                                                  float * __restrict__ out_weights,
+                                                  ExpertGroups * __restrict__ groups,
+                                                  uint32_t * __restrict__ done_counter,
+                                                  int n_tokens) {
     constexpr int kHalfsPerWG = BlockThreads / 128;
     constexpr int kWaves      = BlockThreads / 32;
     constexpr int kEpWaves    = (MaxT < kWaves) ? MaxT : kWaves;
@@ -2972,13 +2986,13 @@ __global__ __launch_bounds__(BlockThreads) void qwen4_router_bf16_fused_kernel(M
         for (int t = 0; t < MaxT; ++t) {
             if constexpr (!ExactT) {
                 if (t < T) {
-                    const float ws = q4_wave_sum(acc[t]);
+                    const float ws = Joined ? qsa_reduce<false>(acc[t]) : q4_wave_sum(acc[t]);
                     if (lane == 0) {
                         scratch.sm[half][t][wave] = ws;
                     }
                 }
             } else {
-                const float ws = q4_wave_sum(acc[t]);
+                const float ws = Joined ? qsa_reduce<false>(acc[t]) : q4_wave_sum(acc[t]);
                 if (lane == 0) {
                     scratch.sm[half][t][wave] = ws;
                 }
@@ -3001,7 +3015,7 @@ __global__ __launch_bounds__(BlockThreads) void qwen4_router_bf16_fused_kernel(M
     if (tid == 0) {
         const uint32_t arrived =
             __hip_atomic_fetch_add(done_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
-        is_last = (arrived == uint32_t(gridDim.x));
+        is_last = (arrived == uint32_t((257 + kHalfsPerWG - 1) / kHalfsPerWG));
         if (is_last) {
             __hip_atomic_store(done_counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
@@ -3028,6 +3042,48 @@ __global__ __launch_bounds__(BlockThreads) void qwen4_router_bf16_fused_kernel(M
             out_ids[tid] = selected[tid];
         }
         group_rows_with_scratch(selected, T, groups, scratch.grp.counts, scratch.grp.indices, &scratch.grp.total);
+    }
+}
+
+template <int MaxT, bool ExactT, bool DoGroup, int BlockThreads = 256>
+__global__ __launch_bounds__(BlockThreads) void qwen4_router_bf16_fused_kernel(Matrix         r,
+                                                                               Matrix         h,
+                                                                               const float *  x,
+                                                                               float *        logits,
+                                                                               float *        gate,
+                                                                               int *          ids,
+                                                                               float *        weights,
+                                                                               ExpertGroups * groups,
+                                                                               uint32_t *     done,
+                                                                               int            n) {
+    router_bf16_block<MaxT, ExactT, DoGroup, BlockThreads, false>(r, h, x, logits, gate, ids, weights, groups, done, n);
+}
+
+// Put router blocks first so the last one's routing tail can overlap
+// shared gate/up. Both sets publish independently; no block waits for another.
+template <int T>
+__global__ __launch_bounds__(256) void qwen4_router_shared_q8_kernel(Matrix         r,
+                                                                     Matrix         h,
+                                                                     Matrix         g,
+                                                                     Matrix         u,
+                                                                     const float *  x,
+                                                                     const int8_t * q,
+                                                                     const float *  d,
+                                                                     float *        logits,
+                                                                     float *        gate,
+                                                                     int *          ids,
+                                                                     float *        weights,
+                                                                     ExpertGroups * groups,
+                                                                     uint32_t *     done,
+                                                                     float *        sg,
+                                                                     int8_t *       out,
+                                                                     float *        scale,
+                                                                     int *          sh_done) {
+    static_assert(T >= 2 && T <= 4);
+    if (blockIdx.x < 129) {
+        router_bf16_block<T, true, true, 256, true>(r, h, x, logits, gate, ids, weights, groups, done, T);
+    } else {
+        shared_gu_block<8, T, true, T, 8>(blockIdx.x - 129, g, u, q, d, sg, out, scale, sh_done, T);
     }
 }
 
@@ -3584,11 +3640,16 @@ __device__ __forceinline__ void q4_q8_gemv_row(int    row,
         const int g = g0 + g_sub;
         if (g < groups) {
             const unsigned char * blk = row_ptr + size_t(g) * 34;
-            uint16_t              hb  = 0;
-            if (sub == 0) {
-                std::memcpy(&hb, blk, 2);
+            float dw;
+            if constexpr (Combine) {
+                dw = q4_half_at(blk);
+            } else {
+                uint16_t hb = 0;
+                if (sub == 0) {
+                    std::memcpy(&hb, blk, 2);
+                }
+                dw = __half2float(__ushort_as_half(uint16_t(__shfl(int(hb), g_sub * 4, 32))));
             }
-            const float dw = __half2float(__ushort_as_half(uint16_t(__shfl(int(hb), g_sub * 4, 32))));
             uint64_t    qw;
             std::memcpy(&qw, blk + 2 + sub * 8, 8);
             const int w0 = int(qw & 0xFFFFFFFFull);
@@ -3608,7 +3669,7 @@ __device__ __forceinline__ void q4_q8_gemv_row(int    row,
         __shared__ float shared[T][8];
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const float sum = q4_wave_sum(acc[t]);
+            const float sum = qsa_reduce<false>(acc[t]);
             if (!lane) {
                 shared[t][wave] = sum;
             }

@@ -849,8 +849,6 @@ struct Qwen4Engine::Impl {
     TargetScreen  screen{};
 
     hipStream_t    stream        = nullptr;
-    hipStream_t    router_stream = nullptr;
-    hipEvent_t     router_ready{}, router_finished{};
     TileGraph      tile_graphs[32]{};
     TileGraph      draft_graphs[32]{};
     unsigned       last_dense_mask        = 0;
@@ -1009,9 +1007,6 @@ struct Qwen4Engine::Impl {
         }
         slots.resize(cfg.parallel);
         hip_check(hipStreamCreate(&stream), "hipStreamCreate");
-        hip_check(hipStreamCreateWithFlags(&router_stream, hipStreamNonBlocking), "router stream");
-        hip_check(hipEventCreateWithFlags(&router_ready, hipEventDisableTiming), "router ready");
-        hip_check(hipEventCreateWithFlags(&router_finished, hipEventDisableTiming), "router finished");
 
         rms_eps             = static_cast<float>(gguf.kv_double("qwen4exp.attention.layer_norm_rms_epsilon", 1.0e-6));
         freq_base           = static_cast<float>(gguf.kv_double("qwen4exp.rope.freq_base", 10000000.0));
@@ -1710,9 +1705,6 @@ struct Qwen4Engine::Impl {
         if (stream) {
             (void) hipStreamSynchronize(stream);
             (void) hipStreamDestroy(stream);
-            (void) hipStreamDestroy(router_stream);
-            (void) hipEventDestroy(router_ready);
-            (void) hipEventDestroy(router_finished);
         }
         for (int b = 0; b < 2; ++b) {
             if (ple_uploaded[b]) {
@@ -2710,22 +2702,25 @@ struct Qwen4Engine::Impl {
         const bool fused_t1          = (n_tokens == 1) && fused_gu && k_ok(lw.exp_down);
         const bool fused_bf16_router = (lw.router.type == GGML_TYPE_BF16 && lw.shared_router.type == GGML_TYPE_BF16 &&
                                         n_tokens >= 1 && n_tokens <= kMaxARRows);
-        // Both branches consume the completed HC mix. Router outputs and arrival counters
-        // are separate from shared gate/up scratch. Rejoin before routed gate/up reads groups.
-        const bool fork = overlap_router && grouped && fused_bf16_router && n_tokens <= 4 && lw.sh_gate.type == 8 &&
-                          lw.sh_up.type == 8 && combine_shared_down(lw.sh_down, n_tokens);
-        if (fork) {
-            hip_check(hipEventRecord(router_ready, stream), "router fork");
-            hip_check(hipStreamWaitEvent(router_stream, router_ready, 0), "router wait");
-        }
-        if (fused_bf16_router) {
+        const bool joined = overlap_router && grouped && fused_bf16_router && n_tokens >= 2 && n_tokens <= 4 &&
+                            lw.sh_gate.type == 8 && lw.sh_up.type == 8 && combine_shared_down(lw.sh_down, n_tokens);
+        if (joined) {
+            auto launch = [&](auto width) {
+                qwen4_router_shared_q8_kernel<decltype(width)::value><<<129 + 64, 256, 0, stream>>>(
+                    lw.router, lw.shared_router, lw.sh_gate, lw.sh_up, mixed, q, scale, d_router, d_sh_router,
+                    d_top_ids, d_top_w, d_groups, d_router_done, d_sg, d_sa_q8, d_sa_d, d_sh_done);
+            };
+            if (n_tokens == 2) {
+                launch(std::integral_constant<int, 2>{});
+            } else if (n_tokens == 3) {
+                launch(std::integral_constant<int, 3>{});
+            } else {
+                launch(std::integral_constant<int, 4>{});
+            }
+        } else if (fused_bf16_router) {
             if (grouped) {
                 launch_qwen4_router_bf16_fused<true>(lw.router, lw.shared_router, mixed, d_router, d_sh_router,
-                                                     d_top_ids, d_top_w, d_groups, d_router_done, n_tokens,
-                                                     fork ? router_stream : stream);
-                if (fork) {
-                    hip_check(hipEventRecord(router_finished, router_stream), "router done");
-                }
+                                                     d_top_ids, d_top_w, d_groups, d_router_done, n_tokens, stream);
             } else {
                 launch_qwen4_router_bf16_fused<false>(lw.router, lw.shared_router, mixed, d_router, d_sh_router,
                                                       d_top_ids, d_top_w, nullptr, d_router_done, n_tokens, stream);
@@ -2755,7 +2750,7 @@ struct Qwen4Engine::Impl {
 
         // Shared expert gate + up + silu + Q8_1:
         // 128-CTA full-CU-saturation kernel with atomic-epilogue Q8_1 quantization for T=1..16 (0-ULP exact).
-        if (n_tokens >= 1 && n_tokens <= 16 && lw.sh_gate.type == lw.sh_up.type &&
+        if (!joined && n_tokens >= 1 && n_tokens <= 16 && lw.sh_gate.type == lw.sh_up.type &&
             (lw.sh_gate.type == 8 || lw.sh_gate.type == 100 || lw.sh_gate.type == 101)) {
             if (lw.sh_gate.type == 100) {
                 launch_shared_gu_silu_128cta<100>(lw.sh_gate, lw.sh_up, q, scale, d_sg, d_sa_q8, d_sa_d, d_sh_done,
@@ -2767,7 +2762,7 @@ struct Qwen4Engine::Impl {
                 launch_shared_gu_silu_128cta<8>(lw.sh_gate, lw.sh_up, q, scale, d_sg, d_sa_q8, d_sa_d, d_sh_done,
                                                 n_tokens, stream);
             }
-        } else {
+        } else if (!joined) {
             if (&lw == &mtp_layer && n_tokens == 1 && lw.sh_gate.type == 13 && lw.sh_up.type == 13) {
                 draft_q5_kernel<kDim, 2><<<256, 128, 0, stream>>>(q, scale, lw.sh_gate, d_sg, lw.sh_up, d_su);
             } else {
@@ -2776,9 +2771,6 @@ struct Qwen4Engine::Impl {
             }
             qwen4_silu_mul_quant_kernel<<<(n_tokens * 16 + 7) / 8, 256, 0, stream>>>(d_sg, d_su, d_sa_q8, d_sa_d,
                                                                                      n_tokens * 16);
-        }
-        if (fork) {
-            hip_check(hipStreamWaitEvent(stream, router_finished, 0), "router join");
         }
         if (&lw == &mtp_layer && n_tokens == 1 && lw.sh_down.type == 13) {
             draft_q5_kernel<512><<<kDim / 4, 128, 0, stream>>>(d_sa_q8, d_sa_d, lw.sh_down, d_so);

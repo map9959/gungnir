@@ -1789,6 +1789,29 @@ void test_router_bf16_fused() {
     std::vector<float> ref_w(kMaxARRows * 8), got_w(kMaxARRows * 8);
     std::vector<int>   ref_id(kMaxARRows * 8), got_id(kMaxARRows * 8);
 
+    struct SharedTrial {
+        uint8_t gate[512 * 2176], up[512 * 2176];
+        int8_t  x[4 * kDim], codes[2][4 * 512];
+        float   d[4 * 64], scratch[4 * 512], scales[2][4 * 16];
+        int     done[16];
+    };
+
+    SharedTrial * trial = nullptr;
+    check_hip(hipMalloc(&trial, sizeof(SharedTrial)), "joint trial");
+    check_hip(hipMemset(trial, 0, sizeof(SharedTrial)), "joint init");
+    std::vector<uint8_t> blocks(512 * 2176);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        blocks[i] = i % 34 == 1 ? 0x20 : uint8_t(i * 37);
+    }
+    check_hip(hipMemcpy(trial->gate, blocks.data(), blocks.size(), hipMemcpyHostToDevice), "joint gate");
+    std::reverse(blocks.begin(), blocks.end());
+    for (size_t i = 1; i < blocks.size(); i += 34) {
+        blocks[i] = 0x21;
+    }
+    check_hip(hipMemcpy(trial->up, blocks.data(), blocks.size(), hipMemcpyHostToDevice), "joint up");
+    check_hip(hipMemcpy(trial->x, blocks.data(), sizeof(trial->x), hipMemcpyHostToDevice), "joint x");
+    std::vector<float> scales(4 * 64, 0.001f);
+    check_hip(hipMemcpy(trial->d, scales.data(), sizeof(trial->d), hipMemcpyHostToDevice), "joint scales");
     for (int width = 1; width <= kMaxARRows; ++width) {
         for (int pass = 0; pass < 2; ++pass) {
             const float * d_x = (pass == 0) ? d_x1 : d_x2;
@@ -1810,15 +1833,46 @@ void test_router_bf16_fused() {
             check_hip(hipMemcpy(ref_w.data(), d_w_ref, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "ref w");
 
             // Test both DoGroup=false and (for width >= 2) DoGroup=true
-            for (int do_grp = 0; do_grp <= (width >= 2 ? 1 : 0); ++do_grp) {
+            for (int do_grp = 0; do_grp <= (width == 1 ? 0 : width <= 4 ? 2 : 1); ++do_grp) {
                 check_hip(hipMemset(d_or_got, 0xFF, size_t(width) * 256 * 4), "poison r");
                 check_hip(hipMemset(d_os_got, 0xFF, size_t(width) * 4), "poison s");
                 check_hip(hipMemset(d_id_got, 0xFF, size_t(width) * 8 * 4), "poison id");
                 check_hip(hipMemset(d_w_got, 0xFF, size_t(width) * 8 * 4), "poison w");
                 if (do_grp) {
                     check_hip(hipMemset(d_grp_got, 0xFF, sizeof(ExpertGroups)), "poison grp");
-                    launch_qwen4_router_bf16_fused<true>(m_r_bf16, m_s_bf16, d_x, d_or_got, d_os_got, d_id_got, d_w_got,
-                                                         d_grp_got, d_done, width, nullptr);
+                    if (do_grp == 2) {
+                        Matrix g{ trial->gate, 8, kDim, 512 }, u{ trial->up, 8, kDim, 512 };
+                        launch_shared_gu_silu_128cta<8>(g, u, trial->x, trial->d, trial->scratch, trial->codes[0],
+                                                        trial->scales[0], trial->done, width, nullptr);
+                        auto run = [&](auto w) {
+                            qwen4_router_shared_q8_kernel<decltype(w)::value>
+                                <<<193, 256>>>(m_r_bf16, m_s_bf16, g, u, d_x, trial->x, trial->d, d_or_got, d_os_got,
+                                               d_id_got, d_w_got, d_grp_got, d_done, trial->scratch, trial->codes[1],
+                                               trial->scales[1], trial->done);
+                        };
+                        if (width == 2) {
+                            run(std::integral_constant<int, 2>{});
+                        } else if (width == 3) {
+                            run(std::integral_constant<int, 3>{});
+                        } else {
+                            run(std::integral_constant<int, 4>{});
+                        }
+                        int    counters[16];
+                        int8_t codes[2][4 * 512];
+                        float  ds[2][4 * 16];
+                        check_hip(hipMemcpy(counters, trial->done, sizeof(counters), hipMemcpyDeviceToHost),
+                                  "joint counters");
+                        check_hip(hipMemcpy(codes, trial->codes, sizeof(codes), hipMemcpyDeviceToHost), "joint codes");
+                        check_hip(hipMemcpy(ds, trial->scales, sizeof(ds), hipMemcpyDeviceToHost), "joint scales");
+                        if (std::any_of(counters, counters + 16, [](int x) { return x != 0; }) ||
+                            memcmp(codes[0], codes[1], width * 512) ||
+                            memcmp(ds[0], ds[1], width * 16 * sizeof(float))) {
+                            throw std::runtime_error("joint shared mismatch");
+                        }
+                    } else {
+                        launch_qwen4_router_bf16_fused<true>(m_r_bf16, m_s_bf16, d_x, d_or_got, d_os_got, d_id_got,
+                                                             d_w_got, d_grp_got, d_done, width, nullptr);
+                    }
                 } else {
                     launch_qwen4_router_bf16_fused<false>(m_r_bf16, m_s_bf16, d_x, d_or_got, d_os_got, d_id_got,
                                                           d_w_got, nullptr, d_done, width, nullptr);
@@ -1887,6 +1941,7 @@ void test_router_bf16_fused() {
         }
     }
 
+    check_hip(hipFree(trial), "free joint trial");
     // 4. Verify prefill shared_router_dot_bf16_kernel matches F32 shared_router_dot_kernel bit-for-bit.
     {
         constexpr int         pf_toks = 17;

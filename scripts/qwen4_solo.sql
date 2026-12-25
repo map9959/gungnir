@@ -30,13 +30,15 @@ SELECT id,name,ns,width,
     WHEN instr(name,'moe_gu_') THEN 'routed gate/up'
     WHEN instr(name,'stream_down') OR instr(name,'moe_down') OR instr(name,'grouped_projection') THEN 'routed down'
     WHEN instr(name,'hc_') THEN 'HC'
+    WHEN instr(name,'qwen4_router_shared_q8_kernel') THEN 'router + shared gate/up'
     WHEN instr(name,'shared_') OR (instr(name,'q8_gemv') AND
          (instr(name,'false, true>') OR instr(previous,'shared_gu_')))
          OR instr(name,'combine_expert') THEN 'shared + combine'
     WHEN instr(name,'router_') THEN 'router'
     WHEN instr(name,'gdn_') THEN 'GDN'
     WHEN instr(name,'ple_') OR (instr(name,'bf16_lds_exact') AND grid_x>4096) THEN 'PLE'
-    WHEN instr(name,'q8_gemv') OR instr(name,'qkv_gemv') OR instr(name,'project_kernel') THEN 'dense'
+    WHEN instr(name,'q8_gemv') OR instr(name,'qkv_gemv') OR instr(name,'project_kernel')
+         OR instr(name,'qwen4_output_q8_kernel') THEN 'dense'
     WHEN instr(name,'qsa_') OR instr(name,'bf16_lds_exact') OR instr(name,'_kv_') OR instr(name,'rope_') THEN 'attention'
     WHEN instr(name,'embed_init_kernel<true>') THEN 'embedding'
     ELSE 'other'
