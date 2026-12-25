@@ -284,6 +284,24 @@ void project_qkv_eight(Matrix         wq,
     check();
 }
 
+void shared_down_eight(Matrix         w,
+                       const int8_t * q,
+                       const float *  scale,
+                       float *        out,
+                       const float *  experts,
+                       const float *  weights,
+                       const float *  gate,
+                       hipStream_t    stream) {
+    if (w.type != 8 || w.cols != 512 || w.rows != 2048 || w.experts != 1 || !w.data ||
+        (w.expert_stride && w.expert_stride < 2048 * 16 * 34) || reinterpret_cast<uintptr_t>(w.data) % 2 || !q ||
+        reinterpret_cast<uintptr_t>(q) % 8 || !scale || !out || !experts || !weights || !gate) {
+        throw std::invalid_argument("invalid shared down projection arguments");
+    }
+    wmma_dense_eight<16, DenseSet::SharedDown>
+        <<<128, 256, 0, stream>>>(w, q, scale, out, {}, nullptr, {}, nullptr, experts, weights, gate);
+    check();
+}
+
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream) {
     const bool repacked = w.type == 100 || w.type == 101;
     if (rows < 4 || rows > 16 || !w.data || !q || !scale || !out || w.experts != 1 || w.rows <= 0 ||

@@ -253,7 +253,7 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
     }
 }
 
-enum class DenseSet { Single, GDN, QKV };
+enum class DenseSet { Single, GDN, QKV, SharedDown };
 
 // Exactly eight tokens and complete output tiles. Pack two independent
 // eight-code dots into the low/high token rows of each integer WMMA.
@@ -264,10 +264,13 @@ __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
                                                         const int8_t * x,
                                                         const float *  dx,
                                                         float *        y,
-                                                        Matrix         second = {},
-                                                        float *        aux    = nullptr,
-                                                        Matrix         v      = {},
-                                                        float *        out_v  = nullptr) {
+                                                        Matrix         second  = {},
+                                                        float *        aux     = nullptr,
+                                                        Matrix         v       = {},
+                                                        float *        out_v   = nullptr,
+                                                        const float *  experts = nullptr,
+                                                        const float *  weights = nullptr,
+                                                        const float *  gate    = nullptr) {
     const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
     const int col = lane % 16, plane = lane / 16;
     int       row = int(blockIdx.x) * 16 + col;
@@ -344,7 +347,18 @@ __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
             }
             sum[j] = (a[0] + a[2]) + (a[1] + a[3]);
         }
-        y[(wave * 2 + plane) * w.rows + row] = (sum[0] + sum[2]) + (sum[1] + sum[3]);
+        const int token = wave * 2 + plane;
+        float     value = (sum[0] + sum[2]) + (sum[1] + sum[3]);
+        if constexpr (Set == DenseSet::SharedDown) {
+            float routed = 0;
+#pragma unroll
+            for (int rank = 0; rank < 8; ++rank) {
+                const int i = token * 8 + rank;
+                routed      = fmaf(experts[i * 2048 + row], weights[i], routed);
+            }
+            value = fmaf(value, 1.f / (1.f + expf(-gate[token])), routed);
+        }
+        y[token * w.rows + row] = value;
     }
 }
 

@@ -2786,7 +2786,7 @@ struct Qwen4Engine::Impl {
     }
 
     static bool combine_shared_down(Matrix w, int rows) {
-        return rows >= 2 && rows <= 4 && w.type == 8 && w.cols == 512 && w.rows == kDim;
+        return ((rows >= 2 && rows <= 4) || rows == 8) && w.type == 8 && w.cols == 512 && w.rows == kDim;
     }
 
     template <int T> void shared_down(Matrix w) {
@@ -2837,7 +2837,9 @@ struct Qwen4Engine::Impl {
             }
             project_groups<true>(lw.exp_down, d_ea_q8, d_ea_d, d_eo, n_tokens);
             if (combine_shared_down(lw.sh_down, n_tokens)) {
-                if (n_tokens == 2) {
+                if (n_tokens == 8) {
+                    m4::shared_down_eight(lw.sh_down, d_sa_q8, d_sa_d, d_block_out, d_eo, d_top_w, d_sh_router, stream);
+                } else if (n_tokens == 2) {
                     shared_down<2>(lw.sh_down);
                 } else if (n_tokens == 3) {
                     shared_down<3>(lw.sh_down);

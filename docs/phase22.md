@@ -101,7 +101,33 @@ or storage reads. Warm ms/cycle:
 | 30.9661 | 30.6743 | 30.6146 | 30.9349 |
 
 Median 30.8780 → 30.6012 ms, 220.627 → 222.622 tok/s (+0.90%).
+ROCm Clang 22 reports 72 VGPRs and no private scratch at width eight.
 Measure combined changes independently on changing-prompt HTTP C4.
+
+### Shared down and ordered combine at width eight
+
+**Keep.** Run the shared down projection after routed down, then have
+the projection's output lanes read the eight routed values in rank
+order. Keep the original sum tree, sigmoid and final FMA. This removes
+40 standalone combines and 5 MiB of FP32 stores and reloads per pass.
+
+An initial scratch test miswired its reference and left the candidate
+output poisoned. Discard that failure. With the corrected test, adding
+the epilogue to Phase 21's four-plane WMMA reduced warm median ms/cycle
+from 30.877 to 30.765. Repeat using [GUNG-476](phase22-476.md)'s
+two-plane kernel against `0be7646` with the joined router. The two
+warm repetitions in A1/B1/B2/A2 order:
+
+| A1 | B1 | B2 | A2 |
+|---:|---:|---:|---:|
+| 30.2260 | 30.1072 | 30.0928 | 30.2596 |
+| 30.2802 | 30.1558 | 30.1519 | 30.3152 |
+
+Median 30.270 → 30.130 ms/cycle. Both M4 and Qwen4 kernel tests passed,
+including an exact comparison against separate projection and combine.
+The frozen essay matched 300/300 with zero top-k KL and maximum error.
+All per-slot token IDs and counts matched, with no timed major faults
+or storage reads.
 
 ## Matched Loom control
 
@@ -134,8 +160,8 @@ These counters cover a different interval from the four-way steady window.
 |---|---|---|
 | [GUNG-475](phase22-475.md) | Narrow Q8 integer dot reuse and output handoffs | Solo decode |
 | [GUNG-476](phase22-476.md) | Width-eight WMMA, alignment and shared activations | Fixed width eight and HTTP C4 |
-| GUNG-477 | Exact vocabulary selection and conservative screening | Solo, fallback and residency |
-| GUNG-478 | Sparse decode scoring, selection and KV reuse | Cycle latency and yield by context |
+| [GUNG-477](phase22-477.md) | Exact vocabulary selection and conservative screening | Solo, fallback and residency |
+| [GUNG-478](phase22-478.md) | Sparse decode scoring, selection and KV reuse | Cycle latency and yield by context |
 | [GUNG-479](phase22-479.md) | Dense prefill WMMA tiles and projection epilogues | Native 8K |
 | [GUNG-480](phase22-480.md) | Routed prefill projections and ordered accumulation | Native 8K |
 | [GUNG-481](phase22-481.md) | Sparse prefill KV sharing and score handoffs | Native 32K |

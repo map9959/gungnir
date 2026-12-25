@@ -63,6 +63,16 @@ void project(Matrix               w,
 // K multiple of 32 for Q8_0, 256 for MQ4/RQ8. N need not be tile-aligned.
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
 
+// Eight Q8 shared projections plus rank-ordered routed outputs [8,8,2048].
+void shared_down_eight(Matrix         w,
+                       const int8_t * q,
+                       const float *  scale,
+                       float *        out,
+                       const float *  experts,
+                       const float *  weights,
+                       const float *  gate,
+                       hipStream_t    stream);
+
 // Qwen4 attention: eight Q8 inputs shared by Q (8192), K and V (512 each).
 void project_qkv_eight(Matrix         wq,
                        Matrix         wk,

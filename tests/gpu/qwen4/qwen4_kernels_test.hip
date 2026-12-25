@@ -2696,10 +2696,18 @@ template <int T> void test_shared_down(Matrix w, const int8_t * q, const float *
     check_hip(hipMalloc(&buf, (data.size() + 3 * n) * sizeof(float)), "down scratch");
     check_hip(hipMemcpy(buf, data.data(), data.size() * sizeof(float), hipMemcpyHostToDevice), "down inputs");
     float *weights = buf + 8 * n, *gate = weights + T * 8, *so = gate + T, *ref = so + n, *got = ref + n;
-    qwen4_q8_gemv_kernel<T><<<kDim / 4, 128>>>(w, q, scale, so);
+    if constexpr (T == 8) {
+        m4::project_wide(w, q, scale, so, T, nullptr);
+    } else {
+        qwen4_q8_gemv_kernel<T><<<kDim / 4, 128>>>(w, q, scale, so);
+    }
     combine_reference<<<dim3(kDim / 256, T), 256>>>(so, buf, weights, gate, ref);
     check_hip(hipMemset(got, 0xff, n * sizeof(float)), "poison down");
-    qwen4_q8_gemv_kernel<T, false, true><<<kDim / 8, 256>>>(w, q, scale, got, {}, nullptr, buf, weights, gate);
+    if constexpr (T == 8) {
+        m4::shared_down_eight(w, q, scale, got, buf, weights, gate, nullptr);
+    } else {
+        qwen4_q8_gemv_kernel<T, false, true><<<kDim / 8, 256>>>(w, q, scale, got, {}, nullptr, buf, weights, gate);
+    }
     check_hip(hipMemcpy(data.data(), ref, 2 * n * sizeof(float), hipMemcpyDeviceToHost), "down outputs");
     check_hip(hipFree(buf), "down scratch");
     for (int i = 0; i < n; ++i) {
@@ -2869,6 +2877,7 @@ void test_shared_gu_silu_128cta() {
     test_shared_down<2>(down, dxq, dxd);
     test_shared_down<3>(down, dxq, dxd);
     test_shared_down<4>(down, dxq, dxd);
+    test_shared_down<8>(down, dxq, dxd);
 
     Matrix mg_q8{ dwg, 8, kDim, 512, 1, hwg.size() };
     Matrix mu_q8{ dwu, 8, kDim, 512, 1, hwu.size() };
