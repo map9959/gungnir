@@ -65,6 +65,32 @@ latter would require 511 / 122 = 4.19 tokens per pass, above the
 four-token maximum of depth-three MTP. Treat event-based estimates
 as diagnostics; batching of events and different outputs can affect them.
 
+### Loom drafter diagnostic
+
+The first forced-MTP launch returned an empty HTTP reply during smoke
+testing. A second stopped at the initial residency guard before launch.
+Allow five seconds for memory release under the benchmark lock and
+keep the guard. Use 4,096 context, 1,024 prefill capacity and a 28 GiB
+budget for this diagnostic. The full-capacity automatic runs above
+remain the main comparison.
+
+Forced MTP at depth three and minimum probability 0.85 delivered
+125.17 / 134.47 / 87.76 / 87.93 / 57.33 / 108.87 tok/s in sample
+order. All six requests reached 512 tokens with zero reported cache
+hits. Including warmup, the counters added 1,711 traversals and
+1,661 accepted inputs from 3,130 proposed, for 3,365 decode tokens.
+
+At identical capacities and budget, automatic drafting with depth
+limit seven delivered 138.47 / 162.49 / 87.23 / 89.58 / 58.97 /
+107.35 tok/s. All event counts and aggregate counter deltas matched
+the full-capacity automatic runs. Automatic drafting gained **10.63%
+on C++ and 20.84% on scheduling** against forced MTP. It earned 101
+extra accepts from 422 additional proposals across the seven requests,
+saving 101 traversals. This single comparison changes both drafter
+selection and depth. It supports testing deeper speculation on
+high-acceptance spans, without attributing the entire cross-engine
+gap to either change or assuming equivalent generated text.
+
 ### Confidence on varied short prompts
 
 Repeat the panel with `--request-stats` in ABBA order using the
