@@ -1,0 +1,49 @@
+# Phase 19: Qwen4 hyperconnections (GUNG-441)
+
+Control `00ca131`, production `1d89102`. The [narrow preload trial](phase18-427.md)
+only tested one schedule. This round separates changes to the two
+projections, residual update, normalization, collapse, stage boundaries
+and the separate Q5_K draft path. Compare native UD-Q4_K_XL, FP16 KV,
+M4 depth three, draft prefix 65,536 and dense target on gfx1151.
+
+## Recount at the integrated baseline
+
+Use the [solo trace recipe](phase18.md#full-essay-device-accounting)
+with `--max-tokens 40`, then run `scripts/qwen4_solo.sql` followed
+by `scripts/qwen4_hc.sql` in the same SQLite session. The 19 cycles
+had 20/38 accepts. The separate `FETCH_SIZE` pass matched all 14,052
+post-prefill dispatch IDs and names. Device durations are sums, not
+wall times. Compare projections with the same profiling setup: the
+earlier full 149-cycle trace covered a different width distribution
+and a different build.
+
+| Stage | Calls | Mean µs/call | ms/cycle |
+|---|---:|---:|---:|
+| Target combine + norm | 1,520 | 5.757 | 0.4605 |
+| Target grouped norm | 57 | 5.622 | 0.0169 |
+| Target down | 1,539 | 11.890 | 0.9631 |
+| Target post + up | 1,539 | 14.126 | 1.1442 |
+| Draft combine + norm | 76 | 3.998 | 0.0160 |
+| Draft grouped norm | 84 | 5.798 | 0.0256 |
+| Draft down | 122 | 18.485 | 0.1187 |
+| Draft post | 122 | 1.528 | 0.0098 |
+| Draft up | 122 | 23.410 | 0.1503 |
+
+The target accounts for 2.585 ms/cycle, plus 0.320 ms inside draft
+and catch-up. Target widths 1/2/3/4 took 2.794/2.447/2.564/2.667 ms
+over 1/3/10/5 cycles. The draft down projection uses a generic kernel;
+identify it by the following HC post dispatch. Counting only names
+containing `hc_` would miss those 122 calls.
+
+## Scope
+
+| Ticket | Work |
+|---|---|
+| GUNG-442 | Narrow target down projection |
+| GUNG-443 | Narrow target up projection and collapse |
+| GUNG-444 | Wide verification, including width eight |
+| GUNG-445 | Residual traffic at producer boundaries |
+| GUNG-446 | Cooperative grids and cross-stage fusion |
+| GUNG-447 | Prefill projections and gating |
+| GUNG-448 | Normalization and quantization |
+| GUNG-449 | Q5_K draft projections and fused post |

@@ -169,6 +169,12 @@ The [combined comparison](phase18.md#combined-result-gung-426) reached
 8K prefill. The three retained changes improve narrow decode. Wider
 verification, prefill and independent numerical parity remain open.
 
+### Phase 19 — [Qwen4 hyperconnections](phase19.md) (In progress)
+
+Measure target and draft separately. Evaluate narrow and wide decode,
+prefill and cross-stage fusion against `00ca131`, preserving FP32
+residuals and the existing reduction order.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
