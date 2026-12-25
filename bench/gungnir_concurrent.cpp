@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <latch>
 #include <map>
 #include <stdexcept>
@@ -527,6 +528,22 @@ std::string long_prompt(std::string_view row, const std::string & instruction, s
     return "[seed p4 ctx32] " + instruction + "\n\n" + doc;
 }
 
+// Keep the order stable: sample IDs identify the workload across servers.
+constexpr std::string_view diverse_prompts[] = {
+    "Implement a bounded LRU cache in C++20. Include the full implementation, unit tests, complexity analysis and a "
+    "discussion of iterator invalidation.",
+    "A museum has four rooms A, B, C and D. Six tours each visit three distinct rooms in order. No two tours may "
+    "share the same first two rooms in order. Give a schedule that balances visits per room, prove it is balanced, "
+    "and explain how to enumerate all such schedules without counting reorderings of the tours.",
+    "Write an 800-word short story about a cartographer who discovers a missing railway station. Use dialogue and "
+    "include a scene set in a busy market.",
+    "Décrivez en 800 mots le fonctionnement des marées, avec des exemples concrets, deux expériences simples et "
+    "une discussion des limites de chaque expérience.",
+    "请用一千字详细介绍古代中国的水利工程，比较都江堰和大运河的设计、施工方法、维护机制及其对当地社会的长期影响。",
+    "Return only a JSON array of 24 distinct fictional library books. Include title, author, year, subject, "
+    "shelf number and a two-sentence synopsis for every entry."
+};
+
 struct PromptSet {
     std::string essay, instruction[4], heading[4], concurrent_essay, greeting;
 
@@ -551,6 +568,9 @@ struct PromptSet {
     std::vector<std::string> render(const std::string & row, const std::string & dir) const {
         if (row == "short") {
             return { essay };
+        }
+        if (row == "diverse") {
+            return { std::begin(diverse_prompts), std::end(diverse_prompts) };
         }
         auto large = document(dir + "/doc_32000.txt");
         if (row == "32k" || row == "32k-doc") {
@@ -623,8 +643,9 @@ bool loom_benchmark(const Options & opts) {
                   << '\n';
         return true;
     }
-    auto prompts = p.render(opts.loom, opts.data);
-    int  limit   = opts.loom == "short" ? 300 : opts.loom == "2k" ? 256 : 128;
+    auto prompts  = p.render(opts.loom, opts.data);
+    int  limit    = opts.loom == "diverse" ? 512 : opts.loom == "short" ? 300 : opts.loom == "2k" ? 256 : 128;
+    bool complete = true;
     for (int rep = 1; rep <= opts.reps; ++rep) {
         auto warm = fetch(opts, "[warm-up seed p4] " + p.essay, 300);
         std::cout << "rep=" << rep << " warmup_decode_tps=" << warm.decode_rate() << std::endl;
@@ -637,8 +658,9 @@ bool loom_benchmark(const Options & opts) {
         }
         std::cout << opts.label << " p4=" << opts.loom << " valid=" << rates.size() << '/' << prompts.size()
                   << " median_tps=" << (rates.empty() ? "NA" : std::to_string(median(rates))) << '\n';
+        complete &= rates.size() == prompts.size();
     }
-    return true;
+    return opts.loom != "diverse" || complete;
 }
 
 // The original single-stream panel uses a 33-token ChatML request, with
@@ -719,7 +741,7 @@ int main(int argc, char ** argv) {
                   "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --single\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom "
-                  "short|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
+                  "short|diverse|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
                   "N]\n"
                   "--turns repeats each client's request without a barrier. --tool-tokens approximates tool context.\n"
@@ -739,7 +761,7 @@ int main(int argc, char ** argv) {
             opts.loom = argv[++i];
             opts.data = argv[++i];
             if (!prefill_size(opts.loom) && opts.loom != "short" && opts.loom != "2k" && opts.loom != "32k" &&
-                opts.loom != "32k-doc" && opts.loom != "c4") {
+                opts.loom != "32k-doc" && opts.loom != "c4" && opts.loom != "diverse") {
                 return usage();
             }
         } else if (arg == "--warmups" && i + 1 < argc) {

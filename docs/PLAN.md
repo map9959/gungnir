@@ -212,12 +212,18 @@ reached Loom's rates at both lengths. Default solo and C4 stayed flat.
 The 32+1 rain lesson now matches across slots. Overall decode and
 numerical parity remain open. See the [rejection log](phase24.md#rejection-log).
 
-### Phase 25 — [Qwen4 decode parity](phase25.md) (In progress)
+### Phase 25 — [Qwen4 decode parity](phase25.md) (Qualified)
 
 `5e16c0f` improved native solo from 96.09 to 97.85 tok/s against
 `23a1a95` with flat prefill. [Matched HTTP results](phase25.md#integrated-qualification-gung-515)
 put 2K, 32K essay and C4 medians above Loom 0.3.0. Short remains
 0.39% behind. Numerical parity and sustained leads remain open.
+
+### Phase 26 — [Fidelity and workload coverage](phase26.md) (In progress)
+
+Start from `20256b6`. Measure sustained solo decode on six additional
+prompts, investigate forced-logit drift, and test speculative yield
+and four-stream scheduling. Keep short decode and prefill as guards.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

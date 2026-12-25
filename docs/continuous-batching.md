@@ -202,6 +202,12 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
   switches to sparse attention before the dense 32,768-position limit;
   the KV stride can exceed this limit. Never truncate the document
   to fit a shorter context when reporting p4.
+- `diverse` extends the comparison with six fixed short prompts (C++,
+  scheduling, fiction, French, Chinese, JSON), each capped at 512 tokens.
+  Run `gungnir-concurrent LABEL 1 --url FULL_ENDPOINT --loom diverse DIR`
+  against each fresh server. The client reads `prompts.txt` for warmup.
+  Compare corresponding `sample` indices across servers. The command
+  fails if any repetition has fewer than six valid samples.
 - Each p4 row warms up with a separate 300-token request. Decode tok/s is
   `(completion_tokens - 1) / (HTTP completion time - first text time)`.
   A response below half the requested length gets one retry with a new prefix.
