@@ -73,16 +73,17 @@ void shared_down_eight(Matrix         w,
                        const float *  gate,
                        hipStream_t    stream);
 
-// Qwen4 attention: eight Q8 inputs shared by Q (8192), K and V (512 each).
-void project_qkv_eight(Matrix         wq,
-                       Matrix         wk,
-                       Matrix         wv,
-                       const int8_t * q,
-                       const float *  scale,
-                       float *        out_q,
-                       float *        out_k,
-                       float *        out_v,
-                       hipStream_t    stream);
+// Qwen4 attention: 8, 12 or 16 Q8 inputs shared by Q (8192), K and V (512 each).
+void project_qkv(Matrix         wq,
+                 Matrix         wk,
+                 Matrix         wv,
+                 const int8_t * q,
+                 const float *  scale,
+                 float *        out_q,
+                 float *        out_k,
+                 float *        out_v,
+                 int            rows,
+                 hipStream_t    stream);
 
 // Qwen4 GDN: project the same 5–16 inputs into QKV/gate and beta/alpha in one grid.
 void project_gdn(Matrix         w,

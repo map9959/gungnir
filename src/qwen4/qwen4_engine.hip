@@ -2371,9 +2371,10 @@ struct Qwen4Engine::Impl {
             } else if (&lw == &mtp_layer && n_tokens == 1 && lw.wq.type == 13 && lw.wk.type == 13 && lw.wv.type == 13) {
                 draft_q5_kernel<kDim, 3><<<(8192 + 512 + 512) / 4, 128, 0, stream>>>(
                     d_mixed_q8, d_mixed_d, lw.wq, d_qkv_split, lw.wk, d_attn_k, lw.wv, d_attn_v);
-            } else if (n_tokens == 8 && lw.wq.type == 8 && lw.wk.type == 8 && lw.wv.type == 8) {
-                m4::project_qkv_eight(lw.wq, lw.wk, lw.wv, d_mixed_q8, d_mixed_d, d_qkv_split, d_attn_k, d_attn_v,
-                                      stream);
+            } else if ((n_tokens == 8 || n_tokens == 12 || n_tokens == 16) && lw.wq.type == 8 && lw.wk.type == 8 &&
+                       lw.wv.type == 8) {
+                m4::project_qkv(lw.wq, lw.wk, lw.wv, d_mixed_q8, d_mixed_d, d_qkv_split, d_attn_k, d_attn_v, n_tokens,
+                                stream);
             } else if (n_tokens >= 1 && n_tokens <= 4 && lw.wq.type == 8 && lw.wk.type == 8 && lw.wv.type == 8) {
                 auto launch = [&](auto width) {
                     constexpr int T = decltype(width)::value;

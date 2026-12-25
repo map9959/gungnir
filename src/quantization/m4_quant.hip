@@ -259,28 +259,45 @@ void project_gdn(Matrix         w,
     }
     if (rows == 8) {
         wmma_dense_eight<64, DenseSet::GDN><<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, ba, aux);
+    } else if (rows == 12) {
+        wmma_wide_kernel<8, DenseSet::GDN, 6, 4, 64>
+            <<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, rows, ba, aux);
+    } else if (rows == 16) {
+        wmma_wide_kernel<8, DenseSet::GDN, 8, 4, 64>
+            <<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, rows, ba, aux);
     } else if (rows <= 8) {
-        wmma_wide_kernel<8, true, 4, 2><<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, rows, ba, aux);
+        wmma_wide_kernel<8, DenseSet::GDN, 4, 2>
+            <<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, rows, ba, aux);
     } else {
-        wmma_wide_kernel<8, true><<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, rows, ba, aux);
+        wmma_wide_kernel<8, DenseSet::GDN><<<(12288 + 64) / 16, 256, 0, stream>>>(w, q, scale, out, rows, ba, aux);
     }
     check();
 }
 
-void project_qkv_eight(Matrix         wq,
-                       Matrix         wk,
-                       Matrix         wv,
-                       const int8_t * q,
-                       const float *  scale,
-                       float *        out_q,
-                       float *        out_k,
-                       float *        out_v,
-                       hipStream_t    stream) {
+void project_qkv(Matrix         wq,
+                 Matrix         wk,
+                 Matrix         wv,
+                 const int8_t * q,
+                 const float *  scale,
+                 float *        out_q,
+                 float *        out_k,
+                 float *        out_v,
+                 int            rows,
+                 hipStream_t    stream) {
     if (!valid_q8_2048(wq, 8192) || !valid_q8_2048(wk, 512) || !valid_q8_2048(wv, 512) || !q ||
-        reinterpret_cast<uintptr_t>(q) % 8 || !scale || !out_q || !out_k || !out_v) {
+        (rows != 8 && rows != 12 && rows != 16) || reinterpret_cast<uintptr_t>(q) % (rows == 8 ? 8 : 16) || !scale ||
+        !out_q || !out_k || !out_v) {
         throw std::invalid_argument("invalid Qwen4 QKV projection arguments");
     }
-    wmma_dense_eight<64, DenseSet::QKV><<<9216 / 16, 256, 0, stream>>>(wq, q, scale, out_q, wk, out_k, wv, out_v);
+    if (rows == 8) {
+        wmma_dense_eight<64, DenseSet::QKV><<<9216 / 16, 256, 0, stream>>>(wq, q, scale, out_q, wk, out_k, wv, out_v);
+    } else if (rows == 12) {
+        wmma_wide_kernel<8, DenseSet::QKV, 6, 4, 64>
+            <<<9216 / 16, 256, 0, stream>>>(wq, q, scale, out_q, rows, wk, out_k, wv, out_v);
+    } else {
+        wmma_wide_kernel<8, DenseSet::QKV, 8, 4, 64>
+            <<<9216 / 16, 256, 0, stream>>>(wq, q, scale, out_q, rows, wk, out_k, wv, out_v);
+    }
     check();
 }
 
@@ -325,8 +342,14 @@ void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, 
         } else {
             wmma_dense_eight<16><<<tiles, 256, 0, stream>>>(w, q, scale, out);
         }
+    } else if (w.type == 8 && w.rows == 2048 && w.cols == 4096 && rows == 12 &&
+               reinterpret_cast<uintptr_t>(q) % 16 == 0) {
+        wmma_wide_kernel<8, DenseSet::Single, 6, 2, 128><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
+    } else if (w.type == 8 && w.rows == 2048 && w.cols == 4096 && rows == 16 &&
+               reinterpret_cast<uintptr_t>(q) % 16 == 0) {
+        wmma_wide_kernel<8, DenseSet::Single, 8, 4, 128><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
     } else if (w.type == 8 && rows <= 8) {
-        wmma_wide_kernel<8, false, 4, 2><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
+        wmma_wide_kernel<8, DenseSet::Single, 4, 2><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
     } else if (w.type == 8) {
         wmma_wide_kernel<8><<<tiles, 256, 0, stream>>>(w, q, scale, out, rows);
     } else if (w.type == 100 && rows == 4) {

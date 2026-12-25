@@ -226,7 +226,7 @@ void run_gdn() {
         v = float(rng() % 1024) / 32768.0f;
     }
     d.put(scales);
-    for (int t : { 5, 6, 7, 8, 9, 16 }) {
+    for (int t : { 5, 6, 7, 8, 9, 12, 16 }) {
         const std::vector<float> sentinel(out.n, -1.e30f);
         ref.put(sentinel);
         out.put(sentinel);
@@ -238,15 +238,17 @@ void run_gdn() {
     // Distinct weight slices and padded output strides expose K/V swaps and overruns.
     Matrix                   key{ w.p + 8192 * pitch, 8, cols, 512 }, value{ w.p + 8704 * pitch, 8, cols, 512 };
     Matrix                   query{ w.p, 8, cols, 8192 };
-    constexpr int            key_offset = 8192 * 8 + 32, value_offset = key_offset + 512 * 8 + 32;
     const std::vector<float> sentinel(out.n, -1.e30f);
-    ref.put(sentinel);
-    out.put(sentinel);
-    m4::project_wide(query, q.p, d.p, ref.p, 8, nullptr);
-    m4::project_wide(key, q.p, d.p, ref.p + key_offset, 8, nullptr);
-    m4::project_wide(value, q.p, d.p, ref.p + value_offset, 8, nullptr);
-    m4::project_qkv_eight(query, key, value, q.p, d.p, out.p, out.p + key_offset, out.p + value_offset, nullptr);
-    require(out.get() == ref.get(), "QKV projection mismatch or tail overwrite");
+    for (int t : { 12, 16, 8 }) {
+        const int key_offset = 8192 * t + 32, value_offset = key_offset + 512 * t + 32;
+        ref.put(sentinel);
+        out.put(sentinel);
+        m4::project_wide(query, q.p, d.p, ref.p, t, nullptr);
+        m4::project_wide(key, q.p, d.p, ref.p + key_offset, t, nullptr);
+        m4::project_wide(value, q.p, d.p, ref.p + value_offset, t, nullptr);
+        m4::project_qkv(query, key, value, q.p, d.p, out.p, out.p + key_offset, out.p + value_offset, t, nullptr);
+        require(out.get() == ref.get(), "QKV projection mismatch or tail overwrite");
+    }
     // project_wide also accepts inputs aligned to just four bytes.
     HIP(hipMemcpy(q.p + 4, x.data(), 8 * cols, hipMemcpyHostToDevice));
     out.put(sentinel);

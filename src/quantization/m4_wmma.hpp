@@ -255,6 +255,45 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
 
 enum class DenseSet { Single, GDN, QKV, SharedDown };
 
+// A complete tile belongs to one matrix. Preserve each matrix's output stride.
+template <DenseSet Set>
+__device__ __forceinline__ void
+select_dense(int & row, Matrix & w, float *& y, Matrix second, float * aux, Matrix v, float * out_v) {
+    if constexpr (Set == DenseSet::GDN) {
+        if (row >= 12288) {
+            row -= 12288;
+            w = second;
+            y = aux;
+        }
+    } else if constexpr (Set == DenseSet::QKV) {
+        if (row >= 8704) {
+            row -= 8704;
+            w = v;
+            y = out_v;
+        } else if (row >= 8192) {
+            row -= 8192;
+            w = second;
+            y = aux;
+        }
+    }
+}
+
+// Fixed Q8 shapes have complete 16-row tiles. Each half-wave loads one
+// 16-byte half of the same block and the original FP16 scale.
+template <int Groups> __device__ __forceinline__ WmmaI4 dense_half(Matrix w, int row, int g, int plane, uint16_t & d) {
+    const int    groups = Groups ? Groups : w.cols / 32;
+    const auto * p      = static_cast<const unsigned char *>(w.data) + (row * groups + g) * 34;
+    WmmaI4       weight;
+    memcpy(&d, p, 2);
+    memcpy(&weight, p + 2 + plane * 16, 16);
+    return weight;
+}
+
+__device__ __forceinline__ int dense_word(int word, int plane, int half) {
+    const int peer = __builtin_amdgcn_permlanex16(0, word, 0x76543210, 0xfedcba98, false, false);
+    return half == plane ? word : peer;
+}
+
 // Exactly eight tokens and complete output tiles. Pack two independent
 // eight-code dots into the low/high token rows of each integer WMMA.
 // Fixed sizes guarantee eight-byte activation alignment at dispatch.
@@ -274,35 +313,16 @@ __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
     const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
     const int col = lane % 16, plane = lane / 16;
     int       row = int(blockIdx.x) * 16 + col;
-    if constexpr (Set == DenseSet::GDN) {
-        if (row >= 12288) {
-            row -= 12288;
-            w = second;
-            y = aux;
-        }
-    } else if constexpr (Set == DenseSet::QKV) {
-        if (row >= 8704) {
-            row -= 8704;
-            w = v;
-            y = out_v;
-        } else if (row >= 8192) {
-            row -= 8192;
-            w = second;
-            y = aux;
-        }
-    }
+    select_dense<Set>(row, w, y, second, aux, v, out_v);
     const int groups    = Groups ? Groups : w.cols / 32;
     float     acc[2][8] = {};
 #pragma unroll 1
     for (int g = wave; g < groups; g += 8) {
-        const auto * p = static_cast<const unsigned char *>(w.data) + (row * groups + g) * 34;
         uint16_t     d;
-        WmmaI4       weight;
-        memcpy(&d, p, 2);
-        memcpy(&weight, p + 2 + plane * 16, 16);
-        const int   ix = (col % 8) * groups + g;
-        const float sx = dx[ix];
-        float       scale[4];
+        const WmmaI4 weight = dense_half<Groups>(w, row, g, plane, d);
+        const int    ix     = (col % 8) * groups + g;
+        const float  sx     = dx[ix];
+        float        scale[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             scale[i] = __half2float(__ushort_as_half(d)) * __shfl(sx, 2 * i + plane, 32);
@@ -312,8 +332,7 @@ __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
             WmmaI4 a;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int peer = __builtin_amdgcn_permlanex16(0, weight[j], 0x76543210, 0xfedcba98, false, false);
-                a[j]           = h == plane ? weight[j] : peer;
+                a[j] = dense_word(weight[j], plane, h);
             }
             int2 pair;
             memcpy(&pair, __builtin_assume_aligned(x + ix * 32 + h * 16 + (col / 8) * 8, Groups ? 8 : 4), 8);
@@ -366,33 +385,38 @@ __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
 // Keep the four T1 sublane dots separate through scaling and accumulation.
 // Each lane holds every other token, so dispatch requires tokens <= 2*Live.
 // Stage planes together to amortize barriers without combining their dots.
-template <int Type, bool GDN = false, int Live = 8, int Stage = 1>
+template <int Type, DenseSet Set = DenseSet::Single, int Live = 8, int Stage = 1, int Groups = 0>
 __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
                                                         const int8_t * x,
                                                         const float *  dx,
                                                         float *        y,
                                                         int            tokens,
-                                                        Matrix         ba  = {},
-                                                        float *        aux = nullptr) {
+                                                        Matrix         ba    = {},
+                                                        float *        aux   = nullptr,
+                                                        Matrix         v     = {},
+                                                        float *        out_v = nullptr) {
     static_assert(Type == 8 || Type == 100 || Type == 101);
     const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
     const int col = lane % 16, plane = lane / 16;
     int       row = int(blockIdx.x) * 16 + col;
-    if constexpr (GDN) {
-        if (row >= 12288) {
-            row -= 12288;
-            w = ba;
-            y = aux;
-        }
+    select_dense<Set>(row, w, y, ba, aux, v, out_v);
+    constexpr bool fixed = Groups != 0;
+    if constexpr (fixed) {
+        static_assert(Type == 8 && (Live == 6 || Live == 8));
+        tokens = 2 * Live;
     }
-    const int groups = w.cols / 32;
-    static_assert((Live == 4 || Live == 8) && (Stage == 1 || Stage == 2 || Stage == 4));
+    const int groups = fixed ? Groups : w.cols / 32;
+    static_assert((Live == 4 || Live == 8 || fixed) && (Stage == 1 || Stage == 2 || Stage == 4));
     float acc[4][Live] = {};
     for (int g = wave; g < groups; g += 8) {
         WmmaI4   weight = {}, input = {};
         unsigned dh = 0;
         float    sx = 0;
-        if (row < w.rows) {
+        if constexpr (fixed) {
+            uint16_t d;
+            weight = dense_half<Groups>(w, row, g, plane, d);
+            dh     = d;
+        } else if (row < w.rows) {
             const auto * data = static_cast<const unsigned char *>(w.data);
             if constexpr (Type == 8) {
                 const auto * p = data + (size_t(row) * groups + g) * 34;
@@ -418,15 +442,16 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
                 }
             }
         }
-        if (col < tokens) {
-            const size_t group = size_t(col) * groups + g;
+        if (fixed || col < tokens) {
+            // T12 duplicates the first four inputs in unused WMMA columns.
+            const size_t group = size_t(fixed ? col % (2 * Live) : col) * groups + g;
             const uint4  xv    = reinterpret_cast<const uint4 *>(x + group * 32)[plane];
             input              = WmmaI4{ int(xv.x), int(xv.y), int(xv.z), int(xv.w) };
-            if (!plane) {
+            if (fixed || !plane) {
                 sx = dx[group];
             }
         }
-        const float dw = __half2float(__ushort_as_half(__shfl(dh, col, 32)));
+        const float dw = __half2float(__ushort_as_half(fixed ? dh : __shfl(dh, col, 32)));
         float       scale[Live];
 #pragma unroll
         for (int i = 0; i < Live; ++i) {
@@ -447,8 +472,8 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int k = 2 * (h % 2) + j, src = col + (h / 2) * 16;
-                    a[j] = __shfl(weight[k], src, 32);
-                    b[j] = __shfl(input[k], src, 32);
+                    a[j] = fixed ? dense_word(weight[k], plane, h / 2) : __shfl(weight[k], src, 32);
+                    b[j] = fixed ? dense_word(input[k], plane, h / 2) : __shfl(input[k], src, 32);
                 }
             }
             const WmmaI8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, WmmaI8{}, false);
@@ -472,7 +497,7 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
             }
         }
         __syncthreads();
-        if (token < tokens && row < w.rows) {
+        if (token < tokens && (fixed || row < w.rows)) {
 #pragma unroll
             for (int j = 0; j < Stage; ++j) {
                 const auto & p  = partial[j];
@@ -487,7 +512,7 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
             __syncthreads();
         }
     }
-    if (token < tokens && row < w.rows) {
+    if (token < tokens && (fixed || row < w.rows)) {
         y[size_t(token) * w.rows + row] = (sum[0] + sum[2]) + (sum[1] + sum[3]);
     }
 }
