@@ -1,0 +1,91 @@
+# Phase 22: Qwen4 throughput and kernel fusion (GUNG-473)
+
+Start from [Phase 21](phase21.md) at `224b015`, production `77879fc`.
+Keep the original Q4_K_XL, FP16 KV, dense exact target, M4 depth three,
+65,536 draft prefix and four predictors. Aim to match the same-device
+Loom 0.3.0 panel per workload. Native 8K needs another 54 ms to reach
+3,100 tok/s. At current HTTP prompt lengths, parity requires roughly
+360 ms at 8K and 1.58 s at 32K. The 200 tok/s C4 checkpoint passed;
+the three-run HTTP comparison still needs 8.2% more C4 throughput.
+
+## Baseline and fusion audit (GUNG-474)
+
+Repeat the [single-output prefill](phase21.md#prefill) traces with
+`rocprofv3` and separate `FETCH_SIZE` passes. All 4,530 and 18,836
+dispatch IDs and names matched. Selected device sums in ms:
+
+| Family | 8,143 tokens | 33,370 tokens |
+|---|---:|---:|
+| All kernels | 2,568.04 | 12,004.56 |
+| Routed gate/up and down | 573.26 | 2,439.40 |
+| Packed dense WMMA, plain output | 515.76 | 2,148.06 |
+| HC residual combine and normalization | 289.80 | 1,253.93 |
+| Sparse KV consumer | 207.05 | 1,864.46 |
+| GDN scan and gate | 181.99 | 749.62 |
+| Routed and shared output combine | 82.47 | 336.75 |
+| GDN convolution and normalization | 53.34 | 220.33 |
+| Activation packing | 18.66 | 73.14 |
+| Sparse scoring | 14.73 | 278.21 |
+| Attention KV preparation | 13.79 | 69.75 |
+| HC down postprocessing | 2.53 | 12.13 |
+| Sparse group union | 0.84 | 9.22 |
+
+The 40-output printing-press trace has 19 cycles and 20/38 accepts.
+Using `scripts/qwen4_solo.sql`, device ms/cycle: dense 6.156,
+routed gate/up 4.341, routed down 2.535, HC 2.418, target head 1.819,
+draft/catch-up 1.449, GDN 1.039. Use these to rank opportunities.
+Profiled kernel durations exclude host gaps and cannot establish gains.
+
+### Which boundaries are worth removing?
+
+* `run_ffn_prefill` writes a combined FP32 block, then
+  `hc_combine_norm_quant_kernel` reads it for four residual streams.
+  One 4,096-row block is 32 MiB. Test consuming the expert outputs once
+  across the four streams. Recomputing eight routed contributions four
+  times would erase much of the benefit. Preserve rank order, PLE and
+  final-layer behavior.
+* GDN input projection still writes QKV for a separate convolution.
+  The pinned Loom tree (`da364845`, `kernel/gdn_fusion.loom`) provides
+  a design precedent for publishing convolved output with boundary
+  history handled separately. Gungnir must preserve FP32 semantics,
+  span boundaries and C16 scan order. Large packed beta/alpha already
+  writes separate planes; the fallback split costs just 0.042 ms at 32K.
+* Loom's `qsa_attention.loom` conditionally joins Q projection with
+  normalization and RoPE, and K/V projection with cache append. Check
+  whether a full head fits the producing block without excessive LDS.
+  Its larger-context score filtering has separate sample and filter
+  launches. At 32K our selection costs 85.61 ms and reports 11.42 GB
+  raw fetch. Preserve FP32 scoring, tie order and the existing union.
+* In the Phase 21 width-eight trace, BF16 routing and shared gate/up
+  run separately 40 times each (0.625 + 0.638 ms/pass). Test a single
+  grid with independent arrival counters, as at widths two to four.
+  Shared down and routed combine are also separate at eight rows.
+  Measure both approaches against production before combining them.
+* Wide HC postprocessing takes 0.140 ms across 81 calls. Fusing into
+  up may repeat quantization per output tile. Vocabulary argmax stages
+  take only 0.039 ms after a 1.907 ms projection. A larger win there
+  requires reducing projection work or traffic. Retain full exported
+  logits and prove that any skipped target cannot win.
+
+## Parallel investigations
+
+| Ticket | Experiment | Primary measurement |
+|---|---|---|
+| GUNG-475 | Narrow Q8 integer dot reuse and output handoffs | Solo decode |
+| GUNG-476 | Width-eight WMMA, alignment and shared activations | Fixed width eight and HTTP C4 |
+| GUNG-477 | Exact vocabulary selection and conservative screening | Solo, fallback and residency |
+| GUNG-478 | Sparse decode scoring, selection and KV reuse | Cycle latency and yield by context |
+| GUNG-479 | Dense prefill WMMA tiles and projection epilogues | Native 8K |
+| GUNG-480 | Routed prefill projections and ordered accumulation | Native 8K |
+| GUNG-481 | Sparse prefill KV sharing and score handoffs | Native 32K |
+| GUNG-482 | Predictor input, draft coverage and copy opportunities | Commits and time per cycle |
+| GUNG-483 | Selective weight metadata expansion | Conversion, memory and decode |
+| GUNG-484 | Expert combine into HC residual and normalization | Full 8K chain |
+| GUNG-485 | Combined qualification | Paired native and HTTP panel |
+
+Check exact operator outputs, finite values, compiled occupancy, LDS
+and scratch before engine promotion. Use a 32 GiB cap with 2 GiB reserve.
+Keep the existing numerical gates, fixtures and FP32 reports. Run GPU
+work under the shared lock, with isolated unprofiled ABBA comparisons
+after correctness. Reject regressions even if dispatch count falls.
+Compare the combined build with `224b015` and report unresolved gaps.

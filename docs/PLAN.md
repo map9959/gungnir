@@ -189,6 +189,12 @@ Qualified `77879fc` against Phase 20. Paired changing-prompt HTTP C4
 solo flat at 92.2. The C4 checkpoint passed. Native 3,100 at 8K and
 Loom parity remain open. See the [HTTP panel](phase21.md#http-comparison-and-remaining-gaps).
 
+### Phase 22 — [Qwen4 throughput and kernel fusion](phase22.md) (In progress)
+
+Profile the Phase 21 build, test projection and residual handoffs,
+and measure longer-context attention, speculation and weight traffic.
+Qualify retained changes together against the same HTTP panel.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
