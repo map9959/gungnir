@@ -30,7 +30,7 @@ are sizing estimates. Use unprofiled engine timings for decisions.
 | [GUNG-489](phase23-489.md) | Persistent execution, overlap and Loom dispatch audit | Critical path, safety and whole-request latency |
 | GUNG-490 | Context-specialized decode attention | Cycle time and yield at 8K and 32K |
 | [GUNG-491](phase23-491.md) | Routed decode scheduling and lossless layouts | Live routes, width eight, memory cost |
-| GUNG-493 | Exact wide head screening | Winner, ties, worst-case rescoring and residency |
+| [GUNG-493](phase23-493.md) | Exact wide head screening | Winner, ties, worst-case rescoring and residency |
 | [GUNG-494](phase23-494.md) | Concurrent draft proposals | Commits per cycle and changing-prompt C4 |
 | [GUNG-497](phase23-497.md) | Adaptive vocabulary coverage | English, multilingual and mixed held-out prompts |
 | GUNG-498 | Integration, profiling and matched qualification | Correctness, paired throughput and HTTP panel |
@@ -65,6 +65,9 @@ condition changes.
 | Experiment | Evidence | Decision and retest condition |
 |---|---|---|
 | [GUNG-489: split graph](phase23-489.md) | First use saved 0.572 ms/cycle but warm replay cost 0.025 ms/cycle more. | Keep the warm path intact pending changing-prompt measurements. |
+| [GUNG-494: transfer a verification row between slots](phase23-494.md) | Commits rose 657 → 666 (+1.37%) while cycle cost rose 1.49%. Native throughput fell 0.12%. HTTP averaged +1.32% but the two pairs disagreed. | Keep one proposal per slot at C4. Revisit if the second draft round avoids synchronization or yields more hits on held-out requests. |
+| [GUNG-493: three-bit wide screen](phase23-493.md) | WMMA retained 33,863 rows on average versus 139 for four bits. The dot4 version spilled 24 bytes per thread. | Revisit with tighter bounds. The four-bit probe still cost 1.468 ms extra when every score tied. |
+| [GUNG-495: rotating stages](phase23-495.md) | Under 1 ms per 8K prompt on repeat. Staging weights alone helped more, but simplifying the probe lost most of that improvement. | Check instruction order and the paired engine result before choosing a layout. |
 | GUNG-495: Q8 weight packing alone | All nine variants produced exact packed weights. The best projected saving was 0.22 ms per 8K prompt, under 0.01% of native TTFT. | Keep existing packing. Revisit if a different layout also speeds up the projection that reads it. |
 | GUNG-491: first routed gate/up replay | All five alternatives reproduced the captured outputs but took longer overall than the native 8.042 ms mean. | Reject these five variants. Require a win across the live route mix before testing a new reader in the engine. |
 | [GUNG-495: 256×256 tiles](phase23-495.md) | Slower on all three shapes. Both staging layouts fit only one workgroup per CU. Removing spills still lost at N=8192. | Revisit if register and shared memory use can be reduced together. |
