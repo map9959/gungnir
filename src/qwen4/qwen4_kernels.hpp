@@ -3456,6 +3456,49 @@ __global__ __launch_bounds__(128) void qwen4_qkv_gemv_kernel(Matrix         q,
     q4_q8_gemv_row<T, false>(row, q, x, d, oq);
 }
 
+// Both native GDN inputs have 64 complete Q8 groups per row. Issue pairs
+// of iterations independently; keep each lane's eight FMAs in group order.
+template <int T>
+__device__ __forceinline__ void q4_gdn_input_row(const void * data,
+                                                 int          row,
+                                                 int          rows,
+                                                 const int8_t * __restrict__ x,
+                                                 const float * __restrict__ d,
+                                                 float * out) {
+    constexpr int groups = kDim / 32;
+    const int     lane   = threadIdx.x & 31;
+    const int     sub    = lane & 3;
+    const auto *  base   = static_cast<const unsigned char *>(data) + row * groups * 34;
+    float         acc[T] = {};
+#pragma unroll 2
+    for (int i = 0; i < groups; i += 8) {
+        const int    g   = i + lane / 4;
+        const auto * blk = base + g * 34;
+        // Let the four lanes load the same scale without masking or shuffling.
+        uint16_t     h;
+        uint64_t     w;
+        std::memcpy(&h, blk, 2);
+        std::memcpy(&w, blk + 2 + sub * 8, 8);
+        const float dw = __half2float(__ushort_as_half(h));
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int idx = t * groups + g;
+            uint64_t  v;
+            std::memcpy(&v, x + idx * 32 + sub * 8, 8);
+            int dot = __builtin_amdgcn_sudot4(true, int(w), true, int(v), 0, false);
+            dot     = __builtin_amdgcn_sudot4(true, int(w >> 32), true, int(v >> 32), dot, false);
+            acc[t]  = fmaf(dw * d[idx], float(dot), acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = q4_wave_sum(acc[t]);
+        if (!lane) {
+            out[t * rows + row] = sum;
+        }
+    }
+}
+
 template <int T, bool GDN = false, bool Combine = false>
 __global__ __launch_bounds__(Combine ? 256 : 128) void qwen4_q8_gemv_kernel(Matrix w,
                                                                             const int8_t * __restrict__ x_q8,
@@ -3470,13 +3513,12 @@ __global__ __launch_bounds__(Combine ? 256 : 128) void qwen4_q8_gemv_kernel(Matr
     const int wave = int(threadIdx.x) >> 5;
     int       row  = int(blockIdx.x) * (Combine ? 8 : 4) + wave;
     if constexpr (GDN) {
-        if (row >= 12288) {
-            row -= 12288;
-            w   = ba;
-            out = aux;
-        }
+        const bool tail = blockIdx.x >= 12288 / 4;
+        q4_gdn_input_row<T>(tail ? ba.data : w.data, tail ? row - 12288 : row, tail ? 64 : 12288, x_q8, x_d,
+                            tail ? aux : out);
+    } else {
+        q4_q8_gemv_row<T, Combine>(row, w, x_q8, x_d, out, eo, weights, gate);
     }
-    q4_q8_gemv_row<T, Combine>(row, w, x_q8, x_d, out, eo, weights, gate);
 }
 
 template <int T, bool Combine>
