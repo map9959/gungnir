@@ -253,6 +253,84 @@ __global__ __launch_bounds__(256) void wmma_repacked_kernel(Matrix              
     }
 }
 
+// Exactly eight tokens and complete output tiles. Pack two independent
+// eight-code dots into the low/high token rows of each integer WMMA.
+template <bool GDN>
+__global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
+                                                        const int8_t * x,
+                                                        const float *  dx,
+                                                        float *        y,
+                                                        Matrix         ba  = {},
+                                                        float *        aux = nullptr) {
+    const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    const int col = lane % 16, plane = lane / 16;
+    int       row = int(blockIdx.x) * 16 + col;
+    if constexpr (GDN) {
+        if (row >= 12288) {
+            row -= 12288;
+            w = ba;
+            y = aux;
+        }
+    }
+    const int groups    = w.cols / 32;
+    float     acc[2][8] = {};
+#pragma unroll 1
+    for (int g = wave; g < groups; g += 8) {
+        const auto * p = static_cast<const unsigned char *>(w.data) + (row * groups + g) * 34;
+        uint16_t     d;
+        WmmaI4       weight;
+        memcpy(&d, p, 2);
+        memcpy(&weight, p + 2 + plane * 16, 16);
+        const int   ix = (col % 8) * groups + g;
+        const float sx = dx[ix];
+        float       scale[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            scale[i] = __half2float(__ushort_as_half(d)) * __shfl(sx, 2 * i + plane, 32);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            WmmaI4 a;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                a[j] = __shfl(weight[j], col + 16 * h, 32);
+            }
+            int2 pair;
+            memcpy(&pair, x + ix * 32 + h * 16 + (col / 8) * 8, 8);
+            const WmmaI4 b = { col < 8 ? pair.x : 0, col < 8 ? pair.y : 0, col >= 8 ? pair.x : 0,
+                               col >= 8 ? pair.y : 0 };
+            const WmmaI8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, WmmaI8{}, false);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[h][i] += scale[i % 4] * float(dot[i]);
+            }
+        }
+    }
+    __shared__ float partial[8][2][8][32];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            partial[wave][h][i][lane] = acc[h][i];
+        }
+    }
+    __syncthreads();
+    if (wave < 4) {
+        float sum[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = wave + 4 * (j % 2);
+                a[k]        = partial[k][j / 2][i][lane] + partial[k + 4][j / 2][i][lane];
+            }
+            sum[j] = (a[0] + a[2]) + (a[1] + a[3]);
+        }
+        y[(wave * 2 + plane) * w.rows + row] = (sum[0] + sum[2]) + (sum[1] + sum[3]);
+    }
+}
+
 // Each wave computes a 16-token x 16-output tile for every eighth K group.
 // Keep the four T1 sublane dots separate through scaling and accumulation.
 // Each lane holds every other token, so dispatch requires tokens <= 2*Live.
