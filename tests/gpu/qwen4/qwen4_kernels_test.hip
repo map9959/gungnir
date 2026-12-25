@@ -2514,7 +2514,7 @@ void test_gated_prefill() {
     Matrix ba{ w, 8, kDim, 64 };
     prefill_fast::dense_bf16_wmma_64x64<8, 0><<<dim3(1, (rows + 63) / 64), 128>>>(ba, x, tmp, nullptr, rows);
     prefill_fast::pack_activation_tiles<<<rows, 256>>>(x, xp, rows, kDim);
-    prefill_fast::pack_q8_weight_tiles<<<32, 256>>>(ba, expanded);
+    prefill_fast::pack_q8_weight_tiles<<<32, 256>>>(ba, expanded, Matrix{});
     auto * beta  = tmp + rows * 64;
     auto * alpha = beta + rows * 32;
     check_hip(hipMemset(beta, 0xff, rows * 64 * sizeof(float)), "poison beta/alpha");
