@@ -2179,6 +2179,7 @@ void test_gated_prefill() {
             }
         }
     };
+    check_down(std::integral_constant<int, 1>{});
     check_down(std::integral_constant<int, 2>{});
     check_down(std::integral_constant<int, 3>{});
     check_down(std::integral_constant<int, 4>{});

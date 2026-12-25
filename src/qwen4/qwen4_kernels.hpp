@@ -1092,6 +1092,9 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
     }
 }
 
+// The QSA helper implements the same XOR tree with permlane and DPP.
+template <bool Max> __device__ __forceinline__ float qsa_reduce(float x);
+
 // Full tiles expose all token accumulators to the compiler. The caller
 // must launch exactly n_tokens / MaxT y tiles with no tail in this mode.
 template <int Type, int MaxT = 4, bool Full = false>
@@ -1101,8 +1104,9 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
                                                              float * __restrict__ out,
                                                              int n_tokens) {
     __shared__ float sm[4][MaxT];  // [wave][t]
-    const int        first = MaxT * int(blockIdx.y);
-    n_tokens               = Full ? MaxT : min(MaxT, n_tokens - first);
+    constexpr bool   narrow = Type == 8 && Full && MaxT <= 4;
+    const int        first  = MaxT * int(blockIdx.y);
+    n_tokens                = Full ? MaxT : min(MaxT, n_tokens - first);
     x_q8 += first * kHCDim;
     x_d += first * (kHCDim / 32);
     out += first * w.rows;
@@ -1162,7 +1166,9 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
     } else {
         // Native Q8_0 (34B / 32 elems)
         const unsigned char * rptr = static_cast<const unsigned char *>(w.data) + size_t(row) * groups * 34;
-#pragma unroll 2
+        // Narrow full tiles already expose independent dots across tokens.
+        constexpr int         steps = narrow ? 1 : 2;
+#pragma unroll steps
         for (int blk = sb_beg * 8 + g; blk < sb_end * 8; blk += 8) {
             const unsigned char * p  = rptr + size_t(blk) * 34;
             const float           dw = q4_half_at(p);
@@ -1181,7 +1187,7 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
         }
     }
     for (int t = 0; t < n_tokens; ++t) {
-        const float s = q4_wave_sum(acc[t]);
+        const float s = narrow ? qsa_reduce<false>(acc[t]) : q4_wave_sum(acc[t]);
         if (lane == 0) {
             sm[wave][t] = s;
         }

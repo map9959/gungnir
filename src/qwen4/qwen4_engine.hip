@@ -258,6 +258,8 @@ void dispatch_hc_down_splitk(Matrix              w_down,
             };
             // Two independent 8-row tiles beat one full 16-row tile.
             switch (n_tokens) {
+                case 1:
+                    return full(std::integral_constant<int, 1>{});
                 case 2:
                     return full(std::integral_constant<int, 2>{});
                 case 3:
