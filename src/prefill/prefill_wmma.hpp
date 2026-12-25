@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 
 namespace gungnir::prefill_fast {
 
@@ -335,9 +336,13 @@ __device__ __forceinline__ void load_w_tile_64x64_bf16(const unsigned char * __r
 
 // Temporary [K/32][row][32] tiles, consumed only by the packed WMMA path.
 // Two threads convert one native Q8 block with the same RNE as inline decode.
-static __global__ void pack_q8_weight_tiles(Matrix w, uint16_t * dst) {
+// A paired tile alternates 16 gate and 16 up channels so that each wave
+// can apply SwiGLU directly to its two FP32 accumulators.
+template <bool Paired = false> static __global__ void pack_q8_weight_tiles(Matrix w, uint16_t * dst, Matrix up) {
     const int    t = blockIdx.x * 256 + threadIdx.x, r = (t / 2) % w.rows, k = t / (2 * w.rows), h = t & 1;
-    const auto * p = static_cast<const unsigned char *>(w.data) + (r * (w.cols / 32) + k) * 34;
+    const int    row = Paired ? (r / 32) * 16 + r % 16 : r;
+    const auto * p =
+        static_cast<const unsigned char *>(Paired && (r & 16) ? up.data : w.data) + (row * (w.cols / 32) + k) * 34;
     uint16_t     scale;
     std::memcpy(&scale, p, 2);
     const float d = __half2float(__ushort_as_half(scale));
@@ -368,6 +373,7 @@ static __global__ void pack_activation_tiles(const uint16_t * x, uint16_t * dst,
 //   1 = residual add y[m, n] += acc
 //   2 = gated residual add y[m, n] += acc * sigmoid(gate[m])
 //   3 = gated store (128x128 only)
+//   4 = paired packed gate/up -> BF16 SwiGLU
 // ============================================================================
 template <int  Type,
           int  Epilogue,
@@ -376,11 +382,12 @@ template <int  Type,
           int  TileM       = 128,
           bool EarlyDecode = false,
           bool PackedW     = false>
-__global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
-                                                               const uint16_t * __restrict__ x_bf16,
-                                                               float * __restrict__ y,
-                                                               const float * __restrict__ gate,
-                                                               int tokens) {
+__global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(
+    Matrix w,
+    const uint16_t * __restrict__ x_bf16,
+    std::conditional_t<Epilogue == 4, uint16_t, float> * __restrict__ y,
+    const float * __restrict__ gate,
+    int tokens) {
     // Q8 register prefetch needs only one LDS stage (20 KiB).
     __shared__ uint16_t w_s[Prefetch ? 1 : 2][128][40];
     static_assert(TileM == 128 || (TileM == 64 && Prefetch));
@@ -456,7 +463,8 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
     // PackedX stores contiguous [K/32][tokens][32] tiles from the GDN scan.
     static_assert(!PackedX || Prefetch);
     if constexpr (PackedW) {
-        static_assert(Prefetch && PackedX && TileM == 128 && Epilogue == 0 && Type == 30);
+        static_assert(Prefetch && PackedX && TileM == 128 && (Epilogue == 0 || Epilogue == 3 || Epilogue == 4) &&
+                      Type == 30);
         // All N tiles are complete. Clamp only the final token tile, whose
         // excess rows are discarded in the epilogue.
         const auto * wp = reinterpret_cast<const uint4 *>(w_base) + (n0 + r128) * 4 + half * 2;
@@ -569,7 +577,14 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                     const int out_n = n0 + wn * 32 + tn * 16 + n_lane;
                     if (PackedW || out_n < w.rows) {
                         const size_t pos = size_t(out_m) * w.rows + out_n;
-                        if constexpr (Epilogue == 0) {
+                        if constexpr (Epilogue == 4) {
+                            static_assert(PackedW);
+                            if (tn == 0) {
+                                const float g = acc[tm][0][i];
+                                y[out_m * (w.rows / 2) + n0 / 2 + wn * 16 + n_lane] =
+                                    f32_to_bf16_rne((g / (1.f + expf(-g))) * acc[tm][1][i]);
+                            }
+                        } else if constexpr (Epilogue == 0) {
                             y[pos] = acc[tm][tn][i];
                         } else if constexpr (Epilogue == 1) {
                             y[pos] += acc[tm][tn][i];
@@ -585,6 +600,42 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
     }
 }
 
+// Both Q8 matrices are [512, 2048]. Scratch holds packed input followed
+// by both expanded matrices, for (tokens + 1024) * 2048 BF16 elements.
+inline void shared_packed_q8(Matrix           gate,
+                             Matrix           up,
+                             const uint16_t * x,
+                             uint16_t *       scratch,
+                             uint16_t *       out,
+                             int              tokens,
+                             hipStream_t      stream) {
+    uint16_t * weights = scratch + tokens * 2048;
+    gate.rows *= 2;
+    pack_q8_weight_tiles<true><<<512, 256, 0, stream>>>(gate, weights, up);
+    pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, scratch, tokens, 2048);
+    gate.data = weights;
+    gate.type = 30;
+    dense_bf16_wmma_128x128<30, 4, true, true, 128, false, true>
+        <<<dim3(8, (tokens + 127) / 128), 256, 0, stream>>>(gate, scratch, out, nullptr, tokens);
+}
+
+// Reuse the shared gate/up scratch for [2048, 512] shared down.
+inline void shared_down_packed_q8(Matrix           down,
+                                  const uint16_t * x,
+                                  uint16_t *       scratch,
+                                  float *          out,
+                                  const float *    router,
+                                  int              tokens,
+                                  hipStream_t      stream) {
+    uint16_t * weights = scratch + tokens * 512;
+    pack_q8_weight_tiles<<<256, 256, 0, stream>>>(down, weights, Matrix{});
+    pack_activation_tiles<<<(tokens + 3) / 4, 256, 0, stream>>>(x, scratch, tokens, 512);
+    down.data = weights;
+    down.type = 30;
+    dense_bf16_wmma_128x128<30, 3, true, true, 128, false, true>
+        <<<dim3(16, (tokens + 127) / 128), 256, 0, stream>>>(down, scratch, out, router, tokens);
+}
+
 // Requires N divisible by 128 and K divisible by 32. Scratch sizes in BF16
 // elements: N*K for the weights and tokens*K for the packed input.
 inline void project_packed_q8(Matrix           w,
@@ -593,7 +644,7 @@ inline void project_packed_q8(Matrix           w,
                               float *          y,
                               int              tokens,
                               hipStream_t      stream) {
-    pack_q8_weight_tiles<<<w.rows * w.cols / 4096, 256, 0, stream>>>(w, weight_tiles);
+    pack_q8_weight_tiles<<<w.rows * w.cols / 4096, 256, 0, stream>>>(w, weight_tiles, Matrix{});
     w.data = weight_tiles;
     w.type = 30;
     dense_bf16_wmma_128x128<30, 0, true, true, 128, false, true>

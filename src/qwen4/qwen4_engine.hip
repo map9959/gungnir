@@ -2626,7 +2626,11 @@ struct Qwen4Engine::Impl {
         prefill_fast::launch_moe_regstream<false>(lw.exp_down, {}, d_ea_bf16, d_eo_bf16, d_pf_route, tiles, stream);
 
         // Shared expert -> d_block_out = gated shared expert, then combine_bf16_vec adds weighted routed experts!
-        if (n_tokens > 64 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
+        // Routed down has finished reading d_ea_bf16. Its 4096 elements per token
+        // cover packed X and both expanded weights for any batch >= 1024.
+        if (n_tokens >= 3840 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
+            prefill_fast::shared_packed_q8(lw.sh_gate, lw.sh_up, d_mixed_bf16, d_ea_bf16, d_sa_bf16, n_tokens, stream);
+        } else if (n_tokens > 64 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
             gated_prefill<8, false><<<dim3(8, (n_tokens + 127) / 128), 256, 0, stream>>>(
                 lw.sh_gate, lw.sh_up, d_mixed_bf16, nullptr, d_sa_bf16, n_tokens);
         } else {
@@ -2636,7 +2640,9 @@ struct Qwen4Engine::Impl {
             prefill_fast::silu_mul_to_bf16_kernel<<<(sa_cnt4 + 255) / 256, 256, 0, stream>>>(d_sg, d_su, d_sa_bf16,
                                                                                              sa_cnt4);
         }
-        if (n_tokens > 64 && lw.sh_down.type == 8) {
+        if (n_tokens >= 3840 && lw.sh_down.type == 8) {
+            prefill_fast::shared_down_packed_q8(lw.sh_down, d_sa_bf16, d_ea_bf16, d_block_out, d_sh_router, n_tokens, stream);
+        } else if (n_tokens > 64 && lw.sh_down.type == 8) {
             prefill_fast::dense_bf16_wmma_128x128<8, 3><<<dim3(kDim / 128, (n_tokens + 127) / 128), 256, 0, stream>>>(
                 lw.sh_down, d_sa_bf16, d_block_out, d_sh_router, n_tokens);
         } else {

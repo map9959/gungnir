@@ -2536,6 +2536,29 @@ void test_gated_prefill() {
     prefill_fast::silu_mul_to_bf16_kernel<<<(rows + 1) / 2, 256>>>(tmp, tmp + rows * 512, ref, rows * 128);
     gated_prefill<8, false><<<dim3(8, 2), 256>>>(gate, up, x, nullptr, got, rows);
     compare(512);
+    uint16_t * scratch;
+    check_hip(hipMalloc(&scratch, (rows + 1024) * kDim * 2), "shared scratch");
+    check_hip(hipMemset(got, 0xff, rows * 512 * 2), "poison shared");
+    prefill_fast::shared_packed_q8(gate, up, x, scratch, got, rows, nullptr);
+    compare(512);
+    Matrix             shared_down{ w, 8, 512, kDim, 1, 0 };
+    constexpr int      outputs = rows * kDim;
+    float *            router  = tmp + 2 * outputs;
+    std::vector<float> shared(2 * outputs);
+    for (int i = 0; i < rows; ++i) {
+        shared[i] = det(i);
+    }
+    check_hip(hipMemcpy(router, shared.data(), rows * sizeof(float), hipMemcpyHostToDevice), "router");
+    check_hip(hipMemset(tmp + outputs, 0xff, outputs * sizeof(float)), "poison shared down");
+    prefill_fast::dense_bf16_wmma_128x128<8, 3><<<dim3(16, 2), 256>>>(shared_down, ref, tmp, router, rows);
+    prefill_fast::shared_down_packed_q8(shared_down, got, scratch, tmp + outputs, router, rows, nullptr);
+    check_hip(hipMemcpy(shared.data(), tmp, shared.size() * sizeof(float), hipMemcpyDeviceToHost), "shared down");
+    for (int i = 0; i < outputs; ++i) {
+        if (!std::isfinite(shared[i]) || shared[i] != shared[i + outputs]) {
+            throw std::runtime_error("shared down mismatch");
+        }
+    }
+    check_hip(hipFree(scratch), "shared scratch");
     for (void * ptr : std::vector<void *>{ w, x, ref, got, tmp }) {
         check_hip(hipFree(ptr), "free");
     }
