@@ -6,6 +6,10 @@ namespace gungnir::qwen4 {
 
 // One block owns a token. Reuse the FP32 sum across all four HC streams,
 // keeping the same two float4 fragments per lane as hc_combine_norm_quant.
+// For a deferred pair the first call only emits normalized X. The second
+// repeats the attention FMA before injecting the FFN result, saving one
+// four-stream residual write at the cost of rereading the block output.
+template <bool Routed = true, bool Replay = false>
 __global__ __launch_bounds__(1024) void routed_hc_prefill(float * __restrict__ residual,
                                                           const float * __restrict__ shared,
                                                           const float * __restrict__ inject,
@@ -14,14 +18,16 @@ __global__ __launch_bounds__(1024) void routed_hc_prefill(float * __restrict__ r
                                                           int tokens,
                                                           const uint16_t * __restrict__ experts,
                                                           const float * __restrict__ weights,
-                                                          float eps) {
+                                                          float eps,
+                                                          const float * __restrict__ prev        = nullptr,
+                                                          const float * __restrict__ prev_inject = nullptr) {
     using prefill_fast::pack_bf16x2_rne;
     static_assert(kDim == 2048 && kHC == 4);
     const int         t = blockIdx.x, g = threadIdx.x / 256, tid = threadIdx.x % 256, wave = tid / 32, lane = tid % 32;
     __shared__ float  sums[kHC][8];
     __shared__ float4 block[512];
     float4            values[2];
-    if (g == 0) {
+    if (Routed && g == 0) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int    c = tid + j * 256;
@@ -40,20 +46,34 @@ __global__ __launch_bounds__(1024) void routed_hc_prefill(float * __restrict__ r
             block[c] = make_float4(r.x + a.x, r.y + a.y, r.z + a.z, r.w + a.w);
         }
     }
-    __syncthreads();
+    if constexpr (Routed) {
+        __syncthreads();
+    }
     const float w  = 2.f / (1.f + expf(-inject[t * kHC + g]));
     float       ss = 0;
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-        auto *       p = reinterpret_cast<float4 *>(residual) + (t * kHC + g) * 512 + tid + j * 256;
-        float4       a = *p;
-        const float4 b = block[tid + j * 256];
-        a.x            = fmaf(w, b.x, a.x);
-        a.y            = fmaf(w, b.y, a.y);
-        a.z            = fmaf(w, b.z, a.z);
-        a.w            = fmaf(w, b.w, a.w);
-        *p = values[j] = a;
-        ss             = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ss))));
+        auto * p = reinterpret_cast<float4 *>(residual) + (t * kHC + g) * 512 + tid + j * 256;
+        float4 a = *p;
+        if constexpr (Replay) {
+            const float  k = 2.f / (1.f + expf(-prev_inject[t * kHC + g]));
+            const float4 r = reinterpret_cast<const float4 *>(prev)[t * 512 + tid + j * 256];
+            a.x            = fmaf(k, r.x, a.x);
+            a.y            = fmaf(k, r.y, a.y);
+            a.z            = fmaf(k, r.z, a.z);
+            a.w            = fmaf(k, r.w, a.w);
+        }
+        const float4 b =
+            Routed ? block[tid + j * 256] : reinterpret_cast<const float4 *>(shared)[t * 512 + tid + j * 256];
+        a.x       = fmaf(w, b.x, a.x);
+        a.y       = fmaf(w, b.y, a.y);
+        a.z       = fmaf(w, b.z, a.z);
+        a.w       = fmaf(w, b.w, a.w);
+        values[j] = a;
+        if constexpr (Routed) {
+            *p = a;
+        }
+        ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ss))));
     }
     ss = q4_wave_sum(ss);
     if (lane == 0) {

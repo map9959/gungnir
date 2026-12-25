@@ -197,7 +197,8 @@ void test_routed_hc_prefill() {
     struct Fixture {
         float    residual[2][T * kHCDim], shared[2][T * kDim], norm[kHCDim];
         uint16_t experts[T * 8 * kDim], x[2][T * kHCDim];
-        float    weights[T * 8], inject[T * kHC];
+        float    weights[T * 8], inject[T * kHC], attn[T * kDim], prev[T * kHC];
+        uint16_t first[2][T * kHCDim];
     };
 
     auto h = std::make_unique<Fixture>();
@@ -206,6 +207,7 @@ void test_routed_hc_prefill() {
     }
     for (int i = 0; i < T * kDim; ++i) {
         h->shared[0][i] = h->shared[1][i] = det(i + 13);
+        h->attn[i]                        = det(i + 37);
     }
     for (int i = 0; i < T * 8 * kDim; ++i) {
         const float a = det(i + 7);
@@ -221,22 +223,38 @@ void test_routed_hc_prefill() {
     }
     for (int i = 0; i < T * kHC; ++i) {
         h->inject[i] = 4 * det(i + 3);
+        h->prev[i]   = 3 * det(i + 17);
     }
     Fixture * d;
     check_hip(hipMalloc(&d, sizeof(Fixture)), "routed HC fixture");
-    check_hip(hipMemcpy(d, h.get(), sizeof(Fixture), hipMemcpyHostToDevice), "routed HC input");
-    prefill_fast::combine_bf16_vec_kernel<<<dim3(1, T), 256>>>(d->shared[0], d->experts, d->weights, T);
-    hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d->residual[0], d->shared[0], d->inject, d->norm, nullptr,
-                                                        nullptr, nullptr, d->x[0], T, 1e-6f, true);
-    routed_hc_prefill<<<T, 1024>>>(d->residual[1], d->shared[1], d->inject, d->norm, d->x[1], T, d->experts, d->weights,
-                                   1e-6f);
-    check_hip(hipMemcpy(h.get(), d, sizeof(Fixture), hipMemcpyDeviceToHost), "routed HC output");
-    check_hip(hipFree(d), "free routed HC");
-    for (int i = 0; i < T * kHCDim; ++i) {
-        if (!std::isfinite(h->residual[0][i]) || h->residual[0][i] != h->residual[1][i] || h->x[0][i] != h->x[1][i]) {
-            throw std::runtime_error("routed HC prefill mismatch");
+    for (bool defer : { false, true }) {
+        check_hip(hipMemcpy(d, h.get(), sizeof(Fixture), hipMemcpyHostToDevice), "routed HC input");
+        if (defer) {
+            hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d->residual[0], d->attn, d->prev, d->norm, nullptr,
+                                                                nullptr, nullptr, d->first[0], T, 1e-6f, true);
+            routed_hc_prefill<false>
+                <<<T, 1024>>>(d->residual[1], d->attn, d->prev, d->norm, d->first[1], T, nullptr, nullptr, 1e-6f);
+        }
+        prefill_fast::combine_bf16_vec_kernel<<<dim3(1, T), 256>>>(d->shared[0], d->experts, d->weights, T);
+        hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d->residual[0], d->shared[0], d->inject, d->norm, nullptr,
+                                                            nullptr, nullptr, d->x[0], T, 1e-6f, true);
+        if (defer) {
+            routed_hc_prefill<true, true><<<T, 1024>>>(d->residual[1], d->shared[1], d->inject, d->norm, d->x[1], T,
+                                                       d->experts, d->weights, 1e-6f, d->attn, d->prev);
+        } else {
+            routed_hc_prefill<<<T, 1024>>>(d->residual[1], d->shared[1], d->inject, d->norm, d->x[1], T, d->experts,
+                                           d->weights, 1e-6f);
+        }
+        auto result = std::make_unique<Fixture>();
+        check_hip(hipMemcpy(result.get(), d, sizeof(Fixture), hipMemcpyDeviceToHost), "routed HC output");
+        for (int i = 0; i < T * kHCDim; ++i) {
+            if (!std::isfinite(result->residual[0][i]) || result->residual[0][i] != result->residual[1][i] ||
+                result->x[0][i] != result->x[1][i] || result->first[0][i] != result->first[1][i]) {
+                throw std::runtime_error("routed HC prefill mismatch");
+            }
         }
     }
+    check_hip(hipFree(d), "free routed HC");
 }
 
 template <int T> void test_hc_draft_q5() {
