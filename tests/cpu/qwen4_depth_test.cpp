@@ -11,6 +11,14 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    using gungnir::qwen4::draft_budget;
+    using gungnir::qwen4::DraftBudget;
+    if (draft_budget(nullptr, 2048) != DraftBudget::Off || draft_budget(nullptr, 4095) != DraftBudget::Off ||
+        draft_budget(nullptr, 4096) != DraftBudget::Sequential || draft_budget("0", 32768) != DraftBudget::Off ||
+        draft_budget("1", 23) != DraftBudget::Pair || draft_budget("1", 32768) != DraftBudget::Pair ||
+        draft_budget("", 8192) != DraftBudget::Off || draft_budget("11", 8192) != DraftBudget::Off) {
+        throw std::runtime_error("draft budget selection");
+    }
     using gungnir::qwen4::verification_prefix;
     float p[] = { 0.8f, 0.625f, 0.99f };
     if (verification_prefix(p, 2) != 2 || verification_prefix(p, 3) != 2) {
@@ -23,6 +31,9 @@ int main() {
     p[0] = 0.4f;
     if (verification_prefix(p, 3) != 1) {
         throw std::runtime_error("unexpected second proposal");
+    }
+    if (verification_prefix(p, 3, 0.4f) != 2) {
+        throw std::runtime_error("long-context budget boundary");
     }
     DraftDepth budget(3);
     for (int i = 0; i < 8; ++i) {

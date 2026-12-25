@@ -6,13 +6,22 @@
 
 namespace gungnir::qwen4 {
 
+enum class DraftBudget { Off, Pair, Sequential };
+
+inline DraftBudget draft_budget(const char * option, int prompt_tokens) {
+    if (option) {
+        return option[0] == '1' && !option[1] ? DraftBudget::Pair : DraftBudget::Off;
+    }
+    return prompt_tokens >= 4096 ? DraftBudget::Sequential : DraftBudget::Off;
+}
+
 // Keep the first proposal. Estimate joint survival of the remaining
 // prefix from the compact head, before spending target rows on it.
-inline int verification_prefix(const float * probabilities, int depth) {
+inline int verification_prefix(const float * probabilities, int depth, float floor = 0.5f) {
     float joint = probabilities[0];
     for (int i = 1; i < depth; ++i) {
         joint *= probabilities[i];
-        if (!(joint >= 0.5f)) {
+        if (!(joint >= floor)) {
             return i;
         }
     }
