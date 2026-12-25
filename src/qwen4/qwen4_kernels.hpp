@@ -556,6 +556,20 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
     // every tree node, including the separate scale and dot products.
     const int col = wave * 4 + lane / 8;
     const int off = 8 * (lane % 4);
+    // Every stream uses the same four Q8 slices. Load them once from LDS
+    // and keep the stream loop rolled to bound the live weight registers.
+    uint2     act[Rows][4];
+    float     scale[Rows][4];
+#pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int g = (lane / 4) % 2 + 2 * i;
+            __builtin_memcpy(&act[t][i], &q[t][g * 32 + off], sizeof(uint2));
+            scale[t][i] = scales[t][g];
+        }
+    }
+#pragma clang loop unroll(disable)
     for (int s = 0; s < kHC; ++s) {
         const int row = s * kDim + base + col;
         float     partial[Rows][4];
@@ -567,10 +581,9 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
             const unsigned a = q4_packed_at(p + 2 + off), b = q4_packed_at(p + 6 + off);
 #pragma unroll
             for (int t = 0; t < Rows; ++t) {
-                const auto * v   = &q[t][g * 32 + off];
-                int          dot = __builtin_amdgcn_sudot4(true, a, true, q4_packed_at(v), 0, false);
-                dot              = __builtin_amdgcn_sudot4(true, b, true, q4_packed_at(v + 4), dot, false);
-                partial[t][i]    = (dw * scales[t][g]) * float(dot);
+                int dot       = __builtin_amdgcn_sudot4(true, a, true, act[t][i].x, 0, false);
+                dot           = __builtin_amdgcn_sudot4(true, b, true, act[t][i].y, dot, false);
+                partial[t][i] = (dw * scale[t][i]) * float(dot);
             }
         }
 #pragma unroll
@@ -586,6 +599,22 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
             }
         }
     }
+    // Only the gates depend on the other waves. Issue the independent
+    // residual and normalization reads together before waiting for them.
+    float res[kHC], norm[kHC], rms[kHC];
+    if (wave < Rows) {
+#pragma unroll
+        for (int s = 0; s < kHC; ++s) {
+            res[s] = xn_or_res[wave * kHCDim + s * kDim + base + lane];
+        }
+        if (w_norm) {
+#pragma unroll
+            for (int s = 0; s < kHC; ++s) {
+                norm[s] = w_norm[s * kDim + base + lane];
+                rms[s]  = inv_rms[wave * kHC + s];
+            }
+        }
+    }
     __syncthreads();
     // One lane per output for coalesced residual reads and mixed Q8 groups.
     if (wave < Rows) {
@@ -593,10 +622,9 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
 #pragma unroll
         for (int s = 0; s < kHC; ++s) {
             const float sig = 1.0f / (1.0f + expf(-gates[wave][s][lane]));
-            const int   idx = s * kDim + base + lane;
-            float       x   = xn_or_res[wave * kHCDim + idx];
+            float       x   = res[s];
             if (w_norm) {
-                x = (x * inv_rms[wave * kHC + s]) * w_norm[idx];
+                x = (x * rms[s]) * norm[s];
             }
             sum = fmaf(x, sig, sum);
         }

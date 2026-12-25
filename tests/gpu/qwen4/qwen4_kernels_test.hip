@@ -292,6 +292,20 @@ template <int T> void test_hc_fused_mix_combine() {
             if (read(q, expected_q.size()) != expected_q || read(scales, expected_d.size()) != expected_d) {
                 throw std::runtime_error("HC Q8-only GDN mismatch");
             }
+            // Without injection each row ends immediately after its eight Q8 groups.
+            // Reuse the split reference to catch stale or cross-row register slices.
+            check_hip(hipMemcpy2D(d_lo_in, kHCLowRank * sizeof(float), h_lo_inj.data(), kHCDownRows * sizeof(float),
+                                  kHCLowRank * sizeof(float), T, hipMemcpyHostToDevice),
+                      "pack HC low rank");
+            check_hip(hipMemset(d_mix, 0xff, expected.size()), "poison packed mixed");
+            check_hip(hipMemset(q, 0xff, expected_q.size()), "poison packed q8");
+            check_hip(hipMemset(scales, 0xff, expected_d.size()), "poison packed scales");
+            hc_post_up_q8_kernel<T><<<kDim / 32, 256>>>(mat, d_lo_in, kHCLowRank, nullptr, d_xn, d_mix, q, scales);
+            check_hip(hipMemcpy(fused.data(), d_mix, expected.size(), hipMemcpyDeviceToHost), "packed HC");
+            if (fused != split || read(q, expected_q.size()) != expected_q ||
+                read(scales, expected_d.size()) != expected_d) {
+                throw std::runtime_error("HC packed low-rank mismatch at width " + std::to_string(T));
+            }
             (void) hipFree(inv);
             (void) hipFree(q);
             (void) hipFree(scales);
