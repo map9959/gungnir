@@ -27,12 +27,12 @@ are sizing estimates. Use unprofiled engine timings for decisions.
 
 | Ticket | Other parallel work | Primary check |
 |---|---|---|
-| GUNG-489 | Persistent execution, overlap and Loom dispatch audit | Critical path, safety and whole-request latency |
+| [GUNG-489](phase23-489.md) | Persistent execution, overlap and Loom dispatch audit | Critical path, safety and whole-request latency |
 | GUNG-490 | Context-specialized decode attention | Cycle time and yield at 8K and 32K |
 | GUNG-491 | Routed decode scheduling and lossless layouts | Live routes, width eight, memory cost |
 | GUNG-493 | Exact wide head screening | Winner, ties, worst-case rescoring and residency |
-| GUNG-494 | Concurrent draft proposals | Commits per cycle and changing-prompt C4 |
-| GUNG-497 | Adaptive vocabulary coverage | English, multilingual and mixed held-out prompts |
+| [GUNG-494](phase23-494.md) | Concurrent draft proposals | Commits per cycle and changing-prompt C4 |
+| [GUNG-497](phase23-497.md) | Adaptive vocabulary coverage | English, multilingual and mixed held-out prompts |
 | GUNG-498 | Integration, profiling and matched qualification | Correctness, paired throughput and HTTP panel |
 
 The width-eight target pass took 25.753 ms, of which 10.894 ms was
@@ -40,6 +40,16 @@ routed projection and 1.906 ms was the head. At unchanged yield,
 closing the C4 HTTP gap requires 8.48% less time per token. Even a
 free head would remove only 7.40% of the target pass. Track speculation
 and dispatch overhead independently of the head.
+
+## Retained changes
+
+[Adaptive solo drafting](phase23-497.md) is opt-in with
+`GUNGNIR_ADAPTIVE_DRAFT=1` and `--draft-vocab 65536`. Recent committed
+IDs determine whether to widen the draft scan. The extension costs
+200.5 MiB and falls back to the existing shortlist under memory pressure.
+Four 96-output prompts gained 20.20–42.96% in paired trials; four others
+had unchanged cycle counts. All 768 held-out IDs matched. Keep the
+default for general workloads pending longer mixed-language and code tests.
 
 ## Rejection log
 
@@ -54,11 +64,12 @@ condition changes.
 
 | Experiment | Evidence | Decision and retest condition |
 |---|---|---|
+| [GUNG-489: split graph](phase23-489.md) | First use saved 0.572 ms/cycle but warm replay cost 0.025 ms/cycle more. | Keep the warm path intact pending changing-prompt measurements. |
 | GUNG-495: Q8 weight packing alone | All nine variants produced exact packed weights. The best projected saving was 0.22 ms per 8K prompt, under 0.01% of native TTFT. | Keep existing packing. Revisit if a different layout also speeds up the projection that reads it. |
 | GUNG-491: first routed gate/up replay | All five alternatives reproduced the captured outputs but took longer overall than the native 8.042 ms mean. | Reject these five variants. Require a win across the live route mix before testing a new reader in the engine. |
 | [GUNG-495: 256×256 tiles](phase23-495.md) | Slower on all three shapes. Both staging layouts fit only one workgroup per CU. Removing spills still lost at N=8192. | Revisit if register and shared memory use can be reduced together. |
 | GUNG-488: decoupled GDN solve | Reproduced the Phase 21 mismatch at packed output word 47,276. | Reject on correctness. Require exact output at this position and across scan tails before timing. |
-| GUNG-490: KV prefetch in sparse decode | Four-row gather regressed. The 16-token pipeline spilled 80 bytes per thread and doubled reported fetch traffic. | Keep the original gather until a smaller live working set avoids spills. Evaluate selector changes independently. |
+| GUNG-490: KV prefetch in sparse decode | The 16-token pipeline spilled 80 bytes per thread and doubled reported fetch traffic. Only eight heads × eight tokens avoided spills, and that still lost at four rows. | Keep the original gather. Require a four-row latency win as well as zero spills. Evaluate selector changes independently. |
 
 ### Prior findings that constrain this round
 
