@@ -3468,7 +3468,14 @@ void test_deferred_gdn_commit() {
         { 8, 5 },
         { 3, 1 },
         { 5, 5 },
-        { 7, 6 }
+        { 7, 6 },
+        // Exercise the other eight-row prefix lengths, including full
+        // acceptance followed by immediate rejection on the next pass.
+        { 8, 6 },
+        { 8, 8 },
+        { 8, 1 },
+        { 8, 2 },
+        { 8, 3 }
     };
     int step_id = 0;
     for (auto [width, committed] : schedule) {
