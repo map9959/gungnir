@@ -14,7 +14,7 @@ outside these rows.
 
 | Family | 8,143 tokens | 33,370 tokens | Ticket |
 |---|---:|---:|---|
-| Routed expert GEMMs | 585.56 | 2,473.67 | GUNG-487 |
+| Routed expert GEMMs | 585.56 | 2,473.67 | [GUNG-487](phase23-487.md) |
 | Packed dense WMMA | 528.95 | 2,184.89 | GUNG-495 |
 | Sparse KV attention | 206.60 | 1,838.00 | GUNG-496 |
 | Routed HC update | 189.84 | 796.11 | GUNG-492 |
@@ -43,6 +43,9 @@ and dispatch overhead independently of the head.
 
 ## Retained changes
 
+* [Routed prefill](phase23-487.md): use 160 assignments per tile for
+  chunks of at least 3,840 tokens. Both pairs improved, 3,095.37 →
+  3,110.42 tok/s at 8K (+0.49%). Smaller chunks retain 128 assignments.
 * [GDN prefill](phase23-488.md): broadcasting identical pivots with a
   scalar read saved 24.06 ms at 8K. Both pairs improved, 3,135.50 →
   3,164.78 tok/s (+0.93%). This two-request test has a faster control
@@ -75,6 +78,7 @@ condition changes.
 | Experiment | Evidence | Decision and retest condition |
 |---|---|---|
 | [GUNG-489: split graph](phase23-489.md) | First use saved 0.572 ms/cycle but warm replay cost 0.025 ms/cycle more. | Keep the warm path intact pending changing-prompt measurements. |
+| [GUNG-487: explicit byte conversion](phase23-487.md) | Q6_K down dropped from 1,719 to 1,544 static vector instructions, but waits increased and latency rose 2.905 → 2.965 ms. | Revisit with independent work to hide the conversion dependency. |
 | [GUNG-494: transfer a verification row between slots](phase23-494.md) | Commits rose 657 → 666 (+1.37%) while cycle cost rose 1.49%. Native throughput fell 0.12%. HTTP averaged +1.32% but the two pairs disagreed. | Keep one proposal per slot at C4. Revisit if the second draft round avoids synchronization or yields more hits on held-out requests. |
 | [GUNG-493: three-bit wide screen](phase23-493.md) | WMMA retained 33,863 rows on average versus 139 for four bits. The dot4 version spilled 24 bytes per thread. | Revisit with tighter bounds. The four-bit probe still cost 1.468 ms extra when every score tied. |
 | [GUNG-495: rotating stages](phase23-495.md) | Under 1 ms per 8K prompt on repeat. Staging weights alone helped more, but simplifying the probe lost most of that improvement. | Check instruction order and the paired engine result before choosing a layout. |
