@@ -178,6 +178,53 @@ The first combined build (`8a8e4fc`) passed mixed-span continuation
 with post-prefill speculation at 3,840 rows. The GDN beta/alpha path
 uses the unpaired packer; only the shared gate/up pair interleaves rows.
 
+## Integrated qualification — GUNG-469
+
+Production `77879fc` against Phase 20. All 43 CTests passed. The five
+frozen fixtures matched 300/128/128/128/32 greedy tokens (716/716),
+zero prompt-final top-k KL and zero maximum logit error. Corrected
+story, source and ledger FP32 reports were byte-identical to Phase 20.
+This preserves the [existing accuracy limitations](phase20.md), including
+438 of 2,112 positions above 0.001 nats against the corrected reference.
+The independent CPU baseline still has known failures. No thresholds
+or reference data changed.
+
+The final build also passed the extended two-slot 3,840-row continuation
+test and the separate 8K document oracle (300/300 tokens with zero
+top-k KL and maximum error).
+
+All 21 standard and nine mixed-width 96-cycle runs matched Phase 20's
+verified row totals and per-cycle commit counts. Long and mixed MTP,
+four sparse block rollbacks, stalled readers, cancellation, slot reuse,
+and the Qwen3.6 dispatch and scheduler controls passed. The 96-cycle
+**correctness** replay medians below include the first repetition and
+are separate from paired benchmarks.
+
+| Width | Commits | Phase 20 ms/cycle | Phase 21 ms/cycle | Phase 21 tok/s |
+|---|---:|---:|---:|---:|
+| 8 | 645 | 34.138 | 31.686 | 212.04 |
+| 12 | 756 | 42.304 | 41.591 | 189.34 |
+| 16 | 841 | 48.507 | 47.866 | 183.02 |
+
+### Combined dispatch profile
+
+Repeat the two-position [verification trace](#verification) with six
+target passes per width. Device ms/pass, Phase 20 → Phase 21:
+
+| Rows | Before target embedding¹ | Target | Routed gate/up | Routed down |
+|---|---:|---:|---:|---:|
+| 8 | 1.467 → 1.125 | 28.007 → 26.780 | 8.387 → 7.193 | 3.916 → 3.824 |
+| 12 | 2.623 → 2.125 | 33.938 → 33.676 | 10.496 → 10.399 | 5.125 → 5.003 |
+| 16 | 4.427 → 3.494 | 38.101 → 38.503 | 13.298 → 13.350 | 6.331 → 6.415 |
+
+¹ From the preceding non-draft stage-two argmax, exclusive, including
+catch-up and setup. Generic Q5_K projection calls in this interval fell
+from 60/120/180 to zero across the six passes. Width-eight routed raw
+fetch rose from 1,084 to 1,115 MB despite lower duration. The target
+changes in routed dispatch apply only at width eight; the other widths
+illustrate trace variation. Width-eight wide WMMA still takes 7.183 ms,
+recurrence 1.840 ms and the dense head 1.907 ms.
+
 ## Execution order — GUNG-460
 
 Start with the control captures below. Then develop the three priority
