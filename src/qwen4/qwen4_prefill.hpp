@@ -4,10 +4,28 @@
 
 namespace gungnir::qwen4 {
 
+// Long HC projections reuse the same weights for dozens of token tiles.
+// Convert once into the unused gate buffer, in K32-major order like xn.
+template <int K, int N>
+__global__ void hc_expand_q8(const unsigned char * __restrict__ w, uint16_t * __restrict__ out) {
+    using namespace prefill_fast;
+    static_assert(K % 32 == 0 && (K / 32 * N) % 256 == 0);
+    const int    i = blockIdx.x * 256 + threadIdx.x;
+    const auto * p = w + i * 34;
+    uint16_t     scale;
+    std::memcpy(&scale, p, 2);
+    const float d   = __half2float(__ushort_as_half(scale));
+    auto *      dst = reinterpret_cast<uint32_t *>(out + ((i % (K / 32)) * N + i / (K / 32)) * 32);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        dst[j] = pack_bf16x2_rne(d * float(int8_t(p[2 + j * 2])), d * float(int8_t(p[3 + j * 2])));
+    }
+}
+
 // Two threads load each row. Each wave owns B/2 tokens by 32 columns;
 // the last block may have partial tiles on both axes. Clamp loads to a
 // valid row and discard the corresponding outputs in the epilogue.
-template <int B, int K, int N, bool Packed = false>
+template <int B, int K, int N, bool Packed = false, bool Expanded = false>
 __global__ __launch_bounds__(B * 2) void q8_projection(const unsigned char * __restrict__ w,
                                                        const uint16_t * __restrict__ x,
                                                        float * __restrict__ y,
@@ -19,7 +37,7 @@ __global__ __launch_bounds__(B * 2) void q8_projection(const unsigned char * __r
     const int           tid = threadIdx.x, lane = tid % 32, wave = tid / 32, row = tid / 2, half = tid % 2;
     const int           m = blockIdx.y * B, n = blockIdx.x * B;
     const int           wm = (wave % 2) * (B / 2), wn = (wave / 2) * 32;
-    const auto *        wp         = w + min(n + row, N - 1) * (K / 32 * 34) + half * 16;
+    const int           wr         = min(n + row, N - 1);
     const auto *        xp         = x + min(m + row, tokens - 1) * (Packed ? 32 : K) + half * 16;
     F8                  acc[MT][2] = {};
     auto                compute    = [&]() __attribute__((always_inline)) {
@@ -47,11 +65,17 @@ __global__ __launch_bounds__(B * 2) void q8_projection(const unsigned char * __r
     // tile. Wait for all waves to finish reading before reusing the LDS.
 #pragma unroll 1
     for (int k = 0; k < K; k += 32) {
-        const auto * p = wp + k / 32 * 34;
-        uint32_t     q[4];
-        std::memcpy(q, p + 2, 16);
+        B16      weight;
+        uint32_t q[4];
         uint16_t scale;
-        std::memcpy(&scale, p - half * 16, 2);
+        if constexpr (Expanded) {
+            weight = *reinterpret_cast<const B16 *>(reinterpret_cast<const uint16_t *>(w) + (k / 32 * N + wr) * 32 +
+                                                    half * 16);
+        } else {
+            const auto * p = w + (wr * (K / 32) + k / 32) * 34;
+            std::memcpy(q, p + 2 + half * 16, 16);
+            std::memcpy(&scale, p, 2);
+        }
         const B16 v = *reinterpret_cast<const B16 *>(xp + k * (Packed ? tokens : 1));
         __builtin_amdgcn_sched_barrier(0);
         if (k) {
@@ -59,13 +83,17 @@ __global__ __launch_bounds__(B * 2) void q8_projection(const unsigned char * __r
             __syncthreads();
         }
         *reinterpret_cast<B16 *>(&xs[row][half * 16]) = v;
-        const float d                                 = __half2float(__ushort_as_half(scale));
-        auto *      wd                                = reinterpret_cast<uint32_t *>(&ws[row][half * 16]);
+        if constexpr (Expanded) {
+            *reinterpret_cast<B16 *>(&ws[row][half * 16]) = weight;
+        } else {
+            const float d  = __half2float(__ushort_as_half(scale));
+            auto *      wd = reinterpret_cast<uint32_t *>(&ws[row][half * 16]);
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            uint32_t u    = q[i];
-            wd[i * 2]     = pack_bf16x2_rne(d * float(int8_t(u)), d * float(int8_t(u >> 8)));
-            wd[i * 2 + 1] = pack_bf16x2_rne(d * float(int8_t(u >> 16)), d * float(int8_t(u >> 24)));
+            for (int i = 0; i < 4; i++) {
+                uint32_t u    = q[i];
+                wd[i * 2]     = pack_bf16x2_rne(d * float(int8_t(u)), d * float(int8_t(u >> 8)));
+                wd[i * 2 + 1] = pack_bf16x2_rne(d * float(int8_t(u >> 16)), d * float(int8_t(u >> 24)));
+            }
         }
         __syncthreads();
     }
@@ -135,7 +163,7 @@ __global__ __launch_bounds__(128) void hc_short_prefill(Matrix           w,
 // Project 128 tokens by 128 rows. Assign all projections for a given
 // (token, channel) to one wave so the epilogue can consume FP32 accumulators
 // directly. HC groups four 32-row strips; shared gate/up groups two 64-row strips.
-template <int Type, bool HC, bool Packed = false>
+template <int Type, bool HC, bool Packed = false, bool Full = false>
 __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
                                                      Matrix up,
                                                      const uint16_t * __restrict__ x,
@@ -143,12 +171,15 @@ __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
                                                      uint16_t * __restrict__ out,
                                                      int tokens) {
     using namespace prefill_fast;
-    constexpr int       groups   = HC ? kHC : 2;
-    constexpr int       width    = 128 / groups;
-    constexpr int       cols     = HC ? kHCLowRank : kDim;
-    constexpr int       channels = HC ? kDim : 512;
-    constexpr int       tiles    = 8 / groups;
-    __shared__ uint16_t ws[2][128][40], xs[2][128][40];
+    constexpr int groups   = HC ? kHC : 2;
+    constexpr int width    = 128 / groups;
+    constexpr int cols     = HC ? kHCLowRank : kDim;
+    constexpr int channels = HC ? kDim : 512;
+    constexpr int tiles    = 8 / groups;
+    // Full packed HC tiles can afford a second barrier to halve LDS.
+    static_assert(!Full || (Packed && HC));
+    constexpr int       buffers = Full ? 1 : 2;
+    __shared__ uint16_t ws[buffers][128][40], xs[buffers][128][40];
     const int           tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
     const int           row = tid / 2, half = tid % 2, group = row / width;
     const int           m = blockIdx.y * 128, n = blockIdx.x * width;
@@ -162,7 +193,7 @@ __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
         load_w_tile_rx32_bf16<Type, 128>(data, cols, groups * channels, first, k, ws[buf]);
         const int t = m + row;
         *reinterpret_cast<B16 *>(&xs[buf][row][half * 16]) =
-            t < tokens ? *reinterpret_cast<const B16 *>(x + t * cols + k + half * 16) : B16{};
+            Full || t < tokens ? *reinterpret_cast<const B16 *>(x + t * cols + k + half * 16) : B16{};
     };
     auto compute = [&](int buf) __attribute__((always_inline)) {
 #pragma unroll
@@ -191,11 +222,18 @@ __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
     int buf = 0;
 #pragma unroll 1
     for (int k = 32; k < cols; k += 32) {
-        load(k, buf ^ 1);
+        if constexpr (!Full) {
+            load(k, buf ^ 1);
+        }
         __builtin_amdgcn_sched_barrier(0);
         compute(buf);
         __syncthreads();
-        buf ^= 1;
+        if constexpr (Full) {
+            load(k, 0);
+            __syncthreads();
+        } else {
+            buf ^= 1;
+        }
     }
     compute(buf);
     const int c = n + wn + (lane & 15);
@@ -204,7 +242,7 @@ __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int t = m + wm + i * 16 + 2 * j + (lane >> 4);
-            if (t < tokens) {
+            if (Full || t < tokens) {
                 float y = 0;
                 if constexpr (HC) {
 #pragma unroll

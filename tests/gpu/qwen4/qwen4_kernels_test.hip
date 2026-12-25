@@ -2314,6 +2314,11 @@ void test_gated_prefill() {
     check_hip(hipMemcpy(xp, packed.data(), packed.size() * 2, hipMemcpyHostToDevice), "packed");
     gated_prefill<8, true, true><<<dim3(64, 2), 256>>>(hc, {}, x, xp, got, rows);
     compare(kDim);
+    // Same packed bytes and stride for both paths, with exactly one full tile.
+    gated_prefill<8, true, true><<<dim3(64, 1), 256>>>(hc, {}, x, xp, ref, 128);
+    check_hip(hipMemset(got, 0xff, 128 * kDim * 2), "poison full HC");
+    gated_prefill<8, true, true, true><<<dim3(64, 1), 256>>>(hc, {}, x, xp, got, 128);
+    compare(kDim);
     prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(3, 2), 256>>>(down, x, tmp, nullptr, rows);
     constexpr int count = rows * kHCDownRows;
     check_hip(hipMemset(tmp + count, 0xff, count * sizeof(float)), "poison");
@@ -2325,6 +2330,18 @@ void test_gated_prefill() {
             throw std::runtime_error("HC down mismatch");
         }
     }
+    uint16_t * expanded;
+    check_hip(hipMalloc(&expanded, kHCDim * kHCDownRows * 2), "expanded HC");
+    hc_expand_q8<kHCDim, kHCDownRows><<<260, 256>>>(w, expanded);
+    check_hip(hipMemset(tmp + count, 0xff, count * sizeof(float)), "poison expanded HC");
+    q8_projection<96, kHCDim, kHCDownRows, true, true>
+        <<<dim3(3, 2), 192>>>(reinterpret_cast<const unsigned char *>(expanded), xp, tmp + count, rows);
+    check_hip(hipMemcpy(values.data() + count, tmp + count, count * sizeof(float), hipMemcpyDeviceToHost),
+              "expanded down");
+    if (!std::equal(values.begin(), values.begin() + count, values.begin() + count)) {
+        throw std::runtime_error("expanded HC down mismatch");
+    }
+    check_hip(hipFree(expanded), "expanded HC");
     check_hip(hipFree(xp), "packed");
     Matrix gate{ w, 8, kDim, 512, 1, 0 }, up{ w + kDim * 512 / 32 * 34, 8, kDim, 512, 1, 0 };
     prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(4, 2), 256>>>(gate, x, tmp, nullptr, rows);

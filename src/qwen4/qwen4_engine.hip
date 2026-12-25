@@ -2364,8 +2364,19 @@ struct Qwen4Engine::Impl {
             hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
                 src_res_hc ? src_res_hc : d_res_hc, w_norm, nullptr, nullptr, nullptr, d_xn_bf16, n_tokens, rms_eps);
         }
-        const bool packed = already_normed && pack_hc(w_down, w_up, n_tokens);
-        if (packed) {
+        const bool    packed           = already_normed && pack_hc(w_down, w_up, n_tokens);
+        constexpr int expand_threshold = 40 * 96;
+        if (packed && n_tokens >= expand_threshold) {
+            // The fused gate never materializes its FP32 matrix. Reuse that
+            // scratch for one K32-major BF16 copy of the down weights.
+            constexpr int tile = 96;
+            static_assert(expand_threshold * sizeof(float) >= kHCDownRows * sizeof(uint16_t));
+            hc_expand_q8<kHCDim, kHCDownRows><<<kHCDim * kHCDownRows / 8192, 256, 0, stream>>>(
+                static_cast<const unsigned char *>(w_down.data), reinterpret_cast<uint16_t *>(d_hc_gate));
+            q8_projection<tile, kHCDim, kHCDownRows, true, true>
+                <<<dim3((kHCDownRows + tile - 1) / tile, (n_tokens + tile - 1) / tile), tile * 2, 0, stream>>>(
+                    reinterpret_cast<const unsigned char *>(d_hc_gate), d_xn_bf16, d_lo_inj, n_tokens);
+        } else if (packed) {
             constexpr int tile = 96;
             q8_projection<tile, kHCDim, kHCDownRows, true>
                 <<<dim3((kHCDownRows + tile - 1) / tile, (n_tokens + tile - 1) / tile), tile * 2, 0, stream>>>(
@@ -2375,6 +2386,11 @@ struct Qwen4Engine::Impl {
         }
         hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16,
                                                           has_inject ? d_inject : nullptr, w_down.rows, n_tokens);
+        if (packed && n_tokens >= 4096 && n_tokens % 128 == 0) {
+            gated_prefill<8, true, true, true><<<dim3(kDim / 32, n_tokens / 128), 256, 0, stream>>>(
+                w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
+            return;
+        }
         if (packed) {
             gated_prefill<8, true, true><<<dim3(kDim / 32, (n_tokens + 127) / 128), 256, 0, stream>>>(
                 w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
