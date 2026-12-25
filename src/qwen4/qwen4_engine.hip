@@ -1476,6 +1476,7 @@ struct Qwen4Engine::Impl {
         common.take(d_block_out, rows * kDim);
         auto hc = projection;
         hc.take(d_xn_bf16, rows * kHCDim);
+        const size_t xn_end = hc.offset;
         hc.take(d_lo_inj, rows * kHCDownRows);
         hc.take(d_lo_bf16, rows * kHCLowRank);
         hc.take(d_hc_gate, rows * kHCDim);
@@ -1485,6 +1486,11 @@ struct Qwen4Engine::Impl {
         ffn.take(d_top_ids, rows * 8);
         ffn.take(d_top_w, rows * 8);
         ffn.take(d_ea_bf16, rows * 8 * 512);
+        // Fused routed HC reads the expert rows while writing packed X.
+        // The weights precede X; keep expert rows beyond its other end.
+        if (prefill && rows >= kPackProjectionRows) {
+            ffn.offset = std::max(ffn.offset, xn_end);
+        }
         ffn.take(d_eo_bf16, rows * 8 * kDim);
         ffn.take(d_sg, rows * 512);
         ffn.take(d_su, rows * 512);
@@ -2610,8 +2616,8 @@ struct Qwen4Engine::Impl {
         dispatch_hc_up_collapse_decode(w_up, d_lo_q8, d_lo_d, d_xn, d_mixed, d_mixed_q8, d_mixed_d, n_tokens, stream);
     }
 
-    // Run FFN (Routed MoE + Shared Expert) for PREFILL -> writes d_block_out [n_tokens, 2048].
-    void run_ffn_prefill(const Qwen4LayerWeights & lw, int n_tokens) {
+    // Apply both experts to the residual and prepare the next HC input.
+    void run_ffn_prefill(const Qwen4LayerWeights & lw, int n_tokens, const Qwen4LayerWeights * next) {
         dispatch_dense_bf16(lw.router, d_mixed_bf16, d_router, nullptr, n_tokens, 0, stream);
         prefill_fast::route_topk_batch_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
         if (lw.shared_router.type == GGML_TYPE_BF16) {
@@ -2630,7 +2636,7 @@ struct Qwen4Engine::Impl {
                                                  stream);
         prefill_fast::launch_moe_regstream<false>(lw.exp_down, {}, d_ea_bf16, d_eo_bf16, d_pf_route, tiles, stream);
 
-        // Shared expert -> d_block_out = gated shared expert, then combine_bf16_vec adds weighted routed experts!
+        // d_block_out receives the gated shared expert in FP32.
         // Routed down has finished reading d_ea_bf16. Its 4096 elements per token
         // cover packed X and both expanded weights for any batch >= 1024.
         if (n_tokens >= 3840 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
@@ -2655,8 +2661,17 @@ struct Qwen4Engine::Impl {
                       "zero block_out");
             dispatch_dense_bf16(lw.sh_down, d_sa_bf16, d_block_out, d_sh_router, n_tokens, 2, stream);
         }
+        const bool packed = next && pack_hc(next->hc_attn_down_inject, next->hc_attn_up, n_tokens);
+        if (packed && n_tokens >= kPackProjectionRows) {
+            routed_hc_prefill<<<n_tokens, 1024, 0, stream>>>(d_res_hc, d_block_out, d_inject, next->hc_attn_norm,
+                                                             d_xn_bf16, n_tokens, d_eo_bf16, d_top_w, rms_eps);
+            return;
+        }
         prefill_fast::combine_bf16_vec_kernel<<<dim3(1, n_tokens), 256, 0, stream>>>(d_block_out, d_eo_bf16, d_top_w,
                                                                                      n_tokens);
+        hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
+            d_res_hc, d_block_out, d_inject, next ? next->hc_attn_norm : nullptr, nullptr, nullptr, nullptr,
+            next ? d_xn_bf16 : nullptr, n_tokens, rms_eps, packed);
     }
 
     template <bool Down> void project_groups(Matrix w, const int8_t * q, const float * d, float * out, int tokens) {
@@ -3042,12 +3057,8 @@ struct Qwen4Engine::Impl {
                 d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, nullptr, nullptr, nullptr, d_xn_bf16, n_tokens,
                 rms_eps, pack_hc(lw.hc_ffn_down_inject, lw.hc_ffn_up, n_tokens));
             run_hc_mix_prefill(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, n_tokens, nullptr, true);
-            run_ffn_prefill(lw, n_tokens);
             const bool fuse_next = (i + 1 < n_layers) && !layers[i + 1].has_ple;
-            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, fuse_next ? layers[i + 1].hc_attn_norm : nullptr, nullptr, nullptr,
-                nullptr, fuse_next ? d_xn_bf16 : nullptr, n_tokens, rms_eps,
-                fuse_next && pack_hc(layers[i + 1].hc_attn_down_inject, layers[i + 1].hc_attn_up, n_tokens));
+            run_ffn_prefill(lw, n_tokens, fuse_next ? &layers[i + 1] : nullptr);
         }
 
         if (want_logits) {
@@ -4133,12 +4144,8 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
             e.d_res_hc, e.d_block_out, e.d_inject, lw.hc_ffn_norm, nullptr, nullptr, nullptr, e.d_xn_bf16, total,
             e.rms_eps, pack_hc(lw.hc_ffn_down_inject, lw.hc_ffn_up, total));
         e.run_hc_mix_prefill(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, total, nullptr, true);
-        e.run_ffn_prefill(lw, total);
         const bool fuse_next = (i + 1 < e.n_layers) && !e.layers[i + 1].has_ple;
-        hc_combine_norm_quant_kernel<<<dim3(kHC, total), 256, 0, e.stream>>>(
-            e.d_res_hc, e.d_block_out, e.d_inject, fuse_next ? e.layers[i + 1].hc_attn_norm : nullptr, nullptr, nullptr,
-            nullptr, fuse_next ? e.d_xn_bf16 : nullptr, total, e.rms_eps,
-            fuse_next && pack_hc(e.layers[i + 1].hc_attn_down_inject, e.layers[i + 1].hc_attn_up, total));
+        e.run_ffn_prefill(lw, total, fuse_next ? &e.layers[i + 1] : nullptr);
     }
 
     int              n_fin = 0;

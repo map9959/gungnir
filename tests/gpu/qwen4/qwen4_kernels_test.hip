@@ -191,6 +191,54 @@ void test_draft_dense_q5() {
     check_hip(hipFree(gpu), "draft dense free");
 }
 
+void test_routed_hc_prefill() {
+    constexpr int T = 129;
+
+    struct Fixture {
+        float    residual[2][T * kHCDim], shared[2][T * kDim], norm[kHCDim];
+        uint16_t experts[T * 8 * kDim], x[2][T * kHCDim];
+        float    weights[T * 8], inject[T * kHC];
+    };
+
+    auto h = std::make_unique<Fixture>();
+    for (int i = 0; i < T * kHCDim; ++i) {
+        h->residual[0][i] = h->residual[1][i] = det(i);
+    }
+    for (int i = 0; i < T * kDim; ++i) {
+        h->shared[0][i] = h->shared[1][i] = det(i + 13);
+    }
+    for (int i = 0; i < T * 8 * kDim; ++i) {
+        const float a = det(i + 7);
+        uint32_t    bits;
+        std::memcpy(&bits, &a, sizeof(bits));
+        h->experts[i] = uint16_t(bits >> 16);
+    }
+    for (int i = 0; i < kHCDim; ++i) {
+        h->norm[i] = 1 + det(i + 23);
+    }
+    for (int i = 0; i < T * 8; ++i) {
+        h->weights[i] = .125f * (1 + det(i + 1));
+    }
+    for (int i = 0; i < T * kHC; ++i) {
+        h->inject[i] = 4 * det(i + 3);
+    }
+    Fixture * d;
+    check_hip(hipMalloc(&d, sizeof(Fixture)), "routed HC fixture");
+    check_hip(hipMemcpy(d, h.get(), sizeof(Fixture), hipMemcpyHostToDevice), "routed HC input");
+    prefill_fast::combine_bf16_vec_kernel<<<dim3(1, T), 256>>>(d->shared[0], d->experts, d->weights, T);
+    hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d->residual[0], d->shared[0], d->inject, d->norm, nullptr,
+                                                        nullptr, nullptr, d->x[0], T, 1e-6f, true);
+    routed_hc_prefill<<<T, 1024>>>(d->residual[1], d->shared[1], d->inject, d->norm, d->x[1], T, d->experts, d->weights,
+                                   1e-6f);
+    check_hip(hipMemcpy(h.get(), d, sizeof(Fixture), hipMemcpyDeviceToHost), "routed HC output");
+    check_hip(hipFree(d), "free routed HC");
+    for (int i = 0; i < T * kHCDim; ++i) {
+        if (!std::isfinite(h->residual[0][i]) || h->residual[0][i] != h->residual[1][i] || h->x[0][i] != h->x[1][i]) {
+            throw std::runtime_error("routed HC prefill mismatch");
+        }
+    }
+}
+
 template <int T> void test_hc_draft_q5() {
     struct Fixture {
         uint8_t     weights[kHCDownRows * 32 * 176];
@@ -3838,6 +3886,7 @@ int main() {
     test_draft_dense_q5();
     test_hc_draft_q5<1>();
     test_hc_draft_q5<4>();
+    test_routed_hc_prefill();
     test_hc_fused_mix_combine<1>();
     test_hc_fused_mix_combine<2>();
     test_hc_fused_mix_combine<3>();

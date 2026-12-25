@@ -4,6 +4,80 @@
 
 namespace gungnir::qwen4 {
 
+// One block owns a token. Reuse the FP32 sum across all four HC streams,
+// keeping the same two float4 fragments per lane as hc_combine_norm_quant.
+__global__ __launch_bounds__(1024) void routed_hc_prefill(float * __restrict__ residual,
+                                                          const float * __restrict__ shared,
+                                                          const float * __restrict__ inject,
+                                                          const float * __restrict__ norm,
+                                                          uint16_t * __restrict__ x,
+                                                          int tokens,
+                                                          const uint16_t * __restrict__ experts,
+                                                          const float * __restrict__ weights,
+                                                          float eps) {
+    using prefill_fast::pack_bf16x2_rne;
+    static_assert(kDim == 2048 && kHC == 4);
+    const int         t = blockIdx.x, g = threadIdx.x / 256, tid = threadIdx.x % 256, wave = tid / 32, lane = tid % 32;
+    __shared__ float  sums[kHC][8];
+    __shared__ float4 block[512];
+    float4            values[2];
+    if (g == 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int    c = tid + j * 256;
+            const float4 r = reinterpret_cast<const float4 *>(shared)[t * 512 + c];
+            float4       a{};
+#pragma unroll
+            for (int rank = 0; rank < 8; ++rank) {
+                const int   row = t * 8 + rank;
+                const uint2 u   = reinterpret_cast<const uint2 *>(experts)[row * 512 + c];
+                const float w   = weights[row];
+                a.x             = fmaf(__uint_as_float(u.x << 16), w, a.x);
+                a.y             = fmaf(__uint_as_float(u.x & 0xffff0000u), w, a.y);
+                a.z             = fmaf(__uint_as_float(u.y << 16), w, a.z);
+                a.w             = fmaf(__uint_as_float(u.y & 0xffff0000u), w, a.w);
+            }
+            block[c] = make_float4(r.x + a.x, r.y + a.y, r.z + a.z, r.w + a.w);
+        }
+    }
+    __syncthreads();
+    const float w  = 2.f / (1.f + expf(-inject[t * kHC + g]));
+    float       ss = 0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        auto *       p = reinterpret_cast<float4 *>(residual) + (t * kHC + g) * 512 + tid + j * 256;
+        float4       a = *p;
+        const float4 b = block[tid + j * 256];
+        a.x            = fmaf(w, b.x, a.x);
+        a.y            = fmaf(w, b.y, a.y);
+        a.z            = fmaf(w, b.z, a.z);
+        a.w            = fmaf(w, b.w, a.w);
+        *p = values[j] = a;
+        ss             = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ss))));
+    }
+    ss = q4_wave_sum(ss);
+    if (lane == 0) {
+        sums[g][wave] = ss;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        const float total = q4_wave_sum(lane < 8 ? sums[g][lane] : 0.f);
+        if (lane == 0) {
+            sums[g][0] = rsqrtf(total / float(kDim) + eps);
+        }
+    }
+    __syncthreads();
+    const float inv = sums[g][0];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int    c                                                      = g * 512 + tid + j * 256;
+        const float4 w                                                      = reinterpret_cast<const float4 *>(norm)[c];
+        const float4 a                                                      = values[j];
+        reinterpret_cast<uint2 *>(x)[hc_packed_index(t, 4 * c, tokens) / 4] = make_uint2(
+            pack_bf16x2_rne(a.x * inv * w.x, a.y * inv * w.y), pack_bf16x2_rne(a.z * inv * w.z, a.w * inv * w.w));
+    }
+}
+
 // Long HC projections reuse the same weights for dozens of token tiles.
 // Convert once into the unused gate buffer, in K32-major order like xn.
 template <int K, int N>
