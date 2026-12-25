@@ -198,10 +198,11 @@ all six [matched HTTP medians](phase22.md#http-comparison).
 
 ### Phase 23 — [Qwen4 throughput and rejected experiments](phase23.md) (In progress)
 
-Investigate routed and dense GEMMs, long-context attention, speculative
-yield, exact target screening, recurrence and cross-layer dataflow.
-Record failed approaches and conditions for revisiting them alongside
-the combined qualification against `1102832`.
+Qualified `8c12c2b` against `1102832`. Paired solo 95.35 → 96.03 tok/s,
+HTTP C4 206.32 → 214.57, native 8K 3,096 → 3,214 and 32K 2,795 → 2,926.
+The native 3,100 checkpoint passed. [Matched HTTP](phase23.md#matched-http-panel)
+C4 was effectively tied; Loom led the other five medians. Parity remains
+open. See [rejected experiments](phase23.md#rejection-log) before retesting.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

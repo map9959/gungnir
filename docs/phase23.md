@@ -1,6 +1,7 @@
 # Phase 23: Qwen4 throughput and rejected experiments (GUNG-486)
 
-Start at [Phase 22](phase22.md), `1102832`, production `68e875a`.
+The [combined results](#integrated-qualification-gung-498) compare
+`8c12c2b` with [Phase 22](phase22.md), `1102832`, production `68e875a`.
 Keep native Q4_K_XL, FP16 KV, original Q6_K target arithmetic, M4
 depth three and the 65,536 draft prefix as the control. Compare every
 HTTP workload with Loom 0.3.0 on the same device and model.
@@ -64,7 +65,7 @@ same Phase 22 traces gives 25.792/33.699/38.439 ms per pass at widths
   and 66/147 accepts in every leg.
 * [Sparse prefill](phase23-496.md): scheduling longer groups first,
   staging masks and skipping empty PV halves saved 215.78 ms at 32K
-  (+1.86%). Replace the first pair because of two control major faults.
+  (+1.86%). The first pair was replaced after two control major faults.
   Both clean pairs improved.
 * [Long decode](phase23-490.md): the new selector and split reduction
   improved 32K decode 108.51 → 109.51 tok/s (+0.92%). The four-row 2K
@@ -183,3 +184,105 @@ Compare `[.rep,.width,.verified,.counts,.tokens]` across all 21 JSON
 records. If an intentional proposal change alters the number of commits,
 check the common per-slot prefixes and independently verify any extra
 tokens before accepting it. Keep the separate mixed-width replay.
+
+## Integrated qualification (GUNG-498)
+
+### Correctness and memory
+
+* 43/43 CTests. Frozen essay, code, reasoning, JSON, long and 8K
+  document matched 300/128/128/128/32/300 greedy IDs. Prompt-final
+  top-k KL and maximum error were zero on all six.
+* All 8,736 IDs (including repeated runs and prefill winners) and counts
+  matched the Phase 22 engine across 21 standard records. Nine mixed
+  records matched verified rows and commit counts. The 96-cycle replay
+  at widths 8/12/16 committed 645/756/841 tokens with median cycle
+  times 30.213/41.408/47.583 ms. No standard replay major faults or reads.
+* Invalid batch retry, stalled readers, cancellation, reuse, four pooled
+  rollbacks, mixed-context transitions, 4×2 swapped histories, wide MTP
+  and two 1,920-row spans at the 3,840-row boundary passed.
+* Story/source/ledger FP32 reports matched Phase 22 byte for byte.
+  Forced matches remain 690/704, 700/704 and 700/704. **438/2,112**
+  positions exceed 0.001 nats. Independent CPU differences are still
+  open. No equivalent forced-ID Loom logits were available.
+* Width eight, four slots, capacity 1,024: engine allocations with the
+  screen disabled/enabled were 25,330,051,328/25,618,103,040 bytes.
+  A cap equal to dense allocation alone was too low for driver residency.
+  `8c12c2b` allows the final batch check to release the optional screen
+  and remeasure before rejecting a request. Setting the cap to the
+  screened allocation returned to the dense allocation; all three
+  modes matched slot IDs and counts in three short replays. The
+  2 GiB reserve stayed in effect.
+
+### Paired production results
+
+Same GPU and weights, unprofiled. A = Phase 22, B = Phase 23.
+One warmup per process. Use medians of three timed requests per leg
+for native solo and 8K, one timed request at 32K. Rates in tok/s.
+
+| Native workload | A1 | B1 | B2 | A2 | Mean A → B | Gain |
+|---|---:|---:|---:|---:|---:|---:|
+| Solo, 300 outputs | 95.348 | 96.035 | 96.021 | 95.345 | 95.347 → 96.028 | 0.71% |
+| 8,143 tokens | 3,097.641 | 3,212.911 | 3,214.360 | 3,093.919 | 3,095.780 → 3,213.636 | 3.81% |
+| 33,370 tokens | 2,799.301 | 2,926.775 | 2,926.128 | 2,790.760 | 2,795.031 → 2,926.452 | 4.70% |
+
+Both pairs improved on each workload. Solo retained 149 cycles and
+150/301 accepts. Mean TTFT fell 96.47 ms and 536.19 ms at 8K and 32K.
+**Native 8K cleared 3,100 in both legs.** Engine allocations remained
+24.198/24.217/24.838 GiB for solo/8K/32K. Adaptive drafting was off.
+
+Changing-prompt HTTP C4, two steady windows per leg, all 16 valid:
+
+| Order | First | Second | Third | Fourth |
+|---|---:|---:|---:|---:|
+| ABBA | 206.012 | 212.417 | 217.424 | 204.599 |
+| BAAB | 215.320 | 207.064 | 207.586 | 213.109 |
+
+Mean leg rates **206.315 → 214.567 tok/s (+4.00%)**. All four adjacent
+pairs improved. Use this block for the build comparison and the separate
+three-window panel below for Loom.
+
+### Matched HTTP panel
+
+Loom 0.3.0, same installed program, automatic drafting, original GGUF
+shards and pinned `adfbbde8…` client. Three timed samples or steady
+windows after warmup. For 2K each sample is the median of four requests.
+The short panel initially failed the memory guard during GPU teardown.
+Allowing prior mappings to clear resolved it with the guard unchanged.
+Rates in tok/s; required gain is `Loom / Gungnir − 1` before rounding.
+
+| Workload | Gungnir | Loom | Gain needed |
+|---|---:|---:|---:|
+| Short decode | 95.99 | 98.27 | 2.38% |
+| 2K decode | 101.05 | 101.42 | 0.37% |
+| 32K essay decode | 88.44 | 92.22 | 4.27% |
+| Changing-prompt C4 | 213.03 | 212.42 | −0.29% |
+| 8K prefill | 3,199.97 | 3,438.28 | 7.45% |
+| 32K prefill | 2,900.94 | 3,084.46 | 6.33% |
+
+C4 ranges overlap (209.21–214.32 vs 212.33–220.18). Treat this as
+a tie on this panel. Phase 22's Loom median was 219.71. The first
+32K essay requests reached 86.76 vs 86.07 tok/s and TTFT 11.415 vs
+10.868 s. Loom reused 1,024 tokens on repeats. Gungnir reported no
+cache count. See the [document-only comparison](#effect-of-the-32k-prompt-on-decode).
+At Gungnir's HTTP prompt lengths, parity still requires about 177 ms
+less at 8K and 685 ms less at 32K.
+
+Peak sampled VRAM plus GTT was 26.205 GiB for Gungnir and 29.236 GiB
+for Loom. C4 peaks were 25.300 and 28.921 GiB. These device-wide
+samples are distinct from engine allocation totals. Gungnir sampled
+88.64 W median at 8K, 84.97–85.16 W elsewhere, with no HTTP server
+major faults. Loom session medians were 84.96–84.99 W.
+
+### Dispatch profiles
+
+Separate trace and `FETCH_SIZE` runs, using the same dispatch ID, name
+and grid checks as Phase 22. Device durations can overlap across streams.
+
+* Six passes per width. Width-eight target 25.792 → 25.030 ms including
+  the full head (1.944 → 1.426 ms). Gate/up and down still cost 6.906
+  and 3.814 ms. Widths 12/16 took 33.645/38.741 ms.
+* At 8K/32K, GDN scan and gate fell to 156.40/642.19 ms, sparse KV to
+  187.40/1,614.72 ms. Routed GEMMs still consume 581.26/2,455.11 ms,
+  packed dense 526.92/2,189.95 ms. The `routed_hc_prefill` name now
+  includes the deferred attention pass as well as the routed FFN pass;
+  its call count doubled. Comparing that symbol alone overstates cost.
