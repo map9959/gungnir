@@ -43,7 +43,7 @@ containing `hc_` would miss those 122 calls.
 | GUNG-443 | Narrow target up projection and collapse |
 | GUNG-444 | Wide verification, including width eight |
 | GUNG-445 | Residual traffic at producer boundaries |
-| GUNG-446 | Cooperative grids and cross-stage fusion |
+| [GUNG-446](phase19-446.md) | Keep split dispatch. Cooperative grid stalled; five alternatives lost with rotating weights. |
 | GUNG-447 | Prefill projections and gating |
 | GUNG-448 | Normalization and quantization |
 | GUNG-449 | Q5_K draft projections and fused post |
