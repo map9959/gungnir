@@ -1,5 +1,6 @@
 #include "qwen4_depth.hpp"
 
+#include <limits>
 #include <stdexcept>
 
 using gungnir::qwen4::DraftDepth;
@@ -11,6 +12,29 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    using gungnir::qwen4::block_prefix;
+    float confidence[] = { 1, 1, 1, 1, 1, 1, 1 };
+    for (int limit = 0; limit <= 7; ++limit) {
+        if (block_prefix(confidence, limit) != (limit == 7 ? 7 : std::min(3, limit))) {
+            throw std::runtime_error("block verification cap");
+        }
+    }
+    for (int i = 0; i < 7; ++i) {
+        confidence[i] = std::numeric_limits<float>::quiet_NaN();
+        if (block_prefix(confidence, 7) != std::clamp(i, 1, 3)) {
+            throw std::runtime_error("invalid block confidence");
+        }
+        confidence[i] = 1;
+    }
+    confidence[3] = 0.375f;
+    if (block_prefix(confidence, 7) != 7) {
+        throw std::runtime_error("block tail boundary");
+    }
+    confidence[1] = 0.32f;
+    confidence[2] = 0.99f;
+    if (block_prefix(confidence, 7) != 2) {
+        throw std::runtime_error("joint block confidence");
+    }
     using gungnir::qwen4::draft_budget;
     using gungnir::qwen4::DraftBudget;
     if (draft_budget(nullptr, 2048) != DraftBudget::Off || draft_budget(nullptr, 4095) != DraftBudget::Off ||

@@ -117,9 +117,27 @@ void test_selector() {
     tokens.upload();
     gungnir::qwen4::df2::select<<<1, 256>>>(logits.ptr, ids.ptr, hidden.ptr, codes.ptr, codes.ptr, tokens.ptr, n);
     tokens.read();
+    Buffer<float> confidence(7);
+    gungnir::qwen4::df2::select<<<1, 256>>>(logits.ptr, ids.ptr, hidden.ptr, codes.ptr, codes.ptr, tokens.ptr, n,
+                                            confidence.ptr);
+    confidence.read();
+    const auto original = tokens.host;
+    tokens.read();
+    if (tokens.host != original) {
+        throw std::runtime_error("confidence changed selector IDs");
+    }
     for (int r = 0; r < 7; ++r) {
         if (tokens.host[r + 1] != ids.host[r * 16 + 1]) {
             throw std::runtime_error("selector mismatch");
+        }
+        double mass = 0;
+        for (int i = 0; i < 16; ++i) {
+            const int id = ids.host[r * 16 + i];
+            mass += std::exp(double(logits.host[r * n + id]) + 2 * codes.host[id * 272 + 2]);
+        }
+        const double expected = std::exp(double(logits.host[r * n + tokens.host[r + 1]]) + 2) / mass;
+        if (!(std::abs(expected - confidence.host[r]) < 1.e-5)) {
+            throw std::runtime_error("selector confidence mismatch");
         }
     }
     // Exercise repeated winners from one lane, tied partition heads,

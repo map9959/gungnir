@@ -202,7 +202,8 @@ __global__ void select(const float *  logits,
                        const int8_t * pred,
                        const int8_t * succ,
                        int *          tokens,
-                       int            vocab) {
+                       int            vocab,
+                       float *        confidence = nullptr) {
     const int t    = threadIdx.x;
     int       prev = tokens[0];
     for (int r = 0; r < 7; ++r) {
@@ -221,6 +222,13 @@ __global__ void select(const float *  logits,
         prev              = -int(block_reduce<true>(score == best ? -float(id) : -float(vocab)));
         if (prev >= vocab || !isfinite(best)) {
             prev = 0;
+        }
+        if (confidence) {
+            // Only the 16 group leaders carry a finite candidate score.
+            const float mass = block_reduce(expf(score - best));
+            if (!t) {
+                confidence[r] = isfinite(best) && mass >= 1.f ? 1.f / mass : 0.f;
+            }
         }
         if (!t) {
             tokens[r + 1] = prev;

@@ -6,6 +6,28 @@
 
 namespace gungnir::qwen4 {
 
+// All seven mask rows are already available. Estimate how many target
+// rows to spend on them from the conditional top-16 selector scores.
+// Keep the first proposal even when confidence is unavailable.
+inline int block_prefix(const float * confidence, int limit) {
+    if (limit <= 0) {
+        return 0;
+    }
+    float joint = confidence[0], tail = 0;
+    int   narrow = 1;
+    for (int i = 1; i < limit; ++i) {
+        joint *= confidence[i];
+        if (i >= 3) {
+            tail += joint;
+        } else if (joint >= 0.32f) {
+            narrow = i + 1;
+        }
+    }
+    // Widths 5–7 cost nearly as much as 8. Spend the extra pass
+    // time only when positions four through seven offer enough hits.
+    return limit == 7 && tail >= 1.5f ? 7 : narrow;
+}
+
 enum class DraftBudget { Off, Pair, Sequential };
 
 inline DraftBudget draft_budget(const char * option, int prompt_tokens) {

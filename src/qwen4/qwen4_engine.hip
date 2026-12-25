@@ -690,6 +690,8 @@ struct Qwen4Engine::Impl {
         }
     } draft{};
 
+    bool adaptive_block = false;
+
     BatchMemory  memory{};
     EngineConfig cfg;
     GGUFFile     gguf;
@@ -1433,12 +1435,15 @@ struct Qwen4Engine::Impl {
         allocate_workspace(dec, predictors);
         if (!cfg.dflash2_path.empty()) {
             allocate_draft();
+            const char * mode = std::getenv("GUNGNIR_ADAPTIVE_DFLASH2");
+            adaptive_block    = mode && !std::strcmp(mode, "1") && cfg.mtp_min_prob == 0 &&
+                             cfg.draft_vocab_limit == 65536 && mtp_q4_head.data;
         }
         // Install the exact greedy screen only after all required allocations.
         // Failure to fit this optional cache must leave dense dispatch intact.
         const bool wide_screen = predictors >= 2 && dec >= 8;
         if (!opt && (cfg.parallel == 1 || wide_screen) && mtp_q4_head.data && cfg.draft_vocab_limit == 65536 &&
-            vocab == 248320 && cfg.dflash2_path.empty()) {
+            vocab == 248320 && (cfg.dflash2_path.empty() || adaptive_block)) {
             const size_t bank_bytes = size_t(vocab) * (wide_screen ? kWideFilterStride : kFilterStride);
             // Count and T*T + T floats need 292 bytes at width eight.
             const size_t bytes =
@@ -1753,7 +1758,7 @@ struct Qwen4Engine::Impl {
         hip_check(hipGetLastError(), "DFlash2 warm");
     }
 
-    void propose(int pos, int * batch) {
+    int propose(int pos, int * batch, int limit, bool adaptive) {
         auto & d = draft;
         std::fill(batch + 1, batch + 8, 248077);
         hip_check(hipMemcpyAsync(d_tokens, batch, 8 * sizeof(int), hipMemcpyHostToDevice, stream), "DFlash2 anchor");
@@ -1791,13 +1796,21 @@ struct Qwen4Engine::Impl {
         project_dense(head, d.quant, d.scale, d.logits, 7);
         df2::top16<false><<<dim3(128, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
         df2::top16<true><<<dim3(1, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
-        df2::select<<<1, 256, 0, stream>>>(
-            d.logits, d.ids, d.selector, static_cast<const int8_t *>(d.matrix("selector_predecessor.weight").data),
-            static_cast<const int8_t *>(d.matrix("selector_successor.weight").data), d_tokens, vocab);
+        df2::select<<<1, 256, 0, stream>>>(d.logits, d.ids, d.selector,
+                                           static_cast<const int8_t *>(d.matrix("selector_predecessor.weight").data),
+                                           static_cast<const int8_t *>(d.matrix("selector_successor.weight").data),
+                                           d_tokens, vocab, adaptive ? d.norm : nullptr);
         hip_check(hipGetLastError(), "DFlash2 propose");
         hip_check(hipMemcpyAsync(batch + 1, d_tokens + 1, 7 * sizeof(int), hipMemcpyDeviceToHost, stream),
                   "DFlash2 ids");
+        float confidence[7];
+        if (adaptive) {
+            // The selector no longer needs the normalized mask rows.
+            hip_check(hipMemcpyAsync(confidence, d.norm, sizeof(confidence), hipMemcpyDeviceToHost, stream),
+                      "DFlash2 confidence");
+        }
         hip_check(hipStreamSynchronize(stream), "DFlash2 sync");
+        return adaptive ? block_prefix(confidence, limit) : limit;
     }
 
     ~Impl() {
@@ -4896,7 +4909,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     if (!impl_->has_mtp_block || draft_depth <= 0) {
         return generate_ar(prompt_tokens, max_tokens, ignore_eos, on_token);
     }
-    bool use_block = impl_->draft.bank && prompt_tokens.size() < 8192;
+    bool       use_block  = impl_->draft.bank && prompt_tokens.size() < 8192;
+    const bool trim_block = use_block && draft_depth == 7 && impl_->adaptive_block;
 
     GenerationResult res{};
     res.prompt_tokens = int(prompt_tokens.size());
@@ -4925,8 +4939,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     const bool    eligible = draft_depth == 3 && impl_->cfg.parallel == 1 && impl_->cfg.mtp_min_prob == 0 &&
                           !impl_->draft.bank && !impl_->draft_extension.data && impl_->cfg.draft_vocab_limit == 65536 &&
                           impl_->mtp_q4_head.data && !impl_->d_draft_ids;
-    const auto budget =
-        eligible ? draft_budget(std::getenv("GUNGNIR_BUDGET_DRAFT"), res.prompt_tokens) : DraftBudget::Off;
+    const auto budget = trim_block ? DraftBudget::Sequential :
+                        eligible   ? draft_budget(std::getenv("GUNGNIR_BUDGET_DRAFT"), res.prompt_tokens) :
+                                     DraftBudget::Off;
 
     if (!res.stopped_eog && !cancelled) {
         while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
@@ -4943,7 +4958,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const bool copied = !block_cycle && impl_->cfg.mtp_min_prob == 0 && impl_->cfg.draft_vocab_limit == 65536 &&
                                 prompt_draft(seq.token_history, res.prompt_tokens, token, req_depth, batch + 1);
             if (use_block && req_depth > 0) {
-                impl_->propose(pos, batch);
+                depth = impl_->propose(pos, batch, req_depth, trim_block);
             } else if (req_depth > 0 && !copied) {
                 const int limit =
                     impl_->draft_extension.data ? coverage.prefix(res.tokens) : impl_->cfg.draft_vocab_limit;
@@ -5013,7 +5028,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 impl_->save_mtp_hidden(seq, accepted);
             }
             const auto finish = Clock::now();
-            if (budget != DraftBudget::Off && depth > 0) {
+            if (!block_cycle && budget != DraftBudget::Off && depth > 0) {
                 policy.observe_width(depth, accepted, warm ? elapsed_ms(start, finish) : 0.0);
             } else if (!block_cycle && impl_->cfg.mtp_min_prob <= 0.0f && depth == policy.depth()) {
                 policy.observe(accepted, warm ? elapsed_ms(start, finish) : 0.0);

@@ -227,6 +227,13 @@ paired comparison. Investigate deeper speculation on high-acceptance
 spans and activation differences before the first expert split.
 Independent numerical parity and sustained 230 tok/s C4 remain open.
 
+### Phase 27 — [Adaptive deep speculation](phase27.md) (Investigations complete)
+
+Optional adaptive DFlash2 improved aggregate throughput by 8.40% over
+the previous hybrid and tied sequential MTP. Keep the default unchanged.
+Recursive MTP lost on C++. Scheduling remains behind Loom; distinguish
+shortlist omissions from selector misses before widening further.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
