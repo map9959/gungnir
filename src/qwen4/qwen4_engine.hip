@@ -2634,15 +2634,15 @@ struct Qwen4Engine::Impl {
                 src_res_hc ? src_res_hc : d_res_hc, w_norm, nullptr, nullptr, nullptr, d_xn_bf16, n_tokens, rms_eps);
         }
         const bool    packed           = already_normed && pack_hc(w_down, w_up, n_tokens);
-        constexpr int expand_threshold = 40 * 96;
-        if (packed && n_tokens >= expand_threshold) {
+        static_assert(kHCExpandRows == kPackProjectionRows);
+        if (packed && n_tokens >= kHCExpandRows) {
             // The fused gate never materializes its FP32 matrix. Reuse that
             // scratch for one K32-major BF16 copy of the down weights.
             constexpr int tile = 96;
-            static_assert(expand_threshold * sizeof(float) >= kHCDownRows * sizeof(uint16_t));
+            static_assert(kHCExpandRows * sizeof(float) >= kHCDownRows * sizeof(uint16_t));
             hc_expand_q8<kHCDim, kHCDownRows><<<kHCDim * kHCDownRows / 8192, 256, 0, stream>>>(
                 static_cast<const unsigned char *>(w_down.data), reinterpret_cast<uint16_t *>(d_hc_gate));
-            q8_projection<tile, kHCDim, kHCDownRows, true, true>
+            q8_projection<tile, kHCDim, kHCDownRows, true, true, 128>
                 <<<dim3((kHCDownRows + tile - 1) / tile, (n_tokens + tile - 1) / tile), tile * 2, 0, stream>>>(
                     reinterpret_cast<const unsigned char *>(d_hc_gate), d_xn_bf16, d_lo_inj, n_tokens);
         } else if (packed) {
@@ -2655,19 +2655,12 @@ struct Qwen4Engine::Impl {
         }
         hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16, inject_out,
                                                           w_down.rows, n_tokens);
-        if (packed_output) {
-            if (n_tokens == 4096) {
-                gated_prefill<8, true, true, true, true><<<dim3(kDim / 32, n_tokens / 128), 256, 0, stream>>>(
-                    w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
+        if (packed && n_tokens >= kHCExpandRows) {
+            if (packed_output) {
+                expanded_hc_gate<true>(w_up, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens, stream);
             } else {
-                gated_prefill<8, true, true, false, true><<<dim3(kDim / 32, (n_tokens + 127) / 128), 256, 0, stream>>>(
-                    w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
+                expanded_hc_gate<false>(w_up, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens, stream);
             }
-            return;
-        }
-        if (packed && n_tokens >= 4096 && n_tokens % 128 == 0) {
-            gated_prefill<8, true, true, true><<<dim3(kDim / 32, n_tokens / 128), 256, 0, stream>>>(
-                w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
             return;
         }
         if (packed) {
@@ -2762,8 +2755,8 @@ struct Qwen4Engine::Impl {
         const bool pack_ffn = pack_hc(lw.hc_ffn_down_inject, lw.hc_ffn_up, n_tokens);
         const bool defer    = fused && pack_ffn;
         if (defer) {
-            routed_hc_prefill<false><<<n_tokens, 1024, 0, stream>>>(d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm,
-                                                                    d_xn_bf16, n_tokens, nullptr, nullptr, rms_eps);
+            routed_hc_prefill<false, false, 128><<<n_tokens, 1024, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, d_xn_bf16, n_tokens, nullptr, nullptr, rms_eps);
         } else {
             hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
                 d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, nullptr, nullptr, nullptr, d_xn_bf16, n_tokens,
@@ -2824,14 +2817,14 @@ struct Qwen4Engine::Impl {
             dispatch_dense_bf16(lw.sh_down, d_sa_bf16, shared, d_sh_router, n_tokens, 2, stream);
         }
         if (defer) {
-            routed_hc_prefill<true, true>
+            routed_hc_prefill<true, true, 128>
                 <<<n_tokens, 1024, 0, stream>>>(d_res_hc, shared, d_ffn_inject, next->hc_attn_norm, d_xn_bf16, n_tokens,
                                                 d_eo_bf16, d_top_w, rms_eps, d_block_out, d_inject);
             return;
         }
         if (fused) {
-            routed_hc_prefill<<<n_tokens, 1024, 0, stream>>>(d_res_hc, shared, d_inject, next->hc_attn_norm, d_xn_bf16,
-                                                             n_tokens, d_eo_bf16, d_top_w, rms_eps);
+            routed_hc_prefill<true, false, 128><<<n_tokens, 1024, 0, stream>>>(
+                d_res_hc, shared, d_inject, next->hc_attn_norm, d_xn_bf16, n_tokens, d_eo_bf16, d_top_w, rms_eps);
             return;
         }
         prefill_fast::combine_bf16_vec_kernel<<<dim3(1, n_tokens), 256, 0, stream>>>(d_block_out, d_eo_bf16, d_top_w,

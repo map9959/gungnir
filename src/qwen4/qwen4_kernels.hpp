@@ -331,9 +331,11 @@ __global__ __launch_bounds__(256) void hc_grouped_norm_quant_kernel(const float 
     }
 }
 
-// HC prefill consumes 32 consecutive channels per token and K step.
-__device__ __forceinline__ int hc_packed_index(int t, int c, int tokens) {
-    return ((c / 32) * tokens + t) * 32 + c % 32;
+// Group four consecutive K steps per token for expanded HC projections.
+inline constexpr int kHCExpandRows = 40 * 96;
+
+template <int Width = 32> __host__ __device__ constexpr int hc_packed_index(int t, int c, int tokens) {
+    return ((c / Width) * tokens + t) * Width + c % Width;
 }
 
 // Fused HC combine + next sub-block grouped RMSNorm + Q8_1/BF16 quantize!
@@ -425,8 +427,10 @@ __global__ __launch_bounds__(256) void hc_combine_norm_quant_kernel(float * __re
             if (packed) {
                 auto *    dst                                   = reinterpret_cast<uint2 *>(xn_bf16);
                 const int c                                     = s * kDim + tid * 4;
-                dst[hc_packed_index(t, c, n_tokens) / 4]        = make_uint2(a0, a1);
-                dst[hc_packed_index(t, c + 1024, n_tokens) / 4] = make_uint2(c0, c1);
+                const int offset =
+                    n_tokens >= kHCExpandRows ? hc_packed_index<128>(t, c, n_tokens) : hc_packed_index(t, c, n_tokens);
+                dst[offset / 4]                  = make_uint2(a0, a1);
+                dst[offset / 4 + 256 * n_tokens] = make_uint2(c0, c1);
             } else {
                 xb2[tid]       = make_uint2(a0, a1);
                 xb2[tid + 256] = make_uint2(c0, c1);

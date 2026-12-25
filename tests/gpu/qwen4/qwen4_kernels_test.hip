@@ -232,15 +232,15 @@ void test_routed_hc_prefill() {
         if (defer) {
             hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d->residual[0], d->attn, d->prev, d->norm, nullptr,
                                                                 nullptr, nullptr, d->first[0], T, 1e-6f, true);
-            routed_hc_prefill<false>
+            routed_hc_prefill<false, false, 128>
                 <<<T, 1024>>>(d->residual[1], d->attn, d->prev, d->norm, d->first[1], T, nullptr, nullptr, 1e-6f);
         }
         prefill_fast::combine_bf16_vec_kernel<<<dim3(1, T), 256>>>(d->shared[0], d->experts, d->weights, T);
         hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d->residual[0], d->shared[0], d->inject, d->norm, nullptr,
                                                             nullptr, nullptr, d->x[0], T, 1e-6f, true);
         if (defer) {
-            routed_hc_prefill<true, true><<<T, 1024>>>(d->residual[1], d->shared[1], d->inject, d->norm, d->x[1], T,
-                                                       d->experts, d->weights, 1e-6f, d->attn, d->prev);
+            routed_hc_prefill<true, true, 128><<<T, 1024>>>(d->residual[1], d->shared[1], d->inject, d->norm, d->x[1],
+                                                            T, d->experts, d->weights, 1e-6f, d->attn, d->prev);
         } else {
             routed_hc_prefill<<<T, 1024>>>(d->residual[1], d->shared[1], d->inject, d->norm, d->x[1], T, d->experts,
                                            d->weights, 1e-6f);
@@ -248,8 +248,10 @@ void test_routed_hc_prefill() {
         auto result = std::make_unique<Fixture>();
         check_hip(hipMemcpy(result.get(), d, sizeof(Fixture), hipMemcpyDeviceToHost), "routed HC output");
         for (int i = 0; i < T * kHCDim; ++i) {
+            const int a = hc_packed_index(i / kHCDim, i % kHCDim, T);
+            const int b = defer ? hc_packed_index<128>(i / kHCDim, i % kHCDim, T) : a;
             if (!std::isfinite(result->residual[0][i]) || result->residual[0][i] != result->residual[1][i] ||
-                result->x[0][i] != result->x[1][i] || result->first[0][i] != result->first[1][i]) {
+                result->x[0][a] != result->x[1][b] || result->first[0][a] != result->first[1][b]) {
                 throw std::runtime_error("routed HC prefill mismatch");
             }
         }
@@ -2690,7 +2692,19 @@ void test_gated_prefill() {
     check_hip(hipMalloc(&expanded, kHCDim * kHCDownRows * 2), "expanded HC");
     hc_expand_q8<kHCDim, kHCDownRows><<<260, 256>>>(w, expanded);
     check_hip(hipMemset(tmp + count, 0xff, count * sizeof(float)), "poison expanded HC");
-    q8_projection<96, kHCDim, kHCDownRows, true, true>
+    gated_prefill<8, true, true><<<dim3(64, 2), 256>>>(hc, {}, x, xp, ref, rows);
+    for (int t = 0; t < rows; ++t) {
+        for (int c = 0; c < kHCDim; ++c) {
+            packed[(c / 128 * rows + t) * 128 + c % 128] = input[t * kHCDim + c];
+        }
+    }
+    check_hip(hipMemcpy(xp, packed.data(), packed.size() * 2, hipMemcpyHostToDevice), "HC K128");
+    expanded_hc_gate<false>(hc, x, xp, got, rows, nullptr);
+    compare(kDim);
+    prefill_fast::pack_activation_tiles<<<rows, 256>>>(got, ref, rows, kDim);
+    expanded_hc_gate<true>(hc, x, xp, got, rows, nullptr);
+    compare(kDim);
+    q8_projection<96, kHCDim, kHCDownRows, true, true, 128>
         <<<dim3(3, 2), 192>>>(reinterpret_cast<const unsigned char *>(expanded), xp, tmp + count, rows);
     check_hip(hipMemcpy(values.data() + count, tmp + count, count * sizeof(float), hipMemcpyDeviceToHost),
               "expanded down");
