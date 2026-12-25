@@ -41,17 +41,28 @@ operator must still improve the unprofiled workload.
 | GUNG-502 | HC residual and projections | Deferred and routed passes together took 1,174 ms at 32K. Include both output layouts. |
 | GUNG-503 | Decode projections | Width-eight gate/up and down took 10.72 ms per pass. Check actual route distributions. |
 | GUNG-504 | Solo speculation | Measure commits and cost per cycle on held-out prompts. |
-| GUNG-505 | Loom residency and architecture | Separate slab budgets, weights, active storage, caches and unaccounted memory. |
+| GUNG-505 | [Loom residency and architecture](phase24-505.md) | At 32K the allocation difference comprises 1.80 GiB of parameters and 1.43 GiB of other storage. |
 | GUNG-506 | Concurrent speculation and scheduling | Compare changing prompts, mixed tails, graph reuse and rollback. |
 | GUNG-507 | Sparse KV prefill | 1,615 ms at 32K. Preserve masks, query order within reductions and causal boundaries. |
 | GUNG-508 | Packed dense WMMA | 2,190 ms at 32K. Check generated load order and real chunk sizes. |
 | GUNG-509 | FP32 and CPU reference differences | 438/2,112 corrected FP32 positions above 0.001 nats. Preserve fixtures and thresholds. |
 | GUNG-510 | Chunk and batch divergence | Reproduce boundary and slot differences before proposing fixes. |
+| GUNG-511 | GDN convolution and scan | 220 and 642 ms at 32K. Preserve history, state and C16 boundaries. |
+| GUNG-512 | Larger single-stream prefill chunks | Test whether fewer weight passes justify extra workspace. |
 
 The 8K trace attributes 32.60 + 1.98 ms to Q8 weight packing and
 3.96 ms to HC weight expansion. Even removing these calls entirely
 would cover less than a fifth of the native checkpoint gap. Include
 consumer throughput and residency when evaluating a cached layout.
+
+The 33,370-token trace ends with 602 rows costing 317.24 ms, including
+101.59 ms of routed GEMMs. The eight full chunks spent 285–300 ms each
+on routed GEMMs. Test three alternatives: 4,352 rows to absorb the
+short tail at 32K, 6,144 to preserve 2,048-row attention boundaries
+with moderate extra scratch, and 8,192 to process the 8K document in
+one pass. The last shape uses all 65,536 possible routing indices;
+only nonempty tile starts fit in 16 bits. Keep larger shapes isolated
+until exact continuation and memory checks pass.
 
 ## Rejection log
 
