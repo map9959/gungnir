@@ -106,7 +106,7 @@ void test_draft_dense_q5() {
         int8_t      x[kHC * 4096];
         float       d[kHC * 128];
         m4::Control one, four;
-        float       ref[9216], out[9216];
+        float       ref[4 * 9216], out[4 * 9216];
     };
 
     auto host         = std::make_unique<Fixture>();
@@ -163,28 +163,53 @@ void test_draft_dense_q5() {
     m4::project(v, x, d, gpu->ref + 512, &gpu->one);
     draft_q5_kernel<kDim, 2><<<256, 128>>>(x, d, k, out, v, out + 512);
     verify(1024);
+
+    // Packed slots have independent activations, unlike the EH prefix above.
+    for (int i = 0; i < 4 * 4096; ++i) {
+        host->x[i] = int8_t(127 * det(i + 1));
+        if (i % 32 == 0) {
+            host->d[i / 32] = .002f * (2 + det(i + 2));
+        }
+    }
+    check_hip(hipMemcpy(x, host->x, sizeof(host->x), hipMemcpyHostToDevice), "packed draft input");
+    check_hip(hipMemcpy(d, host->d, sizeof(host->d), hipMemcpyHostToDevice), "packed draft scales");
+    m4::project(q, x, d, gpu->ref, &gpu->four);
+    m4::project(k, x, d, gpu->ref + 4 * 8192, &gpu->four);
+    m4::project(v, x, d, gpu->ref + 4 * 8704, &gpu->four);
+    draft_q5_kernel<kDim, 3, 4><<<2304, 128>>>(x, d, q, out, k, out + 4 * 8192, v, out + 4 * 8704);
+    verify(4 * 9216);
+    m4::project(k, x, d, gpu->ref, &gpu->four);
+    m4::project(v, x, d, gpu->ref + 4 * 512, &gpu->four);
+    draft_q5_kernel<kDim, 2, 4><<<256, 128>>>(x, d, k, out, v, out + 4 * 512);
+    verify(4 * 1024);
+    m4::project(wo, x, d, gpu->ref, &gpu->four);
+    draft_q5_kernel<4096, 1, 4><<<kDim / 4, 128>>>(x, d, wo, out);
+    verify(4 * kDim);
+    m4::project(down, x, d, gpu->ref, &gpu->four);
+    draft_q5_kernel<512, 1, 4><<<kDim / 4, 128>>>(x, d, down, out);
+    verify(4 * kDim);
     check_hip(hipFree(gpu), "draft dense free");
 }
 
-void test_hc_draft_q5() {
+template <int T> void test_hc_draft_q5() {
     struct Fixture {
         uint8_t     weights[kHCDownRows * 32 * 176];
-        int8_t      x[kHCDim];
-        float       d[kHCDim / 32];
+        int8_t      x[T * kHCDim];
+        float       d[T * kHCDim / 32];
         m4::Control ctrl;
-        float       lo[2][kHCDownRows];
-        float       xn[kHCDim];
-        int8_t      q[kHCLowRank];
-        float       scales[kHCLowRank / 32];
+        float       lo[2][T * kHCDownRows];
+        float       xn[T * kHCDim];
+        int8_t      q[T * kHCLowRank];
+        float       scales[T * kHCLowRank / 32];
 
         struct Output {
-            float  inject[kHC], mixed[kDim], d[kDim / 32];
-            int8_t codes[kDim];
+            float  inject[T * kHC], mixed[T * kDim], d[T * kDim / 32];
+            int8_t codes[T * kDim];
         } out[2];
     };
 
     auto host         = std::make_unique<Fixture>();
-    host->ctrl.tokens = 1;
+    host->ctrl.tokens = T;
     for (int i = 0; i < int(sizeof(host->weights)); ++i) {
         host->weights[i] = uint8_t(127 * (1 + det(i)));
     }
@@ -192,11 +217,11 @@ void test_hc_draft_q5() {
         const __half scales[] = { __float2half_rn(.00003f * (2 + det(i))), __float2half_rn(.0003f * (2 + det(i + 9))) };
         std::memcpy(host->weights + i * 176, scales, sizeof(scales));
     }
-    for (int i = 0; i < kHCDim; ++i) {
+    for (int i = 0; i < T * kHCDim; ++i) {
         host->x[i]  = int8_t(127 * det(i + 1));
         host->xn[i] = det(i + 3);
     }
-    for (int i = 0; i < kHCDim / 32; ++i) {
+    for (int i = 0; i < T * kHCDim / 32; ++i) {
         host->d[i] = .002f * (2 + det(i + 2));
     }
     Fixture * gpu;
@@ -206,9 +231,13 @@ void test_hc_draft_q5() {
         Matrix w{ gpu->weights, 13, kHCDim, rows };
         check_hip(hipMemset(gpu->lo, 0xff, sizeof(gpu->lo)), "draft HC poison");
         m4::project(w, gpu->x, gpu->d, gpu->lo[0], &gpu->ctrl);
-        hc_draft_down_q5_kernel<<<rows / 4, 128>>>(w, gpu->x, gpu->d, gpu->lo[1]);
+        if constexpr (T == 1) {
+            hc_draft_down_q5_kernel<<<rows / 4, 128>>>(w, gpu->x, gpu->d, gpu->lo[1]);
+        } else {
+            draft_q5_kernel<kHCDim, 1, 4><<<rows / 4, 128>>>(gpu->x, gpu->d, w, gpu->lo[1]);
+        }
         check_hip(hipMemcpy(host->lo, gpu->lo, sizeof(gpu->lo), hipMemcpyDeviceToHost), "draft HC result");
-        for (int i = 0; i < rows; ++i) {
+        for (int i = 0; i < T * rows; ++i) {
             if (!std::isfinite(host->lo[0][i]) || host->lo[0][i] != host->lo[1][i]) {
                 throw std::runtime_error("draft HC down mismatch");
             }
@@ -217,10 +246,10 @@ void test_hc_draft_q5() {
         auto & a = gpu->out[0];
         auto & b = gpu->out[1];
         check_hip(hipMemset(gpu->out, 0xff, sizeof(gpu->out)), "draft mix poison");
-        hc_down_post_kernel<<<1, 256>>>(gpu->lo[0], gpu->q, gpu->scales, nullptr,
-                                        rows == kHCDownRows ? a.inject : nullptr, rows, 1);
-        hc_up_collapse_decode_kernel<13><<<64, 256>>>(up, gpu->q, gpu->scales, gpu->xn, a.mixed, a.codes, a.d, 1);
-        hc_post_up_q8_kernel<1, true><<<64, 256>>>(up, gpu->lo[1], rows, rows == kHCDownRows ? b.inject : nullptr,
+        hc_down_post_kernel<<<T, 256>>>(gpu->lo[0], gpu->q, gpu->scales, nullptr,
+                                        rows == kHCDownRows ? a.inject : nullptr, rows, T);
+        hc_up_collapse_decode_kernel<13><<<64, 256>>>(up, gpu->q, gpu->scales, gpu->xn, a.mixed, a.codes, a.d, T);
+        hc_post_up_q8_kernel<T, true><<<64, 256>>>(up, gpu->lo[1], rows, rows == kHCDownRows ? b.inject : nullptr,
                                                    gpu->xn, b.mixed, b.codes, b.d);
         check_hip(hipMemcpy(host->out, gpu->out, sizeof(gpu->out), hipMemcpyDeviceToHost), "draft mix");
         if (std::memcmp(&host->out[0], &host->out[1], sizeof(a))) {
@@ -3714,7 +3743,8 @@ int main() {
     test_gated_prefill();
     test_iq4nl_embed_hc();
     test_draft_dense_q5();
-    test_hc_draft_q5();
+    test_hc_draft_q5<1>();
+    test_hc_draft_q5<4>();
     test_hc_fused_mix_combine<1>();
     test_hc_fused_mix_combine<2>();
     test_hc_fused_mix_combine<3>();

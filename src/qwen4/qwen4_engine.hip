@@ -2208,7 +2208,10 @@ struct Qwen4Engine::Impl {
             project_kv(lw.wk, d_attn_k);
             project_kv(lw.wv, d_attn_v);
         } else {
-            if (&lw == &mtp_layer && n_tokens == 1 && lw.wq.type == 13 && lw.wk.type == 13 && lw.wv.type == 13) {
+            if (&lw == &mtp_layer && n_tokens == 4 && lw.wq.type == 13 && lw.wk.type == 13 && lw.wv.type == 13) {
+                draft_q5_kernel<kDim, 3, 4><<<(8192 + 512 + 512) / 4, 128, 0, stream>>>(
+                    d_mixed_q8, d_mixed_d, lw.wq, d_qkv_split, lw.wk, d_attn_k, lw.wv, d_attn_v);
+            } else if (&lw == &mtp_layer && n_tokens == 1 && lw.wq.type == 13 && lw.wk.type == 13 && lw.wv.type == 13) {
                 draft_q5_kernel<kDim, 3><<<(8192 + 512 + 512) / 4, 128, 0, stream>>>(
                     d_mixed_q8, d_mixed_d, lw.wq, d_qkv_split, lw.wk, d_attn_k, lw.wv, d_attn_v);
             } else if (n_tokens >= 1 && n_tokens <= 4 && lw.wq.type == 8 && lw.wk.type == 8 && lw.wv.type == 8) {
@@ -2280,6 +2283,8 @@ struct Qwen4Engine::Impl {
         }
         if (is_prefill) {
             project_attention_output(lw.wo, n_tokens);
+        } else if (&lw == &mtp_layer && n_tokens == 4 && lw.wo.type == 13) {
+            draft_q5_kernel<4096, 1, 4><<<kDim / 4, 128, 0, stream>>>(d_out4k_q8, d_out4k_d, lw.wo, d_block_out);
         } else if (&lw == &mtp_layer && n_tokens == 1 && lw.wo.type == 13) {
             draft_q5_kernel<4096><<<kDim / 4, 128, 0, stream>>>(d_out4k_q8, d_out4k_d, lw.wo, d_block_out);
         } else {
@@ -2555,6 +2560,14 @@ struct Qwen4Engine::Impl {
         } else {
             hc_decode_norm_kernel<false><<<dim3(kHC, n_tokens), 512, 0, stream>>>(d_res_hc, nullptr, nullptr, w_norm,
                                                                                   d_xn, d_xn_q8, d_xn_d, rms_eps);
+        }
+        if (n_tokens == 4 && w_down.type == 13 && w_up.type == 13 &&
+            (w_norm == mtp_layer.hc_attn_norm || w_norm == mtp_layer.hc_ffn_norm || w_norm == mtp_hc_head_norm)) {
+            draft_q5_kernel<kHCDim, 1, 4><<<w_down.rows / 4, 128, 0, stream>>>(d_xn_q8, d_xn_d, w_down, d_lo_inj);
+            hc_post_up_q8_kernel<4, true><<<kDim / 32, 256, 0, stream>>>(
+                w_up, d_lo_inj, w_down.rows, has_inject ? d_inject : nullptr, d_xn, d_mixed, d_mixed_q8, d_mixed_d);
+            hip_check(hipGetLastError(), "hc_packed_draft_q5");
+            return;
         }
         dispatch_hc_down_splitk(w_down, d_xn_q8, d_xn_d, d_lo_inj, d_ctrl, d_ctrl4, n_tokens, stream);
         if (w_up.type == 13 && n_tokens == 1) {
@@ -2844,7 +2857,9 @@ struct Qwen4Engine::Impl {
                                                 n_tokens, stream);
             }
         } else if (!joined) {
-            if (&lw == &mtp_layer && n_tokens == 1 && lw.sh_gate.type == 13 && lw.sh_up.type == 13) {
+            if (&lw == &mtp_layer && n_tokens == 4 && lw.sh_gate.type == 13 && lw.sh_up.type == 13) {
+                draft_q5_kernel<kDim, 2, 4><<<256, 128, 0, stream>>>(q, scale, lw.sh_gate, d_sg, lw.sh_up, d_su);
+            } else if (&lw == &mtp_layer && n_tokens == 1 && lw.sh_gate.type == 13 && lw.sh_up.type == 13) {
                 draft_q5_kernel<kDim, 2><<<256, 128, 0, stream>>>(q, scale, lw.sh_gate, d_sg, lw.sh_up, d_su);
             } else {
                 project_dense(lw.sh_gate, q, scale, d_sg, n_tokens);
@@ -2853,7 +2868,9 @@ struct Qwen4Engine::Impl {
             qwen4_silu_mul_quant_kernel<<<(n_tokens * 16 + 7) / 8, 256, 0, stream>>>(d_sg, d_su, d_sa_q8, d_sa_d,
                                                                                      n_tokens * 16);
         }
-        if (&lw == &mtp_layer && n_tokens == 1 && lw.sh_down.type == 13) {
+        if (&lw == &mtp_layer && n_tokens == 4 && lw.sh_down.type == 13) {
+            draft_q5_kernel<512, 1, 4><<<kDim / 4, 128, 0, stream>>>(d_sa_q8, d_sa_d, lw.sh_down, d_so);
+        } else if (&lw == &mtp_layer && n_tokens == 1 && lw.sh_down.type == 13) {
             draft_q5_kernel<512><<<kDim / 4, 128, 0, stream>>>(d_sa_q8, d_sa_d, lw.sh_down, d_so);
         } else if (!grouped || !combine_shared_down(lw.sh_down, n_tokens)) {
             project_dense(lw.sh_down, d_sa_q8, d_sa_d, d_so, n_tokens);

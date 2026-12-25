@@ -684,11 +684,13 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
         float     partial[Rows][4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int      g  = (lane / 4) % 2 + 2 * i;
+            const int g = (lane / 4) % 2 + 2 * i;
             if constexpr (DraftQ5) {
-                static_assert(Rows == 1);
                 const auto * p = static_cast<const unsigned char *>(up.data) + row * 176;
-                partial[0][i]  = hc_draft_partial(p, g, off, act[0][i], scale[0][i]);
+#pragma unroll
+                for (int t = 0; t < Rows; ++t) {
+                    partial[t][i] = hc_draft_partial(p, g, off, act[t][i], scale[t][i]);
+                }
             } else {
                 const auto *   p  = static_cast<const unsigned char *>(up.data) + (row * 8 + g) * 34;
                 const float    dw = q4_half_at(p);
@@ -1255,7 +1257,7 @@ __device__ __forceinline__ void draft_q5_accumulate(Matrix         w,
 
 // Join projections sharing one input (Q/K/V, K/V or gate/up). The loader
 // checks all matrix shapes; output row counts are multiples of four.
-template <int K, int Parts = 1>
+template <int K, int Parts = 1, int Slots = 1>
 __global__ __launch_bounds__(128) void draft_q5_kernel(const int8_t * x,
                                                        const float *  d,
                                                        Matrix         w,
@@ -1279,11 +1281,14 @@ __global__ __launch_bounds__(128) void draft_q5_kernel(const int8_t * x,
             }
         }
     }
-    float acc[1] = {};
-    draft_q5_accumulate<K, 1, 0, K / 512, 1>(w, x, d, row, acc);
-    const float v = q4_wave_sum(acc[0]);
-    if (threadIdx.x % 32 == 0) {
-        out[row] = v;
+    float acc[Slots] = {};
+    draft_q5_accumulate<K, Slots, 0, K / 512, 1>(w, x, d, row, acc);
+#pragma unroll
+    for (int t = 0; t < Slots; ++t) {
+        const float v = q4_wave_sum(acc[t]);
+        if (threadIdx.x % 32 == 0) {
+            out[t * w.rows + row] = v;
+        }
     }
 }
 
