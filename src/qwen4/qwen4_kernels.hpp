@@ -1388,33 +1388,80 @@ __global__ __launch_bounds__(128) void hc_draft_down_q5_kernel(Matrix         w,
     }
 }
 
-// Each activation vector contributes to two adjacent native Q8 rows. Fold
-// the eight tokens into the lanes vacated by the XOR reduction: after
-// masks 16, 8, 4, lane 4*t holds token t's four remaining sub-blocks.
-__global__ __launch_bounds__(128) void hc_down_pair8_kernel(Matrix w,
-                                                            const int8_t * __restrict__ x,
-                                                            const float * __restrict__ scale,
-                                                            float * __restrict__ out) {
-    __shared__ float partial[2][4][8];
-    const int        row = blockIdx.x * 2, lane = threadIdx.x % 32, wave = threadIdx.x / 32;
-    float            acc[2][8] = {};
+// Fold tokens into the lanes vacated by the XOR tree. For eight tokens,
+// masks 16/8/4 leave token t in lanes 4*t..4*t+3. Four tokens need just
+// masks 16/8. Finish the remaining masks within each group in both cases.
+template <int N> __device__ __forceinline__ void hc_fold_tokens(float * acc, float * partial, int lane) {
+    static_assert(N == 4 || N == 8);
+    constexpr int group = 32 / N;
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+        const int half = m / group;
+#pragma unroll
+        for (int t = 0; t < 8; t++) {
+            if (t >= (half ? half : 1)) {
+                continue;
+            }
+            const float a = acc[t], b = acc[t + half];
+            // Select the partner token before exchanging lanes. When half
+            // reaches zero both inputs are the same token.
+            int         other = __float_as_int((lane & m) ? a : b);
+            if (m == 16) {
+                other = __builtin_amdgcn_permlanex16(0, other, 0x76543210, 0xfedcba98, false, false);
+            }
+            if (m == 8) {
+                other = __builtin_amdgcn_mov_dpp(other, 0x128, 15, 15, false);
+            }
+            if (m == 4) {
+                other = __builtin_amdgcn_permlane16(0, other, 0x32107654, 0xba98fedc, false, false);
+            }
+            if (m == 2) {
+                other = __builtin_amdgcn_mov_dpp(other, 0x4e, 15, 15, false);
+            }
+            if (m == 1) {
+                other = __builtin_amdgcn_mov_dpp(other, 0xb1, 15, 15, false);
+            }
+            acc[t] = ((lane & m) ? b : a) + __int_as_float(other);
+        }
+    }
+    if (lane % group == 0) {
+        partial[lane / group] = acc[0];
+    }
+}
+
+// Full native Q8 tiles. At 16 tokens, split into two groups of eight
+// and reuse each activation load for a pair of adjacent weight rows.
+template <int Rows>
+__global__ __launch_bounds__(128) void hc_down_folded_kernel(Matrix w,
+                                                             const int8_t * __restrict__ x,
+                                                             const float * __restrict__ scale,
+                                                             float * __restrict__ out) {
+    static_assert(Rows == 8 || Rows == 12 || Rows == 16);
+    constexpr int    R = Rows == 16 ? 2 : 1, T = Rows == 16 ? 8 : Rows;
+    __shared__ float partial[R][4][T];
+    const int        row = blockIdx.x * R, lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    const int        first = blockIdx.y * T;
+    x += first * kHCDim;
+    scale += first * (kHCDim / 32);
+    out += first * w.rows;
+    float acc[R][T] = {};
 #pragma nounroll
     for (int j = 0; j < 8; j++) {
         const int blk = wave * 64 + j * 8 + lane / 4;
-        uint2     qw[2];
-        float     dw[2];
+        uint2     qw[R];
+        float     dw[R];
 #pragma unroll
-        for (int r = 0; r < 2; r++) {
+        for (int r = 0; r < R; r++) {
             const auto * p = static_cast<const unsigned char *>(w.data) + ((row + r) * 256 + blk) * 34;
             dw[r]          = q4_half_at(p);
             std::memcpy(&qw[r], p + 2 + 8 * (lane % 4), 8);
         }
 #pragma unroll
-        for (int t = 0; t < 8; t++) {
+        for (int t = 0; t < T; t++) {
             const int   g = t * 256 + blk;
             const uint2 v = reinterpret_cast<const uint2 *>(x)[g * 4 + lane % 4];
 #pragma unroll
-            for (int r = 0; r < 2; r++) {
+            for (int r = 0; r < R; r++) {
                 int dot = __builtin_amdgcn_sudot4(true, qw[r].x, true, v.x, 0, false);
                 dot     = __builtin_amdgcn_sudot4(true, qw[r].y, true, v.y, dot, false);
                 acc[r][t] += (dw[r] * scale[g]) * float(dot);
@@ -1422,29 +1469,18 @@ __global__ __launch_bounds__(128) void hc_down_pair8_kernel(Matrix w,
         }
     }
 #pragma unroll
-    for (int r = 0; r < 2; r++) {
-#pragma unroll
-        for (int m = 16; m >= 4; m >>= 1) {
-#pragma unroll
-            for (int t = 0; t < m / 4; t++) {
-                const float a = acc[r][t], b = acc[r][t + m / 4];
-                acc[r][t] = ((lane & m) ? b : a) + __shfl_xor((lane & m) ? a : b, m, 32);
-            }
-        }
-        float s = acc[r][0];
-        s += __shfl_xor(s, 2, 32);
-        s += __shfl_xor(s, 1, 32);
-        if (lane % 4 == 0) {
-            partial[r][wave][lane / 4] = s;
+    for (int r = 0; r < R; r++) {
+        hc_fold_tokens<8>(acc[r], partial[r][wave], lane);
+        if constexpr (T == 12) {
+            hc_fold_tokens<4>(acc[r] + 8, partial[r][wave] + 8, lane);
         }
     }
     __syncthreads();
-    if (wave == 0 && lane < 16) {
-        const int r = lane / 8, t = lane % 8;
+    if (threadIdx.x < R * T) {
+        const int r = threadIdx.x / T, t = threadIdx.x % T;
         out[t * w.rows + row + r] = partial[r][0][t] + partial[r][1][t] + partial[r][2][t] + partial[r][3][t];
     }
 }
-
 // Full tiles expose all token accumulators to the compiler. The caller
 // launches n_tokens / MaxT y tiles, or two overlapping tiles for Tail.
 template <int Type, int MaxT = 4, bool Full = false, bool Tail = false>

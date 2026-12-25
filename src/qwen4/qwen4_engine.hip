@@ -298,12 +298,9 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                 case 7:
                     return full(std::integral_constant<int, 7>{});
                 case 8:
-                    if (w_down.rows % 2 == 0) {
-                        hc_down_pair8_kernel<<<w_down.rows / 2, 128, 0, stream>>>(w_down, x_q8, x_d, out);
-                        hip_check(hipGetLastError(), "hc_down_pair8");
-                        return;
-                    }
-                    return full(std::integral_constant<int, 8>{});
+                    hc_down_folded_kernel<8><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out);
+                    hip_check(hipGetLastError(), "hc_down_folded8");
+                    return;
                 case 9:
                     return full(std::integral_constant<int, 9>{});
                 case 10:
@@ -311,7 +308,9 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                 case 11:
                     return full(std::integral_constant<int, 11>{});
                 case 12:
-                    return full(std::integral_constant<int, 12>{});
+                    hc_down_folded_kernel<12><<<w_down.rows, 128, 0, stream>>>(w_down, x_q8, x_d, out);
+                    hip_check(hipGetLastError(), "hc_down_folded12");
+                    return;
                 case 13:
                 case 14:
                 case 15:
@@ -320,6 +319,11 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                     hip_check(hipGetLastError(), "hc_down_splitk_tail");
                     return;
                 case 16:
+                    if (w_down.rows % 2 == 0) {
+                        hc_down_folded_kernel<16><<<dim3(w_down.rows / 2, 2), 128, 0, stream>>>(w_down, x_q8, x_d, out);
+                        hip_check(hipGetLastError(), "hc_down_folded16");
+                        return;
+                    }
                     return full(std::integral_constant<int, 8>{});
             }
         }
