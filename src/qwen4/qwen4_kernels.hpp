@@ -2717,7 +2717,13 @@ __device__ __forceinline__ void group_rows_with_scratch(const int *    ids,
     const int  expert = active ? ids[i] : 0;
     const int  rank   = active ? atomicAdd(counts + expert, 1) : 0;
     __syncthreads();
-    if (active && rank % 4 == 0) {
+    // Width eight can split a popular expert across two groups. Reserve
+    // both together so consecutive grid rows reuse its projections.
+    if (rows == 8) {
+        if (active && rank == 0) {
+            indices[expert][0] = atomicAdd(total, (counts[expert] + 3) / 4);
+        }
+    } else if (active && rank % 4 == 0) {
         indices[expert][rank / 4] = atomicAdd(total, 1);
     }
     __syncthreads();
@@ -2725,7 +2731,8 @@ __device__ __forceinline__ void group_rows_with_scratch(const int *    ids,
         groups->count = *total;
     }
     if (active) {
-        auto & entry = groups->entries[indices[expert][rank / 4]];
+        const int index = rows == 8 ? indices[expert][0] + rank / 4 : indices[expert][rank / 4];
+        auto &    entry = groups->entries[index];
         if (rank % 4 == 0) {
             entry.id         = expert;
             entry.token_mask = (1u << min(4, counts[expert] - rank)) - 1;
@@ -4032,6 +4039,25 @@ __device__ __forceinline__ void routed_staged_dot(Matrix              w,
     }
 }
 
+// Reduce four rows in the original XOR order. At distances 16 and 8
+// discard the redundant half of each sum and use those lanes for another
+// row. Lanes 0, 8, 16 and 24 end up with rows a, b, c and d respectively.
+__device__ __forceinline__ float routed_reduce_four(float a, float b, float c, float d) {
+    const int lane     = threadIdx.x & 31;
+    auto      half_sum = [=](float x, float y) {
+        const float local = lane < 16 ? x : y, remote = lane < 16 ? y : x;
+        return local + __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(remote), 0x76543210, 0xfedcba98,
+                                                                        false, false));
+    };
+    const float x = half_sum(a, c), y = half_sum(b, d);
+    const float remote = lane & 8 ? x : y;
+    float       v =
+        (lane & 8 ? y : x) + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(remote), 0x128, 15, 15, false));
+    v += __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(v), 0x32107654, 0xba98fedc, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e, 15, 15, false));
+    return v + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1, 15, 15, false));
+}
+
 // Fused Routed MoE Gate + Up + SiLU*mul + Q8_1 Quantize (eliminates d_eg, d_eu DRAM & silu launch!).
 // Mode 0: solo; Mode 1: ExpertUnion fallback; Mode 2: packed ExpertGroups (T=2..16).
 // Grid: dim3(16, max_entries), Block: 256 (8 waves x 4 rows = 32 rows = 1 exact Q8_1 group!).
@@ -4198,14 +4224,24 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
                     }
                 }
             }
-#pragma unroll
-            for (int ri = 0; ri < Rows; ++ri) {
+            if constexpr (Type == 12) {
 #pragma unroll
                 for (int t = 0; t < N; ++t) {
-                    const float g = Single ? qsa_reduce<false>(acc[0][ri][t]) : q4_wave_sum(acc[0][ri][t]);
-                    const float u = Single ? qsa_reduce<false>(acc[1][ri][t]) : q4_wave_sum(acc[1][ri][t]);
-                    if (lane == 0)
-                        sm_val[t][row_index(first + ri)] = (g / (1.0f + expf(-g))) * u;
+                    const float g = routed_reduce_four(acc[0][0][t], acc[0][1][t], acc[0][2][t], acc[0][3][t]);
+                    const float u = routed_reduce_four(acc[1][0][t], acc[1][1][t], acc[1][2][t], acc[1][3][t]);
+                    if (lane % 8 == 0)
+                        sm_val[t][row_index(lane / 8)] = (g / (1.0f + expf(-g))) * u;
+                }
+            } else {
+#pragma unroll
+                for (int ri = 0; ri < Rows; ++ri) {
+#pragma unroll
+                    for (int t = 0; t < N; ++t) {
+                        const float g = Single ? qsa_reduce<false>(acc[0][ri][t]) : q4_wave_sum(acc[0][ri][t]);
+                        const float u = Single ? qsa_reduce<false>(acc[1][ri][t]) : q4_wave_sum(acc[1][ri][t]);
+                        if (lane == 0)
+                            sm_val[t][row_index(first + ri)] = (g / (1.0f + expf(-g))) * u;
+                    }
                 }
             }
         };

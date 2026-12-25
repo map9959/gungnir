@@ -1069,6 +1069,28 @@ void test_router() {
             }
         }
     }
+    // Experts 0..7 have eight through one consumers respectively.
+    int split_ids[64];
+    for (int i = 0; i < 64; ++i) {
+        split_ids[i] = i / 8 + i % 8 < 8 ? i % 8 : 8 + i;
+    }
+    check_hip(hipMemcpy(y, split_ids, sizeof(split_ids), hipMemcpyHostToDevice), "split IDs");
+    group_experts<<<1, 256>>>(y, 8, groups);
+    ExpertGroups split;
+    check_hip(hipMemcpy(&split, groups, sizeof(split), hipMemcpyDeviceToHost), "split groups");
+    if (split.count != 40) {
+        throw std::runtime_error("wrong split group count");
+    }
+    for (int expert = 0; expert < 4; ++expert) {
+        int j = 0;
+        while (j < split.count && split.entries[j].id != expert) {
+            ++j;
+        }
+        if (j + 1 >= split.count || split.entries[j + 1].id != expert || split.entries[j].token_mask != 15 ||
+            split.entries[j + 1].token_mask != (1u << (4 - expert)) - 1) {
+            throw std::runtime_error("split expert groups must be adjacent and full group first");
+        }
+    }
     check_hip(hipFree(groups), "release groups");
     int   prefill_ids[64];
     float prefill_weights[64];
