@@ -27,7 +27,7 @@ struct Buffer {
     }
 };
 
-constexpr int rows = 513, channels = 8192, values = 4096, heads = 32;
+constexpr int rows = 515, channels = 8192, values = 4096, heads = 32;
 constexpr int history_size = channels * 3, state_size = values * 128;
 }  // namespace
 
@@ -111,6 +111,23 @@ int main() try {
             }
         }
         const auto reference = run(0, sigmoid);
+        // The second internal tile reads one, two or three raw V rows. Compare
+        // with an aligned split whose last call needs no internal boundary.
+        for (int length : { 513, 514, 515 }) {
+            const auto whole = run(0, sigmoid, length);
+            const auto split = run(448, sigmoid, length);
+            if (!std::equal(whole.begin(), whole.begin() + length * values, split.begin()) ||
+                !std::equal(whole.begin() + rows * values, whole.end(), split.begin() + rows * values)) {
+                throw std::runtime_error("GDN short internal tile changed output, history or state");
+            }
+            for (int ch = 0; ch < channels; ++ch) {
+                for (int j = 0; j < 3; ++j) {
+                    if (whole[rows * values + ch * 3 + j] != data[(length - 3 + j) * channels + ch]) {
+                        throw std::runtime_error("GDN history lost raw projection rows");
+                    }
+                }
+            }
+        }
         // End the solve after each possible row of a C16 tile. Both sides
         // of the aligned cut must remain above the short-scan threshold.
         for (int tail = 1; tail <= 16; ++tail) {
