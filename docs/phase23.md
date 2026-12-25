@@ -50,6 +50,13 @@ about the kernel until corrected. Link operator evidence here even when
 no production change survives. Revisit a design when its limiting
 condition changes.
 
+### Phase 23 findings
+
+| Experiment | Evidence | Decision and retest condition |
+|---|---|---|
+| GUNG-495: Q8 weight packing alone | All nine variants produced exact packed weights. The best projected saving was 0.22 ms per 8K prompt, under 0.01% of native TTFT. | Keep existing packing. Revisit if a different layout also speeds up the projection that reads it. |
+| GUNG-491: first routed gate/up replay | All five alternatives reproduced the captured outputs but took longer overall than the native 8.042 ms mean. | Reject these five variants. Require a win across the live route mix before testing a new reader in the engine. |
+
 ### Prior findings that constrain this round
 
 | Experiment | Finding | What would justify another test |
