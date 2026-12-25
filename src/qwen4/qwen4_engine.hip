@@ -614,6 +614,7 @@ struct Qwen4Slot {
     bool                 ring_dirty     = false;
     float *              ple_conv_hist  = nullptr;
     std::vector<int32_t> token_history;
+    int                  prompt_size = 0;
     Qwen4LayerState      mtp_state{};
     float *              mtp_h     = nullptr;
     int                  mtp_pos   = 0;
@@ -1741,6 +1742,7 @@ struct Qwen4Engine::Impl {
         auto & seq    = slots.at(slot);
         auto & states = seq.states;
         seq.token_history.clear();
+        seq.prompt_size           = 0;
         seq.mtp_token             = -1;
         seq.mtp_pos               = 0;
         seq.mtp_state.pooled_blks = 0;
@@ -3917,6 +3919,17 @@ struct Qwen4Engine::Impl {
                                  hipMemcpyDeviceToDevice, stream),
                   "save MTP hidden");
     }
+
+    // Lookup bypassed every neural step, so even a first-token miss needs
+    // the anchor KV. The caller saves the final hidden and advances mtp_pos.
+    void fill_copied_prefix(Qwen4Slot & seq, const int32_t * batch, int committed) {
+        for (int i = 0; i < committed; ++i) {
+            if (i) {
+                save_mtp_hidden(seq, i - 1);
+            }
+            run_mtp_kv_fill(seq, batch[i], seq.mtp_pos + i);
+        }
+    }
 };
 
 Qwen4Engine::Qwen4Engine(const EngineConfig & cfg, GGUFFile && gguf, Tokenizer && tok) :
@@ -3988,6 +4001,7 @@ int32_t Qwen4Engine::batch_prefill(int slot, const int32_t * tokens, int count, 
         off += n;
     }
     seq.mtp_token = seq.mtp_h ? seed : -1;
+    seq.prompt_size = int(history.size());
     return seed;
 }
 
@@ -4159,7 +4173,8 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
         const int k   = fin_idx[f];
         out_seeds[k]  = fin_seeds[f];
         auto & seq    = e.slots[spans[k].slot];
-        seq.mtp_token = seq.mtp_h ? fin_seeds[f] : -1;
+        seq.mtp_token   = seq.mtp_h ? fin_seeds[f] : -1;
+        seq.prompt_size = int(seq.token_history.size());
     }
 }
 
@@ -4239,10 +4254,13 @@ int Qwen4Engine::batch_speculate(int slot, int token, int position, int rows, in
     if (!out || !seq.mtp_h || token != seq.mtp_token || rows < 1 || rows > 4 || rows > e.cfg.capacity - position) {
         throw std::invalid_argument("invalid Qwen4 speculative verification");
     }
-    int       batch[4]  = { token };
-    const int req_depth = rows - 1;
+    int        batch[4]  = { token };
+    const int  req_depth = rows - 1;
+    const bool copied    = e.cfg.mtp_min_prob == 0 && e.cfg.draft_vocab_limit == 65536 &&
+                        prompt_draft(seq.token_history, seq.prompt_size, token, req_depth, batch + 1);
     const int actual_depth =
-        (req_depth > 0) ? e.run_mtp_chain(seq, token, seq.mtp_pos, req_depth, e.cfg.draft_vocab_limit, batch + 1) : 0;
+        req_depth && !copied ? e.run_mtp_chain(seq, token, seq.mtp_pos, req_depth, e.cfg.draft_vocab_limit, batch + 1) :
+                               req_depth;
     const int  actual_rows = 1 + actual_depth;
     const bool deferred    = (actual_rows > 1);
     seq.token_history.insert(seq.token_history.end(), batch, batch + actual_rows);
@@ -4265,7 +4283,9 @@ int Qwen4Engine::batch_speculate(int slot, int token, int position, int rows, in
     }
     // Full acceptance leaves the final verified input unseen by blk.40. Fill
     // its KV from the preceding trunk hidden state before advancing the cursor.
-    if (committed == actual_rows) {
+    if (copied) {
+        e.fill_copied_prefix(seq, batch, committed);
+    } else if (committed == actual_rows) {
         if (actual_depth) {
             e.save_mtp_hidden(seq, actual_depth - 1);
         }
@@ -4514,9 +4534,11 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const bool block_cycle = use_block;
             int32_t    batch[8]    = { token };
             int        depth       = req_depth;
+            const bool copied = !block_cycle && impl_->cfg.mtp_min_prob == 0 && impl_->cfg.draft_vocab_limit == 65536 &&
+                                prompt_draft(seq.token_history, res.prompt_tokens, token, req_depth, batch + 1);
             if (use_block && req_depth > 0) {
                 impl_->propose(pos, batch);
-            } else if (req_depth > 0) {
+            } else if (req_depth > 0 && !copied) {
                 depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, impl_->cfg.draft_vocab_limit,
                                              batch + 1, logit_row);
             }
@@ -4559,6 +4581,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             if (use_block) {
                 impl_->warm_draft(pos, accepted + 1);
                 impl_->prefill_mtp_kv(seq, impl_->d_trunk_last, pos, accepted + 1);
+            } else if (copied) {
+                impl_->fill_copied_prefix(seq, batch, accepted + 1);
             } else if (accepted == depth && depth > 0) {
                 impl_->save_mtp_hidden(seq, depth - 1);
                 impl_->run_mtp_kv_fill(seq, batch[depth], seq.mtp_pos + depth);

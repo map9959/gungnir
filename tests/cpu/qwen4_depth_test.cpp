@@ -11,6 +11,27 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    using gungnir::qwen4::prompt_draft;
+    std::vector<int32_t> history;
+    for (int i = 1; i <= 24; ++i) {
+        history.push_back(i);
+    }
+    const auto prefix = history;
+    history.insert(history.end(), { 90000, 7, 8 });
+    history.insert(history.end(), prefix.begin(), prefix.end() - 1);
+    int32_t out[3]{};
+    if (!prompt_draft(history, 27, 24, 3, out) || out[0] != 90000 || out[1] != 7 || out[2] != 8 ||
+        prompt_draft(history, 27, 6, 1, out) || prompt_draft(history, 27, 24, 0, out) ||
+        prompt_draft(history, 26, 24, 3, out) || prompt_draft(history, 28, 24, 1, out)) {
+        throw std::runtime_error("invalid prompt continuation or boundary");
+    }
+    history.insert(history.end(), { 24, 90000, 9, 8 });
+    history.insert(history.end(), prefix.begin(), prefix.end() - 1);
+    if (prompt_draft(history, 54, 24, 2, out) || !prompt_draft(history, 54, 24, 1, out) || out[0] != 90000 ||
+        prompt_draft(history, 0, 24, 1, out)) {
+        throw std::runtime_error("ambiguous or generated continuation");
+    }
+
     DraftDepth policy(3);
     expect(policy, 2);
     policy.observe(2, 30);

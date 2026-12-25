@@ -1,8 +1,37 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <vector>
 
 namespace gungnir::qwen4 {
+
+// Match a generated suffix (including the pending anchor) against the prompt.
+// Require agreement on the entire proposed span; a repeated heading alone
+// cannot disambiguate two different continuations.
+inline bool prompt_draft(const std::vector<int32_t> & history, int prompt, int32_t anchor, int depth, int32_t * out) {
+    constexpr int match = 24;
+    const int     n     = int(history.size());
+    if (depth < 1 || prompt < match + depth || n - prompt < match - 1) {
+        return false;
+    }
+    const int32_t * found = nullptr;
+    for (int i = match - 1; i < prompt; ++i) {
+        if (history[i] != anchor ||
+            !std::equal(history.end() - (match - 1), history.end(), history.begin() + (i - match + 1))) {
+            continue;
+        }
+        const auto * next = history.data() + i + 1;
+        if (i + depth >= prompt || (found && !std::equal(found, found + depth, next))) {
+            return false;
+        }
+        found = next;
+    }
+    if (found) {
+        std::copy_n(found, depth, out);
+    }
+    return found != nullptr;
+}
 
 // Request-local policy. Compare elapsed time / committed tokens, so a cycle
 // committing four tokens carries four times the weight of a miss.
