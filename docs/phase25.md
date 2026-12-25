@@ -37,6 +37,34 @@ and peak residency with the same telemetry as Phase 24.
 | GUNG-520 | Can HC eliminate intermediate writes while preserving FP32 residuals and reduction order? |
 | GUNG-521 | Can C4 amortize predictor and catch-up work across slots? |
 | GUNG-522 | Can exact vocabulary screening reduce passes or survivor cost at narrow and wide verification widths? |
+| GUNG-523 | How much of story step 13's error survives a matched-input head replay with FP32 routing? |
+
+## Fresh Loom controls
+
+Repeat the [Phase 24 HTTP comparison](phase24.md#loom-control-measurements)
+with the same client, model, automatic drafting and admission guards.
+Two full-capacity servers closed the connection during the Paris
+smoke request. Discard both sessions. A fresh launch with a five-second
+pause between readiness and the smoke request passed. The cause is
+unconfirmed. The long and C4 servers passed on the first attempt.
+
+| Workload | Three timed samples (tok/s) | Median |
+|---|---|---:|
+| Short | 97.23 / 98.31 / 98.26 | 98.26 |
+| 2K | 99.885 / 101.730 / 101.565 | 101.565 |
+| 8K prefill | 3,466.84 / 3,468.69 / 3,440.97 | 3,466.84 |
+| 32K prefill | 3,099.65 / 3,091.33 / 3,097.86 | 3,097.86 |
+| 32K essay | 86.69 / 92.46 / 92.35 | 92.35 |
+| Changing-prompt C4 | 218.99 / 224.96 / 218.69 | 218.99 |
+
+The 33,400-token essay had 0/1,024/1,024 cached tokens and
+10.837/10.520/10.532 s TTFT. C4 including warmups recorded 9,583
+decode tokens, 1,314 traversals and 4,657 accepts in 9,483 proposals.
+Long and C4 median power was 84.98/84.99 W. Corresponding peaks
+for device-wide VRAM plus GTT were 29.238/28.954 GiB.
+The full-capacity session reached 29.194 GiB with median power
+84.95 W. Short/2K/32K accepted 948/1,860, 2,259/3,714 and 654/1,266
+including warmups. These totals include different request lengths.
 
 ## Router and shared expert
 
@@ -49,6 +77,29 @@ four. Even removing the entire one-row pair would save under 0.04%
 of total decode time. Also test the last router block's top-eight
 selection and grouping at the common widths. Each microsecond
 saved across all 40 layers is about 0.19% of the average solo cycle.
+
+Graph replay with 32 rotating sets of BF16 router and Q8 shared
+weights. Before timing, compare logits, gate, selected IDs, normalized
+weights, shared codes and scales, reset counters and group membership
+against the separate kernels. Each entry averages the forward and
+reverse medians of 21 samples, five replays per sample, µs/layer.
+At width one only the control launches separate kernels.
+
+| Variant | 1 | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Control | 25.941 | 18.490 | 19.109 | 19.622 | 22.887 |
+| Join width one | 18.315 | 18.482 | 19.109 | 19.620 | 22.911 |
+| Join + DPP maxima and tie selection | 18.214 | 18.502 | 19.123 | 19.630 | 22.901 |
+| Join + unroll all 256 ordered adds | 18.207 | 18.484 | 19.121 | 19.633 | 22.860 |
+| Join + slot masks at widths 2–4 | 18.324 | 18.451 | 19.074 | 19.621 | 22.877 |
+| All three changes with join | 18.224 | 18.453 | 19.105 | 19.609 | 22.895 |
+
+Keep the existing top-eight and grouping algorithms. At width three
+the largest mean reduction is 0.035 µs, about 1.4 µs per pass.
+The shared and router weights alone total 3.28 MB per layer, about
+13.5 µs at 243.5 GB/s. Revisit the routing tail if a different shared
+reader exposes more of it. The join alone saves 0.305 ms per one-row
+pass in this replay. Test on M3 where every generated row uses it.
 
 ## Predicting the next depth from the previous cycle
 
@@ -79,3 +130,37 @@ holdout mean buys under 0.01 ms per cycle. Live multi-hit predictor KV
 can differ from this one-anchor capture. Require evidence on longer
 outputs and include any extra probability or synchronization costs
 before promoting a policy.
+
+## Story replay: output head (GUNG-523)
+
+The [Phase 24 matched-router diagnostic](phase24-509.md#story-first-corrected-fp32-greedy-miss)
+skips the prompt seed when adding to the summary. Its zero-based
+`worst_step=13` is **replay step 14**, position 33 after a 20-token
+prompt. The original native KL there was 0.007734, falling to 0.001868
+with corrected FP32 router scores supplied throughout. Replay step 13
+itself was already below threshold at 0.000389 with matched routes.
+
+In a scratch build of that diagnostic, enable `keep_mixed` in the
+output HC call and copy the normalized vector, Q8 bytes, scales and
+dense logits at position 33. Discard the initial position-32 probe:
+it also read stale normalized storage because the default path skips
+that store. The corrected run reproduced the archived 20-step report
+byte for byte. Requantizing the captured vector reproduced every
+dequantized activation. Replay [the scalar Q6_K decoder](phase18-440.md)
+on all 248,320 rows with double sums and FP32 outputs. Every case
+predicted 324. KL is relative to corrected FP32, in nats.
+
+| Input to scalar head | KL |
+|---|---:|
+| Matched routes, captured Q8 values | 0.001868236 |
+| Matched routes, before Q8 conversion | 0.000336950 |
+| External normalized activation, before conversion | 5.21e−14 |
+| External activation, native per-32 Q8 conversion | 0.000185832 |
+
+The first replay differs from GPU logits by at most 2.87e−6.
+The two normalized inputs already differ by 1.256% relative L2.
+Either substitution alone brings this row below 0.001. The error
+depends on which activation is quantized; the two effects cannot be
+added. A one-row intervention with externally supplied routing does
+not qualify a production precision change. Keep the head, frozen
+fixtures and thresholds unchanged.
