@@ -86,3 +86,27 @@ Decode time fell from 32.821 to 31.950 s (+2.73% throughput). On
 Chinese the extra 38 accepts cost 148 additional verified proposals.
 The same floor [lost 1.18%](phase25-524.md) on the repeated native
 essay. Keep short-prompt defaults unchanged.
+
+**Retain `GUNGNIR_BUDGET_DRAFT=2` as an opt-in.** This selects the
+existing sequential path at any eligible prompt length. The depth
+unit test, `qwen4-kernels` and the 300-ID oracle passed (zero
+prompt-final KL and maximum error). A separate native replay of all
+six prompts matched all 3,072 output IDs with confidence off and on.
+
+Uninstrumented HTTP, rebuilt library in both arms, fresh servers,
+B = `2`, A = unset. All 24 requests reached 512 tokens. Compare means
+within this run; even the control ran faster than in the earlier
+cross-engine test.
+
+| Prompt | B1 | A1 | A2 | B2 | Change |
+|---|---:|---:|---:|---:|---:|
+| C++ | 129.55 | 122.89 | 122.70 | 129.94 | +5.66% |
+| Scheduling | 124.68 | 121.56 | 120.38 | 124.66 | +3.06% |
+| Fiction | 94.17 | 89.89 | 89.92 | 94.21 | +4.77% |
+| French | 93.16 | 89.76 | 89.74 | 93.19 | +3.81% |
+| Chinese | 63.28 | 61.12 | 61.49 | 63.27 | +3.21% |
+| JSON | 109.89 | 107.15 | 107.40 | 109.90 | +2.44% |
+
+Total decode seconds were 31.679 / 32.868 / 32.855 / 31.666.
+Aggregate throughput improved **3.76%**. This is a within-engine
+comparison; it does not establish a lead over Loom.

@@ -16,7 +16,9 @@ int main() {
     if (draft_budget(nullptr, 2048) != DraftBudget::Off || draft_budget(nullptr, 4095) != DraftBudget::Off ||
         draft_budget(nullptr, 4096) != DraftBudget::Sequential || draft_budget("0", 32768) != DraftBudget::Off ||
         draft_budget("1", 23) != DraftBudget::Pair || draft_budget("1", 32768) != DraftBudget::Pair ||
-        draft_budget("", 8192) != DraftBudget::Off || draft_budget("11", 8192) != DraftBudget::Off) {
+        draft_budget("2", 23) != DraftBudget::Sequential || draft_budget("2", 32768) != DraftBudget::Sequential ||
+        draft_budget("20", 23) != DraftBudget::Off || draft_budget("", 8192) != DraftBudget::Off ||
+        draft_budget("11", 8192) != DraftBudget::Off) {
         throw std::runtime_error("draft budget selection");
     }
     using gungnir::qwen4::verification_prefix;

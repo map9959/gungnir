@@ -10,6 +10,9 @@ enum class DraftBudget { Off, Pair, Sequential };
 
 inline DraftBudget draft_budget(const char * option, int prompt_tokens) {
     if (option) {
+        if (option[0] == '2' && !option[1]) {
+            return DraftBudget::Sequential;
+        }
         return option[0] == '1' && !option[1] ? DraftBudget::Pair : DraftBudget::Off;
     }
     return prompt_tokens >= 4096 ? DraftBudget::Sequential : DraftBudget::Off;
