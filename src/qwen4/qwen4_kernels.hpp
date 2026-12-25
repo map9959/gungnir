@@ -183,7 +183,8 @@ __global__ __launch_bounds__(512) void hc_decode_norm_kernel(float * __restrict_
                                                              float * __restrict__ norm,
                                                              int8_t * __restrict__ xn_q8,
                                                              float * __restrict__ xn_d,
-                                                             float eps) {
+                                                             float eps,
+                                                             float * __restrict__ snapshot = nullptr) {
     using Vec = float __attribute__((ext_vector_type(4)));
     __shared__ float tile[kDim];
     __shared__ float partial[8];
@@ -201,7 +202,8 @@ __global__ __launch_bounds__(512) void hc_decode_norm_kernel(float * __restrict_
         for (int i = 0; i < 4; ++i) {
             values[i] = fmaf(gain, update[i], values[i]);
         }
-        __builtin_memcpy(res_hc + pos, &values, sizeof(Vec));
+        // Final heads publish every verification row directly to the hidden-state bank.
+        __builtin_memcpy((snapshot ? snapshot : res_hc) + pos, &values, sizeof(Vec));
     }
     __builtin_memcpy(tile + tid * 4, &values, sizeof(Vec));
     __syncthreads();

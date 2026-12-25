@@ -2403,14 +2403,15 @@ struct Qwen4Engine::Impl {
                            bool          has_inject,
                            bool          combine,
                            int           n_tokens,
-                           bool          keep_mixed = true) {
+                           bool          keep_mixed = true,
+                           float *       snapshot   = nullptr) {
         const bool replay_norm = combine && w_up.type == 8 && n_tokens <= 4;
         if (replay_norm) {
             hc_decode_norm_kernel<true><<<dim3(kHC, n_tokens), 512, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, w_norm, d_xn, d_xn_q8, d_xn_d, rms_eps);
+                d_res_hc, d_block_out, d_inject, w_norm, d_xn, d_xn_q8, d_xn_d, rms_eps, snapshot);
         } else if (combine) {
             hc_decode_norm_kernel<true, false><<<dim3(kHC, n_tokens), 512, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, w_norm, d_xn, d_xn_q8, d_xn_d, rms_eps);
+                d_res_hc, d_block_out, d_inject, w_norm, d_xn, d_xn_q8, d_xn_d, rms_eps, snapshot);
         } else {
             hc_decode_norm_kernel<false><<<dim3(kHC, n_tokens), 512, 0, stream>>>(d_res_hc, nullptr, nullptr, w_norm,
                                                                                   d_xn, d_xn_q8, d_xn_d, rms_eps);
@@ -2425,9 +2426,9 @@ struct Qwen4Engine::Impl {
         if (w_up.type == 8 && n_tokens <= 4) {
             auto launch = [&](auto rows) {
                 hc_post_up_q8_kernel<decltype(rows)::value><<<kDim / 32, 256, 0, stream>>>(
-                    w_up, d_lo_inj, w_down.rows, has_inject ? d_inject : nullptr, replay_norm ? d_res_hc : d_xn,
-                    keep_mixed ? d_mixed : nullptr, d_mixed_q8, d_mixed_d, replay_norm ? w_norm : nullptr,
-                    replay_norm ? d_xn : nullptr);
+                    w_up, d_lo_inj, w_down.rows, has_inject ? d_inject : nullptr,
+                    replay_norm ? (snapshot ? snapshot : d_res_hc) : d_xn, keep_mixed ? d_mixed : nullptr, d_mixed_q8,
+                    d_mixed_d, replay_norm ? w_norm : nullptr, replay_norm ? d_xn : nullptr);
             };
             switch (n_tokens) {
                 case 1:
@@ -3024,21 +3025,22 @@ struct Qwen4Engine::Impl {
             run_hc_mix_decode(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, true, n_tokens);
             run_ffn_decode(lw, n_tokens, !tile && want_logits && deferred_gdn);
 
-            // PLE and the trunk snapshot need the raw update before the next mix.
-            if (i + 1 == n_layers || layers[i + 1].has_ple) {
+            // PLE needs the raw update. Without logits there is no head to publish it.
+            if (i + 1 == n_layers ? !want_logits : layers[i + 1].has_ple) {
                 hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
                     d_res_hc, d_block_out, d_inject, nullptr, nullptr, nullptr, nullptr, nullptr, n_tokens, rms_eps);
             }
         }
 
-        hip_check(hipMemcpyAsync(d_trunk_last, d_res_hc, size_t(n_tokens) * kHCDim * sizeof(float),
-                                 hipMemcpyDeviceToDevice, stream),
-                  "save trunk res_hc");
-
         if (want_logits) {
-            run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, n_tokens);
+            // Publish every verification row: commit may select any accepted prefix.
+            run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, true, n_tokens, false, d_trunk_last);
             // Only deferred speculative graphs consume just winner IDs.
             target_head(n_tokens, deferred_gdn);
+        } else {
+            hip_check(hipMemcpyAsync(d_trunk_last, d_res_hc, size_t(n_tokens) * kHCDim * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream),
+                      "save trunk res_hc");
         }
     }
 
@@ -3235,11 +3237,7 @@ struct Qwen4Engine::Impl {
             run_attention(mtp_layer, seq.mtp_state, host_pos, 1, false, nullptr, 0, d_attn_base + d);
             run_hc_mix_decode(mtp_layer.hc_ffn_norm, mtp_layer.hc_ffn_down_inject, mtp_layer.hc_ffn_up, true, true, 1);
             run_ffn_decode(mtp_layer, 1);
-            hc_combine_norm_quant_kernel<<<dim3(kHC, 1), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, nullptr, nullptr, nullptr, nullptr, nullptr, 1, rms_eps);
-            hip_check(hipMemcpyAsync(seq.mtp_h, d_res_hc, kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
-                      "mtp h_out");
-            run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, false, 1);
+            run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, true, 1, false, seq.mtp_h);
             if (mtp_q4_head.data && !contextual && head_rows_limit == mtp_q4_head.prefix_rows) {
                 if (compute_prob) {
                     dispatch_mtp_q4_0_head_argmax<true>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val, d_amx_idx,

@@ -390,6 +390,24 @@ template <int T> void test_hc_fused_mix_combine() {
                 read(scales, expected_d.size()) != expected_d) {
                 throw std::runtime_error("HC packed low-rank mismatch at width " + std::to_string(T));
             }
+            // A final head owns a separate snapshot. Preserve all verification rows and the source.
+            float * snapshot;
+            check_hip(hipMalloc(&snapshot, expected_res.size()), "HC snapshot");
+            check_hip(hipMemcpy(d_res, h_res.data(), expected_res.size(), hipMemcpyHostToDevice), "HC reset");
+            auto source = read(d_res, expected_res.size());
+            check_hip(hipMemset(snapshot, 0xff, expected_res.size()), "poison snapshot");
+            check_hip(hipMemset(q, 0xff, expected_q.size()), "poison head Q8");
+            check_hip(hipMemset(scales, 0xff, expected_d.size()), "poison head scales");
+            hc_decode_norm_kernel<true>
+                <<<dim3(kHC, T), 512>>>(d_res, d_bo, d_inj, d_wn, inv, xn_q, xn_d, 1e-6f, snapshot);
+            hc_post_up_q8_kernel<T>
+                <<<kDim / 32, 256>>>(mat, d_lo_in, kHCLowRank, nullptr, snapshot, nullptr, q, scales, d_wn, inv);
+            if (read(snapshot, expected_res.size()) != expected_res || read(d_res, source.size()) != source ||
+                read(xn_q, expected_xq.size()) != expected_xq || read(xn_d, expected_xd.size()) != expected_xd ||
+                read(q, expected_q.size()) != expected_q || read(scales, expected_d.size()) != expected_d) {
+                throw std::runtime_error("HC snapshot mismatch");
+            }
+            (void) hipFree(snapshot);
             (void) hipFree(inv);
             (void) hipFree(q);
             (void) hipFree(scales);
