@@ -2,6 +2,29 @@
 #include "qwen4_kernels.hpp"
 
 namespace gungnir::qwen4 {
+// The Q6_K stripe's two planes per lane share one low word and one
+// high word. Read those and the two signed scales at their consumer
+// lanes, avoiding per-plane shuffles. Odd blocks start 2 mod 4.
+struct DownQ6 {
+    unsigned low, high;
+    int8_t   scales[2];
+    float    multiplier;
+
+    __device__ DownQ6(const unsigned char * p, int sub) {
+        low            = q4_packed_at(p + 4 * sub);
+        high           = q4_packed_at(p + 128 + 4 * (sub / 16 * 8 + sub % 8));
+        const auto * s = reinterpret_cast<const int8_t *>(p + 192) + sub / 16 * 8 + sub % 16 / 4;
+        scales[0]      = s[0];
+        scales[1]      = s[4];
+        multiplier     = q4_half_at(p + 208);
+    }
+
+    __device__ unsigned packed(int g) const {
+        const unsigned v = ((low >> (4 * (g / 2 % 2))) & 0x0f0f0f0f) | (((high >> (2 * (g % 4))) & 0x03030303) << 4);
+        return ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    }
+};
+
 // Each lane keeps 16 activation bytes per consumer for the entire stripe.
 // Q5_K splits K between half-waves; Q6_K walks two blocks in order.
 template <int Type, int N, int Rows>
@@ -49,8 +72,9 @@ __device__ __forceinline__ void stream_rows(Matrix                 w,
         float     acc[N]{};
 #pragma unroll
         for (int b = 0; b < blocks; ++b) {
-            const m4::device::Fragment<Type> f(base + (2 * row + lane / F::lanes + b) * F::bytes, sub);
-            float                            sd[N]{}, sm[N]{};
+            using Fragment = std::conditional_t<Type == 14, DownQ6, m4::device::KFragment<13, true>>;
+            const Fragment f(base + (2 * row + lane / F::lanes + b) * F::bytes, sub);
+            float          sd[N]{}, sm[N]{};
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const int g = Type == 14 ? 4 * (sub / 16) + (sub % 16) / 8 + 2 * p : 2 * (sub / 4) + p;
@@ -58,8 +82,8 @@ __device__ __forceinline__ void stream_rows(Matrix                 w,
                 for (int t = 0; t < N; ++t) {
                     const auto & a = x[b][p][t];
                     if constexpr (Type == 14) {
-                        int dot = __builtin_amdgcn_sudot4(true, f.packed(g, sub), true, a.lo, 0, false);
-                        sd[t] += a.scale * float(dot * f.sc(g, sub));
+                        int dot = __builtin_amdgcn_sudot4(true, f.packed(g), true, a.lo, 0, false);
+                        sd[t] += a.scale * float(dot * f.scales[p]);
                     } else {
                         int dot = __builtin_amdgcn_sudot4(false, f.packed(g, 0), true, a.lo, 0, false);
                         dot     = __builtin_amdgcn_sudot4(false, f.packed(g, 1), true, a.hi, dot, false);
@@ -71,7 +95,7 @@ __device__ __forceinline__ void stream_rows(Matrix                 w,
 #pragma unroll
             for (int t = 0; t < N; ++t) {
                 if constexpr (Type == 14) {
-                    acc[t] += f.scale(208) * sd[t];
+                    acc[t] += f.multiplier * sd[t];
                 } else {
                     acc[t] += f.scale(0) * sd[t] - f.scale(2) * sm[t];
                 }

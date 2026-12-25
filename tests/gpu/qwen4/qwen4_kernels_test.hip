@@ -762,11 +762,14 @@ template <int Type> void test_routed_down() {
     constexpr int              bytes   = m4::device::Format<Type>::bytes;
     constexpr int              stride  = kDim * 2 * bytes;
     constexpr int              experts = 16;
-    std::vector<unsigned char> weights(experts * stride);
+    // Exercise word-only Q5_K header alignment and both Q6_K block
+    // alignments. The 210-byte Q6_K stride flips alignment each block.
+    constexpr int              offset  = Type == 14 ? 2 : 4;
+    std::vector<unsigned char> weights(offset + experts * stride);
     for (int i = 0; i < int(weights.size()); ++i) {
         weights[i] = uint8_t(127 * (1 + det(i)));
     }
-    for (int i = 0; i < int(weights.size()); i += bytes) {
+    for (int i = offset; i < int(weights.size()); i += bytes) {
         const __half scales[] = { __float2half_rn(0.0005f * (2 + det(i))), __float2half_rn(0.003f) };
         std::memcpy(weights.data() + i + (Type == 14 ? 208 : 0), scales, Type == 14 ? 2 : 4);
     }
@@ -788,7 +791,7 @@ template <int Type> void test_routed_down() {
     auto *         w     = upload(weights);
     auto *         q     = upload(x);
     auto *         scale = upload(d);
-    Matrix         down{ w, Type, 512, kDim, experts, stride };
+    Matrix         down{ w + offset, Type, 512, kDim, experts, stride };
     ExpertGroups * groups;
     check_hip(hipMalloc(&groups, 2 * sizeof(ExpertGroups)), "down groups");
     std::vector<float> y(2 * 128 * kDim);
