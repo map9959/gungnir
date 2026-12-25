@@ -5356,18 +5356,18 @@ __global__ __launch_bounds__(256) void qsa_score_select_kernel(const float * __r
 
 // Device-parameterized QSA kernels for HIP Graph capture above 2,051 tokens (T=1..4 sequential decode).
 // Pool each block completed in this verification span (up to two for DFlash2).
-__global__ __launch_bounds__(128) void qsa_pool_norm_rope_dev_kernel(const __half * __restrict__ idx_k_cache,
-                                                                     const float * __restrict__ k_norm,
-                                                                     __half * __restrict__ k_blk_cache,
-                                                                     const int * __restrict__ d_base_pos,
-                                                                     int   n_tokens,
-                                                                     float freq_base,
-                                                                     float eps) {
+__device__ __forceinline__ void qsa_pool_norm_rope_dev(const __half * __restrict__ idx_k_cache,
+                                                       const float * __restrict__ k_norm,
+                                                       __half * __restrict__ k_blk_cache,
+                                                       const int * __restrict__ d_base_pos,
+                                                       int   n_tokens,
+                                                       float freq_base,
+                                                       float eps) {
     __shared__ float sm[4], vec[128];
     const int        base_pos  = *d_base_pos;
     const int        first_blk = base_pos / kQSARatio;
     const int        end_blk   = (base_pos + n_tokens) / kQSARatio;
-    const int        b         = first_blk + int(blockIdx.x);
+    const int        b         = first_blk + int(blockIdx.y);
     if (b >= end_blk) {
         return;
     }
@@ -5399,12 +5399,21 @@ __global__ __launch_bounds__(128) void qsa_pool_norm_rope_dev_kernel(const __hal
     k_blk_cache[size_t(b) * kIdxDim + d] = __float2half_rn(out);
 }
 
-__global__ __launch_bounds__(128) void qsa_norm_rope_q_dev_kernel(float * __restrict__ idx_q,
-                                                                  const float * __restrict__ q_norm,
-                                                                  const int * __restrict__ d_base_pos,
-                                                                  int   n_tokens,
-                                                                  float freq_base,
-                                                                  float eps) {
+// The extra CTA column pools completed blocks independently of the query heads.
+// Replay after rollback recomputes the first affected block from the device position.
+__global__ __launch_bounds__(128) void qsa_prepare_indexer_dev_kernel(float * __restrict__ idx_q,
+                                                                      const float * __restrict__ q_norm,
+                                                                      const int * __restrict__ d_base_pos,
+                                                                      int   n_tokens,
+                                                                      float freq_base,
+                                                                      float eps,
+                                                                      const __half * __restrict__ cache,
+                                                                      const float * __restrict__ k_norm,
+                                                                      __half * __restrict__ pooled) {
+    if (blockIdx.x == kIdxHeads) {
+        qsa_pool_norm_rope_dev(cache, k_norm, pooled, d_base_pos, n_tokens, freq_base, eps);
+        return;
+    }
     __shared__ float sm[4], vec[128];
     const int        h = int(blockIdx.x);
     const int        t = int(blockIdx.y);
@@ -5437,7 +5446,7 @@ __global__ __launch_bounds__(128) void qsa_norm_rope_q_dev_kernel(float * __rest
     qp[d] = out;
 }
 
-// Fixed-grid (gridDim.x=64, gridDim.y=T) device-parameterized block scoring for graph capture.
+// A fixed grid covers 9,216 blocks in one pass and strides at longer replay positions.
 __global__ __launch_bounds__(128) void qsa_score_blocks_dev_kernel(const float * __restrict__ idx_q,
                                                                    const __half * __restrict__ k_blk_cache,
                                                                    float * __restrict__ scores,
@@ -5450,38 +5459,15 @@ __global__ __launch_bounds__(128) void qsa_score_blocks_dev_kernel(const float *
     }
     const int base_pos      = *d_base_pos;
     const int complete_blks = (base_pos + n_tokens) / kQSARatio;
-    const int pos           = base_pos + t;
-    const int lane          = int(threadIdx.x) & 31;
-    const int wave          = int(threadIdx.x) >> 5;
-    float4    q_reg[kIdxHeads];
-#pragma unroll
-    for (int h = 0; h < kIdxHeads; ++h) {
-        q_reg[h] = *reinterpret_cast<const float4 *>(idx_q + (size_t(t) * kIdxHeads + h) * kIdxDim + lane * 4);
+    const int complete      = (base_pos + t + 1) / kQSARatio;
+    float *   row           = scores + size_t(t) * score_stride;
+    for (int offset = int(blockIdx.x) * kScoreTile; offset < complete; offset += int(gridDim.x) * kScoreTile) {
+        qsa_score_tile(idx_q, k_blk_cache, row, t, offset, complete);
     }
-    for (int b = int(blockIdx.x) * 4 + wave; b < complete_blks; b += int(gridDim.x) * 4) {
-        if ((b + 1) * kQSARatio > pos + 1) {
-            if (lane == 0) {
-                scores[size_t(t) * score_stride + b] = -INFINITY;
-            }
-            continue;
-        }
-        const __half * kb = k_blk_cache + size_t(b) * kIdxDim;
-        float          k4[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            k4[i] = __half2float(kb[lane * 4 + i]);
-        }
-        float total = 0.0f;
-#pragma unroll
-        for (int h = 0; h < kIdxHeads; ++h) {
-            float d = fmaf(q_reg[h].x, k4[0], fmaf(q_reg[h].y, k4[1], fmaf(q_reg[h].z, k4[2], q_reg[h].w * k4[3])));
-            d       = q4_wave_sum(d);
-            if (lane == 0) {
-                total += fmaxf(d, 0.0f);
-            }
-        }
-        if (lane == 0) {
-            scores[size_t(t) * score_stride + b] = total;
+    // Keep the masked suffix explicit when a later row completes another block.
+    if (blockIdx.x == 0) {
+        for (int b = complete + int(threadIdx.x); b < complete_blks; b += int(blockDim.x)) {
+            row[b] = -INFINITY;
         }
     }
 }
@@ -5720,7 +5706,7 @@ __global__ __launch_bounds__(256) void qwen4_attn_prep_kv_dev_kernel(const float
 }
 
 // Split-KV QSA Sparse GQA Pass 1: fills all 40 CUs even at T=1!
-// Tiles 16 KV tokens in FP16 LDS (16 KiB) with uint4 128-bit loads -> 4x fewer barriers & 8x fewer load ops!
+// Each wave stages one KV token for all eight heads in the CTA.
 // Grid: dim3(num_splits, 2, T), Block: 256 (8 waves = 8 GQA Q heads per KV head).
 __global__ __launch_bounds__(256) void qsa_sparse_splitkv_pass1_dev(const float * __restrict__ q_all,
                                                                     const __half * __restrict__ kc,
@@ -5732,7 +5718,7 @@ __global__ __launch_bounds__(256) void qsa_sparse_splitkv_pass1_dev(const float 
                                                                     int  n_tokens,
                                                                     int  num_splits,
                                                                     bool kv_q8) {
-    constexpr int     BT = 16;
+    constexpr int     BT = 8;
     __shared__ __half ks[BT][256];
     __shared__ __half vs[BT][256];
 
@@ -5771,7 +5757,6 @@ __global__ __launch_bounds__(256) void qsa_sparse_splitkv_pass1_dev(const float 
         for (int base = s_beg; base < s_end; base += BT) {
             const int lim = min(BT, s_end - base);
             if (!kv_q8) {
-                // 16 tokens x 32 uint4s = 512 uint4s / 256 threads = 2 uint4 loads/thread!
                 for (int idx = tid; idx < lim * 32; idx += 256) {
                     const int j   = idx >> 5;
                     const int d8  = (idx & 31) << 3;
@@ -5791,22 +5776,35 @@ __global__ __launch_bounds__(256) void qsa_sparse_splitkv_pass1_dev(const float 
                 }
             }
             __syncthreads();
+            // All lanes get the same score from the XOR tree. Lane j keeps token j's
+            // two exponents, so one pair of vector expf calls covers the tile.
+            float log_alpha = 0.f, log_beta = 0.f;
+#pragma unroll 2
             for (int j = 0; j < lim; ++j) {
                 const __half2 * kp = reinterpret_cast<const __half2 *>(&ks[j][lane * 8]);
-                const __half2 * vp = reinterpret_cast<const __half2 *>(&vs[j][lane * 8]);
                 const float2    k0 = __half22float2(kp[0]), k1 = __half22float2(kp[1]), k2 = __half22float2(kp[2]),
                              k3 = __half22float2(kp[3]);
-                const float2 v0 = __half22float2(vp[0]), v1 = __half22float2(vp[1]), v2 = __half22float2(vp[2]),
-                             v3 = __half22float2(vp[3]);
                 float dot       = fmaf(
                     q[0], k0.x,
                     fmaf(q[1], k0.y,
                                fmaf(q[2], k1.x,
                                     fmaf(q[3], k1.y, fmaf(q[4], k2.x, fmaf(q[5], k2.y, fmaf(q[6], k3.x, q[7] * k3.y)))))));
-                const float score = q4_wave_sum(dot);
+                const float score = qsa_reduce<false>(dot);
                 const float m_new = fmaxf(m_run, score);
-                const float alpha = expf(m_run - m_new);
-                const float beta  = expf(score - m_new);
+                if (lane == j) {
+                    log_alpha = m_run - m_new;
+                    log_beta  = score - m_new;
+                }
+                m_run = m_new;
+            }
+            const float a = expf(log_alpha), b = expf(log_beta);
+            // Replay the original denominator and output recurrences in token order.
+#pragma unroll 2
+            for (int j = 0; j < lim; ++j) {
+                const float     alpha = __shfl(a, j), beta = __shfl(b, j);
+                const __half2 * vp = reinterpret_cast<const __half2 *>(&vs[j][lane * 8]);
+                const float2    v0 = __half22float2(vp[0]), v1 = __half22float2(vp[1]), v2 = __half22float2(vp[2]),
+                             v3   = __half22float2(vp[3]);
                 o[0]              = fmaf(o[0], alpha, beta * v0.x);
                 o[1]              = fmaf(o[1], alpha, beta * v0.y);
                 o[2]              = fmaf(o[2], alpha, beta * v1.x);
@@ -5816,7 +5814,6 @@ __global__ __launch_bounds__(256) void qsa_sparse_splitkv_pass1_dev(const float 
                 o[6]              = fmaf(o[6], alpha, beta * v3.x);
                 o[7]              = fmaf(o[7], alpha, beta * v3.y);
                 l_run             = fmaf(l_run, alpha, beta);
-                m_run             = m_new;
             }
             __syncthreads();
         }

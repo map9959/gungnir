@@ -1222,6 +1222,49 @@ void test_qsa_prefill_scores(int base) {
     (void) hipFree(db);
 }
 
+void test_decode_indexer() {
+    struct Fixture {
+        int    pos;
+        float  q[8 * kIdxHeads * kIdxDim], q_norm[kIdxDim], k_norm[kIdxDim];
+        __half cache[16 * kIdxDim], pooled[4 * kIdxDim];
+    } input{}, ref{}, actual{}, *gpu;
+
+    check_hip(hipMalloc(&gpu, sizeof(Fixture)), "indexer allocation");
+    for (int i = 0; i < kIdxDim; i++) {
+        input.q_norm[i] = det(i);
+        input.k_norm[i] = det(i + 171);
+    }
+    for (int i = 0; i < 8 * kIdxHeads * kIdxDim; i++) {
+        input.q[i] = det(i + 17);
+    }
+    for (int i = 0; i < 16 * kIdxDim; i++) {
+        input.cache[i] = __float2half_rn(det(i + 61));
+    }
+    // Back up over a completed block, then replay up to two completions. Check untouched blocks.
+    for (int pos : { 7, 5, 6, 4 }) {
+        input.pos = pos;
+        for (int rows : { 1, 4, 7, 8 }) {
+            const int first = pos / kQSARatio, count = (pos + rows) / kQSARatio - first;
+            check_hip(hipMemcpy(gpu, &input, sizeof(input), hipMemcpyHostToDevice), "reference inputs");
+            if (count) {
+                qsa_pool_norm_rope_kernel<<<count, kIdxDim>>>(gpu->cache, gpu->k_norm, gpu->pooled, first, count, 1e6f,
+                                                              1e-6f);
+            }
+            qsa_norm_rope_q_kernel<<<dim3(kIdxHeads, rows), kIdxDim>>>(gpu->q, gpu->q_norm, pos, rows, 1e6f, 1e-6f);
+            check_hip(hipMemcpy(&ref, gpu, sizeof(ref), hipMemcpyDeviceToHost), "reference indexer");
+            check_hip(hipMemcpy(gpu, &input, sizeof(input), hipMemcpyHostToDevice), "decode inputs");
+            qsa_prepare_indexer_dev_kernel<<<dim3(kIdxHeads + 1, rows), kIdxDim>>>(
+                gpu->q, gpu->q_norm, &gpu->pos, rows, 1e6f, 1e-6f, gpu->cache, gpu->k_norm, gpu->pooled);
+            check_hip(hipMemcpy(&actual, gpu, sizeof(actual), hipMemcpyDeviceToHost), "decode indexer");
+            if (!std::equal(std::begin(ref.q), std::end(ref.q), actual.q) ||
+                std::memcmp(ref.pooled, actual.pooled, sizeof(ref.pooled))) {
+                throw std::runtime_error("decode query or pooled key mismatch");
+            }
+        }
+    }
+    check_hip(hipFree(gpu), "indexer release");
+}
+
 void test_qsa_topk_selection() {
     // 2,403 tokens -> 600 complete blocks + 3 tail tokens; verify top-512 block selection returns 512*4 + 3 = 2051 exact indices!
     const int          n_kv   = 2403;
@@ -4153,6 +4196,7 @@ int main() {
     test_router();
     test_qsa_prefill_scores(kQSATopK);
     test_qsa_prefill_scores(kQsaLocalBlocks * kQSARatio - 71);
+    test_decode_indexer();
     test_qsa_topk_selection();
     test_mtp_prefill_and_snapshot();
     test_gdn_512_and_qsa_splitkv();

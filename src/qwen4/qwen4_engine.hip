@@ -2553,14 +2553,11 @@ struct Qwen4Engine::Impl {
             qwen4_attn_prep_kv_dev_kernel<<<dim3(18, n_tokens), 256, 0, stream>>>(
                 d_qkv_split + row * 8192, d_attn_k + row * 512, d_attn_v + row * 512, lw.q_norm, lw.k_norm, d_attn_q,
                 st.kc, st.vc, d_pos, cfg.capacity, n_tokens, cfg.kv_q8, freq_base, rms_eps);
-            qsa_pool_norm_rope_dev_kernel<<<(n_tokens + 3) / 4, kIdxDim, 0, stream>>>(
-                st.idx_k_cache, lw.idx_k_norm, st.idx_k_blk, d_pos, n_tokens, freq_base, rms_eps);
             auto * idx_q = d_idx_q + row * kIdxHeads * kIdxDim;
-            qsa_norm_rope_q_dev_kernel<<<dim3(kIdxHeads, n_tokens), kIdxDim, 0, stream>>>(idx_q, lw.idx_q_norm, d_pos,
-                                                                                          n_tokens, freq_base, rms_eps);
-            // Single-row draft steps need more independent waves to cover pooled-key latency.
-            qsa_score_blocks_dev_kernel<<<dim3(n_tokens == 1 ? 512 : 64, n_tokens), 128, 0, stream>>>(
-                idx_q, st.idx_k_blk, d_qsa_scores, d_pos, n_tokens, max_blks);
+            qsa_prepare_indexer_dev_kernel<<<dim3(kIdxHeads + 1, n_tokens), kIdxDim, 0, stream>>>(
+                idx_q, lw.idx_q_norm, d_pos, n_tokens, freq_base, rms_eps, st.idx_k_cache, lw.idx_k_norm, st.idx_k_blk);
+            qsa_score_blocks_dev_kernel<<<dim3(192, n_tokens), 128, 0, stream>>>(idx_q, st.idx_k_blk, d_qsa_scores,
+                                                                                 d_pos, n_tokens, max_blks);
             qsa_select_topk_dev_kernel<<<n_tokens, kQsaSelectThreads, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt,
                                                                                    d_pos, n_tokens, max_blks);
             qsa_sparse_splitkv_pass1_dev<<<dim3(kQsaSplits, 2, n_tokens), 256, 0, stream>>>(
