@@ -1246,9 +1246,6 @@ __global__ __launch_bounds__(128) void hc_draft_down_q5_kernel(Matrix         w,
     }
 }
 
-// The QSA helper implements the same XOR tree with permlane and DPP.
-template <bool Max> __device__ __forceinline__ float qsa_reduce(float x);
-
 // Full tiles expose all token accumulators to the compiler. The caller
 // must launch exactly n_tokens / MaxT y tiles with no tail in this mode.
 template <int Type, int MaxT = 4, bool Full = false>

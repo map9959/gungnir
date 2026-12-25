@@ -35,15 +35,27 @@ over 1/3/10/5 cycles. The draft down projection uses a generic kernel;
 identify it by the following HC post dispatch. Counting only names
 containing `hc_` would miss those 122 calls.
 
+Separately, trace `gungnir-verify-width MODEL 2` (three repetitions,
+six cycles per width). Identify the width by the preceding normalization
+grid's Y dimension. There were 486 sequences of norm → down → post → up
+per width, 468 starting with combine. The table excludes the two other
+combine launches per cycle and all draft work.
+
+| Width | Norm µs | Down µs | Post µs | Up µs | Sum ms/cycle |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 7.242 | 13.913 | 1.675 | 15.963 | 3.142 |
+| 12 | 7.460 | 19.473 | 1.647 | 20.390 | 3.967 |
+| 16 | 7.892 | 20.005 | 1.555 | 19.848 | 3.993 |
+
 ## Scope
 
 | Ticket | Work |
 |---|---|
-| GUNG-442 | Narrow target down projection |
-| GUNG-443 | Narrow target up projection and collapse |
+| [GUNG-442](phase19-442.md) | Ordered DPP wave sums and width-one specialization. Solo +0.116% over 96 outputs. |
+| [GUNG-443](phase19-443.md) | Reuse Q8 slices and group residual reads. Solo +0.36% over 96 outputs. |
 | GUNG-444 | Wide verification, including width eight |
 | GUNG-445 | Residual traffic at producer boundaries |
 | [GUNG-446](phase19-446.md) | Keep split dispatch. Cooperative grid stalled; five alternatives lost with rotating weights. |
 | GUNG-447 | Prefill projections and gating |
-| GUNG-448 | Normalization and quantization |
+| [GUNG-448](phase19-448.md) | Vectorized normalization and packed Q8 stores. Solo +1.14% over 160 outputs. |
 | GUNG-449 | Q5_K draft projections and fused post |

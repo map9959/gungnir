@@ -13,8 +13,8 @@ SELECT id, ns, CASE WHEN family='HC' THEN 'target' ELSE 'draft' END AS phase,
             WHEN instr(name,'hc_up_collapse') THEN 'up'
             WHEN instr(name,'hc_down_splitk') OR instr(name,'hc_draft_down_q5')
               OR instr(name,'project_kernel') THEN 'down'
-            WHEN instr(name,'hc_combine_norm') THEN 'combine + norm'
-            WHEN instr(name,'hc_grouped_norm') THEN 'norm'
+            WHEN instr(name,'hc_combine_norm') OR instr(name,'hc_decode_norm_kernel<true') THEN 'combine + norm'
+            WHEN instr(name,'hc_grouped_norm') OR instr(name,'hc_decode_norm_kernel<false') THEN 'norm'
             ELSE 'unknown' END AS stage
 FROM ordered
 WHERE family='HC' OR (family='draft/catch-up' AND
