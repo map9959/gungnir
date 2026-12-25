@@ -3528,38 +3528,15 @@ __global__ __launch_bounds__(32) void qwen4_output_q8_kernel(const uint8_t * __r
     }
 }
 
-// Append K and V to Q's grid. All three consume the same quantized activation.
-template <int T>
-__global__ __launch_bounds__(128) void qwen4_qkv_gemv_kernel(Matrix         q,
-                                                             Matrix         k,
-                                                             Matrix         v,
-                                                             const int8_t * x,
-                                                             const float *  d,
-                                                             float *        oq,
-                                                             float *        ok,
-                                                             float *        ov) {
-    int row = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
-    if (row >= 8704) {
-        row -= 8704;
-        q  = v;
-        oq = ov;
-    } else if (row >= 8192) {
-        row -= 8192;
-        q  = k;
-        oq = ok;
-    }
-    q4_q8_gemv_row<T, false>(row, q, x, d, oq);
-}
-
-// Both native GDN inputs have 64 complete Q8 groups per row. Issue pairs
+// Native GDN and QKV inputs have 64 complete Q8 groups per row. Issue pairs
 // of iterations independently; keep each lane's eight FMAs in group order.
 template <int T>
-__device__ __forceinline__ void q4_gdn_input_row(const void * data,
-                                                 int          row,
-                                                 int          rows,
-                                                 const int8_t * __restrict__ x,
-                                                 const float * __restrict__ d,
-                                                 float * out) {
+__device__ __forceinline__ void q4_q8_input_row(const void * data,
+                                                int          row,
+                                                int          rows,
+                                                const int8_t * __restrict__ x,
+                                                const float * __restrict__ d,
+                                                float * out) {
     constexpr int groups = kDim / 32;
     const int     lane   = threadIdx.x & 31;
     const int     sub    = lane & 3;
@@ -3594,6 +3571,31 @@ __device__ __forceinline__ void q4_gdn_input_row(const void * data,
     }
 }
 
+// Append K and V to Q's grid. All three consume the same quantized activation.
+template <int T>
+__global__ __launch_bounds__(128) void qwen4_qkv_gemv_kernel(Matrix         q,
+                                                             Matrix         k,
+                                                             Matrix         v,
+                                                             const int8_t * x,
+                                                             const float *  d,
+                                                             float *        oq,
+                                                             float *        ok,
+                                                             float *        ov) {
+    const int  row   = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    const bool kv    = blockIdx.x >= 8192 / 4;
+    const bool value = blockIdx.x >= 8704 / 4;
+    q4_q8_input_row<T>(value ? v.data :
+                       kv    ? k.data :
+                               q.data,
+                       row - (value ? 8704 :
+                              kv    ? 8192 :
+                                      0),
+                       kv ? 512 : 8192, x, d,
+                       value ? ov :
+                       kv    ? ok :
+                               oq);
+}
+
 template <int T, bool GDN = false, bool Combine = false>
 __global__ __launch_bounds__(Combine ? 256 : 128) void qwen4_q8_gemv_kernel(Matrix w,
                                                                             const int8_t * __restrict__ x_q8,
@@ -3609,8 +3611,8 @@ __global__ __launch_bounds__(Combine ? 256 : 128) void qwen4_q8_gemv_kernel(Matr
     int       row  = int(blockIdx.x) * (Combine ? 8 : 4) + wave;
     if constexpr (GDN) {
         const bool tail = blockIdx.x >= 12288 / 4;
-        q4_gdn_input_row<T>(tail ? ba.data : w.data, tail ? row - 12288 : row, tail ? 64 : 12288, x_q8, x_d,
-                            tail ? aux : out);
+        q4_q8_input_row<T>(tail ? ba.data : w.data, tail ? row - 12288 : row, tail ? 64 : 12288, x_q8, x_d,
+                           tail ? aux : out);
     } else {
         q4_q8_gemv_row<T, Combine>(row, w, x_q8, x_d, out, eo, weights, gate);
     }
