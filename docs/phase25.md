@@ -1,5 +1,13 @@
 # Phase 25: Qwen4 decode parity (GUNG-513)
 
+**Result:** Native solo improved 1.84% and changing-prompt HTTP C4
+improved 3.29% against Phase 24. [Matched HTTP](#integrated-qualification-gung-515)
+medians surpassed Loom at 2K, on the 32K essay and at C4, with
+effective prefill parity. Short decode trailed 0.39% and
+[document-only decode](#fresh-document-only-http) trailed 3.10%.
+The [short drafting trials](phase25-524.md) failed to close the
+remaining short gap. Numerical parity remains open.
+
 Start at [Phase 24](phase24.md), qualified tip `23a1a95`. Keep the
 original UD-Q4_K_XL shards, FP16 KV, full Q6_K target with exact
 screening, M4 depth three, 65,536 draft prefix and four predictors.
@@ -71,6 +79,50 @@ The 96-cycle fixed replay committed 645/756/841 tokens per repetition
 at widths 8/12/16. The two warm rates were 231.40/231.43, 201.30/201.37
 and 194.58/194.12 tok/s. These exclude changing prompts and HTTP.
 
+Changing-prompt C4 HTTP, two measured windows per leg, all 16
+valid. Both orders and all four adjacent pairs favored Phase 25:
+**214.841 → 221.905 tok/s (+3.29%)** across the eight leg means.
+
+| Order | First | Second | Third | Fourth |
+|---|---:|---:|---:|---:|
+| ABBA | 212.950 | 220.532 | 222.654 | 219.431 |
+| BAAB | 221.698 | 212.248 | 214.733 | 222.737 |
+
+### Sustained solo generation
+
+Isolate sequential drafting on the combined build. A sets
+`GUNGNIR_BUDGET_DRAFT=0`; B leaves it unset. One engine per leg,
+34,816 capacity, identical lighthouse warmup, reset between requests,
+384 output limit with stop on EOG. All output files matched byte
+for byte. Use decode after the first token, excluding prefill.
+
+| Prompt | Outputs | A1 / B1 / B2 / A2 tok/s | Change | Cycles |
+|---|---:|---|---:|---:|
+| French, 8,159 tokens | 384 | 87.115 / 85.891 / 88.469 / 88.180 | −0.53% | 200 → 192 |
+| Essay, 33,389 | 384 | 93.781 / 98.441 / 100.779 / 97.192 | +4.32% | 182 → 172 |
+| Document, 33,370 | 347 | 102.084 / 108.439 / 109.340 / 105.942 | +4.69% | 147 → 140 |
+
+Both English prompts improved in each pair. The French pairs
+disagreed: the new policy verified 435 instead of 388 proposals.
+Fewer cycles alone do not guarantee a speedup.
+
+### Fresh document-only HTTP
+
+Repeat the [Phase 24 diagnostic](phase24.md#document-only-32k-control)
+without the essay instruction. Use three fresh servers each, order
+Gungnir/Loom, Loom/Gungnir, Gungnir/Loom. All six requests generated
+128 tokens. Loom reported zero cache hits, Gungnir no cache count.
+
+| Engine | Prompt tokens | TTFT (s) | Decode tok/s | Median |
+|---|---:|---|---|---:|
+| Gungnir | 33,370 | 10.522 / 10.799 / 10.561 | 109.80 / 108.23 / 109.81 | 109.80 |
+| Loom | 33,381 | 10.996 / 11.015 / 11.033 | 108.63 / 113.61 / 113.31 | 113.31 |
+
+Gungnir returned first text sooner in every pair. Its median decode
+rate trailed by 3.10%, with one pair reversing. The longer native
+continuation above compares two Gungnir policies. It cannot establish
+parity with Loom on this separate workload.
+
 ### Correctness
 
 * 43/43 CTests passed. Six frozen checks matched 1,016/1,016 IDs,
@@ -86,6 +138,27 @@ and 194.58/194.12 tok/s. These exclude changing prompts and HTTP.
   [Independent CPU parity](phase24.md) remains open. Loom does not
   expose equivalent forced-ID full-vocabulary logits for ranking.
 
+### Decode profiles
+
+Run separate `rocprofv3` trace and `FETCH_SIZE` passes, matching IDs,
+symbols and grids. [Solo](../scripts/qwen4_solo.sql) matched all 13,957
+dispatches. The same 19 cycles as Phase 24 took 19.163 vs 19.528 ms
+of summed device work per cycle. Dense remained at 6.116 ms. Routed
+gate/up took 3.870, down 2.348, HC 2.181, draft and catch-up 1.432,
+target head 1.071 and GDN 0.476 ms. The respective raw fetch readings
+including dense were 686.41, 399.46, 247.95, 194.90, 133.34, 119.39
+and 35.26 MB/cycle. These counters undercount known payloads; avoid
+using them as DRAM bandwidth.
+
+[Wide replay](../scripts/qwen4_wide.sql), six passes per width.
+Target-only kernel sums in ms, excluding drafting and rollback:
+
+| Width | Phase 24 | Phase 25 | Gate/up | Down | Wide WMMA | GDN recurrence | Head |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 25.054 | 23.863 | 6.402 | 3.715 | 6.782 | 1.398 | 1.217 |
+| 12 | 33.638 | 31.924 | 10.536 | 5.198 | 7.246 | 1.533 | 2.008 |
+| 16 | 38.480 | 36.515 | 13.303 | 6.212 | 7.252 | 1.637 | 2.056 |
+
 ## Investigations
 
 | Ticket | Question |
@@ -100,6 +173,7 @@ and 194.58/194.12 tok/s. These exclude changing prompts and HTTP.
 | GUNG-521 | Can C4 amortize predictor and catch-up work across slots? |
 | GUNG-522 | Can exact vocabulary screening reduce passes or survivor cost at narrow and wide verification widths? |
 | GUNG-523 | How much of story replay step 14's error survives a matched-input head replay with FP32 routing? |
+| GUNG-524 | [Does sequential drafting generalize to shorter prompts after integration?](phase25-524.md) |
 
 ## Retained changes and rejections
 
