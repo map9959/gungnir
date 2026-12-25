@@ -866,7 +866,10 @@ struct Qwen4Engine::Impl {
     int32_t *     extension_ids    = nullptr;
     TargetScreen  screen{};
 
-    hipStream_t    stream        = nullptr;
+    hipStream_t    stream       = nullptr;
+    hipStream_t    index_stream = nullptr;
+    hipEvent_t     index_ready  = nullptr;
+    hipEvent_t     index_done   = nullptr;
     TileGraph      tile_graphs[32]{};
     TileGraph      draft_graphs[32]{};
     unsigned       last_dense_mask        = 0;
@@ -1030,6 +1033,9 @@ struct Qwen4Engine::Impl {
         slots.resize(cfg.parallel);
         hip_check(hipStreamCreate(&stream), "hipStreamCreate");
 
+        hip_check(hipStreamCreateWithFlags(&index_stream, hipStreamNonBlocking), "index stream");
+        hip_check(hipEventCreateWithFlags(&index_ready, hipEventDisableTiming), "index input");
+        hip_check(hipEventCreateWithFlags(&index_done, hipEventDisableTiming), "index output");
         rms_eps             = static_cast<float>(gguf.kv_double("qwen4exp.attention.layer_norm_rms_epsilon", 1.0e-6));
         freq_base           = static_cast<float>(gguf.kv_double("qwen4exp.rope.freq_base", 10000000.0));
         vocab               = int(gguf.tensor("token_embd.weight").dims[1]);
@@ -1827,6 +1833,15 @@ struct Qwen4Engine::Impl {
             (void) hipStreamSynchronize(stream);
             (void) hipStreamDestroy(stream);
         }
+        if (index_stream) {
+            (void) hipStreamDestroy(index_stream);
+        }
+        if (index_ready) {
+            (void) hipEventDestroy(index_ready);
+        }
+        if (index_done) {
+            (void) hipEventDestroy(index_done);
+        }
         for (int b = 0; b < 2; ++b) {
             if (ple_uploaded[b]) {
                 (void) hipEventDestroy(ple_uploaded[b]);
@@ -2273,7 +2288,8 @@ struct Qwen4Engine::Impl {
                        bool                      is_prefill,
                        const DecodeTile *        tile        = nullptr,
                        int                       layer       = 0,
-                       const int *               dev_pos_ptr = nullptr) {
+                       const int *               dev_pos_ptr = nullptr,
+                       bool                      fork_index  = false) {
         const int * d_pos     = dev_pos_ptr ? dev_pos_ptr : d_attn_base;
         bool        sparse    = false;
         auto        row_state = [&](int r) -> Qwen4LayerState & {
@@ -2285,7 +2301,13 @@ struct Qwen4Engine::Impl {
             dispatch_dense_bf16(lw.idx_k_proj, d_mixed_bf16, d_idx_k, nullptr, n_tokens, 0, stream);
             qsa_store_k_kernel<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, st.idx_k_cache, base_pos, n_tokens);
         } else {
-            project_bf16(lw.idx_k_proj, d_mixed, d_idx_k, n_tokens);
+            // Index K reads FP32 while QKV reads the quantized copy.
+            if (fork_index) {
+                hip_check(hipEventRecord(index_ready, stream), "index input");
+                hip_check(hipStreamWaitEvent(index_stream, index_ready, 0), "fork index");
+            }
+            auto index = fork_index ? index_stream : stream;
+            dispatch_bf16_projection(lw.idx_k_proj, d_mixed, d_idx_k, n_tokens, index);
             if (tile) {
                 IndexCaches idx{};
                 for (int r = 0; r < n_tokens; ++r) {
@@ -2295,7 +2317,10 @@ struct Qwen4Engine::Impl {
                 store_index_rows<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, idx, d_pos);
             } else {
                 sparse = base_pos + n_tokens > kQSATopK + kQSARatio - 1;
-                qsa_store_k_dev_kernel<<<n_tokens, kIdxDim, 0, stream>>>(d_idx_k, st.idx_k_cache, d_pos, n_tokens);
+                qsa_store_k_dev_kernel<<<n_tokens, kIdxDim, 0, index>>>(d_idx_k, st.idx_k_cache, d_pos, n_tokens);
+            }
+            if (fork_index) {
+                hip_check(hipEventRecord(index_done, index_stream), "finish index");
             }
         }
 
@@ -2356,6 +2381,9 @@ struct Qwen4Engine::Impl {
                 project_dense(lw.wq, d_mixed_q8, d_mixed_d, d_qkv_split, n_tokens);
                 project_dense(lw.wk, d_mixed_q8, d_mixed_d, d_attn_k, n_tokens);
                 project_dense(lw.wv, d_mixed_q8, d_mixed_d, d_attn_v, n_tokens);
+            }
+            if (fork_index) {
+                hip_check(hipStreamWaitEvent(stream, index_done, 0), "join index");
             }
             if (sparse) {
                 project_bf16(lw.idx_q_proj, d_mixed, d_idx_q, n_tokens);
@@ -3381,7 +3409,9 @@ struct Qwen4Engine::Impl {
                 }
                 project_block_output(lw.ssm_out, n_tokens);
             } else {
-                run_attention(lw, states[i], base_pos, n_tokens, false, tile, i);
+                const bool fork_index = !tile && want_logits && deferred_gdn && n_tokens >= 2 && n_tokens <= 4 &&
+                                        lw.wq.type == 8 && lw.wk.type == 8 && lw.wv.type == 8;
+                run_attention(lw, states[i], base_pos, n_tokens, false, tile, i, nullptr, fork_index);
             }
 
             run_hc_mix_decode(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, true, n_tokens);
