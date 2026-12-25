@@ -3256,9 +3256,9 @@ void test_deferred_gdn_commit() {
             qwen4_gdn_conv_norm_kernel<8><<<64, 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4,
                                                        def_s[0].conv + size_t(l) * c_sz, nullptr, l_c, width, false,
                                                        eps);
-            qwen4_gdn_recur_sigmoid_quant_kernel<8><<<32, 512>>>(l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32,
-                                                                 d_nw + l * 128, def_s[0].gdn + size_t(l) * g_sz,
-                                                                 nullptr, d_oq8_d, d_od_d, width, false, eps, ring);
+            qwen4_gdn_recur_sigmoid_quant_kernel<8, 1024>
+                <<<32, 1024>>>(l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32, d_nw + l * 128,
+                               def_s[0].gdn + size_t(l) * g_sz, nullptr, d_oq8_d, d_od_d, width, false, eps, ring);
             std::vector<int8_t> qr(width * 4096), qd(width * 4096);
             std::vector<float>  dr(width * 128), dd(width * 128);
             check_hip(hipMemcpy(qr.data(), d_oq8_r, qr.size(), hipMemcpyDeviceToHost), "qr");
@@ -3345,11 +3345,11 @@ void test_deferred_gdn_commit() {
                                                         ref_s[s].conv + size_t(l) * c_sz,
                                                         (widths[s] > 1) ? (d_conv_bak + size_t(l) * 7 * c_sz) : nullptr,
                                                         l_c + size_t(roff) * 8192, widths[s], true, eps);
-                qwen4_gdn_recur_sigmoid_quant_kernel<<<32, 512>>>(
-                    l_c + size_t(roff) * 8192, l_qkv + size_t(roff) * 12288, l_ba + size_t(roff) * 64, d_dt + l * 32,
-                    d_da + l * 32, d_nw + l * 128, ref_s[s].gdn + size_t(l) * g_sz,
-                    (widths[s] > 1) ? (d_gdn_bak + size_t(l) * 7 * g_sz) : nullptr, d_oq8_r + size_t(roff) * 4096,
-                    d_od_r + size_t(roff) * 128, widths[s], true, eps);
+                qwen4_gdn_recur_sigmoid_quant_kernel<4, 1024>
+                    <<<32, 1024>>>(l_c + size_t(roff) * 8192, l_qkv + size_t(roff) * 12288, l_ba + size_t(roff) * 64,
+                                   d_dt + l * 32, d_da + l * 32, d_nw + l * 128, ref_s[s].gdn + size_t(l) * g_sz,
+                                   (widths[s] > 1) ? (d_gdn_bak + size_t(l) * 7 * g_sz) : nullptr,
+                                   d_oq8_r + size_t(roff) * 4096, d_od_r + size_t(roff) * 128, widths[s], true, eps);
                 if (acc_c[cyc][s] < widths[s]) {
                     SnapshotTable tab{};
                     tab.n_gdn       = 1;

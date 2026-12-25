@@ -3323,7 +3323,7 @@ struct Qwen4Engine::Impl {
                         qwen4_gdn_conv_norm_kernel<<<64, 128, 0, stream>>>(qkv_buf, lw.conv_w, states[i].conv_hist,
                                                                            nullptr, conv_buf, n_tokens, upd, rms_eps);
                     }
-                    qwen4_gdn_recur_sigmoid_quant_kernel<<<32, 512, 0, stream>>>(
+                    qwen4_gdn_recur_sigmoid_quant_kernel<4, 1024><<<32, 1024, 0, stream>>>(
                         conv_buf, qkv_buf, ba_buf, lw.dt_bias, lw.decay_a, lw.ssm_norm, states[i].gdn_state, nullptr,
                         d_out4k_q8, d_out4k_d, n_tokens, upd, rms_eps, states[i].ring);
                 }

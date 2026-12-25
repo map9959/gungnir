@@ -4332,24 +4332,25 @@ __global__ __launch_bounds__(128) void grouped_projection(Matrix               w
 }
 
 // Kernel 2: 0-spill float4-coalesced cooperative GDN Recurrence + RMSNorm + SIGMOID(z) gate + Q8_1 quantize!
-// 32 blocks (1 per value head) x 512 threads (16 waves = 8 V-cols/wave, float4 s[8] = 32 VGPRs/lane).
+// One block per value head. The narrow solo grid doubles waves per head to expose more independent columns.
 // Supports deferred ring folding in registers + lazy base-state flush when rc >= kGdnLazyFlushMin (5),
 // eliminating 63-755 MB/pass FP32 snapshots and 524 us rollback copies with 0-ULP exact parity.
-template <int Width = 4, typename History>
-__global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(const float * __restrict__ conv_out,
-                                                                               const float * __restrict__ qkv_gate,
-                                                                               const float * __restrict__ beta_alpha,
-                                                                               const float * __restrict__ dt_bias,
-                                                                               const float * __restrict__ decay_a,
-                                                                               const float * __restrict__ ssm_norm,
-                                                                               History history,
-                                                                               float * __restrict__ state_snap,
-                                                                               int8_t * __restrict__ out_q8,
-                                                                               float * __restrict__ out_d,
-                                                                               int        n_tokens,
-                                                                               bool       update_state,
-                                                                               float      eps,
-                                                                               GDNRingRef ring = {}) {
+template <int Width = 4, int Threads = 512, typename History>
+__global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmoid_quant_kernel(
+    const float * __restrict__ conv_out,
+    const float * __restrict__ qkv_gate,
+    const float * __restrict__ beta_alpha,
+    const float * __restrict__ dt_bias,
+    const float * __restrict__ decay_a,
+    const float * __restrict__ ssm_norm,
+    History history,
+    float * __restrict__ state_snap,
+    int8_t * __restrict__ out_q8,
+    float * __restrict__ out_d,
+    int        n_tokens,
+    bool       update_state,
+    float      eps,
+    GDNRingRef ring = {}) {
     constexpr bool independent = std::is_same_v<History, GDNHistories>;
     constexpr bool multi_span  = std::is_same_v<History, GDNMultiSpan>;
     constexpr int  MaxT        = independent ? 1 : Width;
@@ -4403,19 +4404,23 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
     __shared__ float             g_s[MaxT], b_s[MaxT];
     __shared__ float             sm_rms[MaxT][4];
 
-    const int h    = int(blockIdx.x);   // 0..31
-    const int kh   = h & 15;            // 0..15
-    const int tid  = int(threadIdx.x);  // 0..511
-    const int wid  = tid >> 5;          // 0..15
-    const int lane = tid & 31;          // 0..31 (owns K-dims [lane*4 .. lane*4+3])
+    const int h    = int(blockIdx.x);  // 0..31
+    const int kh   = h & 15;           // 0..15
+    const int tid  = int(threadIdx.x);
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;  // 0..31 (owns K-dims [lane*4 .. lane*4+3])
 
-    if (tid < 128) {
-        for (int t = 0; t < n_tokens; ++t) {
-            const float * row = conv_out + size_t(t) * 8192;
-            q_s[t][tid]       = row[kh * 128 + tid];
-            k_s[t][tid]       = row[2048 + kh * 128 + tid];
-            v_s[t][tid]       = row[4096 + h * 128 + tid];
-        }
+    // Assign four waves per token for staging and output. Each wave still
+    // reduces its original 32 channels; the state updates stay sequential.
+    static_assert(Threads == 512 || Threads == 1024);
+    constexpr int Columns = 128 / (Threads / 32);
+    const int     channel = tid % 128;
+    const int     group   = channel >> 5;
+    for (int t = tid / 128; t < n_tokens; t += Threads / 128) {
+        const float * row = conv_out + size_t(t) * 8192;
+        q_s[t][channel]   = row[kh * 128 + channel];
+        k_s[t][channel]   = row[2048 + kh * 128 + channel];
+        v_s[t][channel]   = row[4096 + h * 128 + channel];
     }
     if (tid < n_tokens) {
         const float beta_raw  = beta_alpha[size_t(tid) * 64 + h];
@@ -4430,12 +4435,12 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
     __syncthreads();
 
     float4 *  sp_base = reinterpret_cast<float4 *>(state + size_t(h) * 128 * 128);
-    const int c0      = wid * 8;
+    const int c0      = wid * Columns;
 
-    // Phase 1: Pure coalesced 128-bit float4 read burst (entire 64 KiB head into 32 VGPRs/lane).
-    float4 s[8];
+    // Phase 1: Pure coalesced 128-bit float4 read burst (entire 64 KiB head into registers).
+    float4 s[Columns];
 #pragma unroll
-    for (int ci = 0; ci < 8; ++ci) {
+    for (int ci = 0; ci < Columns; ++ci) {
         s[ci] = sp_base[size_t(c0 + ci) * 32 + lane];
     }
 
@@ -4451,7 +4456,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
             const float   g  = rg_base[size_t(r) * 64];
             const float   b  = rg_base[size_t(r) * 64 + 32];
 #pragma unroll
-            for (int ci = 0; ci < 8; ++ci) {
+            for (int ci = 0; ci < Columns; ++ci) {
                 s[ci].x *= g;
                 s[ci].y *= g;
                 s[ci].z *= g;
@@ -4467,7 +4472,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
         }
         if (!update_state && rc >= kGdnLazyFlushMin) {
 #pragma unroll
-            for (int ci = 0; ci < 8; ++ci) {
+            for (int ci = 0; ci < Columns; ++ci) {
                 sp_base[size_t(c0 + ci) * 32 + lane] = s[ci];
             }
             if (tid == 0) {
@@ -4483,7 +4488,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
         const float  g  = g_s[0];
         const float  b  = b_s[0];
 #pragma unroll
-        for (int ci = 0; ci < 8; ++ci) {
+        for (int ci = 0; ci < Columns; ++ci) {
             const int col = c0 + ci;
             s[ci].x *= g;
             s[ci].y *= g;
@@ -4507,7 +4512,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
             const float  g  = g_s[t];
             const float  b  = b_s[t];
 #pragma unroll
-            for (int ci = 0; ci < 8; ++ci) {
+            for (int ci = 0; ci < Columns; ++ci) {
                 const int col = c0 + ci;
                 s[ci].x *= g;
                 s[ci].y *= g;
@@ -4530,7 +4535,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
                 float4 * sd =
                     reinterpret_cast<float4 *>(state_snap + size_t(t) * 32 * 128 * 128 + size_t(h) * 128 * 128);
 #pragma unroll
-                for (int ci = 0; ci < 8; ++ci) {
+                for (int ci = 0; ci < Columns; ++ci) {
                     sd[size_t(c0 + ci) * 32 + lane] = s[ci];
                 }
             }
@@ -4540,7 +4545,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
     // Phase 3: Pure coalesced 128-bit float4 write burst.
     if (update_state) {
 #pragma unroll
-        for (int ci = 0; ci < 8; ++ci) {
+        for (int ci = 0; ci < Columns; ++ci) {
             sp_base[size_t(c0 + ci) * 32 + lane] = s[ci];
         }
         if (r_cnt && rc > 0 && tid == 0) {
@@ -4549,30 +4554,26 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_recur_sigmoid_quant_kernel(c
     }
     __syncthreads();
 
-    if (tid < 128) {
-        for (int t = 0; t < n_tokens; ++t) {
-            const float sq = raw_s[t][tid];
-            const float ss = q4_wave_sum(sq * sq);
-            if (lane == 0) {
-                sm_rms[t][wid] = ss;
-            }
+    for (int t = tid / 128; t < n_tokens; t += Threads / 128) {
+        const float sq = raw_s[t][channel];
+        const float ss = q4_wave_sum(sq * sq);
+        if (lane == 0) {
+            sm_rms[t][group] = ss;
         }
     }
     __syncthreads();
 
-    if (tid < 128) {
-        const float nw = ssm_norm[tid];
-        for (int t = 0; t < n_tokens; ++t) {
-            const float sq  = raw_s[t][tid];
-            const float inv = rsqrtf((sm_rms[t][0] + sm_rms[t][1] + sm_rms[t][2] + sm_rms[t][3]) / 128.0f + eps);
-            const float zv  = qkv_gate[size_t(t) * 12288 + 8192 + h * 128 + tid];
-            const float out = ((sq * inv) * nw) * (1.0f / (1.0f + expf(-zv)));
-            const float mx  = q4_wave_max(fabsf(out));
-            const float d_q = mx / 127.0f;
-            out_q8[size_t(t) * 4096 + h * 128 + tid] = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(out / d_q));
-            if (lane == 0) {
-                out_d[size_t(t) * 128 + h * 4 + wid] = __half2float(__float2half_rn(d_q));
-            }
+    for (int t = tid / 128; t < n_tokens; t += Threads / 128) {
+        const float nw  = ssm_norm[channel];
+        const float sq  = raw_s[t][channel];
+        const float inv = rsqrtf((sm_rms[t][0] + sm_rms[t][1] + sm_rms[t][2] + sm_rms[t][3]) / 128.0f + eps);
+        const float zv  = qkv_gate[size_t(t) * 12288 + 8192 + h * 128 + channel];
+        const float out = ((sq * inv) * nw) * (1.0f / (1.0f + expf(-zv)));
+        const float mx  = q4_wave_max(fabsf(out));
+        const float d_q = mx / 127.0f;
+        out_q8[size_t(t) * 4096 + h * 128 + channel] = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(out / d_q));
+        if (lane == 0) {
+            out_d[size_t(t) * 128 + h * 4 + group] = __half2float(__float2half_rn(d_q));
         }
     }
 }
