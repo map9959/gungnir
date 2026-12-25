@@ -122,11 +122,31 @@ void test_selector() {
             throw std::runtime_error("selector mismatch");
         }
     }
+    // Exercise repeated winners from one lane, tied partition heads,
+    // and the last (partially populated) partition.
+    std::fill(logits.host.begin(), logits.host.end(), -1.f);
+    for (int i = 0; i < 8; ++i) {
+        logits.host[i * 256]          = 1.f;
+        logits.host[n - 1 - i]        = 1.f;
+        logits.host[n + i * 2048]     = 1.f;
+        logits.host[n + i * 2048 + 1] = 1.f;
+    }
+    logits.upload();
+    top16<false><<<dim3(128, 7), 256>>>(logits.ptr, n, partial.ptr, ids.ptr);
+    top16<true><<<dim3(1, 7), 256>>>(logits.ptr, n, partial.ptr, ids.ptr);
+    ids.read();
+    for (int i = 0; i < 16; ++i) {
+        if (ids.host[i] != (i < 8 ? i * 256 : n - 16 + i) || ids.host[16 + i] != (i / 2) * 2048 + i % 2 ||
+            ids.host[32 + i] != i) {
+            throw std::runtime_error("top16 ties");
+        }
+    }
 }
 }  // namespace
 
 int main() try {
     test_attention(13);
+    test_attention(511);
     test_attention(2053);
     test_selector();
     return 0;

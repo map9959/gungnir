@@ -127,7 +127,21 @@ __global__ void attention(const float *  q,
     sum = block_reduce(sum);
     if (t < 128) {
         float acc = 0;
-        for (int p = start; p < end; ++p) {
+        // Fetch independent historical values together, keeping the
+        // original serial FP32 accumulation and the local FP32 tail.
+        int   p   = start;
+        for (; p + 16 <= pos; p += 16) {
+            float values[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                values[i] = __half2float(ring[((p + i) % 2048) * 512 + 256 + kv + t]);
+            }
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                acc += scores[p - start + i] * values[i];
+            }
+        }
+        for (; p < end; ++p) {
             const float val =
                 p < pos ? __half2float(ring[(p % 2048) * 512 + 256 + kv + t]) : v[(p - pos) * 256 + kv + t];
             acc += scores[p - start] * val;
@@ -142,22 +156,26 @@ template <bool Final> __global__ void top16(const float * logits, int vocab, int
     const int t = threadIdx.x, row = blockIdx.y;
     logits += row * vocab;
     partial += row * 128 * 16;
-    int local[8];
+    int   local[8];
+    float scores[8];
     for (int i = 0; i < 8; ++i) {
         const int idx = i * 256 + t;
         local[i]      = Final ? partial[idx] : int(blockIdx.x) * 2048 + idx;
+        scores[i]     = local[i] < vocab ? logits[local[i]] : -INFINITY;
     }
     for (int j = 0; j < 16; ++j) {
         float best = -INFINITY;
-        for (int id : local) {
+        for (int i = 0; i < 8; ++i) {
+            const int id = local[i];
             if (id < vocab) {
-                best = fmaxf(best, logits[id]);
+                best = fmaxf(best, scores[i]);
             }
         }
         const float peak   = block_reduce<true>(best);
         int         winner = vocab;
-        for (int id : local) {
-            if (id < vocab && logits[id] == peak) {
+        for (int i = 0; i < 8; ++i) {
+            const int id = local[i];
+            if (id < vocab && scores[i] == peak) {
                 winner = min(winner, id);
             }
         }
