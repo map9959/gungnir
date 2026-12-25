@@ -448,6 +448,24 @@ void mixed_mtp(Engine & engine, bool extended, bool replay = false) {
             }
         }
         std::printf("PASS: %d predictors, 16 verification rows\n", predictors);
+        if (std::string(engine.model_id()) == "gungnir-qwen4") {
+            // Reuse the same 4x2 graph with different histories and positions in
+            // each slot. Both halves of the PLE split must see the new rows.
+            SpecStream other("prefix replay", 0, 37, { 2 });
+            start(other, true);
+            int       out[4]{};
+            const int n = engine.batch_speculate(0, other.token, other.request.cursor, 2, out);
+            check(other, true, n, out);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int i = 0; i < 4; ++i) {
+                    v[i]              = (i + pass) % 2 ? a : other;
+                    v[i].request.slot = i;
+                    start(v[i], false);
+                }
+                verify({ &v[2], &v[0], &v[3], &v[1] });
+            }
+            std::puts("PASS: 4x2 verification graph with swapped histories");
+        }
     }
     if (!rejected) {
         throw std::runtime_error("mixed MTP schedule did not exercise rejection");

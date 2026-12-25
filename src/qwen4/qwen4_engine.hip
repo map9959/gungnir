@@ -654,9 +654,10 @@ struct DecodeTile {
 };
 
 struct TileGraph {
-    hipGraphExec_t exec = nullptr;
-    uint64_t       key  = 0;
-    uint64_t       used = 0;
+    hipGraphExec_t exec   = nullptr;
+    hipGraphExec_t prefix = nullptr;
+    uint64_t       key    = 0;
+    uint64_t       used   = 0;
 };
 
 struct Qwen4Engine::Impl {
@@ -893,6 +894,10 @@ struct Qwen4Engine::Impl {
         if (entry->key != key && entry->exec) {
             hip_check(hipGraphExecDestroy(entry->exec), "retire Qwen4 graph");
             entry->exec = nullptr;
+        }
+        if (entry->key != key && entry->prefix) {
+            hip_check(hipGraphExecDestroy(entry->prefix), "retire Qwen4 prefix");
+            entry->prefix = nullptr;
         }
         entry->key  = key;
         entry->used = ++graph_clock;
@@ -1763,6 +1768,9 @@ struct Qwen4Engine::Impl {
 
     ~Impl() {
         for (auto & g : tile_graphs) {
+            if (g.prefix) {
+                (void) hipGraphExecDestroy(g.prefix);
+            }
             if (g.exec) {
                 (void) hipGraphExecDestroy(g.exec);
             }
@@ -3249,12 +3257,22 @@ struct Qwen4Engine::Impl {
                           bool               commit_state,
                           int                slot,
                           const DecodeTile * tile         = nullptr,
-                          bool               deferred_gdn = false) {
+                          bool               deferred_gdn = false,
+                          hipGraphExec_t *   prefix       = nullptr) {
         auto & states = slots[slot].states;
         embed_init_kernel<true>
             <<<dim3(kDim / 256, n_tokens), 256, 0, stream>>>(embedding, d_tokens, d_res_hc, n_tokens);
         for (int i = 0; i < n_layers; ++i) {
             const auto & lw = layers[i];
+            if (i == 1 && prefix) {
+                // Layer zero has published the raw residual. PLE consumes it
+                // in the suffix, after the stream-ordered cache upload.
+                hipGraph_t graph = nullptr;
+                hip_check(hipStreamEndCapture(stream, &graph), "end prefix");
+                hip_check(hipGraphInstantiate(prefix, graph, nullptr, nullptr, 0), "instantiate prefix");
+                (void) hipGraphDestroy(graph);
+                hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "begin suffix");
+            }
             if (lw.has_ple) {
                 run_ple(lw, n_tokens, false, commit_state, slot, tile, deferred_gdn);
             }
@@ -3415,7 +3433,15 @@ struct Qwen4Engine::Impl {
                   "base h2d");
         hip_check(hipMemcpyAsync(d_tokens, tokens, size_t(n_tokens) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
                   "dec tokens h2d");
-        if (has_ple) {
+        // Only cached speculative tiles split. Keep this independent of the
+        // current miss count: a graph key may replay with either hits or misses.
+        const bool split =
+            tile && cached && deferred_gdn && want_logits && ple_gpu_cache && !layers[0].has_ple && layers[1].has_ple;
+        PlePending pending{};
+        if (split) {
+            fill_ple_row_ids_single(base_pos, n_tokens, slot, tile);
+            pending = begin_ple_plan(size_t(n_tokens) * ple_n_heads, true, false);
+        } else if (has_ple) {
             gather_ple_upload(base_pos, n_tokens, false, slot, tile);
         }
 
@@ -3445,10 +3471,22 @@ struct Qwen4Engine::Impl {
                 hipGraph_t graph = nullptr;
                 hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "qwen4 graph begin");
                 emit_decode_body(is_sparse ? (kQSATopK + kQSARatio) : 0, n_tokens, true, commit_state, slot, tile,
-                                 deferred_gdn);
+                                 deferred_gdn, split ? &cached->prefix : nullptr);
                 hip_check(hipStreamEndCapture(stream, &graph), "qwen4 graph end");
                 hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "qwen4 graph instantiate");
                 (void) hipGraphDestroy(graph);
+            }
+            if (split) {
+                hip_check(hipGraphLaunch(cached->prefix, stream), "launch prefix");
+                if (pending.miss_count) {
+                    // Submit the prefix before blocking in the host reader.
+                    auto status = hipStreamQuery(stream);
+                    if (status != hipErrorNotReady) {
+                        hip_check(status, "prefix query");
+                    }
+                    fetch_ple_misses(pending);
+                }
+                finish_ple_upload(pending);
             }
             hip_check(hipGraphLaunch(exec, stream), "qwen4 graph launch");
             if (is_sparse) {
