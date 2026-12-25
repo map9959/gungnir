@@ -39,6 +39,35 @@ and peak residency with the same telemetry as Phase 24.
 | GUNG-522 | Can exact vocabulary screening reduce passes or survivor cost at narrow and wide verification widths? |
 | GUNG-523 | How much of story step 13's error survives a matched-input head replay with FP32 routing? |
 
+## Retained changes and rejections
+
+These comparisons isolate individual changes. Cycle counts, output
+limits and slot populations differ. Measure the combined engine
+independently.
+
+* [Sequential confidence](phase25-514.md) cut the 32K essay from
+  66 to 58 cycles (+9.31%). Textbook and tutorial improved in both
+  pairs. Document-only, dialogue and French results were mixed.
+  Keep the original policy below 4,096 prompt tokens. See also the
+  [previous-cycle replay](#predicting-the-next-depth-from-the-previous-cycle).
+* [Four-slot drafting](phase25-521.md) groups embedding work and
+  fills accepted predictor KV from verified rows. It saved 0.135
+  ms/cycle at width eight. Changing-prompt HTTP rose 213.995 → 214.747
+  tok/s (+0.35%) across two orders with overlapping ranges.
+* [Wide dense projections](phase25-516.md) improved fixed widths
+  12/16 by 1.32/1.61%. All eight alternate storage layouts slowed
+  prefill expansion. Keep the native Q8 weights and width-eight reader.
+* [GDN recurrence](phase25-517.md) replays the verified FP32 delta
+  and stages committed updates. Solo gained 0.75%, width-eight cycle
+  time fell 2.05%. Unrolling two rows cost 10 µs on empty wide rings.
+* [Routed experts](phase25-519.md) reserve adjacent groups at width
+  eight and reduce four Q4_K rows together. Solo gained 0.19%, width
+  eight 0.95%. Prepacked inputs saved only 0.011 ms before conversion.
+* [Target screening](phase25-522.md) stores scales in one byte and
+  mixes three- and four-bit groups at width eight. Solo and width
+  eight each gained 0.51%. Fusing the survivor test and exact scoring
+  cost 0.051 ms. All survivors still use the original Q6_K head.
+
 ## Fresh Loom controls
 
 Repeat the [Phase 24 HTTP comparison](phase24.md#loom-control-measurements)
