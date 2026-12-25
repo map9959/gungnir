@@ -5954,9 +5954,12 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
     // of a KV head. Keep the original 16-query union and tile boundaries.
     __shared__ union {
         _Float16 k[32][264];
-        float    score[128][32];
         _Float16 vt[32][328];
     } tile;
+
+    // Keep scores separate so QK can publish them while other waves
+    // still read K, and V can replace K before the softmax reduction.
+    __shared__ float scores[128][32];
 
     __shared__ _Float16 p[128][40];
     __shared__ float    den[128], corr[128];
@@ -6040,12 +6043,22 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
                 __builtin_amdgcn_sched_barrier(0);
             }
         }
-        __syncthreads();
+        // Swap column halves for odd rows to spread stores across all
+        // banks. Undo the swap before the 32-column XOR reduction.
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            tile.score[pair * 16 + 2 * i + (lane >> 4)][half * 16 + row] = score[i];
+            scores[pair * 16 + 2 * i + (lane >> 4)][(half ^ (lane >> 4)) * 16 + row] = score[i];
         }
         __syncthreads();
+        // All K readers have finished. Transpose V over the expired tile,
+        // padding each eight-row group by eight halves to spread LDS stores.
+        using Pair = _Float16 __attribute__((ext_vector_type(2)));
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            *reinterpret_cast<Pair *>(&tile.vt[column][i * 40 + owner * 2]) =
+                Pair{ reinterpret_cast<const _Float16 *>(&values[0])[i],
+                      reinterpret_cast<const _Float16 *>(&values[1])[i] };
+        }
         // Each wave reduces its query's eight heads over all 32 columns.
         const bool active = ((bits >> half) & 1u) && pos[offset + lane] <= base_pos + q0 + wave;
         if (!__ballot(active)) {
@@ -6058,35 +6071,30 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
                 }
             }
         } else {
+            // Gather the next states first. Lanes 0..7 then evaluate all
+            // eight corrections together, retaining each lane-zero sum.
+            float new_max = maximum, total = 0;
 #pragma unroll 2
             for (int i = 0; i < 8; i++) {
                 const int   r    = wave * 8 + i;
-                const float val  = active ? tile.score[r][lane] : -INFINITY;
+                const float val  = active ? scores[r][lane ^ ((i & 1) << 4)] : -INFINITY;
                 const float prev = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(maximum), i));
                 const float next = fmaxf(prev, qsa_reduce<true>(val));
-                const float c    = isfinite(next) ? expf(prev - next) : 0;
                 const float prob = isfinite(val) ? expf(val - next) : 0;
                 const float sum =
                     __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(qsa_reduce<false>(prob))));
                 p[r][lane] = static_cast<_Float16>(prob);
                 if (lane == i) {
-                    maximum     = next;
-                    denominator = denominator * c + sum;
-                }
-                if (lane == 0) {
-                    corr[r] = c;
+                    new_max = next;
+                    total   = sum;
                 }
             }
-        }
-        __syncthreads();
-        // All score readers have finished. Transpose V over the expired tile,
-        // padding each eight-row group by eight halves to spread LDS stores.
-        using Pair = _Float16 __attribute__((ext_vector_type(2)));
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-            *reinterpret_cast<Pair *>(&tile.vt[column][i * 40 + owner * 2]) =
-                Pair{ reinterpret_cast<const _Float16 *>(&values[0])[i],
-                      reinterpret_cast<const _Float16 *>(&values[1])[i] };
+            if (lane < 8) {
+                const float c         = isfinite(new_max) ? expf(maximum - new_max) : 0;
+                maximum               = new_max;
+                denominator           = denominator * c + total;
+                corr[wave * 8 + lane] = c;
+            }
         }
         __syncthreads();
 #pragma unroll

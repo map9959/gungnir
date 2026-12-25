@@ -1721,9 +1721,9 @@ void test_gdn_512_and_qsa_splitkv() {
     if (snr_g < 45.0) {
         throw std::runtime_error("qsa_grouped_wmma_prefill mismatch");
     }
-    enum class Pattern { Stripes, Irregular, Halves, Tied, Reversed };
-    for (Pattern pattern :
-         { Pattern::Stripes, Pattern::Irregular, Pattern::Halves, Pattern::Tied, Pattern::Reversed }) {
+    enum class Pattern { Stripes, Irregular, Halves, Tied, Reversed, Boundaries };
+    for (Pattern pattern : { Pattern::Stripes, Pattern::Irregular, Pattern::Halves, Pattern::Tied, Pattern::Reversed,
+                             Pattern::Boundaries }) {
         // Disjoint stripes leave whole masked tiles before, between and after
         // active ones. Keep partial causal tails and an incomplete final group.
         for (int t = 0; t < TG; ++t) {
@@ -1744,6 +1744,10 @@ void test_gdn_512_and_qsa_splitkv() {
                     selected = (pos / 16 + t / 2 + pos / 512) % 2 == 0;
                 } else if (pattern == Pattern::Tied || pattern == Pattern::Reversed) {
                     selected = true;
+                } else if (pattern == Pattern::Boundaries) {
+                    // Switch the active query halfway through each metadata
+                    // batch and again on refill. Its partner retains its state.
+                    selected = (pos / 256 + t) % 2 == 0 && pos < 1540;
                 }
                 if (selected || pos >= (end / 4) * 4) {
                     gsel[size_t(t) * (kQSATopK + kQSARatio) + n++] = pos;
