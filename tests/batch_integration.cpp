@@ -200,6 +200,32 @@ void run(Engine & engine) {
     std::puts("PASS: isolated greedy parity");
 }
 
+// Compare only where contiguous prefill also uses the short GDN scan.
+// Check the prompt winner and full logits from the first decode.
+void prefill_tails(Engine & engine) {
+    const int          vocab = engine.vocab_size();
+    std::vector<float> actual(vocab);
+    Metrics            metrics;
+    for (int tail : { 1, 2, 3, 4 }) {
+        const int length = 32 + tail;
+        Request   r("A", 0, length, 1);
+        r.logits.resize(vocab);
+        engine.batch_reset(0);
+        r.greedy[0] = engine.batch_prefill(0, r.prompt.data(), length, 0, true);
+        engine.batch_decode(&r.slot, &r.greedy[0], &length, 1, &r.greedy[1], r.logits.data());
+        engine.batch_reset(0);
+        engine.batch_prefill(0, r.prompt.data(), 32, 0, false);
+        const int seed = engine.batch_prefill(0, r.prompt.data() + 32, tail, 32, true);
+        int       next;
+        engine.batch_decode(&r.slot, &seed, &length, 1, &next, actual.data());
+        std::printf("prefill tail=%d seed=%d next=%d\n", tail, seed, next);
+        check_token(r, 0, seed, vocab);
+        check_token(r, 1, next, vocab);
+        metrics.compare(r, actual.data(), vocab);
+    }
+    std::printf("PASS: short prefill tails max KLD %.9g max abs %.9g\n", metrics.worst_kl, metrics.max_error);
+}
+
 // Force a live solo slot to join an ordinary batch. Compare its next
 // logits with an isolated slot that consumed the same verified input tokens.
 void transition(Engine & engine) {
@@ -473,14 +499,76 @@ void mixed_mtp(Engine & engine, bool extended, bool replay = false) {
     std::printf("PASS: mixed MTP slots, %d rejected spans, AR max KLD %.9g\n", rejected, metrics.worst_kl);
 }
 
-void stalled_client(Engine & engine) {
-    using namespace std::chrono_literals;
+std::vector<int32_t> rain_lesson(Engine & engine) {
     const std::string lesson =
         "Write a detailed 500 word science lesson for children about rain with five examples and a quiz.";
-    const auto              prompt = engine.tokenizer().encode(gungnir::Tokenizer::format_chat({
-                                                      { "user", lesson }
+    return engine.tokenizer().encode(gungnir::Tokenizer::format_chat({
+                                         { "user", lesson }
     }),
-                                                               true);
+                                     true);
+}
+
+// Reproduce the scheduler's solo and C4 widths without depending on arrival timing.
+void rain_parity(Engine & engine) {
+    const auto    prompt = rain_lesson(engine);
+    const int     length = int(prompt.size());
+    constexpr int limit  = 64;
+    if (length != 33 || !engine.has_mtp() || engine.config().speculative_slots < 4) {
+        throw std::runtime_error("rain parity requires the 32+1 Qwen4 prompt and four MTP slots");
+    }
+    engine.batch_reset(0);
+    engine.batch_prefill(0, prompt.data(), 32, 0, false);
+    std::vector<int> ref{ engine.batch_prefill(0, prompt.data() + 32, 1, 32, true) };
+    while (int(ref.size()) < limit) {
+        int       out[4];
+        const int rows = std::min(4, limit - int(ref.size()));
+        const int n    = engine.batch_speculate(0, ref.back(), length + int(ref.size()) - 1, rows, out);
+        if (n < 1 || n > rows) {
+            throw std::runtime_error("invalid solo verification count");
+        }
+        ref.insert(ref.end(), out, out + n);
+    }
+    gungnir::PrefillSpan spans[4];
+    int                  seeds[4];
+    for (int s = 0; s < 4; ++s) {
+        engine.batch_reset(s);
+        spans[s] = { s, prompt.data(), 32, 0, false };
+    }
+    engine.batch_prefill_multi(spans, 4, seeds);
+    for (int s = 0; s < 4; ++s) {
+        spans[s] = { s, prompt.data() + 32, 1, 32, true };
+    }
+    engine.batch_prefill_multi(spans, 4, seeds);
+    gungnir::SpecRequest requests[4];
+    for (int s = 0; s < 4; ++s) {
+        if (seeds[s] != ref.front()) {
+            throw std::runtime_error("rain seed mismatch");
+        }
+        requests[s] = { s, seeds[s], length, 2 };
+    }
+    for (int step = 1; step < limit;) {
+        int counts[4], out[16];
+        engine.batch_speculate_multi(requests, 4, out, counts);
+        for (int s = 0; s < 4; ++s) {
+            if (counts[s] < 1 || counts[s] > 2 || counts[s] != counts[0]) {
+                throw std::runtime_error("inconsistent C4 verification counts");
+            }
+            for (int i = 0; i < counts[s] && step + i < limit; ++i) {
+                if (out[4 * s + i] != ref[step + i]) {
+                    throw std::runtime_error("rain C4 mismatch at token " + std::to_string(step + i + 1));
+                }
+            }
+            requests[s].token = out[4 * s + counts[s] - 1];
+            requests[s].position += counts[s];
+        }
+        step += counts[0];
+    }
+    std::puts("PASS: rain lesson 64 tokens per C4 slot vs solo");
+}
+
+void stalled_client(Engine & engine) {
+    using namespace std::chrono_literals;
+    const auto              prompt = rain_lesson(engine);
     gungnir::BatchScheduler scheduler(engine, engine.has_mtp() ? 3 : 0);
     std::promise<void>      first, release;
     auto                    entered = first.get_future(), resume = release.get_future();
@@ -691,7 +779,7 @@ int main(int argc, char ** argv) try {
         std::fprintf(stderr,
                      "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--four|--wide] "
                      "[--mtp] [--long] [--scheduler] [--check-reserve] [--check-dispatch] "
-                     "[--prefill-bounds|--prefill-fallback]\n"
+                     "[--prefill-bounds|--prefill-fallback|--prefill-tails]\n"
                      "  --prefill-bounds --long: two 1920-row spans at the 3840-row packing threshold\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
@@ -705,7 +793,7 @@ int main(int argc, char ** argv) try {
     bool extended          = false;
     bool stress            = false;
     bool dispatch          = false;
-    bool bounds = false, fallback = false;
+    bool bounds = false, fallback = false, tails = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--check-reserve") {
@@ -727,6 +815,8 @@ int main(int argc, char ** argv) try {
             bounds = true;
         } else if (arg == "--prefill-fallback") {
             fallback = true;
+        } else if (arg == "--prefill-tails") {
+            tails = true;
         } else if (arg == "--scheduler") {
             stress = true;
         } else if (arg == "--cooperative") {
@@ -783,6 +873,13 @@ int main(int argc, char ** argv) try {
         cfg.parallel = 1;
     }
     Engine engine(cfg);
+    if (tails) {
+        if (cfg.enable_mtp && cfg.parallel == 4 && std::string(engine.model_id()) == "gungnir-qwen4") {
+            rain_parity(engine);
+        }
+        prefill_tails(engine);
+        return 0;
+    }
     if (dispatch) {
         check_dispatch(engine);
         return 0;

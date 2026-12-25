@@ -62,10 +62,11 @@ int main() try {
     auto run = [&](int split, bool sigmoid, int length = rows) {
         result.load(initial);
         auto span = [&](int base, int count) {
+            const bool tiled = count > 64;
             gungnir::prefill_gdn_ordered({}, qkv + base * channels, z + base * values, alpha + base * heads,
                                          beta + base * heads, cw, dt, decay, nw, history, state,
                                          result.p + base * values, work.p, size, count, base, rows, 1.e-6f, nullptr,
-                                         reinterpret_cast<uint16_t *>(packed.p), sigmoid, true);
+                                         reinterpret_cast<uint16_t *>(packed.p), sigmoid, tiled);
             check(hipGetLastError());
             std::vector<uint16_t> words(count * values);
             check(hipMemcpy(words.data(), packed.p, words.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
@@ -76,7 +77,8 @@ int main() try {
                 for (int c = 0; c < values; ++c) {
                     uint32_t bits = __builtin_bit_cast(uint32_t, floats[t * values + c]);
                     bits += 0x7fff + ((bits >> 16) & 1);
-                    if (words[(c / 32 * count + t) * 32 + c % 32] != (bits >> 16)) {
+                    const int index = tiled ? (c / 32 * count + t) * 32 + c % 32 : t * values + c;
+                    if (words[index] != (bits >> 16)) {
                         throw std::runtime_error("packed GDN output mismatch");
                     }
                 }
@@ -98,6 +100,16 @@ int main() try {
         return host;
     };
     for (bool sigmoid : { false, true }) {
+        // Keep both spans on the short FP32 scan. Exercise the three-tap
+        // history shift on either side of the cut, including a one-row call.
+        const auto short_ref = run(0, sigmoid, 64);
+        for (int split : { 1, 2, 3, 4, 32, 59, 60, 61, 62, 63 }) {
+            const auto actual = run(split, sigmoid, 64);
+            if (!std::equal(short_ref.begin(), short_ref.begin() + 64 * values, actual.begin()) ||
+                !std::equal(short_ref.begin() + rows * values, short_ref.end(), actual.begin() + rows * values)) {
+                throw std::runtime_error("short GDN split changed output, history or state");
+            }
+        }
         const auto reference = run(0, sigmoid);
         // End the solve after each possible row of a C16 tile. Both sides
         // of the aligned cut must remain above the short-scan threshold.

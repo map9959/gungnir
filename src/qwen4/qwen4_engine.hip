@@ -3141,6 +3141,11 @@ struct Qwen4Engine::Impl {
         seq.mtp_pos = base_pos + n_tokens - 1;
     }
 
+    // Within the short GDN scan, keep BF16 projections on continuations
+    // as in multi-span prefill. Beyond 64 rows the contiguous scan changes
+    // arithmetic, so preserve the original tiny-tail dispatch there.
+    static bool use_decode_prefill(int base, int count) { return count <= 4 && (base == 0 || base + count > 64); }
+
     // Prefill a chunk of `n_tokens` starting at `base_pos`, computing logits for the LAST token if `want_logits`.
     void prefill_chunk(const int32_t * tokens,
                        int             base_pos,
@@ -3149,7 +3154,7 @@ struct Qwen4Engine::Impl {
                        int             slot     = 0,
                        bool            fill_mtp = false) {
         auto & states = slots[slot].states;
-        if (n_tokens <= 4) {
+        if (use_decode_prefill(base_pos, n_tokens)) {
             decode_batch(tokens, base_pos, n_tokens, want_logits, true, slot);
             if (fill_mtp) {
                 prefill_mtp_kv(slots[slot], d_trunk_last, base_pos, n_tokens);
@@ -4116,7 +4121,7 @@ struct Qwen4Engine::Impl {
             }
             last_cnt = cnt;
         }
-        const int row = (last_cnt <= 4) ? (last_cnt - 1) : 0;
+        const int row = use_decode_prefill(n - last_cnt, last_cnt) ? (last_cnt - 1) : 0;
         if (last_row_out) {
             *last_row_out = row;
         }
@@ -4235,8 +4240,8 @@ int32_t Qwen4Engine::batch_prefill(int slot, const int32_t * tokens, int count, 
         const bool finish = last && off + n == count;
         e.prefill_chunk(tokens + off, position + off, n, finish, slot, fill_mtp);
         if (finish) {
-            // Tiny chunks use verification kernels, which produce one result per input.
-            const int row = n <= 4 ? n - 1 : 0;
+            // Only verification kernels produce one result per input.
+            const int row = Impl::use_decode_prefill(position + off, n) ? n - 1 : 0;
             hip_check(hipMemcpyAsync(&seed, e.d_argmax + row, sizeof(seed), hipMemcpyDeviceToHost, e.stream),
                       "batch prefill seed");
         }
