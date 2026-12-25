@@ -164,10 +164,14 @@ replays exclude HTTP admission and streaming. Do not sum their gains.
 |---|---|
 | [Live routes](phase21-461.md) | Preserve grouping. Splitting consumers cost 3.06 ms; removing idle blocks saved only 0.082 ms before setup. |
 | [Wide gate/up](phase21-462.md) | Keep adjacent register streaming for Q4_K and Q5_K at eight rows. Fixed replay 33.042 → 31.211 ms/cycle. |
+| [Wide down](phase21-463.md) | Test 32-row stripes in the combined build. Both replay orders saved ~0.05 ms; sparse synthetic cases regressed. |
+| [Sparse KV](phase21-464.md) | Keep empty-row skips and delayed V staging. Four pairs improved 32K prefill by 0.36% overall. |
+| [Sparse scoring](phase21-465.md) | Keep exact eight-lane reduction. 32K TTFT fell 312.3 ms. |
 | [HC tiling](phase21-466.md) | Reject. Both 8K pairs regressed despite faster isolated kernels; TTFT rose 12.83 ms. |
 | [Shared expert packing](phase21-467.md) | Keep paired Q8 packing in retired scratch. 8K TTFT fell 29.76 ms. Leave routed tile scheduling unchanged. |
 | [Four-slot draft](phase21-468.md) | Keep fixed Q5_K projections and HC fusion. Width-eight replay 198.07 → 199.78 tok/s. |
 | [Speculative scheduling](phase21-470.md) | Keep width eight. History and confidence policies lost throughput; independent commit reversed sign across pairs. |
+| [Lossless layouts](phase21-471.md) | Keep native weights. Both tiled readers lost to native adjacent streaming at width eight. |
 | [Prefill dataflow](phase21-472.md) | Keep compact tiled GDN and packed projection handoffs. 8K TTFT fell 102.5 ms. |
 
 The first combined build (`8a8e4fc`) passed mixed-span continuation
