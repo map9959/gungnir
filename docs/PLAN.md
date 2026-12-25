@@ -196,6 +196,13 @@ changing-prompt HTTP C4 201.27 → 205.68, native 8K 3,037 → 3,099
 and 32K 2,717 → 2,793. Native 8K narrowly missed 3,100. Loom leads
 all six [matched HTTP medians](phase22.md#http-comparison).
 
+### Phase 23 — [Qwen4 throughput and rejected experiments](phase23.md) (In progress)
+
+Investigate routed and dense GEMMs, long-context attention, speculative
+yield, exact target screening, recurrence and cross-layer dataflow.
+Record failed approaches and conditions for revisiting them alongside
+the combined qualification against `1102832`.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

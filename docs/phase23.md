@@ -1,0 +1,75 @@
+# Phase 23: Qwen4 throughput and rejected experiments (GUNG-486)
+
+Start at [Phase 22](phase22.md), `1102832`, production `68e875a`.
+Keep native Q4_K_XL, FP16 KV, original Q6_K target arithmetic, M4
+depth three and the 65,536 draft prefix as the control. Compare every
+HTTP workload with Loom 0.3.0 on the same device and model.
+
+## Work and measurement budgets
+
+Phase 22 single-output kernel traces, summed device ms. The packed row
+includes `dense_bf16_wmma_128x128<30, 0, true…>` only. The HC row counts
+the fused FFN update only. Other projection and residual paths are
+outside these rows.
+
+| Family | 8,143 tokens | 33,370 tokens | Ticket |
+|---|---:|---:|---|
+| Routed expert GEMMs | 585.56 | 2,473.67 | GUNG-487 |
+| Packed dense WMMA | 528.95 | 2,184.89 | GUNG-495 |
+| Sparse KV attention | 206.60 | 1,838.00 | GUNG-496 |
+| Routed HC update | 189.84 | 796.11 | GUNG-492 |
+| GDN scan and gate | 184.64 | 757.60 | GUNG-488 |
+
+Matching the previous Loom HTTP rates requires about 296 ms less at
+8K and 1,269 ms less at 32K. For scale, cutting both dominant GEMM
+families' device times by 10% would save about 111 and 466 ms. These
+are sizing estimates. Use unprofiled engine timings for decisions.
+
+| Ticket | Other parallel work | Primary check |
+|---|---|---|
+| GUNG-489 | Persistent execution, overlap and Loom dispatch audit | Critical path, safety and whole-request latency |
+| GUNG-490 | Context-specialized decode attention | Cycle time and yield at 8K and 32K |
+| GUNG-491 | Routed decode scheduling and lossless layouts | Live routes, width eight, memory cost |
+| GUNG-493 | Exact wide head screening | Winner, ties, worst-case rescoring and residency |
+| GUNG-494 | Concurrent draft proposals | Commits per cycle and changing-prompt C4 |
+| GUNG-497 | Adaptive vocabulary coverage | English, multilingual and mixed held-out prompts |
+| GUNG-498 | Integration, profiling and matched qualification | Correctness, paired throughput and HTTP panel |
+
+The width-eight target pass took 25.753 ms, of which 10.894 ms was
+routed projection and 1.906 ms was the head. At unchanged yield,
+closing the C4 HTTP gap requires 8.48% less time per token. Even a
+free head would remove only 7.40% of the target pass. Track speculation
+and dispatch overhead independently of the head.
+
+## Rejection log
+
+Record the control, shape, measurement and reason for each rejection.
+Distinguish invalid experiments, correctness failures, regressions and
+small or inconsistent gains. A failed scratch harness says nothing
+about the kernel until corrected. Link operator evidence here even when
+no production change survives. Revisit a design when its limiting
+condition changes.
+
+### Prior findings that constrain this round
+
+| Experiment | Finding | What would justify another test |
+|---|---|---|
+| [Full routed tiles](phase22-480.md) | Q4_K spilled 3,024 bytes/lane and exceeded 40 ms/layer versus 9.71 ms. K64 still spilled 208 bytes/lane. | Demonstrate bounded live registers and inspect compiled scratch first. |
+| [Shared down + combine in prefill](phase22-480.md) | Exact variants took 1.633/1.766 versus 1.370 ms. | Reduce traffic across the complete chain, including the retained fused HC update. Width-eight decode is a different path. |
+| [Expanded expert metadata](phase22-483.md) | Q5 gate/up changed 224.67 → 226.25 µs on 200 live routes. Byte expansion cut vector instructions 38% but raised latency 39%. | Show a lower fetch cost or new reuse pattern on live routes. |
+| [Direct sparse output packing](phase22-481.md) | Lost both long full-span comparisons, despite eliminating a launch. | Change store coalescing or the next consumer and measure both together. |
+| [Inverse RMS replay](phase22-484.md) | Exact no-buffer variants regressed at both row counts. | Avoid repeating normalization work per output tile. Check expert/normalized buffer lifetimes. |
+| [Decode score + selection](phase22-478.md) | One workgroup per query lost at narrow widths. Prefill has enough parallel queries for fusion. | Preserve independent scoring waves or expose more independent queries. |
+| [Local head argmax and two-bit screening](phase22-477.md) | Local reduction barely changed a weight-bound projection. Two bits retained 241,250 of 248,320 rows on average. | Measure the union of survivors across all queries, including flat inputs. |
+| [Short prompt matches and Q6 draft reranking](phase22-482.md) | Five-token matches hurt extraction. Reranking gained three proposals and lost three. | Test unambiguous continuations and separate vocabulary exclusions from ranking errors. |
+| [Uniform widening and confidence rounds](phase21-470.md) | More commits did not consistently offset extra verification and draft time. | Compare elapsed time per committed token on changing prompts, including slow slots. |
+
+## Qualification rules
+
+Use separate branches and isolated binaries. Serialize GPU work; keep
+builds out of timed windows. Require finite operator results and exact
+checks before engine oracles and unprofiled paired ABBA. Preserve the
+32 GiB cap and 2 GiB reserve. Compare retained changes together against
+Phase 22, including the 3,840-row continuation, rollback, slot reuse,
+mixed widths and corrected FP32 reports. The existing 438/2,112
+positions above 0.001 nats remain an independent correctness issue.
