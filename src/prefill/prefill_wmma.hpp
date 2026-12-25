@@ -333,6 +333,32 @@ __device__ __forceinline__ void load_w_tile_64x64_bf16(const unsigned char * __r
     }
 }
 
+// Temporary [K/32][row][32] tiles, consumed only by the packed WMMA path.
+// Two threads convert one native Q8 block with the same RNE as inline decode.
+static __global__ void pack_q8_weight_tiles(Matrix w, uint16_t * dst) {
+    const int    t = blockIdx.x * 256 + threadIdx.x, r = (t / 2) % w.rows, k = t / (2 * w.rows), h = t & 1;
+    const auto * p = static_cast<const unsigned char *>(w.data) + (r * (w.cols / 32) + k) * 34;
+    uint16_t     scale;
+    std::memcpy(&scale, p, 2);
+    const float d = __half2float(__ushort_as_half(scale));
+    uint32_t    q[4], a[8];
+    std::memcpy(q, p + 2 + h * 16, 16);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const uint32_t v = q[i];
+        a[2 * i]         = pack_bf16x2_rne(d * float(int8_t(v)), d * float(int8_t(v >> 8)));
+        a[2 * i + 1]     = pack_bf16x2_rne(d * float(int8_t(v >> 16)), d * float(int8_t(v >> 24)));
+    }
+    std::memcpy(dst + t * 16, a, sizeof(a));
+}
+
+static __global__ void pack_activation_tiles(const uint16_t * x, uint16_t * dst, int tokens, int cols) {
+    const int t = blockIdx.x * 256 + threadIdx.x, m = t / (cols / 8), k = t % (cols / 8);
+    if (m < tokens) {
+        reinterpret_cast<uint4 *>(dst)[(k / 4 * tokens + m) * 4 + k % 4] = reinterpret_cast<const uint4 *>(x)[t];
+    }
+}
+
 // ============================================================================
 // High-Throughput BF16 WMMA Dense GEMM:
 //   - 128x128 (8 waves, 20 KiB LDS, W=8 N-major L2 swizzle -> ~35 TFLOPS on gfx1151)
@@ -348,7 +374,8 @@ template <int  Type,
           bool Prefetch    = false,
           bool PackedX     = false,
           int  TileM       = 128,
-          bool EarlyDecode = false>
+          bool EarlyDecode = false,
+          bool PackedW     = false>
 __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
                                                                const uint16_t * __restrict__ x_bf16,
                                                                float * __restrict__ y,
@@ -428,7 +455,30 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
 
     // PackedX stores contiguous [K/32][tokens][32] tiles from the GDN scan.
     static_assert(!PackedX || Prefetch);
-    if constexpr (Prefetch) {
+    if constexpr (PackedW) {
+        static_assert(Prefetch && PackedX && TileM == 128 && Epilogue == 0 && Type == 30);
+        // All N tiles are complete. Clamp only the final token tile, whose
+        // excess rows are discarded in the epilogue.
+        const auto * wp = reinterpret_cast<const uint4 *>(w_base) + (n0 + r128) * 4 + half * 2;
+        const auto * xp = reinterpret_cast<const uint4 *>(x_bf16) + min(tok, tokens - 1) * 4 + half * 2;
+        auto *       xd = reinterpret_cast<uint4 *>(&x_s[0][r128][half * 16]);
+        auto *       wd = reinterpret_cast<uint4 *>(&w_s[0][r128][half * 16]);
+        for (int k = 0; k < w.cols; k += 32) {
+            const int   wi = (k / 8) * w.rows, xi = (k / 8) * tokens;
+            const uint4 a = wp[wi], b = wp[wi + 1], c = xp[xi], d = xp[xi + 1];
+            __builtin_amdgcn_sched_barrier(0);
+            if (k != 0) {
+                compute_stage(0);
+                __syncthreads();
+            }
+            xd[0] = c;
+            xd[1] = d;
+            wd[0] = a;
+            wd[1] = b;
+            __syncthreads();
+        }
+        compute_stage(0);
+    } else if constexpr (Prefetch) {
         static_assert(Type == 8);
         // Clamp inactive rows so VMEM can issue without divergent branches.
         // The epilogue discards all outputs that depend on those rows.
@@ -517,7 +567,7 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
 #pragma unroll
                 for (int tn = 0; tn < 2; ++tn) {
                     const int out_n = n0 + wn * 32 + tn * 16 + n_lane;
-                    if (out_n < w.rows) {
+                    if (PackedW || out_n < w.rows) {
                         const size_t pos = size_t(out_m) * w.rows + out_n;
                         if constexpr (Epilogue == 0) {
                             y[pos] = acc[tm][tn][i];
@@ -533,6 +583,21 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(Matrix w,
             }
         }
     }
+}
+
+// Requires N divisible by 128 and K divisible by 32. Scratch sizes in BF16
+// elements: N*K for the weights and tokens*K for the packed input.
+inline void project_packed_q8(Matrix           w,
+                              const uint16_t * packed_x,
+                              uint16_t *       weight_tiles,
+                              float *          y,
+                              int              tokens,
+                              hipStream_t      stream) {
+    pack_q8_weight_tiles<<<w.rows * w.cols / 4096, 256, 0, stream>>>(w, weight_tiles);
+    w.data = weight_tiles;
+    w.type = 30;
+    dense_bf16_wmma_128x128<30, 0, true, true, 128, false, true>
+        <<<dim3(w.rows / 128, (tokens + 127) / 128), 256, 0, stream>>>(w, packed_x, y, nullptr, tokens);
 }
 
 template <int Type, int Epilogue>

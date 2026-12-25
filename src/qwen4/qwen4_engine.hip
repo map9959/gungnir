@@ -375,6 +375,31 @@ __global__ __launch_bounds__(256) void split_qkv_z_prefill_kernel(const float * 
     }
 }
 
+// At 30 or more token tiles, amortize weight conversion across the grid.
+// The unused merged projection has 24576 BF16 words per token, enough for
+// packed X and one 8192 x 2048 weight matrix. Z reuses both buffers.
+constexpr int kPackProjectionRows = 3840;
+
+void project_wide_q8(Matrix           w,
+                     const uint16_t * x,
+                     float *          scratch,
+                     float *          q,
+                     float *          z,
+                     int              tokens,
+                     hipStream_t      stream) {
+    auto * tiles   = reinterpret_cast<uint16_t *>(scratch);
+    auto * weights = tiles + tokens * kDim;
+    prefill_fast::pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, tiles, tokens, kDim);
+    w.rows = 8192;
+    prefill_fast::project_packed_q8(w, tiles, weights, q, tokens, stream);
+    if (z) {
+        w.data = static_cast<const unsigned char *>(w.data) + size_t(w.rows) * (w.cols / 32) * 34;
+        w.rows = 4096;
+        prefill_fast::project_packed_q8(w, tiles, weights, z, tokens, stream);
+    }
+    hip_check(hipGetLastError(), "project_wide_q8");
+}
+
 // Split the Q8 weight rows instead of copying 12288 floats per token after GEMM.
 // Both projections end on full WMMA tile boundaries.
 void project_qkv_z_prefill(Matrix           w,
@@ -385,6 +410,10 @@ void project_qkv_z_prefill(Matrix           w,
                            int              tokens,
                            hipStream_t      stream) {
     if (w.type == 8 && w.rows == 12288 && w.cols == kDim && tokens > 64) {
+        if (tokens >= kPackProjectionRows) {
+            project_wide_q8(w, x, merged, qkv, z, tokens, stream);
+            return;
+        }
         w.rows = 8192;
         dispatch_dense_bf16(w, x, qkv, nullptr, tokens, 0, stream);
         w.data = static_cast<const unsigned char *>(w.data) + size_t(w.rows) * (w.cols / 32) * 34;
@@ -2158,7 +2187,12 @@ struct Qwen4Engine::Impl {
 
         // 2. Project Q (+gate), K, V
         if (is_prefill) {
-            dispatch_dense_bf16(lw.wq, d_mixed_bf16, d_qkv_split, nullptr, n_tokens, 0, stream);
+            if (n_tokens >= kPackProjectionRows && lw.wq.type == 8 && lw.wq.rows == 8192 && lw.wq.cols == kDim) {
+                // Attention span scratch is still dead; only mixed X and Q are live.
+                project_wide_q8(lw.wq, d_mixed_bf16, d_qkv_gate, d_qkv_split, nullptr, n_tokens, stream);
+            } else {
+                dispatch_dense_bf16(lw.wq, d_mixed_bf16, d_qkv_split, nullptr, n_tokens, 0, stream);
+            }
             dispatch_dense_bf16(lw.wk, d_mixed_bf16, d_attn_k, nullptr, n_tokens, 0, stream);
             dispatch_dense_bf16(lw.wv, d_mixed_bf16, d_attn_v, nullptr, n_tokens, 0, stream);
         } else {
@@ -2882,7 +2916,13 @@ struct Qwen4Engine::Impl {
                                     lw.ssm_norm, states[i].conv_hist, states[i].gdn_state, nullptr, d_gdn_work,
                                     gdn_work_fl, n_tokens, base_pos, cfg.capacity, rms_eps, stream, d_gdn_out,
                                     /*sigmoid_gate=*/true, packed);
-                if (packed) {
+                if (packed && n_tokens >= kPackProjectionRows) {
+                    // The scan has consumed Z. Its storage is disjoint from
+                    // the block output, which aliases the start of QKV.
+                    prefill_fast::project_packed_q8(lw.ssm_out, d_gdn_out, reinterpret_cast<uint16_t *>(d_z_split),
+                                                    d_block_out, n_tokens, stream);
+                    hip_check(hipGetLastError(), "project_packed_q8");
+                } else if (packed) {
                     const dim3 grid(kDim / 128, (n_tokens + 127) / 128);
                     prefill_fast::dense_bf16_wmma_128x128<8, 0, true, true>
                         <<<grid, 256, 0, stream>>>(lw.ssm_out, d_gdn_out, d_block_out, nullptr, n_tokens);

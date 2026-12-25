@@ -128,6 +128,17 @@ void test_dense(int type, int cols, int rows, int tokens) {
     check_snr(ref, got, label);
 
     if (type == 8) {
+        // Whole N tiles, partial final M tile, both input and weight packing.
+        uint16_t * tiles = nullptr;
+        ck(hipMalloc(&tiles, size_t(tokens + rows) * cols * 2));
+        prefill_fast::pack_activation_tiles<<<(tokens * cols / 8 + 255) / 256, 256>>>(d_xb, tiles, tokens, cols);
+        ck(hipMemset(d_ref, 0xff, got.size() * sizeof(float)));
+        prefill_fast::project_packed_q8(m, tiles, tiles + tokens * cols, d_ref, tokens, nullptr);
+        ck(hipGetLastError());
+        ck(hipMemcpy(ref.data(), d_ref, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+        need(got == ref, "Packed Q8 projection changed the dense output");
+        ck(hipFree(tiles));
+
         // Qwen4 selects this specialization outside dense_gemm_bf16.
         // Exercise incomplete tiles on both axes, including clamped loads.
         --m.rows;
