@@ -1397,11 +1397,13 @@ struct Qwen4Engine::Impl {
         }
         // Install the exact greedy screen only after all required allocations.
         // Failure to fit this optional cache must leave dense dispatch intact.
-        if (!opt && cfg.parallel == 1 && mtp_q4_head.data && cfg.draft_vocab_limit == 65536 && vocab == 248320 &&
-            cfg.dflash2_path.empty()) {
-            const size_t bank_bytes = size_t(vocab) * kFilterStride;
-            // Radius, union count and IDs, then 20 floats in the remaining padding.
-            const size_t bytes      = bank_bytes + size_t(vocab) * (sizeof(float) + sizeof(int32_t)) + 256;
+        const bool wide_screen = predictors >= 2 && dec >= 8;
+        if (!opt && (cfg.parallel == 1 || wide_screen) && mtp_q4_head.data && cfg.draft_vocab_limit == 65536 &&
+            vocab == 248320 && cfg.dflash2_path.empty()) {
+            const size_t bank_bytes = size_t(vocab) * (wide_screen ? kWideFilterStride : kFilterStride);
+            // Count and T*T + T floats need 292 bytes at width eight.
+            const size_t bytes =
+                bank_bytes + size_t(vocab) * (sizeof(float) + sizeof(int32_t)) + (wide_screen ? 512 : 256);
             size_t       available, total;
             hip_check(hipMemGetInfo(&available, &total), "Qwen4 screen memory");
             if ((!cfg.memory_cap_bytes ||
@@ -1421,9 +1423,15 @@ struct Qwen4Engine::Impl {
                 screen.radius    = reinterpret_cast<float *>(data + bank_bytes);
                 screen.list      = reinterpret_cast<int32_t *>(screen.radius + vocab);
                 screen.scratch   = reinterpret_cast<float *>(screen.list + vocab + 1);
-                screen.three_bit = true;
-                qwen4_prepare_mtp_q4_0_head_kernel<true, true><<<vocab, 64, 0, stream>>>(
-                    static_cast<const unsigned char *>(head.data), data, vocab, vocab, 0, screen.radius);
+                screen.wide      = wide_screen;
+                screen.three_bit = !wide_screen;
+                if (wide_screen) {
+                    qwen4_prepare_mtp_q4_0_head_kernel<true, true, true><<<vocab, 64, 0, stream>>>(
+                        static_cast<const unsigned char *>(head.data), data, vocab, vocab, 0, screen.radius);
+                } else {
+                    qwen4_prepare_mtp_q4_0_head_kernel<true, true><<<vocab, 64, 0, stream>>>(
+                        static_cast<const unsigned char *>(head.data), data, vocab, vocab, 0, screen.radius);
+                }
                 hip_check(hipStreamSynchronize(stream), "prepare Qwen4 screen");
             }
         }
@@ -3183,7 +3191,11 @@ struct Qwen4Engine::Impl {
     }
 
     void target_head(int rows, bool greedy_verify = false) {
-        if (greedy_verify && screen.bank.data && rows <= 4) {
+        if (greedy_verify && screen.wide && rows == 8) {
+            screen_wide_target(screen, head, d_mixed_q8, d_mixed_d, d_logits, d_amx_val, d_amx_idx, d_argmax, stream);
+            return;
+        }
+        if (greedy_verify && screen.bank.data && rows <= 4 && !screen.wide) {
             switch (rows) {
                 case 1:
                     screened_head<1>();

@@ -3352,14 +3352,24 @@ q6k_load_half_pair(const unsigned char * r_ptr0, const unsigned char * r_ptr1, i
 
 // 2-wave/WG (64 threads, 32 vocab rows/WG, zero split-K) cooperative 4-lane/row LDS-staged
 // Q6_K INT8 WMMA wide projection for T >= 5. Double-buffered across half-superblocks (1 barrier/half-SB,
-// 12.16 KiB LDS, 85/93 VGPRs, 0 spills, exact Q8_1 arithmetic matching narrow qwen4_q6k_gemv_kernel).
+// same integer inputs as narrow GEMV, with a distinct FP32 accumulation order).
 // Grid: ((w.rows + 31) / 32, (n_tokens + 15) / 16), Block: 64.
-template <bool Wide16 = true>
+template <bool Wide16 = true, bool Gather = false>
 __global__ __launch_bounds__(64) void qwen4_q6k_wmma_kernel(Matrix w,
                                                             const int8_t * __restrict__ x_q8,
                                                             const float * __restrict__ x_d,
                                                             float * __restrict__ out,
-                                                            int n_tokens) {
+                                                            int             n_tokens,
+                                                            const int32_t * ids   = nullptr,
+                                                            const int32_t * count = nullptr) {
+    if constexpr (Gather) {
+        if (count) {
+            w.rows = *count;
+        }
+        if (int(blockIdx.x) * 32 >= w.rows) {
+            return;
+        }
+    }
     const int n_blocks = w.cols >> 8;
     if (w.rows <= 0 || n_tokens <= 0 || n_blocks <= 0) {
         return;
@@ -3394,8 +3404,8 @@ __global__ __launch_bounds__(64) void qwen4_q6k_wmma_kernel(Matrix w,
     const int             g_row0 = (n_base + r_sub < w.rows) ? (n_base + r_sub) : (w.rows - 1);
     const int             g_row1 = (n_base + r_sub + 8 < w.rows) ? (n_base + r_sub + 8) : (w.rows - 1);
     const auto *          w_base = static_cast<const unsigned char *>(w.data);
-    const unsigned char * r_ptr0 = w_base + size_t(g_row0) * row_bytes;
-    const unsigned char * r_ptr1 = w_base + size_t(g_row1) * row_bytes;
+    const unsigned char * r_ptr0 = w_base + size_t(Gather ? ids[g_row0] : g_row0) * row_bytes;
+    const unsigned char * r_ptr1 = w_base + size_t(Gather ? ids[g_row1] : g_row1) * row_bytes;
     const int8_t *        x_row  = x_q8 + size_t(t_safe) * w.cols;
     const int             lr0    = w_row0 + r_sub;
     const int             lr1    = lr0 + 8;
@@ -6834,7 +6844,7 @@ __global__ __launch_bounds__(256) void qwen4_attn_gate_quant_kernel(const float 
 // ============================================================================
 // 7. Fast GPU Argmax (248,320 logits or draft shortlist) + Optional Online Softmax Prob
 // ============================================================================
-template <bool ComputeProb = false>
+template <bool ComputeProb = false, bool Compact = false>
 __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * __restrict__ logits,
                                                                   float * __restrict__ part_val,
                                                                   int32_t * __restrict__ part_idx,
@@ -6844,6 +6854,13 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * 
                                                                   float * __restrict__ part_sum = nullptr) {
     // One grid row per query, including when the verifier needs all scores
     // for subsequent contextual drafting.
+    if constexpr (Compact) {
+        // Atomic compaction gives no ordering guarantee. Compare original
+        // IDs even within each thread before either shuffle reduction.
+        static_assert(!ComputeProb);
+        n = ids[0];
+        ++ids;
+    }
     logits += size_t(blockIdx.y) * n;
     __shared__ float   sv[8];
     __shared__ int32_t si[8];
@@ -6866,9 +6883,9 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * 
                 sum += expf(v - mx);
             }
         } else {
-            if (v > mx) {
+            if (v > mx || (Compact && v == mx && ids[i] < id)) {
                 mx = v;
-                id = i;
+                id = Compact ? ids[i] : i;
             }
         }
     }
@@ -6900,7 +6917,7 @@ __global__ __launch_bounds__(256) void qwen4_argmax_stage1_kernel(const float * 
     }
     if (lane == 0) {
         sv[wave] = mx;
-        si[wave] = ids && id >= prefix ? ids[id - prefix] : id;
+        si[wave] = !Compact && ids && id >= prefix ? ids[id - prefix] : id;
         if constexpr (ComputeProb) {
             ss[wave] = sum;
         }
@@ -7094,8 +7111,11 @@ struct CompactQ4Head {
 // Signed three-bit coarse filter, two groups per lane. Only exact Q6_K
 // scores participate in final selection. See docs/phase22-477.md.
 inline constexpr int kFilterStride = 896;
+inline constexpr int kWideFilterStride = 1152;
 
+template <bool Wide>
 __device__ inline void pack_filter_group(unsigned char * dst,
+                                         int             row,
                                          int             group,
                                          float           maximum,
                                          const float (&v)[32],
@@ -7103,11 +7123,12 @@ __device__ inline void pack_filter_group(unsigned char * dst,
                                          float & mag) {
     // The fit affects work only. Measure error against the actual stored
     // scale and codes, including clipped values and half rounding.
-    float s = maximum / -4.f;
+    constexpr int bias = Wide ? 8 : 4;
+    float         s    = maximum / -float(bias);
     for (int k = 0; k < 3 && s != 0; k++) {
         float num = 0, den = 0;
         for (float val : v) {
-            float y = fminf(3.f, fmaxf(-4.f, nearbyintf(val / s)));
+            float y = fminf(float(bias - 1), fmaxf(-float(bias), nearbyintf(val / s)));
             num += val * y;
             den += y * y;
         }
@@ -7117,19 +7138,33 @@ __device__ inline void pack_filter_group(unsigned char * dst,
     }
     const __half dh = __float2half_rn(s);
     s               = __half2float(dh);
-    unsigned low[2] = {}, high = 0;
+    unsigned low[4] = {}, high = 0;
     for (int j = 0; j < 32; j++) {
-        const int      y = s == 0 ? 0 : int(fminf(3.f, fmaxf(-4.f, nearbyintf(v[j] / s))));
-        const unsigned c = y + 4;
-        low[j / 16] |= (c & 3) << ((j % 4) * 8 + (j % 16) / 4 * 2);
-        high |= (c >> 2) << ((j % 4) * 8 + j / 4);
+        const int      y = s == 0 ? 0 : int(fminf(float(bias - 1), fmaxf(-float(bias), nearbyintf(v[j] / s))));
+        const unsigned c = y + bias;
+        if constexpr (Wide) {
+            low[(j / 16) * 2 + (j / 4) % 2] |= c << ((j % 4) * 8 + (j % 16) / 8 * 4);
+        } else {
+            low[j / 16] |= (c & 3) << ((j % 4) * 8 + (j % 16) / 4 * 2);
+            high |= (c >> 2) << ((j % 4) * 8 + j / 4);
+        }
         const float diff = v[j] - y * s;
         err += diff * diff;
         mag += v[j] * v[j];
     }
-    *reinterpret_cast<uint2 *>(dst + 8 * group)          = make_uint2(low[0], low[1]);
-    *reinterpret_cast<unsigned *>(dst + 512 + 4 * group) = high;
-    *reinterpret_cast<__half *>(dst + 768 + 2 * group)   = dh;
+    if constexpr (Wide) {
+        // One group of 16 rows: four planes of packed words, then 16 half scales.
+        auto p = reinterpret_cast<unsigned *>(dst + (row / 16 * 64 + group) * 288);
+        for (int i = 0; i < 4; i++) {
+            p[16 * i + row % 16] = low[i];
+        }
+        reinterpret_cast<__half *>(p + 64)[row % 16] = dh;
+    } else {
+        dst += row * kFilterStride;
+        *reinterpret_cast<uint2 *>(dst + 8 * group)          = make_uint2(low[0], low[1]);
+        *reinterpret_cast<unsigned *>(dst + 512 + 4 * group) = high;
+        *reinterpret_cast<__half *>(dst + 768 + 2 * group)   = dh;
+    }
     mag += 32.f * 529.f * s * s;
 }
 
@@ -7191,7 +7226,7 @@ __global__ void filter_scores(const unsigned char * bank, const int8_t * q, cons
 
 // Load-time Q6_K -> split-scale 16B-aligned Q4_0 conversion for the MTP draft shortlist.
 // Grid: total_rows, Block: 64 (1 thread per 32-element block of K = 2,048).
-template <bool Screen = false, bool Filter = false>
+template <bool Screen = false, bool Filter = false, bool Wide = false>
 __global__ __launch_bounds__(64) void qwen4_prepare_mtp_q4_0_head_kernel(const unsigned char * __restrict__ src_q6k,
                                                                          unsigned char * __restrict__ dst_q4,
                                                                          int     total_rows,
@@ -7233,7 +7268,7 @@ __global__ __launch_bounds__(64) void qwen4_prepare_mtp_q4_0_head_kernel(const u
     const float m   = (hi >= -lo) ? hi : lo;
     float       err = 0, mag = 0;
     if constexpr (Filter) {
-        pack_filter_group(dst_q4 + row * kFilterStride, b, m, v, err, mag);
+        pack_filter_group<Wide>(dst_q4, row, b, m, v, err, mag);
     } else {
         const float  d    = m / -8.0f;
         const __half dh   = __float2half_rn(d);
@@ -7719,6 +7754,7 @@ struct TargetScreen {
     float *       scratch   = nullptr;  // [T,T] gathered scores followed by T activation norms
     int32_t *     list      = nullptr;  // count followed by up to bank.rows original IDs
     bool          three_bit = false;
+    bool          wide      = false;
 };
 
 __global__ void screen_q8_norm(const int8_t * q, const float * d, float * norms, int32_t * list) {
@@ -7776,6 +7812,72 @@ template <int T> __global__ void screen_candidates(TargetScreen screen, const fl
             screen.list[1 + base + __popc(bits & ((1u << lane) - 1))] = i;
         }
     }
+}
+
+// One wave per 16 vocabulary rows. Accumulate both halves in integer
+// before applying each group's scales. See docs/phase23-493.md.
+__global__ void wide_filter_scores(const unsigned char * bank,
+                                   const int8_t *        q,
+                                   const float *         d,
+                                   float *               out,
+                                   int                   rows) {
+    const int lane = threadIdx.x % 32, col = lane % 16, hw = lane / 16, tile = blockIdx.x * 4 + threadIdx.x / 32;
+    if (tile * 16 >= rows) {
+        return;
+    }
+    float sum[4] = {};
+#pragma unroll 4
+    for (int g = 0; g < 64; g++) {
+        auto     p   = reinterpret_cast<const unsigned *>(bank + (tile * 64 + g) * 288);
+        Q4WmmaI8 dot = {};
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            auto     a = *reinterpret_cast<const Q4WmmaI4 *>(q + ((col % 8) * 64 + g) * 32 + i * 16);
+            Q4WmmaI4 b;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                unsigned code = (p[col + 16 * (2 * i + j % 2)] >> (j / 2 * 4)) & 0x0f0f0f0fu;
+                b[j]          = ((code | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            }
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, dot, false);
+        }
+        const float s = __half2float(reinterpret_cast<const __half *>(p + 64)[col]);
+        for (int k = 0; k < 4; k++) {
+            sum[k] += s * (d[(2 * k + hw) * 64 + g] * float(dot[k]));
+        }
+    }
+    if (tile * 16 + col < rows) {
+        for (int k = 0; k < 4; k++) {
+            out[(2 * k + hw) * rows + tile * 16 + col] = sum[k];
+        }
+    }
+}
+
+// Width eight uses the dense WMMA accumulation order for both anchor
+// and final scores. The survivor count stays on the device for graph replay.
+inline void screen_wide_target(TargetScreen   screen,
+                               Matrix         w,
+                               const int8_t * q,
+                               const float *  d,
+                               float *        logits,
+                               float *        pv,
+                               int32_t *      pi,
+                               int32_t *      ids,
+                               hipStream_t    stream) {
+    constexpr int T = 8;
+    wide_filter_scores<<<(w.rows + 63) / 64, 128, 0, stream>>>(static_cast<const unsigned char *>(screen.bank.data), q,
+                                                               d, logits, w.rows);
+    qwen4_argmax_stage1_kernel<<<dim3(128, T), 256, 0, stream>>>(logits, pv, pi, w.rows);
+    qwen4_argmax_stage2_kernel<<<T, 256, 0, stream>>>(pv, pi, ids, 128);
+    Matrix anchors = w;
+    anchors.rows   = T;
+    qwen4_q6k_wmma_kernel<false, true><<<1, 64, 0, stream>>>(anchors, q, d, screen.scratch, T, ids);
+    screen_q8_norm<<<T, 32, 0, stream>>>(q, d, screen.scratch + T * T, screen.list);
+    screen_candidates<T><<<(w.rows + 255) / 256, 256, 0, stream>>>(screen, logits);
+    qwen4_q6k_wmma_kernel<false, true>
+        <<<(w.rows + 31) / 32, 64, 0, stream>>>(w, q, d, logits, T, screen.list + 1, screen.list);
+    qwen4_argmax_stage1_kernel<false, true><<<dim3(128, T), 256, 0, stream>>>(logits, pv, pi, w.rows, screen.list);
+    qwen4_argmax_stage2_kernel<<<T, 256, 0, stream>>>(pv, pi, ids, 128);
 }
 
 template <int T>
