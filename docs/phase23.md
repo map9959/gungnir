@@ -56,6 +56,9 @@ same Phase 22 traces gives 25.792/33.699/38.439 ms per pass at widths
   3,164.78 tok/s (+0.93%). This two-request test has a faster control
   than the three-request Phase 22 panel. Use combined timing to judge
   the 3,100 checkpoint.
+* [GDN decode](phase23-488.md): parallel staging and a wider solo grid
+  improved 144-output decode from 89.441 to 89.717 tok/s, with 77 cycles
+  and 66/147 accepts in every leg.
 * [Q5 gate/up](phase23-491.md): streaming one row at a time reduced
   width-eight replay latency from 30.1841 to 30.0348 ms per cycle.
   Both pairs improved and per-slot tokens and counts matched. Changing
@@ -84,6 +87,7 @@ condition changes.
 |---|---|---|
 | [GUNG-489: split graph](phase23-489.md) | First use saved 0.572 ms/cycle but warm replay cost 0.025 ms/cycle more. | Keep the warm path intact pending changing-prompt measurements. |
 | [GUNG-487: explicit byte conversion](phase23-487.md) | Q6_K down dropped from 1,719 to 1,544 static vector instructions, but waits increased and latency rose 2.905 → 2.965 ms. | Revisit with independent work to hide the conversion dependency. |
+| [GUNG-487: separate full tiles](phase23-487.md) | All four spill-free variants lost: gate/up 5.098–5.210 vs 4.862 ms, down 2.977–3.021 vs 2.885 ms. | Avoid scanning descriptors twice and preserve locality between each expert's full and partial tiles. |
 | [GUNG-494: transfer a verification row between slots](phase23-494.md) | Commits rose 657 → 666 (+1.37%) while cycle cost rose 1.49%. Native throughput fell 0.12%. HTTP averaged +1.32% but the two pairs disagreed. | Keep one proposal per slot at C4. Revisit if the second draft round avoids synchronization or yields more hits on held-out requests. |
 | [GUNG-493: three-bit wide screen](phase23-493.md) | WMMA retained 33,863 rows on average versus 139 for four bits. The dot4 version spilled 24 bytes per thread. | Revisit with tighter bounds. The four-bit probe still cost 1.468 ms extra when every score tied. |
 | [GUNG-495: rotating stages and weight staging](phase23-495.md) | Rotating stages saved under 1 ms per 8K prompt on repeat. Staging weights saved only 1.46 ms (0.055%) in engine ABBA. | Keep current dispatch. Revisit if the engine reproduces the 237-VGPR probe's issue order and both chunk gains. |
