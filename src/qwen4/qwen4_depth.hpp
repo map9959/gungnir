@@ -6,6 +6,31 @@
 
 namespace gungnir::qwen4 {
 
+// Count only published target IDs, including the pending anchor. Ignore
+// prompt language, unverified proposals and the always-present control tail.
+class DraftCoverage {
+    int limit = 65536;
+
+  public:
+    int prefix(const std::vector<int32_t> & output) {
+        int missing = 0, distant = 0;
+        for (int i = std::max(0, int(output.size()) - 24); i < int(output.size()); ++i) {
+            const int id = output[i];
+            missing += id >= 65536 && id < 248044;
+            distant += id >= 131072 && id < 248044;
+        }
+        // Hysteresis avoids recapturing graphs on isolated exclusions.
+        if (distant >= 3 || (limit == 248044 && distant >= 2)) {
+            limit = 248044;
+        } else if (missing >= 3 || (limit > 65536 && missing >= 2)) {
+            limit = 131072;
+        } else {
+            limit = 65536;
+        }
+        return limit;
+    }
+};
+
 // Match a generated suffix (including the pending anchor) against the prompt.
 // Require agreement on the entire proposed span; a repeated heading alone
 // cannot disambiguate two different continuations.

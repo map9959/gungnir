@@ -3860,6 +3860,24 @@ void test_compact_mtp_q4_0_head() {
     check_hip(hipMemcpy(d_xq, h_xq.data(), h_xq.size(), hipMemcpyHostToDevice), "xq h2d");
     check_hip(hipMemcpy(d_xd, h_xd.data(), h_xd.size() * 4, hipMemcpyHostToDevice), "xd h2d");
 
+    // Split the same rows across two independently rounded grids. Reverse
+    // their order so the higher-ID range precedes the lower-ID range.
+    CompactQ4Head tail{ d_q4 + prefix_rows * 1152, total_rows - prefix_rows, 0, prefix_rows + skip_rows };
+    CompactQ4Head prefix{ d_q4, prefix_rows, prefix_rows, 0 };
+    for (int t = 0; t <= max_t; ++t) {
+        if (t == max_t) {
+            check_hip(hipMemset(d_xq, 0, cols), "tie input");
+        }
+        const int row = t % max_t;
+        dispatch_extended_draft(tail, prefix, d_xq + row * cols, d_xd + row * 64, d_pv, d_pi, d_id, nullptr);
+        int32_t id;
+        check_hip(hipMemcpy(&id, d_id, sizeof(id), hipMemcpyDeviceToHost), "extended draft id");
+        if (id != (t == max_t ? 0 : ref_id[t])) {
+            throw std::runtime_error("extended draft remap or tie mismatch");
+        }
+    }
+    check_hip(hipMemcpy(d_xq, h_xq.data(), cols, hipMemcpyHostToDevice), "restore tie input");
+
     for (int n : { 1, 2, 3, 4, 6 }) {
         for (int prob_mode = 0; prob_mode < 2; ++prob_mode) {
             if (prob_mode) {

@@ -857,6 +857,9 @@ struct Qwen4Engine::Impl {
     int32_t *                  d_argmax         = nullptr;  // [dec]
 
     CompactQ4Head mtp_q4_head{};  // Load-time 75.8 MB Q4_0 MTP shortlist (target head untouched)
+    CompactQ4Head draft_extension{};
+    float *       extension_values = nullptr;
+    int32_t *     extension_ids    = nullptr;
     TargetScreen  screen{};
 
     hipStream_t    stream        = nullptr;
@@ -1424,6 +1427,44 @@ struct Qwen4Engine::Impl {
                 hip_check(hipStreamSynchronize(stream), "prepare Qwen4 screen");
             }
         }
+        const char * adaptive = std::getenv("GUNGNIR_ADAPTIVE_DRAFT");
+        if (adaptive && !std::strcmp(adaptive, "1") && cfg.parallel == 1 && cfg.mtp_min_prob == 0 &&
+            cfg.dflash2_path.empty() && mtp_q4_head.data && cfg.draft_vocab_limit == 65536 && vocab == 248320) {
+            prepare_draft_extension();
+        }
+    }
+
+    // Optional, lower priority than the exact target screen. Keep partials
+    // here too so opting in cannot enlarge any required allocations.
+    void prepare_draft_extension() {
+        CompactQ4Head extra{ nullptr, 248044 - 65536, 0, 65536 };
+        const size_t  parts   = mtp_q4_head.chunks() + extra.chunks();
+        const size_t  weights = size_t(extra.rows) * 1152;
+        const size_t  bytes   = (weights + parts * (sizeof(float) + sizeof(int32_t)) + 255) & ~size_t(255);
+        size_t        available, total;
+        hip_check(hipMemGetInfo(&available, &total), "draft extension memory");
+        if ((cfg.memory_cap_bytes &&
+             (bytes > cfg.memory_cap_bytes || allocated_bytes > cfg.memory_cap_bytes - bytes)) ||
+            bytes > available || available - bytes < cfg.memory_reserve_bytes) {
+            return;
+        }
+        unsigned char * data   = nullptr;
+        const auto      status = hipMalloc(&data, bytes);
+        if (status == hipErrorOutOfMemory) {
+            (void) hipGetLastError();
+            return;
+        }
+        hip_check(status, "allocate draft extension");
+        owned.push_back({ data, bytes });
+        allocated_bytes += bytes;
+        memory.weights += weights;
+        extra.data       = data;
+        draft_extension  = extra;
+        extension_values = reinterpret_cast<float *>(data + weights);
+        extension_ids    = reinterpret_cast<int32_t *>(extension_values + parts);
+        qwen4_prepare_mtp_q4_0_head_kernel<<<extra.rows, 64, 0, stream>>>(static_cast<const unsigned char *>(head.data),
+                                                                          data, extra.rows, 0, extra.skip_rows);
+        hip_check(hipStreamSynchronize(stream), "prepare draft extension");
     }
 
     // The same layout pass measures and binds each shape. Copies of a cursor
@@ -3511,7 +3552,12 @@ struct Qwen4Engine::Impl {
             run_hc_mix_decode(mtp_layer.hc_ffn_norm, mtp_layer.hc_ffn_down_inject, mtp_layer.hc_ffn_up, true, true, 1);
             run_ffn_decode(mtp_layer, 1);
             run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, true, 1, false, seq.mtp_h);
-            if (mtp_q4_head.data && !contextual && head_rows_limit == mtp_q4_head.prefix_rows) {
+            if (draft_extension.data && head_rows_limit > mtp_q4_head.prefix_rows) {
+                auto extra = draft_extension;
+                extra.rows = head_rows_limit - mtp_q4_head.prefix_rows;
+                dispatch_extended_draft(mtp_q4_head, extra, d_mixed_q8, d_mixed_d, extension_values, extension_ids,
+                                        d_tokens + d + 1, stream);
+            } else if (mtp_q4_head.data && !contextual && head_rows_limit == mtp_q4_head.prefix_rows) {
                 if (compute_prob) {
                     dispatch_mtp_q4_0_head_argmax<true>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val, d_amx_idx,
                                                         d_amx_sum, d_tokens + d + 1, d_draft_prob + d, 1, stream);
@@ -4587,6 +4633,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     int        pos = res.prompt_tokens;
     auto &     seq = impl_->slots[0];
     DraftDepth policy(std::min(3, draft_depth));
+    DraftCoverage coverage;
 
     if (!res.stopped_eog && !cancelled) {
         while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
@@ -4604,8 +4651,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             if (use_block && req_depth > 0) {
                 impl_->propose(pos, batch);
             } else if (req_depth > 0 && !copied) {
-                depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, impl_->cfg.draft_vocab_limit,
-                                             batch + 1, logit_row);
+                const int limit =
+                    impl_->draft_extension.data ? coverage.prefix(res.tokens) : impl_->cfg.draft_vocab_limit;
+                depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row);
             }
             const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
             const bool warm   = (depth > 0 ? (sparse ? impl_->spec_qsa_graph_exec : impl_->spec_graph_exec) :

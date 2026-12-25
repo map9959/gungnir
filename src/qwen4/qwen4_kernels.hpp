@@ -7541,6 +7541,23 @@ inline void dispatch_mtp_q4_0_head_argmax(CompactQ4Head  head,
         part_val, part_idx, out_id, chunks, ComputeProb ? part_sum : nullptr, ComputeProb ? out_prob : nullptr);
 }
 
+// Solo greedy proposals: retain the compact head (including its control
+// tail) and score an additional contiguous range without duplicating weights.
+inline void dispatch_extended_draft(CompactQ4Head  base,
+                                    CompactQ4Head  extra,
+                                    const int8_t * q,
+                                    const float *  xd,
+                                    float *        pv,
+                                    int32_t *      pi,
+                                    int32_t *      out,
+                                    hipStream_t    stream) {
+    const int n = base.chunks();
+    qwen4_mtp_q4_0_head_argmax_kernel<1, false><<<n, 256, 0, stream>>>(base, q, xd, pv, pi, nullptr);
+    qwen4_mtp_q4_0_head_argmax_kernel<1, false>
+        <<<extra.chunks(), 256, 0, stream>>>(extra, q, xd, pv + n, pi + n, nullptr);
+    qwen4_argmax_stage2_kernel<false><<<1, 256, 0, stream>>>(pv, pi, out, n + extra.chunks());
+}
+
 // Greedy verification only. See docs/phase15-screen.md for the error budget.
 struct TargetScreen {
     CompactQ4Head bank{};

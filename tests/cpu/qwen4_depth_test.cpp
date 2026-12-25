@@ -11,6 +11,19 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    gungnir::qwen4::DraftCoverage coverage;
+    if (coverage.prefix({ 65535, 65536, 131071, 248044, 248319 }) != 65536 ||
+        coverage.prefix({ 65536, 131071, 131072 }) != 131072 || coverage.prefix({ 131072, 248043 }) != 131072 ||
+        coverage.prefix({ 131072, 131072, 248043 }) != 248044 || coverage.prefix({ 131072, 248043 }) != 248044 ||
+        coverage.prefix({ 65536, 65537, 248043 }) != 131072) {
+        throw std::runtime_error("draft coverage boundary or hysteresis");
+    }
+    std::vector<int32_t> mixed{ 65536, 65537, 65538 };
+    mixed.resize(26, 0);
+    if (coverage.prefix(mixed) != 65536 || gungnir::qwen4::DraftCoverage{}.prefix({ 65536, 65537 }) != 65536) {
+        throw std::runtime_error("stale draft coverage");
+    }
+
     using gungnir::qwen4::prompt_draft;
     std::vector<int32_t> history;
     for (int i = 1; i <= 24; ++i) {
