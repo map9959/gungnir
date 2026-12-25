@@ -2490,8 +2490,8 @@ struct Qwen4Engine::Impl {
             // Single-row draft steps need more independent waves to cover pooled-key latency.
             qsa_score_blocks_dev_kernel<<<dim3(n_tokens == 1 ? 512 : 64, n_tokens), 128, 0, stream>>>(
                 idx_q, st.idx_k_blk, d_qsa_scores, d_pos, n_tokens, max_blks);
-            qsa_select_topk_dev_kernel<<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, d_pos,
-                                                                     n_tokens, max_blks);
+            qsa_select_topk_dev_kernel<<<n_tokens, kQsaSelectThreads, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt,
+                                                                                   d_pos, n_tokens, max_blks);
             qsa_sparse_splitkv_pass1_dev<<<dim3(kQsaSplits, 2, n_tokens), 256, 0, stream>>>(
                 d_attn_q, static_cast<const __half *>(st.kc), static_cast<const __half *>(st.vc), d_qsa_sel, d_qsa_cnt,
                 d_sparse_work, cfg.capacity, n_tokens, kQsaSplits, cfg.kv_q8);

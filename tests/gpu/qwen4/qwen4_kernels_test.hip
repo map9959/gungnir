@@ -1135,7 +1135,16 @@ void test_qsa_topk_selection() {
     for (int b = 0; b < n_blks; ++b) {
         h_scores[b] = b % 3 == 0 ? 2.f : (b % 2 ? -0.f : 0.f);
     }
-    for (int pattern = 0; pattern < 5; ++pattern) {
+    // Reuse one decode graph as the device position crosses selection tile boundaries.
+    hipStream_t    stream{};
+    hipGraph_t     graph{};
+    hipGraphExec_t exec{};
+    check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "selection stream");
+    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture selection");
+    qsa_select_topk_dev_kernel<<<1, kQsaSelectThreads, 0, stream>>>(d_sc, d_sel, d_cnt, d_pos, 1, max_blocks);
+    check_hip(hipStreamEndCapture(stream, &graph), "finish selection capture");
+    check_hip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate selection");
+    for (int pattern = 0; pattern < 8; ++pattern) {
         if (pattern) {
             h_scores.resize(long_blocks);
             for (int b = 0; b < long_blocks; b++) {
@@ -1143,6 +1152,9 @@ void test_qsa_topk_selection() {
             }
             if (pattern == 4) {
                 h_scores.assign(max_blocks, 0.f);
+                h_scores.back() = 1.f;
+            } else if (pattern >= 5) {
+                h_scores.assign(kQsaSelectThreads * kQsaKeysPerThread + pattern - 6, -0.f);
                 h_scores.back() = 1.f;
             }
         }
@@ -1163,7 +1175,9 @@ void test_qsa_topk_selection() {
             check_hip(hipMemcpy(d_pos, &pos, sizeof(pos), hipMemcpyHostToDevice), "decode position");
             check_hip(hipMemset(d_sel, 0xff, sel.size() * 4), "poison decode IDs");
             check_hip(hipMemset(d_cnt, 0xff, sizeof(int)), "poison decode count");
-            qsa_select_topk_dev_kernel<<<1, 256>>>(d_sc, d_sel, d_cnt, d_pos, 1, blocks);
+            check_hip(hipDeviceSynchronize(), "selection inputs ready");
+            check_hip(hipGraphLaunch(exec, stream), "replay decode selection");
+            check_hip(hipStreamSynchronize(stream), "selection output ready");
             check_hip(hipMemcpy(fused.data(), d_sel, sel.size() * 4, hipMemcpyDeviceToHost), "decode IDs");
             check_hip(hipMemcpy(&cnt, d_cnt, 4, hipMemcpyDeviceToHost), "decode count");
             if (cnt != kQSATopK + tail || !std::equal(sel.begin(), sel.begin() + cnt, fused.begin())) {
@@ -1171,6 +1185,9 @@ void test_qsa_topk_selection() {
             }
         }
     }
+    check_hip(hipGraphExecDestroy(exec), "destroy selection exec");
+    check_hip(hipGraphDestroy(graph), "destroy selection graph");
+    check_hip(hipStreamDestroy(stream), "destroy selection stream");
     (void) hipFree(d_pos);
     (void) hipFree(d_sc);
     (void) hipFree(d_sel);

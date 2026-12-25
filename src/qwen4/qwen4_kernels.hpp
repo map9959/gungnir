@@ -5416,13 +5416,143 @@ __global__ __launch_bounds__(128) void qsa_score_blocks_dev_kernel(const float *
     }
 }
 
-__global__ __launch_bounds__(256) void qsa_select_topk_dev_kernel(const float * __restrict__ scores,
-                                                                  int32_t * __restrict__ sel_kv,
-                                                                  int32_t * __restrict__ sel_counts,
-                                                                  const int * __restrict__ d_base_pos,
-                                                                  int n_tokens,
-                                                                  int score_stride) {
-    qsa_select_topk_impl<true, true>(scores, sel_kv, sel_counts, *d_base_pos, n_tokens, score_stride);
+// Each wave owns a contiguous range of blocks. Keep keys in registers across
+// radix passes for the common case. Longer rows stream the same partition.
+inline constexpr int kQsaSelectThreads = 1024;
+inline constexpr int kQsaKeysPerThread = 9;
+
+template <bool Cache>
+__device__ __forceinline__ void qsa_select_registers(const float * scores, int32_t * out, int32_t * count, int length) {
+    const int           complete = length / kQSARatio;
+    const int           tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int           R = Cache ? kQsaKeysPerThread : (complete + kQsaSelectThreads - 1) / kQsaSelectThreads;
+    __shared__ int      hist[256];
+    __shared__ unsigned counts[32];
+    unsigned            keys[kQsaKeysPerThread];
+    auto                read_key = [&](int r) {
+        const int b = (wave * R + r) * 32 + lane;
+        // Scores are nonnegative. Clear the sign of zero and reserve all ones for padding.
+        return b < complete ? __float_as_uint(scores[b]) & 0x7fffffffu : 0xffffffffu;
+    };
+    if constexpr (Cache) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            keys[r] = read_key(r);
+        }
+    }
+    unsigned prefix = 0, mask = 0;
+    int      remaining = kQSAMaxBlks;
+#pragma unroll 1
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) {
+            hist[tid] = 0;
+        }
+        __syncthreads();
+        for (int r = 0; r < R; r++) {
+            const unsigned key = Cache ? keys[r] : read_key(r);
+            if (key != 0xffffffffu && (key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & 255], 1);
+            }
+        }
+        __syncthreads();
+        if (wave == 0) {
+            const int hi = 255 - 8 * lane;
+            int       bins[8], sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                bins[i] = hist[hi - i];
+                sum += bins[i];
+            }
+            int scan = sum;
+#pragma unroll
+            for (int offset = 1; offset < 32; offset *= 2) {
+                const int add = __shfl_up(scan, offset);
+                if (lane >= offset) {
+                    scan += add;
+                }
+            }
+            int rank = remaining - (scan - sum);
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                if (rank > 0 && rank <= bins[i]) {
+                    counts[0] = hi - i;
+                    counts[1] = rank;
+                }
+                rank -= bins[i];
+            }
+        }
+        __syncthreads();
+        prefix |= counts[0] << shift;
+        mask |= 0xffu << shift;
+        remaining = counts[1];
+        __syncthreads();
+    }
+    // Pack wave counts only: a wave covers at most 2048 keys at the context limit.
+    // Accumulate ties separately because all 65536 scores can tie.
+    unsigned partial = 0;
+    for (int r = 0; r < R; r++) {
+        const unsigned key = Cache ? keys[r] : read_key(r);
+        const unsigned gt = __ballot(key > prefix && key != 0xffffffffu), eq = __ballot(key == prefix);
+        partial += __popc(gt) + (__popc(eq) << 16);
+    }
+    if (!lane) {
+        counts[wave] = partial;
+    }
+    __syncthreads();
+    unsigned winners = 0, ties = kQSAMaxBlks - remaining;
+#pragma unroll
+    for (int w = 0; w < 31; w++) {
+        if (w < wave) {
+            winners += counts[w] & 65535;
+            ties += counts[w] >> 16;
+        }
+    }
+    const unsigned before = (1u << lane) - 1;
+    for (int r = 0; r < R; r++) {
+        const unsigned key = Cache ? keys[r] : read_key(r);
+        const unsigned gt = __ballot(key > prefix && key != 0xffffffffu), eq = __ballot(key == prefix);
+        const unsigned slot = key > prefix ? winners + __popc(gt & before) : ties + __popc(eq & before);
+        if (key >= prefix && key != 0xffffffffu && slot < kQSAMaxBlks) {
+            const int b                               = (wave * R + r) * 32 + lane;
+            *reinterpret_cast<int4 *>(out + 4 * slot) = make_int4(4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3);
+        }
+        winners += __popc(gt);
+        ties += __popc(eq);
+    }
+    if (!tid) {
+        const int tail = length % kQSARatio;
+        for (int j = 0; j < tail; j++) {
+            out[kQSATopK + j] = complete * kQSARatio + j;
+        }
+        *count = kQSATopK + tail;
+    }
+}
+
+__global__ __launch_bounds__(kQsaSelectThreads) void qsa_select_topk_dev_kernel(const float * __restrict__ scores,
+                                                                                int32_t * __restrict__ sel_kv,
+                                                                                int32_t * __restrict__ sel_counts,
+                                                                                const int * __restrict__ d_base_pos,
+                                                                                int n_tokens,
+                                                                                int score_stride) {
+    const int t = blockIdx.x;
+    if (t >= n_tokens) {
+        return;
+    }
+    const int     length = *d_base_pos + t + 1;
+    auto *        out    = sel_kv + size_t(t) * (kQSATopK + kQSARatio);
+    const float * row    = scores + size_t(t) * score_stride;
+    if (length / kQSARatio <= kQSAMaxBlks) {
+        for (int i = threadIdx.x; i < length; i += kQsaSelectThreads) {
+            out[i] = i;
+        }
+        if (!threadIdx.x) {
+            sel_counts[t] = length;
+        }
+    } else if (length / kQSARatio <= kQsaSelectThreads * kQsaKeysPerThread) {
+        qsa_select_registers<true>(row, out, sel_counts + t, length);
+    } else {
+        qsa_select_registers<false>(row, out, sel_counts + t, length);
+    }
 }
 
 // Device-parameterized Q/K RMSNorm + IMRoPE + KV store (skips gate copy; split-KV reduce reads qgate directly).
@@ -5644,20 +5774,34 @@ __global__ __launch_bounds__(256) void qsa_sparse_splitkv_reduce_quant(const flo
     const int dim  = int(threadIdx.x);
     const int lane = dim & 31;
     const int wid  = dim >> 5;
-    float     m    = -INFINITY;
-#pragma unroll
-    for (int s = 0; s < kQsaSplits; ++s) {
-        m = fmaxf(m, partials[((size_t(s) * n_tokens + t) * 16 + h) * 258]);
+    // Load the metadata once per wave while every lane fetches its outputs.
+    static_assert(kQsaSplits <= 32);
+    const int     stride = n_tokens * 16 * 258;
+    const float * src    = partials + (t * 16 + h) * 258;
+    float2        md     = make_float2(-INFINITY, 0.f);
+    if (lane < kQsaSplits) {
+        md = *reinterpret_cast<const float2 *>(src + lane * stride);
     }
-    float d_tot = 0.0f, o_tot = 0.0f;
+    float values[kQsaSplits];
 #pragma unroll
     for (int s = 0; s < kQsaSplits; ++s) {
-        const float * p  = partials + ((size_t(s) * n_tokens + t) * 16 + h) * 258;
-        const float   ds = p[1];
+        values[s] = src[s * stride + 2 + dim];
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    float m = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < kQsaSplits; ++s) {
+        m = fmaxf(m, __shfl(md.x, s));
+    }
+    const float weight = md.y > 0.f ? expf(md.x - m) : 0.f;
+    float       d_tot = 0.0f, o_tot = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kQsaSplits; ++s) {
+        const float ds = __shfl(md.y, s);
+        const float w  = __shfl(weight, s);
         if (ds > 0.0f) {
-            const float w = expf(p[0] - m);
             d_tot += ds * w;
-            o_tot = fmaf(p[2 + dim], w, o_tot);
+            o_tot = fmaf(values[s], w, o_tot);
         }
     }
     const float g                            = qgate[size_t(t) * 8192 + (2 * h + 1) * 256 + dim];
