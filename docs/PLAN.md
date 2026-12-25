@@ -182,7 +182,7 @@ HTTP C4 183.95 → 188.21 and native 8K prefill 2,776 → 2,867. Keep native
 weights and existing arithmetic. Solo cleared 90; C4 and prefill still
 fall short of 200 and 3,100.
 
-### Phase 21 — [Qwen4 performance parity with Loom 0.3.0](phase21.md) (Planned)
+### Phase 21 — [Qwen4 performance parity with Loom 0.3.0](phase21.md) (In progress)
 
 Compare matched HTTP decode, four-stream throughput and 8K/32K prefill.
 Investigate speculative yield across slots, lossless weight layouts and

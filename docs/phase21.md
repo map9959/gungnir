@@ -1,9 +1,9 @@
-# Phase 21 plan: Qwen4 performance parity with Loom 0.3.0
+# Phase 21: Qwen4 performance parity with Loom 0.3.0
 
 Baseline [Phase 20](phase20.md), production `824a833`, qualified at
 `0a85101`. Original Q4_K_XL, FP16 KV, dense full-vocabulary target,
 M4 depth three, 65,536 draft prefix, four predictors, 16 verification
-rows. This is an investigation plan. No dispatch changes are enabled.
+rows. Use the original model and runtime defaults as the control.
 
 ## Performance objective and intermediate checkpoints
 
@@ -49,7 +49,9 @@ bytes. See [counter calibration](phase18.md#calibration-on-the-same-gpu-and-runt
 
 ### Verification
 
-Run `gungnir-verify-width MODEL 2` with its three repetitions. For each
+Run `gungnir-verify-width MODEL 2` with its three repetitions. Attach the
+matching `FETCH_SIZE` database as `fetch_db` in the kernel trace database
+and run [`scripts/qwen4_wide.sql`](../scripts/qwen4_wide.sql). For each
 `embed_init_kernel<true>` at grid Y 8, 12 or 16, sum device durations
 through the following `qwen4_q6k_wmma_kernel` inclusive. Six passes per
 width, 240 gate/up and 240 down calls each. This isolates the target
