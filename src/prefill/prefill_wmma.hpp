@@ -656,18 +656,20 @@ __global__ __launch_bounds__(Rows / 2) void dense_narrow_bf16(Matrix w,
     const auto * xp = reinterpret_cast<const Vec *>(x) + min(m + tid / 4, tokens - 1) * Stride + tid % 4;
     const auto * wp = reinterpret_cast<const Vec *>(w.data) + (n + tid / 4) * Stride + tid % 4;
     F8           acc[WaveM / 16][2] = {};
-    __shared__ uint16_t tile[2][M + N][40];
+    // The 80-byte pitch preserves Vec alignment, but odd rows need
+    // unaligned B16 reads (a full fragment is 32 bytes).
+    alignas(16) __shared__ uint16_t tile[2][M + N][40];
     auto                compute = [&](int s) __attribute__((always_inline)) {
 #pragma unroll
         for (int u = 0; u < 32; u += 16) {
             B16 a[WaveM / 16], b[2];
 #pragma unroll
             for (int i = 0; i < WaveM / 16; i++) {
-                a[i] = *reinterpret_cast<B16 *>(&tile[s][wm + i * 16 + lane][u]);
+                __builtin_memcpy(&a[i], &tile[s][wm + i * 16 + lane][u], sizeof(B16));
             }
 #pragma unroll
             for (int j = 0; j < 2; j++) {
-                b[j] = *reinterpret_cast<B16 *>(&tile[s][M + wn + j * 16 + lane][u]);
+                __builtin_memcpy(&b[j], &tile[s][M + wn + j * 16 + lane][u], sizeof(B16));
             }
             __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
@@ -689,7 +691,7 @@ __global__ __launch_bounds__(Rows / 2) void dense_narrow_bf16(Matrix w,
         }
 #pragma unroll
         for (int i = 0; i < 3; i++) {
-            *reinterpret_cast<Vec *>(&tile[stage][i * M + tid / 4][tid % 4 * 8]) = v[i];
+            __builtin_memcpy(&tile[stage][i * M + tid / 4][tid % 4 * 8], &v[i], sizeof(Vec));
         }
         __syncthreads();
     }
