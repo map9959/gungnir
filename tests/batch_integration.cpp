@@ -673,7 +673,8 @@ int main(int argc, char ** argv) try {
         std::fprintf(stderr,
                      "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--four|--wide] "
                      "[--mtp] [--long] [--scheduler] [--check-reserve] [--check-dispatch] "
-                     "[--prefill-bounds|--prefill-fallback]\n",
+                     "[--prefill-bounds|--prefill-fallback]\n"
+                     "  --prefill-bounds --long: two 1920-row spans at the 3840-row packing threshold\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
     }
@@ -740,6 +741,14 @@ int main(int argc, char ** argv) try {
         cfg.max_batch_rows     = 4;
         cfg.prefill_chunk      = fallback ? 160 : 64;
         cfg.prefill_block_rows = 512;
+        if (bounds && extended) {
+            // Compare serial chunks below the packed threshold with two
+            // simultaneous spans exactly at it, including continuation.
+            cfg.capacity           = 4096;
+            cfg.parallel           = 2;
+            cfg.prefill_chunk      = 1920;
+            cfg.prefill_block_rows = 4096;
+        }
         if (fallback) {
             for (int block : { 64, 128 }) {
                 cfg.prefill_block_rows = block;
