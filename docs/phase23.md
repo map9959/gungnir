@@ -17,7 +17,7 @@ outside these rows.
 | Routed expert GEMMs | 585.56 | 2,473.67 | [GUNG-487](phase23-487.md) |
 | Packed dense WMMA | 528.95 | 2,184.89 | [GUNG-495](phase23-495.md) |
 | Sparse KV attention | 206.60 | 1,838.00 | GUNG-496 |
-| Routed HC update | 189.84 | 796.11 | GUNG-492 |
+| Routed HC update | 189.84 | 796.11 | [GUNG-492](phase23-492.md) |
 | GDN scan and gate | 184.64 | 757.60 | [GUNG-488](phase23-488.md) |
 
 Matching the previous Loom HTTP rates requires about 296 ms less at
@@ -51,6 +51,9 @@ same Phase 22 traces gives 25.792/33.699/38.439 ms per pass at widths
 * [Routed prefill](phase23-487.md): use 160 assignments per tile for
   chunks of at least 3,840 tokens. Both pairs improved, 3,095.37 →
   3,110.42 tok/s at 8K (+0.49%). Smaller chunks retain 128 assignments.
+* [Deferred HC updates](phase23-492.md): keeping attention output and
+  injection factors live across the FFN saved 41.58 ms at 8K (+1.61%).
+  Both 300-token oracles and multi-span continuation passed.
 * [GDN prefill](phase23-488.md): broadcasting identical pivots with a
   scalar read saved 24.06 ms at 8K. Both pairs improved, 3,135.50 →
   3,164.78 tok/s (+0.93%). This two-request test has a faster control
@@ -93,6 +96,7 @@ condition changes.
 | Experiment | Evidence | Decision and retest condition |
 |---|---|---|
 | [GUNG-489: split graph](phase23-489.md) | First use saved 0.572 ms/cycle but warm replay cost 0.025 ms/cycle more. | Keep the warm path intact pending changing-prompt measurements. |
+| [GUNG-492: K128 HC layout](phase23-492.md) | The operator chain improved 6.656 → 6.438 ms, but the engine added 7.36 ms at 8K in the two-order comparison. | Revisit with compile-time layout selection and the actual mix of packed and row-major outputs. |
 | [GUNG-487: explicit byte conversion](phase23-487.md) | Q6_K down dropped from 1,719 to 1,544 static vector instructions, but waits increased and latency rose 2.905 → 2.965 ms. | Revisit with independent work to hide the conversion dependency. |
 | [GUNG-487: separate full tiles](phase23-487.md) | All four spill-free variants lost: gate/up 5.098–5.210 vs 4.862 ms, down 2.977–3.021 vs 2.885 ms. | Avoid scanning descriptors twice and preserve locality between each expert's full and partial tiles. |
 | [GUNG-494: transfer a verification row between slots](phase23-494.md) | Commits rose 657 → 666 (+1.37%) while cycle cost rose 1.49%. Native throughput fell 0.12%. HTTP averaged +1.32% but the two pairs disagreed. | Keep one proposal per slot at C4. Revisit if the second draft round avoids synchronization or yields more hits on held-out requests. |
