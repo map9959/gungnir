@@ -231,8 +231,9 @@ Independent numerical parity and sustained 230 tok/s C4 remain open.
 
 Optional adaptive DFlash2 improved aggregate throughput by 8.40% over
 the previous hybrid and tied sequential MTP. Keep the default unchanged.
-Recursive MTP lost on C++. Scheduling remains behind Loom; distinguish
-shortlist omissions from selector misses before widening further.
+Recursive MTP lost on C++. Scheduling remains behind Loom. The target
+was already shortlisted at 189/247 first rejections across C++ and
+scheduling; evaluate ranking changes against existing hits as well.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

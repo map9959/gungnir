@@ -200,8 +200,21 @@ loss persisted in both. Both configurations still trail the earlier
 of 139.99 and 163.33 tok/s respectively. Those are historical controls
 on the same device, not additional legs in this comparison.
 
-The most useful next comparison is a matched-prefix proposal replay
-on scheduling. Separate how often the correct continuation reaches
-the 16-candidate shortlist from how often the selector ranks it first.
-Avoid charging for later positions after an earlier rejection. A wider
-verifier cannot recover continuations absent from the proposals.
+## First rejection in each full-depth block
+
+Replay the full-block diagnostic on C++ and scheduling, without early
+MTP fallback. Capture the 16 unary candidates at the first mismatch
+and locate the verified target winner. Ignore later positions because
+they condition on a rejected prefix. All 1,024 emitted IDs matched.
+
+| Prompt | Rejections | Absent | Rank 1 | Ranks 2–3 | Ranks 4–16 |
+|---|---:|---:|---:|---:|---:|
+| C++ | 115 | 29 | 8 | 42 | 36 |
+| Scheduling | 132 | 29 | 9 | 56 | 38 |
+
+The correct target was already on the shortlist at 189/247 first
+rejections (76.5%). Even at the first proposal, only 5/64 misses
+were omissions. Just 17/247 misses had the target ranked first before
+the predecessor adjustment. Test alternative ranking on **both**
+accepted and rejected positions before considering a larger shortlist.
+These counts do not show how many existing hits a new rule would lose.
