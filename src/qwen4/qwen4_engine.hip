@@ -2377,13 +2377,15 @@ struct Qwen4Engine::Impl {
                            int           n_tokens,
                            bool          keep_mixed = true) {
         const bool replay_norm = combine && w_up.type == 8 && n_tokens <= 4;
-        if (combine) {
-            hc_combine_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
-                d_res_hc, d_block_out, d_inject, w_norm, replay_norm ? nullptr : d_xn, d_xn_q8, d_xn_d, nullptr,
-                n_tokens, rms_eps, false, replay_norm ? d_xn : nullptr);
+        if (replay_norm) {
+            hc_decode_norm_kernel<true><<<dim3(kHC, n_tokens), 512, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, w_norm, d_xn, d_xn_q8, d_xn_d, rms_eps);
+        } else if (combine) {
+            hc_decode_norm_kernel<true, false><<<dim3(kHC, n_tokens), 512, 0, stream>>>(
+                d_res_hc, d_block_out, d_inject, w_norm, d_xn, d_xn_q8, d_xn_d, rms_eps);
         } else {
-            hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(d_res_hc, w_norm, d_xn, d_xn_q8,
-                                                                                  d_xn_d, nullptr, n_tokens, rms_eps);
+            hc_decode_norm_kernel<false><<<dim3(kHC, n_tokens), 512, 0, stream>>>(d_res_hc, nullptr, nullptr, w_norm,
+                                                                                  d_xn, d_xn_q8, d_xn_d, rms_eps);
         }
         dispatch_hc_down_splitk(w_down, d_xn_q8, d_xn_d, d_lo_inj, d_ctrl, d_ctrl4, n_tokens, stream);
         if (w_up.type == 13 && n_tokens == 1) {

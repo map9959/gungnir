@@ -305,13 +305,33 @@ template <int T> void test_hc_fused_mix_combine() {
                 check_hip(hipMemcpy(buf.data(), p, bytes, hipMemcpyDeviceToHost), "HC output");
                 return buf;
             };
-            const auto expected     = read(d_mix, T * kDim * sizeof(float));
-            const auto expected_q   = read(q, T * kDim);
-            const auto expected_d   = read(scales, T * kDim / 32 * sizeof(float));
-            const auto expected_inj = read(d_inj_out, T * kHC * sizeof(float));
-            const auto expected_res = read(d_res, T * kHCDim * sizeof(float));
-            const auto expected_xq  = read(xn_q, T * kHCDim);
-            const auto expected_xd  = read(xn_d, T * kHCDim / 32 * sizeof(float));
+            const auto expected      = read(d_mix, T * kDim * sizeof(float));
+            const auto expected_q    = read(q, T * kDim);
+            const auto expected_d    = read(scales, T * kDim / 32 * sizeof(float));
+            const auto expected_inj  = read(d_inj_out, T * kHC * sizeof(float));
+            const auto expected_res  = read(d_res, T * kHCDim * sizeof(float));
+            const auto expected_xq   = read(xn_q, T * kHCDim);
+            const auto expected_xd   = read(xn_d, T * kHCDim / 32 * sizeof(float));
+            const auto expected_norm = read(d_xn, expected_res.size());
+            check_hip(hipMemset(d_xn, 0xff, expected_res.size()), "poison combined norm");
+            check_hip(hipMemset(xn_q, 0xff, expected_xq.size()), "poison combined q8");
+            check_hip(hipMemset(xn_d, 0xff, expected_xd.size()), "poison combined scales");
+            check_hip(hipMemcpy(d_res, h_res.data(), expected_res.size(), hipMemcpyHostToDevice),
+                      "reset combined residual");
+            hc_decode_norm_kernel<true, false>
+                <<<dim3(kHC, T), 512>>>(d_res, d_bo, d_inj, d_wn, d_xn, xn_q, xn_d, 1e-6f);
+            if (read(d_xn, expected_norm.size()) != expected_norm || read(xn_q, expected_xq.size()) != expected_xq ||
+                read(xn_d, expected_xd.size()) != expected_xd || read(d_res, expected_res.size()) != expected_res) {
+                throw std::runtime_error("HC materialized decode mismatch at width " + std::to_string(T));
+            }
+            check_hip(hipMemset(d_xn, 0xff, expected_res.size()), "poison grouped norm");
+            check_hip(hipMemset(xn_q, 0xff, expected_xq.size()), "poison grouped q8");
+            check_hip(hipMemset(xn_d, 0xff, expected_xd.size()), "poison grouped scales");
+            hc_decode_norm_kernel<false><<<dim3(kHC, T), 512>>>(d_res, nullptr, nullptr, d_wn, d_xn, xn_q, xn_d, 1e-6f);
+            if (read(d_xn, expected_norm.size()) != expected_norm || read(xn_q, expected_xq.size()) != expected_xq ||
+                read(xn_d, expected_xd.size()) != expected_xd || read(d_res, expected_res.size()) != expected_res) {
+                throw std::runtime_error("HC grouped decode mismatch at width " + std::to_string(T));
+            }
             check_hip(hipMemset(d_inj_out, 0, expected_inj.size()), "clear inject");
             check_hip(hipMemset(q, 0, expected_q.size()), "clear mixed q8");
             check_hip(hipMemset(scales, 0, expected_d.size()), "clear mixed scales");
@@ -339,8 +359,7 @@ template <int T> void test_hc_fused_mix_combine() {
             check_hip(hipMemset(q, 0xff, expected_q.size()), "poison mixed q8");
             check_hip(hipMemset(scales, 0xff, expected_d.size()), "poison mixed scales");
             check_hip(hipMemset(d_inj_out, 0xff, expected_inj.size()), "poison inject");
-            hc_combine_norm_quant_kernel<<<dim3(kHC, T), 256>>>(d_res, d_bo, d_inj, d_wn, nullptr, xn_q, xn_d, nullptr,
-                                                                T, 1e-6f, false, inv);
+            hc_decode_norm_kernel<true><<<dim3(kHC, T), 512>>>(d_res, d_bo, d_inj, d_wn, inv, xn_q, xn_d, 1e-6f);
             hc_post_up_q8_kernel<T>
                 <<<kDim / 32, 256>>>(mat, d_lo_in, kHCDownRows, d_inj_out, d_res, d_mix, q, scales, d_wn, inv);
             check_hip(hipMemcpy(fused.data(), d_mix, expected.size(), hipMemcpyDeviceToHost), "replayed HC");

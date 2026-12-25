@@ -170,6 +170,91 @@ __global__ __launch_bounds__(256) void embed_init_kernel(Matrix emb_w,
 // 2. Hyper-Connection Kernels (Grouped RMSNorm, Down+Inject, Fused Up+Collapse, Combine)
 // ============================================================================
 
+template <bool Max> __device__ __forceinline__ float qsa_reduce(float x);
+
+// Decode: each eight-lane group owns one Q8 block. Stage residuals so the
+// first eight waves can reproduce the original strided FMA chains and XOR
+// tree. Keep the four values and weights in registers for quantization.
+template <bool Combine, bool Replay = Combine>
+__global__ __launch_bounds__(512) void hc_decode_norm_kernel(float * __restrict__ res_hc,
+                                                             const float * __restrict__ block_out,
+                                                             const float * __restrict__ inject,
+                                                             const float * __restrict__ w_norm,
+                                                             float * __restrict__ norm,
+                                                             int8_t * __restrict__ xn_q8,
+                                                             float * __restrict__ xn_d,
+                                                             float eps) {
+    using Vec = float __attribute__((ext_vector_type(4)));
+    __shared__ float tile[kDim];
+    __shared__ float partial[8];
+    const int        t = blockIdx.y, s = blockIdx.x, stream = t * kHC + s;
+    const int        tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int        pos = stream * kDim + tid * 4;
+    Vec              values, weights;
+    __builtin_memcpy(&values, res_hc + pos, sizeof(Vec));
+    __builtin_memcpy(&weights, w_norm + s * kDim + tid * 4, sizeof(Vec));
+    if constexpr (Combine) {
+        const float gain = 2.0f / (1.0f + expf(-inject[stream]));
+        Vec         update;
+        __builtin_memcpy(&update, block_out + t * kDim + tid * 4, sizeof(Vec));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            values[i] = fmaf(gain, update[i], values[i]);
+        }
+        __builtin_memcpy(res_hc + pos, &values, sizeof(Vec));
+    }
+    __builtin_memcpy(tile + tid * 4, &values, sizeof(Vec));
+    __syncthreads();
+    if (wave < 8) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = tile[wave * 256 + 32 * i + lane];
+            ss            = fmaf(v, v, ss);
+        }
+        ss = qsa_reduce<false>(ss);
+        if (lane == 0) {
+            partial[wave] = ss;
+        }
+    }
+    __syncthreads();
+    const float total = qsa_reduce<false>(lane < 8 ? partial[lane] : 0.0f);
+    const float inv   = rsqrtf(total / float(kDim) + eps);
+    values            = (values * inv) * weights;
+    // Narrow Q8 combine replays normalization at collapse. Other paths
+    // must materialize the complete FP32 input instead.
+    if constexpr (Replay) {
+        if (tid == 0) {
+            norm[stream] = inv;
+        }
+    } else {
+        __builtin_memcpy(norm + pos, &values, sizeof(Vec));
+    }
+    // Preserve the XOR 16,8,4,2,1 max tree: the low two column bits
+    // now index registers, the next three index lanes in the group.
+    Vec m;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float x = fabsf(values[i]);
+        x       = fmaxf(
+            x, __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x), 0x32107654, 0xba98fedc, false, false)));
+        x    = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, false)));
+        m[i] = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, false)));
+    }
+    const float mx     = fmaxf(fmaxf(m[0], m[2]), fmaxf(m[1], m[3]));
+    const float d      = mx / 127.0f;
+    uint32_t    packed = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int8_t q = mx == 0.0f ? int8_t(0) : int8_t(roundf(values[i] / d));
+        packed |= uint32_t(uint8_t(q)) << (8 * i);
+    }
+    __builtin_memcpy(xn_q8 + pos, &packed, sizeof(packed));
+    if (lane % 8 == 0) {
+        xn_d[pos / 32] = __half2float(__float2half_rn(d));
+    }
+}
+
 // Grouped RMSNorm over [T, 4, 2048]: each stream s in 0..3 is normed independently over 2048 dims,
 // multiplied by w_norm[s * 2048 + d], written to `xn [T, 8192]`, AND simultaneously quantized to
 // Q8_1 (`xn_q8`, `xn_d`) and/or BF16 (`xn_bf16`).
@@ -4463,8 +4548,6 @@ __global__ __launch_bounds__(128) void qsa_norm_rope_q_kernel(float * __restrict
     }
     qp[d] = out;
 }
-
-template <bool Max> __device__ __forceinline__ float qsa_reduce(float x);
 
 // Four waves per CTA, each reusing its four Q vectors across four complete blocks.
 __global__ __launch_bounds__(128) void qsa_score_blocks_kernel(const float * __restrict__ idx_q,
