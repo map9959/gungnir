@@ -846,8 +846,8 @@ struct Qwen4Engine::Impl {
     float *                    d_cap_ple_normed = nullptr;  // [dec, 8192]
     // MTP scratch
     float *                    d_mtp_emb        = nullptr;  // [2048]
-    int8_t *                   d_mtp_eh_q8      = nullptr;  // [4, 4096]
-    float *                    d_mtp_eh_d       = nullptr;  // [4, 128]
+    int8_t *                   d_mtp_eh_q8      = nullptr;  // [draft rows, 4, 4096]
+    float *                    d_mtp_eh_d       = nullptr;  // [draft rows, 4, 128]
     float *                    d_trunk_last     = nullptr;  // [max(dec, parallel), 8192] MTP or prefill seeds
     int *                      d_draft_pos      = nullptr;  // [3, kMaxARRows] multi-round draft positions
     // Logits & argmax
@@ -1364,8 +1364,8 @@ struct Qwen4Engine::Impl {
         }
         d_union      = alloc<m4::ExpertUnion>(1);
         d_mtp_emb    = alloc<float>(kDim);
-        d_mtp_eh_q8  = alloc<int8_t>(4 * 4096);
-        d_mtp_eh_d   = alloc<float>(4 * 128);
+        d_mtp_eh_q8  = alloc<int8_t>((cfg.parallel >= 4 ? 4 : 1) * kHC * 4096);
+        d_mtp_eh_d   = alloc<float>((cfg.parallel >= 4 ? 4 : 1) * kHC * 128);
         d_trunk_last = alloc<float>(std::max(dec, size_t(cfg.parallel)) * kHCDim);
         d_draft_pos  = alloc<int>(3 * kMaxARRows);
         d_logits     = alloc<float>(dec * vocab);
@@ -3581,6 +3581,71 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    void packed_eh(DraftInputs inputs, int n) {
+        qwen4_mtp_eh_prep_kernel<true><<<dim3(kHC, n), 256, 0, stream>>>(
+            nullptr, nullptr, mtp_enorm, mtp_hnorm, d_mtp_eh_q8, d_mtp_eh_d, rms_eps, embedding, d_tokens, inputs);
+        draft_eh_q5_kernel<true><<<dim3(kDim / 4, n), 128, 0, stream>>>(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, d_res_hc);
+    }
+
+    // Only the four canonical two-row spans use this graph. The accepted proposal is
+    // still in the odd token row. Its predictor position equals the target anchor's
+    // position, and its input is that anchor's verified hidden state, not the bonus.
+    void packed_kv_fill(int mask) {
+        auto & exec = draft_graph_for((1ull << 63) | mask)->exec;
+        if (!exec) {
+            DraftInputs inputs{};
+            int         n = 0;
+            for (int i = 0; i < 4; i++) {
+                if (mask & (1 << i)) {
+                    inputs.token_row[n] = 2 * i + 1;
+                    inputs.hidden[n++]  = d_trunk_last + 2 * i * kHCDim;
+                }
+            }
+            hipGraph_t g = nullptr;
+            hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "packed fill begin");
+            packed_eh(inputs, n);
+            hc_decode_norm_kernel<false><<<dim3(kHC, n), 512, 0, stream>>>(
+                d_res_hc, nullptr, nullptr, mtp_layer.hc_attn_norm, d_xn, d_xn_q8, d_xn_d, rms_eps);
+            auto project = [&](auto rows) {
+                constexpr int N    = decltype(rows)::value;
+                auto          down = mtp_layer.hc_attn_down_inject;
+                draft_q5_kernel<kHCDim, 1, N><<<down.rows / 4, 128, 0, stream>>>(d_xn_q8, d_xn_d, down, d_lo_inj);
+                hc_post_up_q8_kernel<N, true><<<kDim / 32, 256, 0, stream>>>(
+                    mtp_layer.hc_attn_up, d_lo_inj, down.rows, nullptr, d_xn, d_mixed, d_mixed_q8, d_mixed_d);
+                project_bf16(mtp_layer.idx_k_proj, d_mixed, d_idx_k, N);
+                draft_q5_kernel<kDim, 2, N>
+                    <<<256, 128, 0, stream>>>(d_mixed_q8, d_mixed_d, mtp_layer.wk, d_attn_k, mtp_layer.wv, d_attn_v);
+            };
+            switch (n) {
+                case 1:
+                    project(std::integral_constant<int, 1>{});
+                    break;
+                case 2:
+                    project(std::integral_constant<int, 2>{});
+                    break;
+                case 3:
+                    project(std::integral_constant<int, 3>{});
+                    break;
+                case 4:
+                    project(std::integral_constant<int, 4>{});
+                    break;
+            }
+            for (int r = 0; r < n; r++) {
+                const int anchor = inputs.token_row[r] - 1;
+                auto &    st     = slots[anchor / 2].mtp_state;
+                qsa_store_k_dev_kernel<<<1, kIdxDim, 0, stream>>>(d_idx_k + r * kIdxDim, st.idx_k_cache,
+                                                                  d_attn_base + anchor, 1);
+                qwen4_kv_store_only_kernel<true><<<dim3(2, 1), 256, 0, stream>>>(
+                    d_attn_k + r * 512, d_attn_v + r * 512, mtp_layer.k_norm, st.kc, st.vc, 0, d_attn_base + anchor,
+                    cfg.capacity, 1, cfg.kv_q8, freq_base, rms_eps);
+            }
+            hip_check(hipStreamEndCapture(stream, &g), "packed fill end");
+            hip_check(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0), "packed fill instantiate");
+            (void) hipGraphDestroy(g);
+        }
+        hip_check(hipGraphLaunch(exec, stream), "packed fill launch");
+    }
+
     // Graphed KV-only catch-up for blk.40 on full speculative acceptance (skips Q/attn/Wo/FFN/head).
     void run_mtp_kv_fill(Qwen4Slot & seq, int32_t token_id, int pos) {
         hip_check(hipMemcpyAsync(d_tokens, &token_id, sizeof(int32_t), hipMemcpyHostToDevice, stream), "mtp kv tok");
@@ -4092,12 +4157,21 @@ struct Qwen4Engine::Impl {
                 hip_check(hipMemcpyAsync(d_ctrl, d_ctrl_k + ((n - 1) % 4), sizeof(m4::Control), hipMemcpyDeviceToDevice,
                                          stream),
                           "draft ctrl");
-                for (int r = 0; r < n; ++r) {
-                    embed_init_kernel<false>
-                        <<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + offsets[r], d_mtp_emb, 1);
-                    qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, rt.sequences[r]->mtp_h, mtp_enorm,
-                                                                      mtp_hnorm, d_mtp_eh_q8, d_mtp_eh_d, rms_eps);
-                    project_mtp_eh(d_res_hc + r * kHCDim);
+                if (n == 4 && embedding.type == 20 && mtp_eh_proj.type == 13) {
+                    DraftInputs inputs{};
+                    for (int r = 0; r < n; r++) {
+                        inputs.token_row[r] = offsets[r];
+                        inputs.hidden[r]    = rt.sequences[r]->mtp_h;
+                    }
+                    packed_eh(inputs, n);
+                } else {
+                    for (int r = 0; r < n; ++r) {
+                        embed_init_kernel<false>
+                            <<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + offsets[r], d_mtp_emb, 1);
+                        qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, rt.sequences[r]->mtp_h, mtp_enorm,
+                                                                          mtp_hnorm, d_mtp_eh_q8, d_mtp_eh_d, rms_eps);
+                        project_mtp_eh(d_res_hc + r * kHCDim);
+                    }
                 }
                 run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true,
                                   false, n);
@@ -4684,6 +4758,13 @@ void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int
     int verified[kMaxARRows]{};
     e.read_tokens(verified, total_rows);
 
+    bool packed_fill = dense && count == 4 && e.embedding.type == 20 && e.mtp_eh_proj.type == 13 &&
+                       e.mtp_layer.hc_attn_down_inject.type == 13 && e.mtp_layer.hc_attn_up.type == 13 &&
+                       e.mtp_layer.wk.type == 13 && e.mtp_layer.wv.type == 13;
+    for (int i = 0; i < count && packed_fill; i++) {
+        packed_fill = spans[i].seq == &e.slots[i] && spans[i].rows == 2 && spans[i].seq->mtp_pos + 1 == flat_pos[2 * i];
+    }
+    int mask = 0;
     int span_committed[kMaxARRows]{};
     for (int i = 0; i < count; ++i) {
         const int    idx       = indices[i];
@@ -4707,7 +4788,9 @@ void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int
                 state.pooled_blks = std::min(state.pooled_blks, (r.position + committed) / kQSARatio);
             }
         }
-        if (committed == sp_rows) {
+        if (packed_fill && committed == sp_rows) {
+            mask |= 1 << i;
+        } else if (committed == sp_rows) {
             if (depth) {
                 e.save_mtp_hidden(seq, sp.row_offset + depth - 1);
             }
@@ -4719,6 +4802,9 @@ void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int
         std::copy_n(verified + sp.row_offset, committed, out_tokens + idx * 4);
         out_counts[idx] = committed;
         seq.mtp_token   = out_tokens[idx * 4 + committed - 1];
+    }
+    if (mask) {
+        e.packed_kv_fill(mask);
     }
     // Single fused 30-layer GDN + PLE commit for all spans; executes asynchronously while host publishes tokens!
     e.commit_spec_state(spans, span_committed, count);

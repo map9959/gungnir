@@ -1300,7 +1300,13 @@ __global__ __launch_bounds__(128) void draft_q5_kernel(const int8_t * x,
 // qwen4_mtp_eh_prep_kernel repeats the same normalized embedding in
 // columns [0,2048) of every stream. Copy its unreduced lane accumulator
 // before consuming each distinct hidden half, preserving the full K order.
+template <bool Packed = false>
 __global__ __launch_bounds__(128) void draft_eh_q5_kernel(Matrix w, const int8_t * x, const float * d, float * out) {
+    if constexpr (Packed) {
+        x += blockIdx.y * kHC * 4096;
+        d += blockIdx.y * kHC * 128;
+        out += blockIdx.y * kHCDim;
+    }
     const int row  = blockIdx.x * 4 + threadIdx.x / 32;
     float     e[1] = {};
     draft_q5_accumulate<4096, 1, 0, 4, 2>(w, x, d, row, e);
@@ -8160,13 +8166,32 @@ __global__ __launch_bounds__(256) void qwen4_mtp_eh_prep_prefill_kernel(const fl
 // Computes grouped RMSNorm(res_hc, hnorm) + RMSNorm(emb, enorm) -> concat [e_norm | h_norm[s]] [4, 4096]
 // quantized directly to Q8_1 (eh_q8, eh_d) for nextn.eh_proj [2048, 4096]!
 // Grid: 4 (streams s=0..3), Block: 256.
+struct DraftInputs {
+    const float * hidden[4];
+    int           token_row[4];
+};
+
+template <bool Packed = false>
 __global__ __launch_bounds__(256) void qwen4_mtp_eh_prep_kernel(const float * __restrict__ emb,
                                                                 const float * __restrict__ res_hc,
                                                                 const float * __restrict__ enorm,
                                                                 const float * __restrict__ hnorm,
                                                                 int8_t * __restrict__ eh_q8,
                                                                 float * __restrict__ eh_d,
-                                                                float eps) {
+                                                                float           eps,
+                                                                Matrix          embedding = {},
+                                                                const int32_t * tokens    = nullptr,
+                                                                DraftInputs     inputs    = {}) {
+    const unsigned char * iq = nullptr;
+    if constexpr (Packed) {
+        const int row   = blockIdx.y;
+        const int token = tokens[inputs.token_row[row]];
+        iq              = static_cast<const unsigned char *>(embedding.data) + size_t(token) * (kDim / 32) * 18;
+        res_hc          = inputs.hidden[row];
+        eh_q8 += row * kHC * 4096;
+        eh_d += row * kHC * 128;
+    }
+
     __shared__ float se[8], sh[8];
     const int        s    = int(blockIdx.x);
     const int        tid  = int(threadIdx.x);
@@ -8178,10 +8203,16 @@ __global__ __launch_bounds__(256) void qwen4_mtp_eh_prep_kernel(const float * __
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int idx = (wave * 8 + i) * 32 + lane;
-        ev[i]         = emb[idx];
-        hv[i]         = res_hc[size_t(s) * kDim + idx];
-        sse           = fmaf(ev[i], ev[i], sse);
-        ssh           = fmaf(hv[i], hv[i], ssh);
+        if constexpr (Packed) {
+            const auto *   block = iq + (idx / 32) * 18;
+            const unsigned byte  = block[2 + (lane & 15)];
+            ev[i]                = q4_half_at(block) * float(kIQ4NLDev[lane < 16 ? byte & 15 : byte >> 4]);
+        } else {
+            ev[i] = emb[idx];
+        }
+        hv[i] = res_hc[size_t(s) * kDim + idx];
+        sse   = fmaf(ev[i], ev[i], sse);
+        ssh   = fmaf(hv[i], hv[i], ssh);
     }
     sse = q4_wave_sum(sse);
     ssh = q4_wave_sum(ssh);

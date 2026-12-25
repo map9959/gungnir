@@ -146,6 +146,68 @@ void test_draft_dense_q5() {
     m4::project(wo, x, d, gpu->ref, &gpu->four);
     draft_eh_q5_kernel<<<kDim / 4, 128>>>(wo, x, d, out);
     verify(kHCDim);
+
+    // Compare packed proposal and catch-up rows to separate embedding,
+    // normalization and projection calls. Include noncontiguous token IDs
+    // and permuted hidden pointers, as after a partial acceptance mask.
+    struct Inputs {
+        int     tokens[8];
+        uint8_t embedding[8 * (kDim / 32) * 18];
+        float   emb[kDim], enorm[kDim], hnorm[kHCDim], hidden[4 * kHCDim];
+        int8_t  q[4 * kHC * 4096];
+        float   scale[4 * kHC * 128];
+    };
+
+    auto h = std::make_unique<Inputs>();
+    for (int i = 0; i < 8; i++) {
+        h->tokens[i] = (3 * i + 1) % 8;
+    }
+    for (int i = 0; i < int(sizeof(h->embedding)); i += 18) {
+        const auto sc = __float2half_rn(.01f * (2 + det(i)));
+        std::memcpy(h->embedding + i, &sc, 2);
+        for (int j = 2; j < 18; j++) {
+            h->embedding[i + j] = uint8_t(127 * (1 + det(i + j)));
+        }
+    }
+    for (int i = 0; i < 4 * kHCDim; i++) {
+        h->hidden[i] = det(1 + i);
+    }
+    for (int i = 0; i < kHCDim; i++) {
+        h->hnorm[i] = det(2 + i);
+    }
+    for (int i = 0; i < kDim; i++) {
+        h->enorm[i] = det(3 + i);
+    }
+    Inputs * in;
+    check_hip(hipMalloc(&in, sizeof(Inputs)), "packed input");
+    check_hip(hipMemcpy(in, h.get(), sizeof(Inputs), hipMemcpyHostToDevice), "packed upload");
+    Matrix      embedding{ in->embedding, 20, kDim, 8 };
+    DraftInputs inputs{};
+    for (int r = 0; r < 4; r++) {
+        inputs.token_row[r] = 2 * r + 1;
+        inputs.hidden[r]    = in->hidden + (3 - r) * kHCDim;
+        embed_init_kernel<false><<<dim3(kDim / 256, 1), 256>>>(embedding, in->tokens + 2 * r + 1, in->emb, 1);
+        auto * q  = in->q + r * kHC * 4096;
+        auto * sc = in->scale + r * kHC * 128;
+        qwen4_mtp_eh_prep_kernel<<<kHC, 256>>>(in->emb, inputs.hidden[r], in->enorm, in->hnorm, q, sc, 1.e-6f);
+        draft_eh_q5_kernel<<<kDim / 4, 128>>>(wo, q, sc, gpu->ref + r * kHCDim);
+    }
+    check_hip(hipMemcpy(h.get(), in, sizeof(Inputs), hipMemcpyDeviceToHost), "separate EH");
+    for (int n = 1; n <= 4; n++) {
+        check_hip(hipMemset(in->q, 0, sizeof(h->q)), "clear EH");
+        check_hip(hipMemset(in->scale, 0, sizeof(h->scale)), "clear EH scales");
+        qwen4_mtp_eh_prep_kernel<true><<<dim3(kHC, n), 256>>>(nullptr, nullptr, in->enorm, in->hnorm, in->q, in->scale,
+                                                              1.e-6f, embedding, in->tokens, inputs);
+        draft_eh_q5_kernel<true><<<dim3(kDim / 4, n), 128>>>(wo, in->q, in->scale, gpu->out);
+        verify(n * kHCDim);
+        auto got = std::make_unique<Inputs>();
+        check_hip(hipMemcpy(got.get(), in, sizeof(Inputs), hipMemcpyDeviceToHost), "packed EH");
+        if (std::memcmp(h->q, got->q, n * kHC * 4096) ||
+            std::memcmp(h->scale, got->scale, n * kHC * 128 * sizeof(float))) {
+            throw std::runtime_error("packed EH quantization mismatch");
+        }
+    }
+    check_hip(hipFree(in), "free packed EH");
     m4::project(wo, x, d, gpu->ref, &gpu->one);
     draft_q5_kernel<4096><<<kDim / 4, 128>>>(x, d, wo, out);
     verify(kDim);
@@ -182,6 +244,17 @@ void test_draft_dense_q5() {
     m4::project(v, x, d, gpu->ref + 4 * 512, &gpu->four);
     draft_q5_kernel<kDim, 2, 4><<<256, 128>>>(x, d, k, out, v, out + 4 * 512);
     verify(4 * 1024);
+    auto check_fill = [&](auto rows) {
+        constexpr int N = decltype(rows)::value;
+        for (int r = 0; r < N; ++r) {
+            draft_q5_kernel<kDim, 2>
+                <<<256, 128>>>(x + r * kDim, d + r * 64, k, gpu->ref + r * 512, v, gpu->ref + (N + r) * 512);
+        }
+        draft_q5_kernel<kDim, 2, N><<<256, 128>>>(x, d, k, out, v, out + N * 512);
+        verify(N * 1024);
+    };
+    check_fill(std::integral_constant<int, 2>{});
+    check_fill(std::integral_constant<int, 3>{});
     m4::project(wo, x, d, gpu->ref, &gpu->four);
     draft_q5_kernel<4096, 1, 4><<<kDim / 4, 128>>>(x, d, wo, out);
     verify(4 * kDim);
@@ -302,7 +375,7 @@ template <int T> void test_hc_draft_q5() {
         if constexpr (T == 1) {
             hc_draft_down_q5_kernel<<<rows / 4, 128>>>(w, gpu->x, gpu->d, gpu->lo[1]);
         } else {
-            draft_q5_kernel<kHCDim, 1, 4><<<rows / 4, 128>>>(gpu->x, gpu->d, w, gpu->lo[1]);
+            draft_q5_kernel<kHCDim, 1, T><<<rows / 4, 128>>>(gpu->x, gpu->d, w, gpu->lo[1]);
         }
         check_hip(hipMemcpy(host->lo, gpu->lo, sizeof(gpu->lo), hipMemcpyDeviceToHost), "draft HC result");
         for (int i = 0; i < T * rows; ++i) {
@@ -4031,6 +4104,8 @@ int main() {
     test_iq4nl_embed_hc();
     test_draft_dense_q5();
     test_hc_draft_q5<1>();
+    test_hc_draft_q5<2>();
+    test_hc_draft_q5<3>();
     test_hc_draft_q5<4>();
     test_routed_hc_prefill();
     test_hc_fused_mix_combine<1>();
