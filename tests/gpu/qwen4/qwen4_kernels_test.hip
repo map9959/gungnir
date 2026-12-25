@@ -939,6 +939,22 @@ void test_router() {
         input[512 + i] = 4.f * det(i);
         input[768 + i] = i % 32 == 31 ? 10.f : 0.f;
     }
+    // Layer 0, prose position 2: isolate experts 103 and 117 at the cutoff
+    // with seven fixed winners. Include a tie and reverse the narrow gap;
+    // rounding these scores to BF16 before selection would lose the reversal.
+    const float cutoff[][2] = {
+        { -4.71809f, -4.70761f },
+        { -4.73826f, -4.73978f },
+        { -4.73826f, -4.73826f },
+        { -4.73978f, -4.73826f }
+    };
+    for (int t = 4; t < 8; ++t) {
+        float * row = input + 256 * t;
+        std::fill_n(row, 256, -8.f);
+        std::fill_n(row, 7, -4.f);
+        row[103] = cutoff[t - 4][0];
+        row[117] = cutoff[t - 4][1];
+    }
     float *x, *w;
     int *  y;
     check_hip(hipMalloc(&x, sizeof(input)), "router input");
@@ -979,13 +995,18 @@ void test_router() {
         }
     }
     check_hip(hipFree(groups), "release groups");
+    int   prefill_ids[64];
+    float prefill_weights[64];
+    prefill_fast::route_topk_batch_kernel<<<8, 32>>>(x, y, w);
+    check_hip(hipMemcpy(prefill_ids, y, sizeof(ids), hipMemcpyDeviceToHost), "prefill router IDs");
+    check_hip(hipMemcpy(prefill_weights, w, sizeof(weights), hipMemcpyDeviceToHost), "prefill router weights");
     for (int t = 0; t < 8; ++t) {
         float *     row = input + 256 * t;
         float       ref[8], sum = 0;
         const float mx = *std::max_element(row, row + 256);
         for (int k = 0; k < 8; ++k) {
             auto * best = std::max_element(row, row + 256);
-            if (ids[t * 8 + k] != best - row) {
+            if (ids[t * 8 + k] != best - row || prefill_ids[t * 8 + k] != best - row) {
                 throw std::runtime_error("router top-8 or tie order");
             }
             ref[k] = std::exp(*best - mx);
@@ -993,7 +1014,8 @@ void test_router() {
             *best = -INFINITY;
         }
         for (int k = 0; k < 8; ++k) {
-            if (!(std::abs(weights[t * 8 + k] - ref[k] / sum) < 1e-6f)) {
+            if (!(std::abs(weights[t * 8 + k] - ref[k] / sum) < 1e-6f &&
+                  std::abs(prefill_weights[t * 8 + k] - ref[k] / sum) < 1e-6f)) {
                 throw std::runtime_error("router weight mismatch");
             }
         }
