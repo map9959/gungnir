@@ -5,16 +5,19 @@
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 // Fixed prompts and slot order for replay. This measures the synchronous
 // engine API, including proposal, acceptance and rollback, without HTTP.
 int main(int argc, char ** argv) try {
-    if (argc < 3 || argc > 4) {
-        std::cerr << "Usage: " << argv[0] << " MODEL.gguf CYCLES [MTP_MIN_PROB]\n";
+    const bool tokens     = argc >= 4 && std::string_view(argv[argc - 1]) == "--tokens";
+    const int  positional = argc - int(tokens);
+    if (positional < 3 || positional > 4) {
+        std::cerr << "Usage: " << argv[0] << " MODEL.gguf CYCLES [MTP_MIN_PROB] [--tokens]\n";
         return 2;
     }
     const int   cycles   = std::stoi(argv[2]);
-    const float min_prob = (argc == 4) ? std::stof(argv[3]) : 0.0f;
+    const float min_prob = (positional == 4) ? std::stof(argv[3]) : 0.0f;
     if (cycles < 1 || cycles > 96) {
         throw std::invalid_argument("cycles must be 1..96");
     }
@@ -112,6 +115,18 @@ int main(int argc, char ** argv) try {
                 std::cout << c;
             }
             std::cout << "\"";
+            // Include the prefill winner, followed by every committed ID.
+            if (tokens) {
+                std::cout << ",\"tokens\":[";
+                for (int i = 0; i < slots; ++i) {
+                    std::cout << (i ? ",[" : "[");
+                    for (size_t j = 0; j < result[i].size(); ++j) {
+                        std::cout << (j ? "," : "") << result[i][j];
+                    }
+                    std::cout << "]";
+                }
+                std::cout << "]";
+            }
             after.write_delta(std::cout, before);
             std::cout << "}" << std::endl;
         }

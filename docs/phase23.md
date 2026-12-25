@@ -73,3 +73,13 @@ checks before engine oracles and unprofiled paired ABBA. Preserve the
 Phase 22, including the 3,840-row continuation, rollback, slot reuse,
 mixed widths and corrected FP32 reports. The existing 438/2,112
 positions above 0.001 nats remain an independent correctness issue.
+
+For the standard fixed-width comparison, build `gungnir-verify-width`
+with the same benchmark source against each engine. Run
+`gungnir-verify-width MODEL.gguf 96 --tokens` under the GPU lock.
+The optional `tokens` arrays contain the prefill winner and subsequent
+commits for each slot. Serialization happens after the timed interval.
+Compare `[.rep,.width,.verified,.counts,.tokens]` across all 21 JSON
+records. If an intentional proposal change alters the number of commits,
+check the common per-slot prefixes and independently verify any extra
+tokens before accepting it. Keep the separate mixed-width replay.
