@@ -386,11 +386,15 @@ void project_wide_q8(Matrix           w,
                      float *          q,
                      float *          z,
                      int              tokens,
-                     hipStream_t      stream) {
-    auto * tiles   = reinterpret_cast<uint16_t *>(scratch);
-    auto * weights = tiles + tokens * kDim;
-    prefill_fast::pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, tiles, tokens, kDim);
-    w.rows = 8192;
+                     hipStream_t      stream,
+                     bool             packed_input = false) {
+    auto * temp    = reinterpret_cast<uint16_t *>(scratch);
+    auto * weights = temp + tokens * kDim;
+    if (!packed_input) {
+        prefill_fast::pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, temp, tokens, kDim);
+    }
+    const auto * tiles = packed_input ? x : temp;
+    w.rows             = 8192;
     prefill_fast::project_packed_q8(w, tiles, weights, q, tokens, stream);
     if (z) {
         w.data = static_cast<const unsigned char *>(w.data) + size_t(w.rows) * (w.cols / 32) * 34;
@@ -410,10 +414,6 @@ void project_qkv_z_prefill(Matrix           w,
                            int              tokens,
                            hipStream_t      stream) {
     if (w.type == 8 && w.rows == 12288 && w.cols == kDim && tokens > 64) {
-        if (tokens >= kPackProjectionRows) {
-            project_wide_q8(w, x, merged, qkv, z, tokens, stream);
-            return;
-        }
         w.rows = 8192;
         dispatch_dense_bf16(w, x, qkv, nullptr, tokens, 0, stream);
         w.data = static_cast<const unsigned char *>(w.data) + size_t(w.rows) * (w.cols / 32) * 34;
@@ -1428,15 +1428,22 @@ struct Qwen4Engine::Impl {
         projection.take(d_qkv_split, rows * kHCDim);
         auto gdn = projection;
         gdn.take(d_z_split, rows * 4096);
+        auto scan = gdn;
         gdn.take(d_qkv_gate, rows * 12288);
+        // After splitting, reuse the merged projection for both the
+        // convolution workspace and the BF16 output of all spans.
+        gdn_work_fl = prefill ? prefill_gdn_workspace_floats({}, int(rows)) : rows * 12288;
+        scan.take(d_gdn_work, gdn_work_fl);
+        if (prefill) {
+            scan.take(d_gdn_out, rows * 4096);
+            gdn.offset = std::max(gdn.offset, scan.offset);
+        }
         gdn.take(d_ba, rows * 64);
         gdn.take(d_beta_s, rows * 32);
         gdn.take(d_alpha_s, rows * 32);
-        gdn.take(d_gdn_out, rows * 4096);
-        // Split completes before ordered GDN. MTP also uses the merged
-        // projection for its BF16 EH input, then consumes d_qkv_split.
-        d_gdn_work  = d_qkv_gate;
-        gdn_work_fl = rows * 12288;
+        if (!prefill) {
+            gdn.take(d_gdn_out, rows * 4096);
+        }
 
         auto         attn = projection;
         const size_t span = std::min(rows, size_t(kQSATopK));
@@ -2179,14 +2186,27 @@ struct Qwen4Engine::Impl {
 
         // 2. Project Q (+gate), K, V
         if (is_prefill) {
-            if (n_tokens >= kPackProjectionRows && lw.wq.type == 8 && lw.wq.rows == 8192 && lw.wq.cols == kDim) {
+            const bool packed =
+                n_tokens >= kPackProjectionRows && lw.wq.type == 8 && lw.wq.rows == 8192 && lw.wq.cols == kDim;
+            if (packed) {
                 // Attention span scratch is still dead; only mixed X and Q are live.
                 project_wide_q8(lw.wq, d_mixed_bf16, d_qkv_gate, d_qkv_split, nullptr, n_tokens, stream);
             } else {
                 dispatch_dense_bf16(lw.wq, d_mixed_bf16, d_qkv_split, nullptr, n_tokens, 0, stream);
             }
-            dispatch_dense_bf16(lw.wk, d_mixed_bf16, d_attn_k, nullptr, n_tokens, 0, stream);
-            dispatch_dense_bf16(lw.wv, d_mixed_bf16, d_attn_v, nullptr, n_tokens, 0, stream);
+            // K and V occupy the first 1024 floats per row beyond Q;
+            // the packed input starts 4096 floats per row beyond Q.
+            auto project_kv = [&](Matrix w, float * dst) {
+                if (packed && w.type == 8 && w.rows == 512 && w.cols == kDim) {
+                    auto * tiles = reinterpret_cast<uint16_t *>(d_qkv_gate);
+                    prefill_fast::project_packed_q8(w, tiles, tiles + n_tokens * kDim, dst, n_tokens, stream);
+                    hip_check(hipGetLastError(), "project packed KV");
+                } else {
+                    dispatch_dense_bf16(w, d_mixed_bf16, dst, nullptr, n_tokens, 0, stream);
+                }
+            };
+            project_kv(lw.wk, d_attn_k);
+            project_kv(lw.wv, d_attn_v);
         } else {
             if (&lw == &mtp_layer && n_tokens == 1 && lw.wq.type == 13 && lw.wk.type == 13 && lw.wv.type == 13) {
                 draft_q5_kernel<kDim, 3><<<(8192 + 512 + 512) / 4, 128, 0, stream>>>(
@@ -2265,6 +2285,38 @@ struct Qwen4Engine::Impl {
         } else {
             project_block_output(lw.wo, n_tokens);
         }
+    }
+
+    static bool pack_qkv(const Qwen4LayerWeights & lw, int tokens) {
+        const auto w = lw.qkv_gate;
+        return tokens >= kPackProjectionRows && w.type == 8 && w.rows == 12288 && w.cols == kDim;
+    }
+
+    static bool pack_ba(Matrix ba) { return ba.type == 8 && ba.rows == 64 && ba.cols == kDim; }
+
+    void project_gdn_inputs(const Qwen4LayerWeights & lw, int tokens, bool packed_input = false) {
+        const bool packed = pack_qkv(lw, tokens);
+        if (packed) {
+            project_wide_q8(lw.qkv_gate, d_mixed_bf16, d_qkv_gate, d_qkv_split, d_z_split, tokens, stream,
+                            packed_input);
+        } else {
+            project_qkv_z_prefill(lw.qkv_gate, d_mixed_bf16, d_qkv_gate, d_qkv_split, d_z_split, tokens, stream);
+        }
+        const auto ba = lw.beta_alpha;
+        if (packed && pack_ba(ba)) {
+            // The packed activations survive Z. Replace its dead expanded
+            // weights with the 256 KiB beta/alpha matrix before convolution.
+            auto * temp    = reinterpret_cast<uint16_t *>(d_qkv_gate);
+            auto * tiles   = packed_input ? d_mixed_bf16 : temp;
+            auto * weights = temp + tokens * kDim;
+            prefill_fast::pack_q8_weight_tiles<<<32, 256, 0, stream>>>(ba, weights);
+            project_beta_alpha<<<dim3(2, (tokens + 15) / 16), 32, 0, stream>>>(weights, tiles, d_beta_s, d_alpha_s,
+                                                                               tokens);
+            hip_check(hipGetLastError(), "project_beta_alpha");
+            return;
+        }
+        dispatch_dense_bf16(ba, d_mixed_bf16, d_ba, nullptr, tokens, 0, stream);
+        split_ba_prefill_kernel<<<tokens, 64, 0, stream>>>(d_ba, d_beta_s, d_alpha_s, tokens);
     }
 
     void project_attention_output(Matrix w, int tokens) {
@@ -2420,7 +2472,8 @@ struct Qwen4Engine::Impl {
                             bool          has_inject,
                             int           n_tokens,
                             const float * src_res_hc     = nullptr,
-                            bool          already_normed = false) {
+                            bool          already_normed = false,
+                            bool          packed_output  = false) {
         if (!already_normed) {
             hc_grouped_norm_quant_kernel<<<dim3(kHC, n_tokens), 256, 0, stream>>>(
                 src_res_hc ? src_res_hc : d_res_hc, w_norm, nullptr, nullptr, nullptr, d_xn_bf16, n_tokens, rms_eps);
@@ -2447,6 +2500,16 @@ struct Qwen4Engine::Impl {
         }
         hc_down_post_kernel<<<n_tokens, 256, 0, stream>>>(d_lo_inj, nullptr, nullptr, d_lo_bf16,
                                                           has_inject ? d_inject : nullptr, w_down.rows, n_tokens);
+        if (packed_output) {
+            if (n_tokens == 4096) {
+                gated_prefill<8, true, true, true, true><<<dim3(kDim / 32, n_tokens / 128), 256, 0, stream>>>(
+                    w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
+            } else {
+                gated_prefill<8, true, true, false, true><<<dim3(kDim / 32, (n_tokens + 127) / 128), 256, 0, stream>>>(
+                    w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
+            }
+            return;
+        }
         if (packed && n_tokens >= 4096 && n_tokens % 128 == 0) {
             gated_prefill<8, true, true, true><<<dim3(kDim / 32, n_tokens / 128), 256, 0, stream>>>(
                 w_up, {}, d_lo_bf16, d_xn_bf16, d_mixed_bf16, n_tokens);
@@ -2910,15 +2973,17 @@ struct Qwen4Engine::Impl {
                 run_ple(lw, n_tokens, true, true, slot);
             }
             const bool already_normed = (i > 0 && !lw.has_ple);
+            // Emit K32 tiles only when every mixed-input reader accepts
+            // them. Draft feature taps and attention need row-major X.
+            const bool packed_mix     = !lw.is_attn && !draft.bank && already_normed && pack_qkv(lw, n_tokens) &&
+                                    pack_ba(lw.beta_alpha) && pack_hc(lw.hc_attn_down_inject, lw.hc_attn_up, n_tokens);
             run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, n_tokens, nullptr,
-                               already_normed);
+                               already_normed, packed_mix);
             if (draft.bank && i >= 20 && i <= 36 && i % 4 == 0) {
                 df2::tap<<<n_tokens * 8, 256, 0, stream>>>(d_mixed_bf16, draft.features, (i - 20) / 4);
             }
             if (!lw.is_attn) {
-                project_qkv_z_prefill(lw.qkv_gate, d_mixed_bf16, d_qkv_gate, d_qkv_split, d_z_split, n_tokens, stream);
-                dispatch_dense_bf16(lw.beta_alpha, d_mixed_bf16, d_ba, nullptr, n_tokens, 0, stream);
-                split_ba_prefill_kernel<<<n_tokens, 64, 0, stream>>>(d_ba, d_beta_s, d_alpha_s, n_tokens);
+                project_gdn_inputs(lw, n_tokens, packed_mix);
                 // The scan can write a whole single-span projection in K-major tiles.
                 const bool packed =
                     n_tokens > 64 && lw.ssm_out.type == 8 && lw.ssm_out.cols == 4096 && lw.ssm_out.rows == kDim;
@@ -3987,10 +4052,7 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
         e.run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, total, nullptr,
                              already_normed);
         if (!lw.is_attn) {
-            project_qkv_z_prefill(lw.qkv_gate, e.d_mixed_bf16, e.d_qkv_gate, e.d_qkv_split, e.d_z_split, total,
-                                  e.stream);
-            dispatch_dense_bf16(lw.beta_alpha, e.d_mixed_bf16, e.d_ba, nullptr, total, 0, e.stream);
-            split_ba_prefill_kernel<<<total, 64, 0, e.stream>>>(e.d_ba, e.d_beta_s, e.d_alpha_s, total);
+            e.project_gdn_inputs(lw, total);
             for (int k = 0; k < n_spans; ++k) {
                 const size_t off = size_t(offsets[k]);
                 auto &       st  = e.slots[spans[k].slot].states[i];

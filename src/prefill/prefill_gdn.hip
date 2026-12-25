@@ -97,10 +97,16 @@ __global__ __launch_bounds__(128) void conv_norm_parallel(int n,
             s               = scale * (rsqrtf(tot / 128.f + eps_div_128) * s);
             __syncthreads();
         }
-        out[size_t(t) * n + ch] = s;
-        h0                      = h1;
-        h1                      = h2;
-        h2                      = cur;
+        // Move the scan's FP16 Q/K conversion to the producer. Values
+        // still enter the solve in FP32, after the two compact planes.
+        if (is_qk) {
+            reinterpret_cast<_Float16 *>(out)[t * qk_chs + ch] = static_cast<_Float16>(s);
+        } else {
+            out[rows * (qk_chs / 2) + t * (n - qk_chs) + ch - qk_chs] = s;
+        }
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
     }
 }
 
@@ -294,7 +300,7 @@ template <bool SigmoidGate = false> __device__ __forceinline__ float gdn_gate_ac
     }
 }
 
-template <bool SigmoidGate = false>
+template <bool SigmoidGate = false, bool Compact = false>
 __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
                                                                  int       rows,
                                                                  const float * __restrict__ qkv,
@@ -309,7 +315,8 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
                                                                  uint16_t * __restrict__ out_bf16,
                                                                  float scale,
                                                                  float eps,
-                                                                 bool  pack_bf16) {
+                                                                 bool  pack_bf16,
+                                                                 int   packed_rows = 0) {
     constexpr int       C = 16;
     __shared__ _Float16 k_s[C][136];   // 4352 B
     __shared__ _Float16 q_s[C][136];   // 4352 B
@@ -368,7 +375,11 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
             const int lt = tid >> 5, d4 = (tid & 31) << 2;
             __half2 * qd = reinterpret_cast<__half2 *>(&q_s[lt][d4]);
             __half2 * kd = reinterpret_cast<__half2 *>(&k_s[lt][d4]);
-            if (lt < cnt) {
+            if (lt < cnt && Compact) {
+                const auto * p                 = reinterpret_cast<const _Float16 *>(qkv) + (t0 + lt) * (n - nv) + d4;
+                *reinterpret_cast<uint2 *>(qd) = *reinterpret_cast<const uint2 *>(p + q_off);
+                *reinterpret_cast<uint2 *>(kd) = *reinterpret_cast<const uint2 *>(p + k_off);
+            } else if (lt < cnt) {
                 const size_t base = size_t(t0 + lt) * n;
                 const float4 qv   = *reinterpret_cast<const float4 *>(qkv + base + q_off + d4);
                 const float4 kv   = *reinterpret_cast<const float4 *>(qkv + base + k_off + d4);
@@ -507,9 +518,10 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
         {
             const int t = wave, lv4 = lane * 4;
             if (t < cnt) {
-                const float4 vv = *reinterpret_cast<const float4 *>(qkv + size_t(t0 + t) * n + v_off + lv4);
-                const float4 sk = *reinterpret_cast<const float4 *>(&sk_f[t][lv4]);
-                const float4 sq = *reinterpret_cast<const float4 *>(&sq_f[t][lv4]);
+                const int    offset = Compact ? rows * ((n - nv) / 2) + (t0 + t) * nv + v0 : (t0 + t) * n + v_off;
+                const float4 vv     = *reinterpret_cast<const float4 *>(qkv + offset + lv4);
+                const float4 sk     = *reinterpret_cast<const float4 *>(&sk_f[t][lv4]);
+                const float4 sq     = *reinterpret_cast<const float4 *>(&sq_f[t][lv4]);
                 const float  bt = b_s[t], pt = pref_s[t], ps = pt * scale;
                 *reinterpret_cast<float4 *>(&sk_f[t][lv4]) = make_float4(
                     bt * (vv.x - pt * sk.x), bt * (vv.y - pt * sk.y), bt * (vv.z - pt * sk.z), bt * (vv.w - pt * sk.w));
@@ -593,10 +605,12 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
                     *reinterpret_cast<float4 *>(out_f32 + pos) = make_float4(o0, o1, o2, o3);
                 }
                 if (out_bf16) {
-                    const size_t dst = pack_bf16 ? size_t((v0 + lv4) / 32) * rows * 32 + (t0 + t) * 32 + lv4 % 32 : pos;
-                    uint32_t *   dp  = reinterpret_cast<uint32_t *>(out_bf16 + dst);
-                    dp[0]            = pack_bf16x2_rne(o0, o1);
-                    dp[1]            = pack_bf16x2_rne(o2, o3);
+                    const int    stride = Compact ? packed_rows : rows;
+                    const size_t dst =
+                        pack_bf16 ? size_t((v0 + lv4) / 32) * stride * 32 + (t0 + t) * 32 + lv4 % 32 : pos;
+                    uint32_t * dp = reinterpret_cast<uint32_t *>(out_bf16 + dst);
+                    dp[0]         = pack_bf16x2_rne(o0, o1);
+                    dp[1]         = pack_bf16x2_rne(o2, o3);
                 }
             }
         }
@@ -652,7 +666,11 @@ size_t prefill_gdn_workspace_floats(GDNConfig c, int rows) {
         c.value_heads % c.key_heads || c.conv_width < 1 || c.conv_width > 16 || rows < 1 || rows > 4096) {
         throw std::invalid_argument("unsupported bounded prefill GDN shape");
     }
-    return size_t(rows) * (2 * c.key_heads + 2 * c.value_heads) * 128;
+    // Only the short recurrence materializes raw values. Size for any
+    // shorter span too: the caller can reuse this buffer for a tail.
+    const size_t convolved  = size_t(rows) * (2 * c.key_heads + c.value_heads) * 128;
+    const size_t short_span = size_t(rows < 64 ? rows : 64) * (2 * c.key_heads + 2 * c.value_heads) * 128;
+    return convolved > short_span ? convolved : short_span;
 }
 
 void prefill_gdn_ordered(GDNConfig     c,
@@ -687,19 +705,31 @@ void prefill_gdn_ordered(GDNConfig     c,
     float   scale = 1.f / sqrtf(128.f);
     float * raw   = work + size_t(rows) * n;
     if (c.conv_width == 4 && rows > 64) {
-        conv_norm_parallel<<<dim3((n + 127) / 128, (rows + 63) / 64), 128, 0, stream>>>(
-            n, 2 * c.key_heads * 128, rows, qkv, cw, history, work, eps / 128.f, scale);
-        check();
-        conv_update_history<<<(n + 127) / 128, 128, 0, stream>>>(n, rows, qkv, history);
-        check();
-        if (sigmoid_gate) {
-            scan_and_gate_v128_c16<true><<<c.value_heads, 512, 0, stream>>>(
-                c, rows, work, z, alpha, beta, dt, decay, nw, state, out, out_bf16, scale, eps, pack_bf16);
-        } else {
-            scan_and_gate_v128_c16<false><<<c.value_heads, 512, 0, stream>>>(
-                c, rows, work, z, alpha, beta, dt, decay, nw, state, out, out_bf16, scale, eps, pack_bf16);
+        // Keep the convolved tile close to its consumer. Internal cuts
+        // must be C16-aligned; even a one-row tail stays on this scan.
+        constexpr int tile = 512;
+        for (int first = 0; first < rows; first += tile) {
+            const int    count = rows - first < tile ? rows - first : tile;
+            const auto * input = qkv + first * n;
+            conv_norm_parallel<<<dim3(n / 128, (count + 63) / 64), 128, 0, stream>>>(n, n - nv, count, input, cw,
+                                                                                     history, work, eps / 128.f, scale);
+            check();
+            conv_update_history<<<n / 128, 128, 0, stream>>>(n, count, input, history);
+            check();
+            const int head = first * c.value_heads;
+            auto *    fp   = out ? out + first * nv : nullptr;
+            auto *    bf   = out_bf16 ? out_bf16 + first * (pack_bf16 ? 32 : nv) : nullptr;
+            if (sigmoid_gate) {
+                scan_and_gate_v128_c16<true, true>
+                    <<<c.value_heads, 512, 0, stream>>>(c, count, work, z + first * nv, alpha + head, beta + head, dt,
+                                                        decay, nw, state, fp, bf, scale, eps, pack_bf16, rows);
+            } else {
+                scan_and_gate_v128_c16<false, true>
+                    <<<c.value_heads, 512, 0, stream>>>(c, count, work, z + first * nv, alpha + head, beta + head, dt,
+                                                        decay, nw, state, fp, bf, scale, eps, pack_bf16, rows);
+            }
+            check();
         }
-        check();
         return;
     }
     conv<<<(n + 127) / 128, 128, 0, stream>>>(n, c.conv_width, rows, qkv, cw, history, work);

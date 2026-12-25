@@ -5,7 +5,7 @@ namespace gungnir {
 // Bounded ordered D128 path. All row-major inputs use the retained projection
 // layout: Q[key_heads,128], K[key_heads,128], V[value_heads,128].
 // State [value_head,value_dim,key_dim]; history [channel,conv_width-1].
-// Workspace needs rows * (2*key_heads + 2*value_heads)*128 floats.
+// Workspace covers every span up to rows, including short raw gate inputs.
 // Buffers must be disjoint; history/state describe exactly the prefix at base.
 // base/capacity validate bounds only: caller owns prefix/reset bookkeeping.
 // For spans above 64 rows the WMMA scan starts a new 16-row tile at

@@ -2439,6 +2439,20 @@ void test_gated_prefill() {
     check_hip(hipMemcpy(xp, packed.data(), packed.size() * 2, hipMemcpyHostToDevice), "packed");
     gated_prefill<8, true, true><<<dim3(64, 2), 256>>>(hc, {}, x, xp, got, rows);
     compare(kDim);
+    auto check_mix = [&](int t) {
+        gated_prefill<8, true, true><<<dim3(64, (t + 127) / 128), 256>>>(hc, {}, x, xp, got, t);
+        check_hip(hipMemset(ref, 0, rows * kDim * 2), "clear packed mix");
+        prefill_fast::pack_activation_tiles<<<t, 256>>>(got, ref, t, kDim);
+        check_hip(hipMemset(got, 0, rows * kDim * 2), "clear direct mix");
+        if (t == 128) {
+            gated_prefill<8, true, true, true, true><<<dim3(64, 1), 256>>>(hc, {}, x, xp, got, t);
+        } else {
+            gated_prefill<8, true, true, false, true><<<dim3(64, 2), 256>>>(hc, {}, x, xp, got, t);
+        }
+        compare(kDim);
+    };
+    check_mix(rows);
+    check_mix(128);
     // Same packed bytes and stride for both paths, with exactly one full tile.
     gated_prefill<8, true, true><<<dim3(64, 1), 256>>>(hc, {}, x, xp, ref, 128);
     check_hip(hipMemset(got, 0xff, 128 * kDim * 2), "poison full HC");
@@ -2465,6 +2479,25 @@ void test_gated_prefill() {
               "expanded down");
     if (!std::equal(values.begin(), values.begin() + count, values.begin() + count)) {
         throw std::runtime_error("expanded HC down mismatch");
+    }
+    // Compare the two split scan inputs, including a partial token tile,
+    // against the original row-major projection.
+    Matrix ba{ w, 8, kDim, 64 };
+    prefill_fast::dense_bf16_wmma_64x64<8, 0><<<dim3(1, (rows + 63) / 64), 128>>>(ba, x, tmp, nullptr, rows);
+    prefill_fast::pack_activation_tiles<<<rows, 256>>>(x, xp, rows, kDim);
+    prefill_fast::pack_q8_weight_tiles<<<32, 256>>>(ba, expanded);
+    auto * beta  = tmp + rows * 64;
+    auto * alpha = beta + rows * 32;
+    check_hip(hipMemset(beta, 0xff, rows * 64 * sizeof(float)), "poison beta/alpha");
+    project_beta_alpha<<<dim3(2, (rows + 15) / 16), 32>>>(expanded, xp, beta, alpha, rows);
+    check_hip(hipMemcpy(values.data(), tmp, rows * 128 * sizeof(float), hipMemcpyDeviceToHost), "beta/alpha");
+    for (int t = 0; t < rows; t++) {
+        for (int c = 0; c < 64; c++) {
+            const float ref_value = values[t * 64 + c];
+            if (!std::isfinite(ref_value) || ref_value != values[rows * 64 + (c / 32 * rows + t) * 32 + c % 32]) {
+                throw std::runtime_error("packed beta/alpha mismatch");
+            }
+        }
     }
     check_hip(hipFree(expanded), "expanded HC");
     check_hip(hipFree(xp), "packed");

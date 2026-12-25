@@ -27,16 +27,25 @@ struct Buffer {
     }
 };
 
-constexpr int rows = 177, channels = 8192, values = 4096, heads = 32;
+constexpr int rows = 513, channels = 8192, values = 4096, heads = 32;
 constexpr int history_size = channels * 3, state_size = values * 128;
 }  // namespace
 
 int main() try {
+    // A workspace sized for long, ordered scans must also fit every
+    // shorter continuation, including the separate raw gate at 64.
+    for (int n : { 64, 65, 80, 96, 3840, 4047, 4096 }) {
+        const auto capacity = gungnir::prefill_gdn_workspace_floats({}, n);
+        if (capacity < 64 * (channels + values) || capacity < size_t(n) * channels ||
+            (n >= 96 && capacity != size_t(n) * channels)) {
+            throw std::runtime_error("unexpected GDN workspace size");
+        }
+    }
     const auto   size = gungnir::prefill_gdn_workspace_floats({}, rows);
     Buffer       input(rows * (channels + values + 2 * heads) + channels * 4 + 2 * heads + 128);
     float *      qkv = input.p, *z = qkv + rows * channels, *alpha = z + rows * values, *beta = alpha + rows * heads;
     float *      cw = beta + rows * heads, *dt = cw + channels * 4, *decay = dt + heads, *nw = decay + heads;
-    Buffer       work(size), result(rows * values + history_size + state_size);
+    Buffer       work(size), result(rows * values + history_size + state_size), packed(rows * values / 2);
     float *      history = result.p + rows * values, *state = history + history_size;
     std::mt19937 gen(435);
     auto         randomize = [&] {
@@ -56,7 +65,22 @@ int main() try {
             gungnir::prefill_gdn_ordered({}, qkv + base * channels, z + base * values, alpha + base * heads,
                                          beta + base * heads, cw, dt, decay, nw, history, state,
                                          result.p + base * values, work.p, size, count, base, rows, 1.e-6f, nullptr,
-                                         nullptr, sigmoid);
+                                         reinterpret_cast<uint16_t *>(packed.p), sigmoid, true);
+            check(hipGetLastError());
+            std::vector<uint16_t> words(count * values);
+            check(hipMemcpy(words.data(), packed.p, words.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+            std::vector<float> floats(words.size());
+            check(hipMemcpy(floats.data(), result.p + base * values, floats.size() * sizeof(float),
+                            hipMemcpyDeviceToHost));
+            for (int t = 0; t < count; ++t) {
+                for (int c = 0; c < values; ++c) {
+                    uint32_t bits = __builtin_bit_cast(uint32_t, floats[t * values + c]);
+                    bits += 0x7fff + ((bits >> 16) & 1);
+                    if (words[(c / 32 * count + t) * 32 + c % 32] != (bits >> 16)) {
+                        throw std::runtime_error("packed GDN output mismatch");
+                    }
+                }
+            }
         };
         if (split) {
             span(0, split);
@@ -71,7 +95,7 @@ int main() try {
     };
     for (bool sigmoid : { false, true }) {
         const auto reference = run(0, sigmoid);
-        for (int split : { 65, 79, 80, 81, 95, 96, 97, 112 }) {
+        for (int split : { 65, 79, 80, 81, 95, 96, 97, 112, 448 }) {
             const auto actual = run(split, sigmoid);
             auto first = std::mismatch(reference.begin(), reference.end(), actual.begin()).first - reference.begin();
             auto hist  = reference.begin() + rows * values;

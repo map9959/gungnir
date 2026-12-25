@@ -114,6 +114,39 @@ __global__ __launch_bounds__(B * 2) void q8_projection(const unsigned char * __r
     }
 }
 
+// One wave owns 16 tokens of either beta or alpha. Both operands
+// arrive as K32 tiles; each half-wave reads the same WMMA fragments.
+__global__ __launch_bounds__(32) void project_beta_alpha(const uint16_t * __restrict__ weights,
+                                                         const uint16_t * __restrict__ x,
+                                                         float * __restrict__ beta,
+                                                         float * __restrict__ alpha,
+                                                         int rows) {
+    using namespace prefill_fast;
+    const int lane = threadIdx.x, col = lane % 16, first = blockIdx.y * 16;
+    const int t      = min(first + col, rows - 1);
+    const int n      = blockIdx.x * 32 + col;
+    F8        acc[2] = {};
+#pragma unroll 2
+    for (int k = 0; k < kDim; k += 32) {
+        const auto * a = reinterpret_cast<const B16 *>(x + k * rows + t * 32);
+        const auto * b = reinterpret_cast<const B16 *>(weights + k * 64 + n * 32);
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[u], b[u], acc[0]);
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[u], b[32 + u], acc[1]);
+        }
+    }
+    auto * dst = blockIdx.x ? alpha : beta;
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+        const int row = first + 2 * e + lane / 16;
+        if (row < rows) {
+            dst[row * 32 + col]      = acc[0][e];
+            dst[row * 32 + col + 16] = acc[1][e];
+        }
+    }
+}
+
 // Short HC prompts: one wave per 16 tokens, four 16-feature weight
 // strips per CTA. Retain all four gates for the ordered FP32 collapse.
 __global__ __launch_bounds__(128) void hc_short_prefill(Matrix           w,
@@ -163,7 +196,7 @@ __global__ __launch_bounds__(128) void hc_short_prefill(Matrix           w,
 // Project 128 tokens by 128 rows. Assign all projections for a given
 // (token, channel) to one wave so the epilogue can consume FP32 accumulators
 // directly. HC groups four 32-row strips; shared gate/up groups two 64-row strips.
-template <int Type, bool HC, bool Packed = false, bool Full = false>
+template <int Type, bool HC, bool Packed = false, bool Full = false, bool PackedOutput = false>
 __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
                                                      Matrix up,
                                                      const uint16_t * __restrict__ x,
@@ -256,7 +289,8 @@ __global__ __launch_bounds__(256) void gated_prefill(Matrix w,
                     float gate = acc[i][0][j];
                     y          = (gate / (1.f + expf(-gate))) * acc[i][1][j];
                 }
-                out[t * channels + c] = f32_to_bf16_rne(y);
+                const int dst = PackedOutput ? (c / 32 * tokens + t) * 32 + c % 32 : t * channels + c;
+                out[dst]      = f32_to_bf16_rne(y);
             }
         }
     }
