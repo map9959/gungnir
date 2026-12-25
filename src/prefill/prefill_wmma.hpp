@@ -1360,7 +1360,7 @@ __device__ __forceinline__ void load_qk_sb_reg(const unsigned char * __restrict_
 }
 
 // Decode 16 BF16 weights for Q4_K (Type=12) or Q5_K (Type=13) sub-block (stage in 0..3, part in 0..1).
-template <int Type>
+template <int Type, bool GateUp, int BM>
 __device__ __forceinline__ U32x8 decode_qk16_bf16(uint4 hdr, uint4 high, const uint4 pkts[4], int stage, int part) {
     const int      g     = stage * 2 + part;
     const float    d     = __half2float(__ushort_as_half(uint16_t(hdr.x & 0xFFFFu)));
@@ -1376,15 +1376,29 @@ __device__ __forceinline__ U32x8 decode_qk16_bf16(uint4 hdr, uint4 high, const u
     const uint32_t lo[4] = { pkt.x, pkt.y, pkt.z, pkt.w };
     const uint32_t hi[4] = { high.x, high.y, high.z, high.w };
     const int      nsh   = part * 4;
-    U32x8          out;
+    const auto     pack  = [](float a, float b) __attribute__((always_inline)) {
+        if constexpr (BM != 160) {
+            return pack_bf16x2_rne(a, b);
+        }
+        uint32_t ua = __float_as_uint(a), ub = __float_as_uint(b);
+        ua += 0x7fffu + ((ua >> 16) & 1u);
+        ub += 0x7fffu + ((ub >> 16) & 1u);
+        // Concatenate the high halfwords after the same RNE bias.
+        return uint32_t(__builtin_amdgcn_perm(ub, ua, 0x07060302));
+    };
+    U32x8 out;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         uint32_t q = (lo[i] >> nsh) & 0x0f0f0f0fu;
         if constexpr (Type == 13) {
             q |= ((hi[i] >> g) & 0x01010101u) << 4;
         }
-        out.v[2 * i]     = pack_bf16x2_rne(fmaf(ds, float(q & 255u), mm), fmaf(ds, float((q >> 8) & 255u), mm));
-        out.v[2 * i + 1] = pack_bf16x2_rne(fmaf(ds, float((q >> 16) & 255u), mm), fmaf(ds, float(q >> 24), mm));
+        if constexpr (BM == 160 && GateUp) {
+            // Keep one masked word for four v_cvt_f32_ubyte instructions.
+            asm("" : "+v"(q));
+        }
+        out.v[2 * i]     = pack(fmaf(ds, float(q & 255u), mm), fmaf(ds, float((q >> 8) & 255u), mm));
+        out.v[2 * i + 1] = pack(fmaf(ds, float((q >> 16) & 255u), mm), fmaf(ds, float(q >> 24), mm));
     }
     return out;
 }
@@ -1571,11 +1585,11 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
 #pragma unroll
             for (int stage = 0; stage < 4; ++stage) {
                 publish_x(qd);
-                const U32x8 n0_pre        = decode_qk16_bf16<Type>(hdr, high, pkts, stage, 0);
+                const U32x8 n0_pre        = decode_qk16_bf16<Type, GateUp, BM>(hdr, high, pkts, stage, 0);
                 uint4       refill[Loads] = {};
                 prefetch_x(sb * 4 + stage + 1, refill);
                 mma_b32(n0_pre, 0);
-                const U32x8 n1 = decode_qk16_bf16<Type>(hdr, high, pkts, stage, 1);
+                const U32x8 n1 = decode_qk16_bf16<Type, GateUp, BM>(hdr, high, pkts, stage, 1);
                 mma_b32(n1, 1);
                 __syncthreads();
 #pragma unroll
@@ -2122,23 +2136,43 @@ static __global__ __launch_bounds__(256) void shared_router_dot_bf16_kernel(cons
     }
     __syncthreads();
 
-    if (tid == 0) {
-        int sum   = 0;
-        int tiles = 0;
-        for (int e = 0; e < MaxExperts; ++e) {
-            const int c   = counts[e];
-            r->counts[e]  = c;
-            r->offsets[e] = sum;
-            cursors[e]    = sum;
-            for (int m = 0; m < c; m += tile_m) {
-                const int cnt = (c - m < tile_m) ? (c - m) : tile_m;
-                r->tiles[tiles++] =
-                    MoETile{ static_cast<uint16_t>(e), static_cast<uint16_t>(sum + m), static_cast<uint16_t>(cnt), 0 };
-            }
-            sum += c;
+    // Prefix both offsets in expert order so every expert's full tiles and
+    // tail stay adjacent. One lane per expert, eight wave32 subtotals.
+    __shared__ int wave_rows[MaxExperts / 32], wave_tiles[MaxExperts / 32];
+    const int      c    = counts[tid];
+    const int      n    = (c + tile_m - 1) / tile_m;
+    const int      lane = tid & 31, wave = tid >> 5;
+    int            rows_end = c, tiles_end = n;
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        const int a = __shfl_up(rows_end, step, 32), b = __shfl_up(tiles_end, step, 32);
+        if (lane >= step) {
+            rows_end += a;
+            tiles_end += b;
         }
-        r->offsets[MaxExperts] = sum;
-        r->num_tiles           = tiles;
+    }
+    if (lane == 31) {
+        wave_rows[wave]  = rows_end;
+        wave_tiles[wave] = tiles_end;
+    }
+    __syncthreads();
+    for (int j = 0; j < wave; ++j) {
+        rows_end += wave_rows[j];
+        tiles_end += wave_tiles[j];
+    }
+    if (tid == MaxExperts - 1) {
+        r->offsets[MaxExperts] = rows_end;
+        r->num_tiles           = tiles_end;
+    }
+    const int start = rows_end - c;
+    r->counts[tid]  = c;
+    r->offsets[tid] = start;
+    cursors[tid]    = start;
+    for (int j = 0; j < n; ++j) {
+        const int m   = j * tile_m;
+        const int cnt = c - m < tile_m ? c - m : tile_m;
+        r->tiles[tiles_end - n + j] =
+            MoETile{ static_cast<uint16_t>(tid), static_cast<uint16_t>(start + m), static_cast<uint16_t>(cnt), 0 };
     }
     __syncthreads();
 

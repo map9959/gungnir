@@ -373,6 +373,50 @@ void test_moe_down_accum(int type, int cols, int rows, int tokens, int tile_m) {
     ck(hipFree(d_routing));
 }
 
+// Exercise cross-wave prefixes with empty experts, several tiles per hot
+// expert, and the maximum number of assignments.
+void test_route_tiles() {
+    using namespace prefill_fast;
+    std::vector<int> ids(MaxPairs), counts(MaxExperts);
+    for (int i = 0; i < MaxPairs; ++i) {
+        const int rank = i % TopK;
+        ids[i]         = rank == 7 ? 254 : rank == 0 ? 31 : 32 + ((i / TopK + rank * 17) % 191);
+    }
+    // The final singleton starts at MaxPairs - 1, one below the terminal offset.
+    ids.back() = MaxExperts - 1;
+    for (int e : ids) {
+        ++counts[e];
+    }
+    int *        di = nullptr;
+    MoERouting * dr = nullptr;
+    ck(hipMalloc(&di, ids.size() * sizeof(int)));
+    ck(hipMalloc(&dr, sizeof(*dr)));
+    ck(hipMemcpy(di, ids.data(), ids.size() * sizeof(int), hipMemcpyHostToDevice));
+    for (int bm : { 32, 64, 128, 160 }) {
+        moe_build_routing_kernel<<<1, 256>>>(di, MaxBlockRows, dr, bm);
+        MoERouting r;
+        ck(hipMemcpy(&r, dr, sizeof(r), hipMemcpyDeviceToHost));
+        int               offset = 0, t = 0;
+        std::vector<bool> seen(MaxPairs);
+        for (int e = 0; e < MaxExperts; ++e) {
+            need(r.offsets[e] == offset && r.counts[e] == counts[e], "expert prefix mismatch");
+            for (int j = 0; j < counts[e]; j += bm) {
+                const auto tile = r.tiles[t++];
+                need(tile.expert == e && tile.start == offset + j && tile.count == std::min(bm, counts[e] - j),
+                     "incorrect tile");
+            }
+            for (int j = 0; j < counts[e]; ++j) {
+                const int i = r.sorted_consumers[offset++];
+                need(i >= 0 && i < MaxPairs && ids[i] == e && !seen[i], "incorrect consumer");
+                seen[i] = true;
+            }
+        }
+        need(r.num_tiles == t && r.offsets[MaxExperts] == MaxPairs, "incorrect routing totals");
+    }
+    ck(hipFree(di));
+    ck(hipFree(dr));
+}
+
 // Compare both projections directly with the staged BF16 kernels, including
 // partial and multi-tile experts. The scalar SNR checks above cover the reference.
 template <bool GateUp, int BM = 128> void test_regstream(int type, int tokens, bool spread = false) {
@@ -486,6 +530,7 @@ void test_long_projection(int rows, int cols, int tokens) {
 
 int main() {
     try {
+        test_route_tiles();
         test_narrow<256>(4047);
         test_narrow<512>(1999);
         test_dense(0, 2048, 256, 137);
