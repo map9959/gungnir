@@ -18,7 +18,7 @@ outside these rows.
 | Packed dense WMMA | 528.95 | 2,184.89 | GUNG-495 |
 | Sparse KV attention | 206.60 | 1,838.00 | GUNG-496 |
 | Routed HC update | 189.84 | 796.11 | GUNG-492 |
-| GDN scan and gate | 184.64 | 757.60 | GUNG-488 |
+| GDN scan and gate | 184.64 | 757.60 | [GUNG-488](phase23-488.md) |
 
 Matching the previous Loom HTTP rates requires about 296 ms less at
 8K and 1,269 ms less at 32K. For scale, cutting both dominant GEMM
@@ -42,6 +42,16 @@ free head would remove only 7.40% of the target pass. Track speculation
 and dispatch overhead independently of the head.
 
 ## Retained changes
+
+* [GDN prefill](phase23-488.md): broadcasting identical pivots with a
+  scalar read saved 24.06 ms at 8K. Both pairs improved, 3,135.50 →
+  3,164.78 tok/s (+0.93%). This two-request test has a faster control
+  than the three-request Phase 22 panel. Use combined timing to judge
+  the 3,100 checkpoint.
+* [Q5 gate/up](phase23-491.md): streaming one row at a time reduced
+  width-eight replay latency from 30.1841 to 30.0348 ms per cycle.
+  Both pairs improved and per-slot tokens and counts matched. Changing
+  prompts require a separate HTTP comparison.
 
 [Adaptive solo drafting](phase23-497.md) is opt-in with
 `GUNGNIR_ADAPTIVE_DRAFT=1` and `--draft-vocab 65536`. Recent committed
