@@ -4866,40 +4866,66 @@ __global__ __launch_bounds__(128) void qsa_norm_rope_q_kernel(float * __restrict
     qp[d] = out;
 }
 
-// Four waves per CTA, each reusing its four Q vectors across four complete blocks.
+// Each group of eight lanes owns three keys. Reduce the original wave's
+// XOR-16 and XOR-8 pairs locally before exchanging within the group.
+inline constexpr int kScoreKeys = 3;
+inline constexpr int kScoreTile = 128 / 8 * kScoreKeys;
+
 __global__ __launch_bounds__(128) void qsa_score_blocks_kernel(const float * __restrict__ idx_q,
                                                                const __half * __restrict__ k_blk_cache,
                                                                float * __restrict__ scores,
                                                                int base_pos,
                                                                int n_tokens,
                                                                int n_blks) {
-    const int b        = int(blockIdx.x) * 16 + (int(threadIdx.x) >> 5) * 4;
-    const int t        = int(blockIdx.y);
     const int lane     = int(threadIdx.x) & 31;
+    const int i        = lane % 8;
+    const int b        = int(blockIdx.x) * kScoreTile + (int(threadIdx.x) >> 5) * 4 * kScoreKeys + lane / 8;
+    const int t        = int(blockIdx.y);
     const int complete = min(n_blks, (base_pos + t + 1) / kQSARatio);
-    // Selection consumes only complete scores, and none for a dense prefix.
     if (t >= n_tokens || complete <= kQSAMaxBlks || b >= complete) {
         return;
     }
-    float4 q[kIdxHeads];
+    float4 q[kIdxHeads][4];
 #pragma unroll
-    for (int h = 0; h < kIdxHeads; ++h) {
-        q[h] = *reinterpret_cast<const float4 *>(idx_q + (size_t(t) * kIdxHeads + h) * kIdxDim + lane * 4);
+    for (int h = 0; h < kIdxHeads; h++) {
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            q[h][r] =
+                *reinterpret_cast<const float4 *>(idx_q + (size_t(t) * kIdxHeads + h) * kIdxDim + (i + r * 8) * 4);
+        }
+    }
+    float4 k[kScoreKeys][4];
+#pragma unroll
+    for (int j = 0; j < kScoreKeys; j++) {
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const __half * p = k_blk_cache + size_t(min(b + j * 4, complete - 1)) * kIdxDim + (i + r * 8) * 4;
+            k[j][r]          = { __half2float(p[0]), __half2float(p[1]), __half2float(p[2]), __half2float(p[3]) };
+        }
+    }
+    float total[kScoreKeys] = {};
+#pragma unroll
+    for (int j = 0; j < kScoreKeys; j++) {
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; h++) {
+            float d[4];
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const float4 v = q[h][r], u = k[j][r];
+                d[r] = fmaf(v.x, u.x, fmaf(v.y, u.y, fmaf(v.z, u.z, v.w * u.w)));
+            }
+            float x = (d[0] + d[2]) + (d[1] + d[3]);
+            x +=
+                __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x), 0x32107654, 0xba98fedc, false, false));
+            x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, false));
+            x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, false));
+            total[j] += fmaxf(x, 0.f);
+        }
     }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const __half * kb    = k_blk_cache + size_t(min(b + j, complete - 1)) * kIdxDim + lane * 4;
-        float          total = 0.0f;
-#pragma unroll
-        for (int h = 0; h < kIdxHeads; ++h) {
-            const float4 v = q[h];
-            const float  d =
-                fmaf(v.x, __half2float(kb[0]),
-                     fmaf(v.y, __half2float(kb[1]), fmaf(v.z, __half2float(kb[2]), v.w * __half2float(kb[3]))));
-            total += fmaxf(qsa_reduce<false>(d), 0.0f);
-        }
-        if (lane == 0 && b + j < complete) {
-            scores[size_t(t) * n_blks + b + j] = total;
+    for (int j = 0; j < kScoreKeys; j++) {
+        if (i == 0 && b + j * 4 < complete) {
+            scores[size_t(t) * n_blks + b + j * 4] = total[j];
         }
     }
 }

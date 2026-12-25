@@ -957,13 +957,15 @@ void test_gdn_layout() {
 }
 
 void test_qsa_prefill_scores() {
-    // Cross the dense cutoff and exercise every partial four-block wave.
-    constexpr int       base = kQSATopK, rows = 23, stride = (base + rows) / kQSARatio;
+    // Cross the dense cutoff and exercise every partial twelve-block wave.
+    constexpr int       base = kQSATopK, rows = 71, stride = (base + rows) / kQSARatio;
     std::vector<float>  q(rows * kIdxHeads * kIdxDim), scores(rows * stride), ref(rows * stride);
     std::vector<__half> k(stride * kIdxDim);
     for (int i = 0; i < int(q.size()); ++i) {
         q[i] = det(i);
     }
+    // Force threshold ties on the last sparse row.
+    std::fill(q.end() - kIdxHeads * kIdxDim, q.end(), 0.f);
     for (int i = 0; i < int(k.size()); ++i) {
         k[i] = __float2half_rn(det(i + 173));
     }
@@ -977,10 +979,35 @@ void test_qsa_prefill_scores() {
     check_hip(hipMemcpy(dq, q.data(), q.size() * sizeof(float), hipMemcpyHostToDevice), "score Q upload");
     check_hip(hipMemcpy(dk, k.data(), k.size() * sizeof(__half), hipMemcpyHostToDevice), "score K upload");
     check_hip(hipMemcpy(db, &base, sizeof(base), hipMemcpyHostToDevice), "score base upload");
+    // Compare the complete selection and packed union, including the partial
+    // final group. Poison unused slots identically on both paths.
+    constexpr int        groups = (rows + 15) / 16, blocks = (base + rows + kQSARatio - 1) / kQSARatio;
+    constexpr int        ids = rows * (kQSATopK + kQSARatio), slots = groups * blocks;
+    std::vector<int32_t> expected(ids + rows + 2 * slots + groups), actual(expected.size());
+    int32_t *            out;
+    check_hip(hipMalloc(&out, expected.size() * sizeof(int32_t)), "selection scratch");
+    auto select = [&](std::vector<int32_t> & result) {
+        const size_t bytes = result.size() * sizeof(int32_t);
+        check_hip(hipMemset(out, 0xff, bytes), "poison selection");
+        auto * counts = out + ids;
+        auto * blks   = counts + rows;
+        auto * masks  = reinterpret_cast<uint32_t *>(blks + slots);
+        qsa_select_topk_kernel<true, true><<<rows, 256>>>(ds, out, counts, base, rows, stride);
+        qsa_group_union_kernel<true><<<groups, 256, ((blocks + 1) / 2) * sizeof(uint32_t)>>>(
+            out, counts, blks, masks, blks + 2 * slots, rows, blocks);
+        check_hip(hipMemcpy(result.data(), out, bytes, hipMemcpyDeviceToHost), "score selection");
+    };
     qsa_score_blocks_dev_kernel<<<dim3(64, rows), 128>>>(dq, dk, ds, db, rows, stride);
+    select(expected);
     check_hip(hipMemcpy(ref.data(), ds, ref.size() * sizeof(float), hipMemcpyDeviceToHost), "decode scores");
     check_hip(hipMemset(ds, 0xff, scores.size() * sizeof(float)), "poison scores");
-    qsa_score_blocks_kernel<<<dim3((stride + 15) / 16, rows), 128>>>(dq, dk, ds, base, rows, stride);
+    qsa_score_blocks_kernel<<<dim3((stride + kScoreTile - 1) / kScoreTile, rows), 128>>>(dq, dk, ds, base, rows,
+                                                                                         stride);
+    select(actual);
+    check_hip(hipFree(out), "selection release");
+    if (actual != expected) {
+        throw std::runtime_error("QSA prefill changed selected IDs or union masks");
+    }
     check_hip(hipMemcpy(scores.data(), ds, scores.size() * sizeof(float), hipMemcpyDeviceToHost), "prefill scores");
     for (int t = 0; t < rows; ++t) {
         const int complete = (base + t + 1) / kQSARatio;
