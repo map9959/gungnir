@@ -2259,12 +2259,26 @@ struct Qwen4Engine::Impl {
             attention_span(lw, st, base_pos, n_tokens, false, 0, d_pos);
         }
         if (is_prefill) {
-            dispatch_dense_bf16(lw.wo, d_out4k_bf16, d_block_out, nullptr, n_tokens, 0, stream);
+            project_attention_output(lw.wo, n_tokens);
         } else if (&lw == &mtp_layer && n_tokens == 1 && lw.wo.type == 13) {
             draft_q5_kernel<4096><<<kDim / 4, 128, 0, stream>>>(d_out4k_q8, d_out4k_d, lw.wo, d_block_out);
         } else {
             project_block_output(lw.wo, n_tokens);
         }
+    }
+
+    void project_attention_output(Matrix w, int tokens) {
+        if (tokens < kPackProjectionRows || w.type != 8 || w.cols != 4096 || w.rows != kDim) {
+            dispatch_dense_bf16(w, d_out4k_bf16, d_block_out, nullptr, tokens, 0, stream);
+            return;
+        }
+        // All spans have consumed Q. Block output aliases the first kDim
+        // columns' worth of its arena. The remaining 6144 floats per row
+        // hold the packed input and 16 MiB of transient BF16 weights.
+        auto * tiles = reinterpret_cast<uint16_t *>(d_qkv_split + prefill_ub * kDim);
+        prefill_fast::pack_activation_tiles<<<tokens * 2, 256, 0, stream>>>(d_out4k_bf16, tiles, tokens, w.cols);
+        prefill_fast::project_packed_q8(w, tiles, tiles + tokens * w.cols, d_block_out, tokens, stream);
+        hip_check(hipGetLastError(), "project_attention_output");
     }
 
     // Preserve the dense first 2K and bound per-query scratch independently
@@ -3995,7 +4009,7 @@ void Qwen4Engine::batch_prefill_multi(const PrefillSpan * spans, int n_spans, in
                     e.d_idx_k + size_t(off) * kIdxDim, st.idx_k_cache, spans[k].position, spans[k].count);
                 e.prefill_attention_spans(lw, st, spans[k].position, spans[k].count, off);
             }
-            dispatch_dense_bf16(lw.wo, e.d_out4k_bf16, e.d_block_out, nullptr, total, 0, e.stream);
+            e.project_attention_output(lw.wo, total);
         }
         hc_combine_norm_quant_kernel<<<dim3(kHC, total), 256, 0, e.stream>>>(
             e.d_res_hc, e.d_block_out, e.d_inject, lw.hc_ffn_norm, nullptr, nullptr, nullptr, e.d_xn_bf16, total,
