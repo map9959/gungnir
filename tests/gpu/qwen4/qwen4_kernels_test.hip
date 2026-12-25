@@ -1699,16 +1699,30 @@ void test_gdn_512_and_qsa_splitkv() {
     if (snr_g < 45.0) {
         throw std::runtime_error("qsa_grouped_wmma_prefill mismatch");
     }
-    for (bool irregular : { false, true }) {
+    enum class Pattern { Stripes, Irregular, Halves, Tied, Reversed };
+    for (Pattern pattern :
+         { Pattern::Stripes, Pattern::Irregular, Pattern::Halves, Pattern::Tied, Pattern::Reversed }) {
         // Disjoint stripes leave whole masked tiles before, between and after
         // active ones. Keep partial causal tails and an incomplete final group.
         for (int t = 0; t < TG; ++t) {
-            const int end = g_base + t + 1;
-            int       n   = 0;
-            for (int pos = 0; pos < end; pos++) {
-                // Vary the active lanes within each wave; keep one row dormant until the final tile.
-                const bool selected =
-                    irregular ? (t % 16 == 7 ? pos >= 2048 : (pos / 4 * 13 + t * 5) % 37 < 3) : (pos / 32 + t) % 4 == 0;
+            const int end   = g_base + t + 1;
+            int       n     = 0;
+            // Force equal and reversed group sizes to exercise stable scheduling.
+            const int limit = pattern == Pattern::Tied     ? 1024 :
+                              pattern == Pattern::Reversed ? (t < 16 ? 512 : 1536) :
+                                                             end;
+            for (int pos = 0; pos < limit; pos++) {
+                bool selected = (pos / 32 + t) % 4 == 0;
+                if (pattern == Pattern::Irregular) {
+                    // Vary the active lanes within each wave; keep one row dormant until the final tile.
+                    selected = t % 16 == 7 ? pos >= 2048 : (pos / 4 * 13 + t * 5) % 37 < 3;
+                } else if (pattern == Pattern::Halves) {
+                    // Both queries of a pair use the same half of each 32-column tile.
+                    // Alternate halves across pairs and across 512-position boundaries.
+                    selected = (pos / 16 + t / 2 + pos / 512) % 2 == 0;
+                } else if (pattern == Pattern::Tied || pattern == Pattern::Reversed) {
+                    selected = true;
+                }
                 if (selected || pos >= (end / 4) * 4) {
                     gsel[size_t(t) * (kQSATopK + kQSARatio) + n++] = pos;
                 }
@@ -1722,6 +1736,7 @@ void test_gdn_512_and_qsa_splitkv() {
             <<<dim3(4, g_groups), 256>>>(dg_q, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b1, g_base, cap, TG, g_blks);
         qsa_group_union_kernel<true>
             <<<g_groups, 256, ((g_blks + 1) / 2) * sizeof(uint32_t)>>>(dg_sel, dg_cnt, dg_ub, dg_um, dg_uc, TG, g_blks);
+        check_hip(hipMemset(dg_b2, 0xff, gb2.size() * 2), "poison shared output");
         qsa_shared_kv_prefill<<<dim3(g_groups, 2), 512>>>(dg_scaled, dg_qg, d_kc, d_vc, dg_ub, dg_um, dg_uc, dg_b2,
                                                           g_base, cap, TG, g_blks);
         check_hip(hipMemcpy(gb1.data(), dg_b1, gb1.size() * 2, hipMemcpyDeviceToHost), "striped reference");

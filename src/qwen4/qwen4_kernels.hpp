@@ -5960,18 +5960,38 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
 
     __shared__ _Float16 p[128][40];
     __shared__ float    den[128], corr[128];
-    __shared__ int      pos[32];
-    __shared__ uint32_t mask[32];
+    __shared__ int      pos[512];
+    __shared__ uint32_t mask[512];
     const int           tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int           pair = wave >> 1, half = wave & 1, kv = blockIdx.y;
-    const int           g = blockIdx.x, q0 = g * 16;
-    const int           row = lane & 15, qr = q0 + pair * 2 + (row >> 3), qh = kv * 8 + (row & 7);
-    const auto *        k     = static_cast<const _Float16 *>(kc) + size_t(kv) * capacity * 256;
-    const auto *        v     = static_cast<const _Float16 *>(vc) + size_t(kv) * capacity * 256;
-    const int           n     = union_cnt[g];
-    const auto *        blks  = union_blks + size_t(g) * max_blks;
-    const auto *        masks = union_masks + size_t(g) * max_blks;
-    H16                 q[16];
+    // Start long unions first to shorten the tail of the grid. One thread
+    // per group computes its unique rank, breaking ties by original index.
+    // Reuse pos before staging any tiles; keep larger grids in input order.
+    int                 g = blockIdx.x;
+    if (gridDim.x <= 512) {
+        if (tid < gridDim.x) {
+            const int count = union_cnt[tid];
+            int       rank  = 0;
+            for (int i = 0; i < gridDim.x; ++i) {
+                const int other = union_cnt[i];
+                rank += other > count || (other == count && i < tid);
+            }
+            if (rank == g) {
+                pos[0] = tid;
+            }
+        }
+        __syncthreads();
+        g = pos[0];
+        __syncthreads();
+    }
+    const int    q0  = g * 16;
+    const int    row = lane & 15, qr = q0 + pair * 2 + (row >> 3), qh = kv * 8 + (row & 7);
+    const auto * k     = static_cast<const _Float16 *>(kc) + size_t(kv) * capacity * 256;
+    const auto * v     = static_cast<const _Float16 *>(vc) + size_t(kv) * capacity * 256;
+    const int    n     = union_cnt[g];
+    const auto * blks  = union_blks + size_t(g) * max_blks;
+    const auto * masks = union_masks + size_t(g) * max_blks;
+    H16          q[16];
 
 #pragma unroll
     for (int j = 0; j < 16; j++) {
@@ -5982,18 +6002,25 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
     // The partner wave only needs the correction and final denominator.
     float maximum = -INFINITY, denominator = 0;
     F8    out[8] = {};
-    if (tid < 32) {
-        const int b = tid >> 2;
-        pos[tid]    = b < n ? blks[b] * 4 + (tid & 3) : -1;
-        mask[tid]   = b < n ? masks[b] : 0;
-    }
-    __syncthreads();
     for (int start = 0; start < n; start += 8) {
-        uint4 values[2];
+        // Stage sixteen tiles together. The previous PV barrier protects reuse.
+        if (!(start & 127)) {
+            const int b = start + (tid >> 2);
+            pos[tid]    = b < n ? blks[b] * 4 + (tid & 3) : -1;
+            mask[tid]   = b < n ? masks[b] : 0;
+            __syncthreads();
+        }
+        const int offset = (start & 127) * 4;
+        // Load four position pairs per wave. Each eight-lane run reads
+        // 128 contiguous bytes; together the four runs fill all 32 banks
+        // when transposing V (164 dwords between adjacent columns).
+        const int owner  = (wave & ~3) + (lane >> 3);
+        const int column = (wave & 3) * 8 + (lane & 7);
+        uint4     values[2];
 #pragma unroll
         for (int part = 0; part < 2; part++) {
-            const int    t = wave * 2 + part, s = pos[t];
-            const int    d     = lane * 8;
+            const int    t = owner * 2 + part, s = pos[offset + t];
+            const int    d     = column * 8;
             const bool   valid = s >= 0 && s < capacity;
             const size_t off   = size_t(s) * 256 + d;
             const uint4  key   = valid ? *reinterpret_cast<const uint4 *>(k + off) : make_uint4(0, 0, 0, 0);
@@ -6003,7 +6030,7 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
         __syncthreads();
         // The two queries share their selection masks across heads.
         // Skip a whole QK half only when neither query uses any column.
-        const unsigned bits  = (mask[lane] >> (pair * 2)) & 3u;
+        const unsigned bits  = (mask[offset + lane] >> (pair * 2)) & 3u;
         const unsigned live  = unsigned(__ballot(bits != 0));
         F8             score = {};
         if ((live >> (half * 16)) & 0xffffu) {
@@ -6019,38 +6046,36 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
             tile.score[pair * 16 + 2 * i + (lane >> 4)][half * 16 + row] = score[i];
         }
         __syncthreads();
-        const int      s          = pos[lane];
         // Each wave reduces its query's eight heads over all 32 columns.
-        const int      next_block = start + 8 + (tid >> 2);
-        const bool     fetch      = tid < 32 && next_block < n;
-        const int      next_pos   = fetch ? blks[next_block] * 4 + (tid & 3) : -1;
-        const uint32_t next_mask  = fetch ? masks[next_block] : 0;
-#pragma unroll 2
-        for (int i = 0; i < 8; i++) {
-            const int  r      = wave * 8 + i;
-            const bool active = ((bits >> half) & 1u) && s <= base_pos + q0 + wave;
-            // An empty row leaves the state unchanged, including the initial
-            // zero accumulator. Keep both ordered PV steps with zero weights.
-            if (!__ballot(active)) {
-                p[r][lane] = 0;
-                if (lane == 0) {
-                    corr[r] = 1;
+        const bool active = ((bits >> half) & 1u) && pos[offset + lane] <= base_pos + q0 + wave;
+        if (!__ballot(active)) {
+            // Leave the state unchanged. The partner query may still need PV.
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                p[wave * 8 + i][lane] = 0;
+                if (lane == i) {
+                    corr[wave * 8 + i] = 1;
                 }
-                continue;
             }
-            const float val  = active ? tile.score[r][lane] : -INFINITY;
-            const float prev = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(maximum), i));
-            const float next = fmaxf(prev, qsa_reduce<true>(val));
-            const float c    = isfinite(next) ? expf(prev - next) : 0;
-            const float prob = isfinite(val) ? expf(val - next) : 0;
-            const float sum  = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(qsa_reduce<false>(prob))));
-            p[r][lane]       = static_cast<_Float16>(prob);
-            if (lane == i) {
-                maximum     = next;
-                denominator = denominator * c + sum;
-            }
-            if (lane == 0) {
-                corr[r] = c;
+        } else {
+#pragma unroll 2
+            for (int i = 0; i < 8; i++) {
+                const int   r    = wave * 8 + i;
+                const float val  = active ? tile.score[r][lane] : -INFINITY;
+                const float prev = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(maximum), i));
+                const float next = fmaxf(prev, qsa_reduce<true>(val));
+                const float c    = isfinite(next) ? expf(prev - next) : 0;
+                const float prob = isfinite(val) ? expf(val - next) : 0;
+                const float sum =
+                    __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(qsa_reduce<false>(prob))));
+                p[r][lane] = static_cast<_Float16>(prob);
+                if (lane == i) {
+                    maximum     = next;
+                    denominator = denominator * c + sum;
+                }
+                if (lane == 0) {
+                    corr[r] = c;
+                }
             }
         }
         __syncthreads();
@@ -6059,16 +6084,11 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
         using Pair = _Float16 __attribute__((ext_vector_type(2)));
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            *reinterpret_cast<Pair *>(&tile.vt[lane][i * 40 + wave * 2]) =
+            *reinterpret_cast<Pair *>(&tile.vt[column][i * 40 + owner * 2]) =
                 Pair{ reinterpret_cast<const _Float16 *>(&values[0])[i],
                       reinterpret_cast<const _Float16 *>(&values[1])[i] };
         }
         __syncthreads();
-        // The PV barrier publishes the next tile after all softmax readers finish.
-        if (tid < 32) {
-            pos[tid]  = next_pos;
-            mask[tid] = next_mask;
-        }
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             const float c = corr[pair * 16 + 2 * i + (lane >> 4)];
@@ -6077,13 +6097,24 @@ __global__ __launch_bounds__(512) void qsa_shared_kv_prefill(const _Float16 * __
                 out[j][i] *= c;
             }
         }
-        const H16 p0 = load(&p[pair * 16 + row][0]), p1 = load(&p[pair * 16 + row][16]);
+        // A half with no mask bits for either query contributes only zeros.
+        // Keep the low half before the high half for every accumulator. Branch
+        // once per half so only one probability fragment needs to be live.
+        auto accumulate = [&](int col) {
+            const H16 prob = load(&p[pair * 16 + row][col]);
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            const int d = half * 128 + j * 16 + row;
-            out[j]      = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p0, load(&tile.vt[d >> 3][(d & 7) * 40]), out[j]);
-            out[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p1, load(&tile.vt[d >> 3][(d & 7) * 40 + 16]), out[j]);
-            __builtin_amdgcn_sched_barrier(0);
+            for (int j = 0; j < 8; j++) {
+                const int d = half * 128 + j * 16 + row;
+                out[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(prob, load(&tile.vt[d >> 3][(d & 7) * 40 + col]),
+                                                                    out[j]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        };
+        if (live & 0xffffu) {
+            accumulate(0);
+        }
+        if (live >> 16) {
+            accumulate(16);
         }
         __syncthreads();
     }
