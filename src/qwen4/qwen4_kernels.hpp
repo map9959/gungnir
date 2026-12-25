@@ -517,9 +517,31 @@ __global__ __launch_bounds__(256) void hc_pre_gated_bf16_kernel(const uint16_t *
     reinterpret_cast<uint2 *>(mixed_bf16)[size_t(t) * (kDim / 4) + d4] = make_uint2(b01, b23);
 }
 
+// Draft Q5_K: each lane consumes eight contiguous codes in four groups.
+// Match the generic four-row kernel's dot FMA, then round the activation
+// scale product separately before the first butterfly addition.
+__device__ __forceinline__ float hc_draft_partial(const unsigned char * p, int g, int off, uint2 x, float scale) {
+#pragma clang fp                 contract(off)
+    const auto * scs = p + 4;
+    const int    sc  = g < 4 ? scs[g] & 63 : (scs[g + 4] & 15) | ((scs[g - 4] >> 6) << 4);
+    const int    mn  = g < 4 ? scs[g + 4] & 63 : (scs[g + 4] >> 4) | ((scs[g] >> 6) << 4);
+    const float  dw = q4_half_at(p) * float(sc), dm = -q4_half_at(p + 2) * float(mn);
+    uint2        high, low;
+    __builtin_memcpy(&high, p + 16 + off, sizeof(high));
+    __builtin_memcpy(&low, p + 48 + (g / 2) * 32 + off, sizeof(low));
+    const int      shift = 4 * (g % 2);
+    const unsigned a     = ((low.x >> shift) & 0x0f0f0f0fu) | (((high.x >> g) & 0x01010101u) << 4);
+    const unsigned b     = ((low.y >> shift) & 0x0f0f0f0fu) | (((high.y >> g) & 0x01010101u) << 4);
+    int            dot   = __builtin_amdgcn_sudot4(false, a, true, x.x, 0, false);
+    dot                  = __builtin_amdgcn_sudot4(false, b, true, x.y, dot, false);
+    int sum              = __builtin_amdgcn_sudot4(false, 0x01010101u, true, x.x, 0, false);
+    sum                  = __builtin_amdgcn_sudot4(false, 0x01010101u, true, x.y, sum, false);
+    return fmaf(dw, float(dot), dm * float(sum)) * scale;
+                }
+
 // One CTA owns one 32-column output group. Recompute the small down epilogue
 // locally so that no grid barrier or global low-rank Q8 buffer is needed.
-template <int Rows>
+template <int Rows, bool DraftQ5 = false>
 __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
                                                             const float * lo,
                                                             int           stride,
@@ -576,14 +598,20 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int      g  = (lane / 4) % 2 + 2 * i;
-            const auto *   p  = static_cast<const unsigned char *>(up.data) + (row * 8 + g) * 34;
-            const float    dw = q4_half_at(p);
-            const unsigned a = q4_packed_at(p + 2 + off), b = q4_packed_at(p + 6 + off);
+            if constexpr (DraftQ5) {
+                static_assert(Rows == 1);
+                const auto * p = static_cast<const unsigned char *>(up.data) + row * 176;
+                partial[0][i]  = hc_draft_partial(p, g, off, act[0][i], scale[0][i]);
+            } else {
+                const auto *   p  = static_cast<const unsigned char *>(up.data) + (row * 8 + g) * 34;
+                const float    dw = q4_half_at(p);
+                const unsigned a = q4_packed_at(p + 2 + off), b = q4_packed_at(p + 6 + off);
 #pragma unroll
-            for (int t = 0; t < Rows; ++t) {
-                int dot       = __builtin_amdgcn_sudot4(true, a, true, act[t][i].x, 0, false);
-                dot           = __builtin_amdgcn_sudot4(true, b, true, act[t][i].y, dot, false);
-                partial[t][i] = (dw * scale[t][i]) * float(dot);
+                for (int t = 0; t < Rows; ++t) {
+                    int dot       = __builtin_amdgcn_sudot4(true, a, true, act[t][i].x, 0, false);
+                    dot           = __builtin_amdgcn_sudot4(true, b, true, act[t][i].y, dot, false);
+                    partial[t][i] = (dw * scale[t][i]) * float(dot);
+                }
             }
         }
 #pragma unroll
@@ -1089,6 +1117,47 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
                 mixed_d[size_t(t) * (kDim / 32) + grp] = __half2float(__float2half_rn(dq));
             }
         }
+    }
+}
+
+// The Q5_K draft down projection has only 256 or 260 rows. Give each
+// wave one complete row and overlap four iterations of the K loop. Keep
+// the scale/minimum sums and accumulation order of m4::device::row_task.
+__global__ __launch_bounds__(128) void hc_draft_down_q5_kernel(Matrix         w,
+                                                               const int8_t * x,
+                                                               const float *  d,
+                                                               float *        out) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= w.rows) {
+        return;
+    }
+    const int lane = threadIdx.x % 32, sub = lane % 16;
+    using F              = m4::device::Format<13>;
+    constexpr int blocks = kHCDim / F::block;
+    float         acc    = 0;
+#pragma unroll 4
+    for (int i = 0; i < blocks / 2; ++i) {
+        const int                             block = i * 2 + lane / 16;
+        const m4::device::KFragment<13, true> f(
+            static_cast<const unsigned char *>(w.data) + (row * blocks + block) * F::bytes, sub);
+        float sd = 0, sm = 0;
+#pragma unroll
+        for (int plane = 0; plane < 2; ++plane) {
+            const int    g     = 2 * (sub / 4) + plane;
+            const int    group = block * 8 + g;
+            const auto * in    = reinterpret_cast<const unsigned *>(x + group * 32) + sub % 4;
+            int          dot   = __builtin_amdgcn_sudot4(false, f.packed(g, 0), true, in[0], 0, false);
+            dot                = __builtin_amdgcn_sudot4(false, f.packed(g, 1), true, in[4], dot, false);
+            int sum            = __builtin_amdgcn_sudot4(false, 0x01010101u, true, in[0], 0, false);
+            sum                = __builtin_amdgcn_sudot4(false, 0x01010101u, true, in[4], sum, false);
+            sd += d[group] * float(dot * f.sc(g));
+            sm += d[group] * float(sum * f.mn(g));
+        }
+        acc += f.scale(0) * sd - f.scale(2) * sm;
+    }
+    acc = q4_wave_sum(acc);
+    if (!lane) {
+        out[row] = acc;
     }
 }
 

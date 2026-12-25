@@ -248,6 +248,11 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                              const m4::Control * d_ctrl4,
                              int                 n_tokens,
                              hipStream_t         stream) {
+    if (n_tokens == 1 && w_down.type == 13 && w_down.cols == kHCDim) {
+        hc_draft_down_q5_kernel<<<(w_down.rows + 3) / 4, 128, 0, stream>>>(w_down, x_q8, x_d, out);
+        hip_check(hipGetLastError(), "hc_draft_down_q5");
+        return;
+    }
     if (w_down.cols == kHCDim && (w_down.type == 8 || w_down.type == 100 || w_down.type == 101)) {
         if (w_down.type == 8) {
             auto full = [&](auto width) {
@@ -2381,6 +2386,12 @@ struct Qwen4Engine::Impl {
                                                                                   d_xn_d, nullptr, n_tokens, rms_eps);
         }
         dispatch_hc_down_splitk(w_down, d_xn_q8, d_xn_d, d_lo_inj, d_ctrl, d_ctrl4, n_tokens, stream);
+        if (w_up.type == 13 && n_tokens == 1) {
+            hc_post_up_q8_kernel<1, true><<<kDim / 32, 256, 0, stream>>>(
+                w_up, d_lo_inj, w_down.rows, has_inject ? d_inject : nullptr, d_xn, d_mixed, d_mixed_q8, d_mixed_d);
+            hip_check(hipGetLastError(), "hc_draft_post_up_q5");
+            return;
+        }
         if (w_up.type == 8 && n_tokens <= 4) {
             auto launch = [&](auto rows) {
                 hc_post_up_q8_kernel<decltype(rows)::value><<<kDim / 32, 256, 0, stream>>>(

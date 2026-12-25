@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -97,6 +98,70 @@ void test_iq4nl_embed_hc() {
     (void) hipFree(d_w);
     (void) hipFree(d_t);
     (void) hipFree(d_o);
+}
+
+void test_hc_draft_q5() {
+    struct Fixture {
+        uint8_t     weights[kHCDownRows * 32 * 176];
+        int8_t      x[kHCDim];
+        float       d[kHCDim / 32];
+        m4::Control ctrl;
+        float       lo[2][kHCDownRows];
+        float       xn[kHCDim];
+        int8_t      q[kHCLowRank];
+        float       scales[kHCLowRank / 32];
+
+        struct Output {
+            float  inject[kHC], mixed[kDim], d[kDim / 32];
+            int8_t codes[kDim];
+        } out[2];
+    };
+
+    auto host         = std::make_unique<Fixture>();
+    host->ctrl.tokens = 1;
+    for (int i = 0; i < int(sizeof(host->weights)); ++i) {
+        host->weights[i] = uint8_t(127 * (1 + det(i)));
+    }
+    for (int i = 0; i < kHCDownRows * 32; ++i) {
+        const __half scales[] = { __float2half_rn(.00003f * (2 + det(i))), __float2half_rn(.0003f * (2 + det(i + 9))) };
+        std::memcpy(host->weights + i * 176, scales, sizeof(scales));
+    }
+    for (int i = 0; i < kHCDim; ++i) {
+        host->x[i]  = int8_t(127 * det(i + 1));
+        host->xn[i] = det(i + 3);
+    }
+    for (int i = 0; i < kHCDim / 32; ++i) {
+        host->d[i] = .002f * (2 + det(i + 2));
+    }
+    Fixture * gpu;
+    check_hip(hipMalloc(&gpu, sizeof(Fixture)), "draft HC fixture");
+    check_hip(hipMemcpy(gpu, host.get(), sizeof(Fixture), hipMemcpyHostToDevice), "draft HC input");
+    for (int rows : { kHCLowRank, kHCDownRows }) {
+        Matrix w{ gpu->weights, 13, kHCDim, rows };
+        check_hip(hipMemset(gpu->lo, 0xff, sizeof(gpu->lo)), "draft HC poison");
+        m4::project(w, gpu->x, gpu->d, gpu->lo[0], &gpu->ctrl);
+        hc_draft_down_q5_kernel<<<rows / 4, 128>>>(w, gpu->x, gpu->d, gpu->lo[1]);
+        check_hip(hipMemcpy(host->lo, gpu->lo, sizeof(gpu->lo), hipMemcpyDeviceToHost), "draft HC result");
+        for (int i = 0; i < rows; ++i) {
+            if (!std::isfinite(host->lo[0][i]) || host->lo[0][i] != host->lo[1][i]) {
+                throw std::runtime_error("draft HC down mismatch");
+            }
+        }
+        Matrix up{ gpu->weights, 13, kHCLowRank, kHCDim };
+        auto & a = gpu->out[0];
+        auto & b = gpu->out[1];
+        check_hip(hipMemset(gpu->out, 0xff, sizeof(gpu->out)), "draft mix poison");
+        hc_down_post_kernel<<<1, 256>>>(gpu->lo[0], gpu->q, gpu->scales, nullptr,
+                                        rows == kHCDownRows ? a.inject : nullptr, rows, 1);
+        hc_up_collapse_decode_kernel<13><<<64, 256>>>(up, gpu->q, gpu->scales, gpu->xn, a.mixed, a.codes, a.d, 1);
+        hc_post_up_q8_kernel<1, true><<<64, 256>>>(up, gpu->lo[1], rows, rows == kHCDownRows ? b.inject : nullptr,
+                                                   gpu->xn, b.mixed, b.codes, b.d);
+        check_hip(hipMemcpy(host->out, gpu->out, sizeof(gpu->out), hipMemcpyDeviceToHost), "draft mix");
+        if (std::memcmp(&host->out[0], &host->out[1], sizeof(a))) {
+            throw std::runtime_error("draft HC post/up mismatch");
+        }
+    }
+    check_hip(hipFree(gpu), "draft HC free");
 }
 
 template <int T> void test_hc_fused_mix_combine() {
@@ -3368,6 +3433,7 @@ int main() {
     test_bf16_splitk8_projections();
     test_gated_prefill();
     test_iq4nl_embed_hc();
+    test_hc_draft_q5();
     test_hc_fused_mix_combine<1>();
     test_hc_fused_mix_combine<2>();
     test_hc_fused_mix_combine<3>();
