@@ -2314,7 +2314,7 @@ struct Qwen4Engine::Impl {
             auto * temp    = reinterpret_cast<uint16_t *>(d_qkv_gate);
             auto * tiles   = packed_input ? d_mixed_bf16 : temp;
             auto * weights = temp + tokens * kDim;
-            prefill_fast::pack_q8_weight_tiles<<<32, 256, 0, stream>>>(ba, weights);
+            prefill_fast::pack_q8_weight_tiles<<<32, 256, 0, stream>>>(ba, weights, Matrix{});
             project_beta_alpha<<<dim3(2, (tokens + 15) / 16), 32, 0, stream>>>(weights, tiles, d_beta_s, d_alpha_s,
                                                                                tokens);
             hip_check(hipGetLastError(), "project_beta_alpha");
