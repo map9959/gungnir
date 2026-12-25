@@ -39,6 +39,36 @@ have to save 2.29 and 4.00 ms just to tie today's width eight at these
 commit counts. Recompute this after any width-eight win. Different
 widths advance through different token positions.
 
+## Phase 21 Loom control (GUNG-469)
+
+Repeated the [local Loom 0.3.0 panel](phase11.md#local-loom-control)
+with the same two target GGUF shards, automatic drafter, greedy requests
+and pinned `adfbbde8…` HTTP client. All three sessions passed the Paris
+smoke check. Median power was 84.983–84.988 W and peak sampled VRAM
+plus GTT was 29.233 GiB.
+
+| HTTP workload | Median tok/s | Three timed runs, min–max |
+|---|---:|---:|
+| Short decode | 97.70 | 94.87–97.72 |
+| 2K decode | 100.89 | 98.20–101.01 |
+| 32K decode | 92.13 | 88.30–92.25 |
+| Changing-prompt C4 | 220.08 | 218.01–223.51 |
+| 8K prefill (8,192 tokens) | 3,461.47 | 3,454.87–3,465.51 |
+| 32K prefill (33,420 tokens) | 3,081.76 | 3,080.28–3,083.10 |
+
+For 32K decode, the first uncached request delivered 88.30 tok/s with
+10.878 s TTFT. The repeats reused 1,024 of 33,400 prompt tokens each.
+Compare the first request separately. Prefill uses prompt tokens divided
+by time to first text, excluding the warmup. Templates differ by engine.
+
+All twelve timed C4 streams reached 400 outputs. Across the **whole**
+client session including warmups, Loom reported 9,583 decode tokens in
+1,270 traversals (7.55 per traversal), 4,768 accepted inputs out of
+9,543 proposals and 45.748 s model duration. These totals include joins,
+tails and prefill work. They do not give steady-window verification
+latency. At the live Gungnir sample's 6.553 commits per full cycle,
+220.08 tok/s would require 29.78 ms per cycle at constant yield.
+
 ## Fresh measurements
 
 Separate rocprofv3 kernel traces and `FETCH_SIZE` passes, on the same
