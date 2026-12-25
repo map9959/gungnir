@@ -214,9 +214,10 @@ numerical parity remain open. See the [rejection log](phase24.md#rejection-log).
 
 ### Phase 25 — [Qwen4 decode parity](phase25.md) (In progress)
 
-Starting from `23a1a95`, measure solo and changing-prompt C4 decode
-against Loom 0.3.0. Preserve prefill throughput, residency limits,
-exact verification and rollback.
+`5e16c0f` improved native solo from 96.09 to 97.85 tok/s against
+`23a1a95` with flat prefill. [Matched HTTP results](phase25.md#integrated-qualification-gung-515)
+put 2K, 32K essay and C4 medians above Loom 0.3.0. Short remains
+0.39% behind. Numerical parity and sustained leads remain open.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

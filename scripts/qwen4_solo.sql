@@ -45,7 +45,8 @@ SELECT id,name,ns,width,
     WHEN instr(name,'hc_') THEN 'HC'
     WHEN instr(name,'qwen4_router_shared_q8_kernel') THEN 'router + shared gate/up'
     WHEN instr(name,'shared_') OR (instr(name,'q8_gemv') AND
-         (instr(name,'false, true>') OR instr(previous,'shared_gu_')))
+         (instr(name,'false, true>') OR instr(previous,'shared_gu_')
+          OR instr(previous,'qwen4_router_shared_q8_kernel')))
          OR instr(name,'combine_expert') THEN 'shared + combine'
     WHEN instr(name,'router_') THEN 'router'
     -- Charge the entire fused input projection to dense, including convolution.

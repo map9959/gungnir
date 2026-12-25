@@ -63,6 +63,14 @@ The single-stream table above uses 64 output tokens, and the burst rates below
 include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
 for draft acceptance, profiling and regression checks.
 
+[Phase 25](docs/phase25.md#integrated-qualification-gung-515) measured
+**97.88 / 103.77 / 100.29 tok/s** for short, 2K and 32K essay HTTP
+decode, **222.07 tok/s** across four changing-prompt streams and
+**3,463 / 3,107 tok/s** for 8K/32K prefill. Same-device Loom 0.3.0
+medians were 98.26 / 101.57 / 92.35, 218.99 and 3,467 / 3,098.
+The C4 and prefill ranges overlap. Independent numerical parity
+remains open.
+
 [Phase 15](docs/phase15.md) measured **78.21 tok/s** on short HTTP decode,
 **169.31 tok/s** across four streams and **2,705/2,361 tok/s** for 8K/32K
 prefill with original Q4_K_XL weights and FP16 KV. The optional
@@ -73,7 +81,7 @@ essay at an extra 0.267 GiB. The HTTP panel used default verification.
 on the native essay (+11.7% vs Phase 13), **78.01 tok/s** on HTTP short
 decode and **146.60 tok/s** across four HTTP streams. The 32K HTTP run
 delivered first text in 15.35 s with zero process major faults. Loom
-remains faster, and independent CPU parity remains open.
+was faster in that comparison.
 
 [Phase 13](docs/phase13.md#integrated-qualification-gung-329) fused
 expert selection with grouping and combined the GDN input projections.

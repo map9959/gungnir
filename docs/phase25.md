@@ -24,6 +24,68 @@ Use the HTTP windows to judge C4, and keep the 32K essay instruction
 separate from the document-only diagnostic. Retest both prefill sizes
 and peak residency with the same telemetry as Phase 24.
 
+## Integrated qualification (GUNG-515)
+
+Release `5e16c0f` on gfx1151, using the same [HTTP controls](#fresh-loom-controls)
+and client as Phase 24. Values are medians in tok/s. The 2K client
+computes a median of four requests per repetition. Prefill excludes
+warmup. C4 measures the overlap of four changing-prompt streams after
+three warmup groups; each measured stream generated 400 tokens.
+
+| HTTP workload | Gungnir samples | Gungnir | Loom | Relative |
+|---|---|---:|---:|---:|
+| Short | 95.43 / 97.90 / 97.88 | 97.88 | 98.26 | −0.39% |
+| 2K | 101.105 / 103.775 / 103.770 | 103.770 | 101.565 | +2.17% |
+| 32K essay | 96.06 / 100.42 / 100.29 | 100.29 | 92.35 | +8.60% |
+| C4 | 220.65 / 222.07 / 222.51 | 222.07 | 218.99 | +1.41% |
+| 8K prefill | 3,563.61 / 3,462.79 / 3,454.67 | 3,462.79 | 3,466.84 | −0.12% |
+| 32K prefill | 3,110.25 / 3,107.37 / 3,097.18 | 3,107.37 | 3,097.86 | +0.31% |
+
+The 32K essay improved even on the first request, when Loom reported
+zero cached tokens. Gungnir TTFT was 10.633/10.675/10.665 s and the
+server reported no cache counts. The templates gave Gungnir 33,389
+tokens versus Loom's 33,400. Both prefill ranges overlap, as do the
+C4 windows. The short median still trails by 0.38 tok/s.
+
+Peak sampled device-wide VRAM plus GTT fell from Loom's 29.238 to
+26.745 GiB on Gungnir; C4 peaked at 28.954 and 25.261 GiB respectively.
+Gungnir median power was 89.29 W at 8K prefill and 85.00–85.11 W
+elsewhere. No HTTP server major faults. Reads at short/2K/32K/C4 were
+1.6/5.2/0/59.0 MiB, with 0.1 MiB each for 8K and 32K prefill.
+
+### Against Phase 24
+
+Unprofiled ABBA. A = `23a1a95`, B = `5e16c0f`. One warmup per leg,
+three measured runs per leg except one at 32K. Report leg medians
+and relative change between their means.
+
+| Native workload | A1 | B1 | B2 | A2 | Change |
+|---|---:|---:|---:|---:|---:|
+| 300-output essay | 96.064 | 97.849 | 97.859 | 96.106 | +1.84% |
+| 8,143-token prefill | 3,470.983 | 3,468.338 | 3,473.397 | 3,472.236 | −0.02% |
+| 33,370-token prefill | 3,142.451 | 3,143.727 | 3,141.423 | 3,140.804 | +0.03% |
+
+The essay kept 149 cycles, 150 accepts and 301 proposals throughout.
+Engine allocation for these contexts was 24.736/24.754/25.375 GiB.
+The 96-cycle fixed replay committed 645/756/841 tokens per repetition
+at widths 8/12/16. The two warm rates were 231.40/231.43, 201.30/201.37
+and 194.58/194.12 tok/s. These exclude changing prompts and HTTP.
+
+### Correctness
+
+* 43/43 CTests passed. Six frozen checks matched 1,016/1,016 IDs,
+  zero prompt-final top-k KL and maximum logit error. The additional
+  32K oracle matched 128/128 under both default and paired drafting.
+* All 8,736 IDs and per-slot counts in 21 fixed records matched
+  Phase 24, as did counts in nine mixed-width records. Stalled readers,
+  cancellation, slot reuse, swapped histories, four sparse rollbacks,
+  the rain lesson and short prefill tails passed.
+* Corrected FP32 reports were byte-identical to Phase 24. Story,
+  source and ledger matched 690/704, 700/704 and 700/704 forced
+  predictions; 438 of 2,112 positions still exceed 0.001 nats.
+  [Independent CPU parity](phase24.md) remains open. Loom does not
+  expose equivalent forced-ID full-vocabulary logits for ranking.
+
 ## Investigations
 
 | Ticket | Question |
@@ -37,7 +99,7 @@ and peak residency with the same telemetry as Phase 24.
 | GUNG-520 | Can HC eliminate intermediate writes while preserving FP32 residuals and reduction order? |
 | GUNG-521 | Can C4 amortize predictor and catch-up work across slots? |
 | GUNG-522 | Can exact vocabulary screening reduce passes or survivor cost at narrow and wide verification widths? |
-| GUNG-523 | How much of story step 13's error survives a matched-input head replay with FP32 routing? |
+| GUNG-523 | How much of story replay step 14's error survives a matched-input head replay with FP32 routing? |
 
 ## Retained changes and rejections
 
@@ -67,6 +129,15 @@ independently.
   mixes three- and four-bit groups at width eight. Solo and width
   eight each gained 0.51%. Fusing the survivor test and exact scoring
   cost 0.051 ms. All survivors still use the original Q6_K head.
+* [Sparse attention](phase25-518.md) tiles scoring, combines index
+  preparation and batches exponentials in the gather. The 2K and
+  32K probes improved 1.01% and 1.92%. Control variation exceeded
+  the 32K gain. The early-exit selector was inconsistent.
+* [HC projections](phase25-520.md) use ordered register reductions
+  for narrow widths (+0.25% solo), interleaved eight-row up tiles
+  and folded down reductions for wide verification. Two separate
+  launches lost to interleaving at width 16. The folded down step
+  alone saved 0.16/1.05/1.37% of cycle time at widths 8/12/16.
 
 ## Fresh Loom controls
 
