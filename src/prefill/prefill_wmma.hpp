@@ -636,6 +636,79 @@ inline void shared_down_packed_q8(Matrix           down,
         <<<dim3(16, (tokens + 127) / 128), 256, 0, stream>>>(down, scratch, out, router, tokens);
 }
 
+// Native row-major BF16, K=2048. The 256-column router only has two
+// column tiles at 128x128. Use 32x64 for more independent CTAs, and
+// 64x128 on the 512-column indexer to amortize the activation reads.
+template <int Rows>
+__global__ __launch_bounds__(Rows / 2) void dense_narrow_bf16(Matrix w,
+                                                              const uint16_t * __restrict__ x,
+                                                              float * __restrict__ y,
+                                                              int tokens) {
+    static_assert(Rows == 256 || Rows == 512);
+    using Vec       = unsigned __attribute__((ext_vector_type(4)));
+    constexpr int M = Rows / 8, N = Rows / 4, WaveM = M / 2, Threads = Rows / 2;
+    constexpr int Stride = 2048 / 8;
+    // Each thread loads one K8 vector of X and two of W. The two LDS
+    // stages allow the next tile to be written without a reuse barrier.
+    static_assert(Threads == 4 * M && N == 2 * M);
+    const int    m = blockIdx.y * M, n = blockIdx.x * N;
+    const int    tid = threadIdx.x, lane = tid % 16, wm = tid / 32 / (N / 32) * WaveM, wn = tid / 32 % (N / 32) * 32;
+    const auto * xp = reinterpret_cast<const Vec *>(x) + min(m + tid / 4, tokens - 1) * Stride + tid % 4;
+    const auto * wp = reinterpret_cast<const Vec *>(w.data) + (n + tid / 4) * Stride + tid % 4;
+    F8           acc[WaveM / 16][2] = {};
+    __shared__ uint16_t tile[2][M + N][40];
+    auto                compute = [&](int s) __attribute__((always_inline)) {
+#pragma unroll
+        for (int u = 0; u < 32; u += 16) {
+            B16 a[WaveM / 16], b[2];
+#pragma unroll
+            for (int i = 0; i < WaveM / 16; i++) {
+                a[i] = *reinterpret_cast<B16 *>(&tile[s][wm + i * 16 + lane][u]);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                b[j] = *reinterpret_cast<B16 *>(&tile[s][M + wn + j * 16 + lane][u]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int i = 0; i < WaveM / 16; i++) {
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b[j], acc[i][j]);
+                }
+            }
+        }
+    };
+#pragma unroll 1
+    for (int k = 0; k < w.cols; k += 32) {
+        const Vec v[3] = { xp[k / 8], wp[k / 8], wp[M * Stride + k / 8] };
+        __builtin_amdgcn_sched_barrier(0);
+        const int stage = k / 32 % 2;
+        if (k) {
+            compute(stage ^ 1);
+        }
+#pragma unroll
+        for (int i = 0; i < 3; i++) {
+            *reinterpret_cast<Vec *>(&tile[stage][i * M + tid / 4][tid % 4 * 8]) = v[i];
+        }
+        __syncthreads();
+    }
+    compute(1);
+#pragma unroll
+    for (int i = 0; i < WaveM / 16; i++) {
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int t = m + wm + i * 16 + e * 2 + tid / 16 % 2;
+            if (t < tokens) {
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    y[t * Rows + n + wn + j * 16 + lane] = acc[i][j][e];
+                }
+            }
+        }
+    }
+}
+
 // Requires N divisible by 128 and K divisible by 32. Scratch sizes in BF16
 // elements: N*K for the weights and tokens*K for the packed input.
 inline void project_packed_q8(Matrix           w,

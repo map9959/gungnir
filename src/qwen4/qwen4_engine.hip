@@ -166,6 +166,16 @@ void dispatch_dense_bf16(Matrix           w,
             launch_dense_bf16_ep<14>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
             break;
         case 30:
+            if (w.cols == 2048 && epilogue == 0 && w.rows == 256 && tokens >= 3840) {
+                prefill_fast::dense_narrow_bf16<256>
+                    <<<dim3(4, (tokens + 31) / 32), 128, 0, stream>>>(w, x_bf16, y, tokens);
+                break;
+            }
+            if (w.cols == 2048 && epilogue == 0 && w.rows == 512 && tokens >= 1984 && tokens <= 2048) {
+                prefill_fast::dense_narrow_bf16<512>
+                    <<<dim3(4, (tokens + 63) / 64), 256, 0, stream>>>(w, x_bf16, y, tokens);
+                break;
+            }
             launch_dense_bf16_ep<30>(w, x_bf16, y, gate, tokens, epilogue, use_128, stream);
             break;
         case 100:

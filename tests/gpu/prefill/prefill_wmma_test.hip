@@ -38,6 +38,36 @@ float rand_f32() {
     return (int(next_u32() % 2001) - 1000) / 1000.0f;
 }
 
+template <int Rows> void test_narrow(int tokens) {
+    constexpr int         cols = 2048;
+    std::vector<uint16_t> data((Rows + tokens) * cols);
+    for (auto & v : data) {
+        v = (next_u32() & 0x83ff) | 0x3c00;
+    }
+    uint16_t *   buf   = nullptr;
+    float *      out   = nullptr;
+    const size_t count = Rows * tokens;
+    ck(hipMalloc(&buf, data.size() * 2));
+    ck(hipMemcpy(buf, data.data(), data.size() * 2, hipMemcpyHostToDevice));
+    ck(hipMalloc(&out, count * 8));
+    ck(hipMemset(out, 0xff, count * 8));
+    Matrix w{ buf, 30, cols, Rows };
+    auto * x = buf + Rows * cols;
+    prefill_fast::dense_bf16_wmma_128x128<30, 0>
+        <<<dim3(Rows / 128, (tokens + 127) / 128), 256>>>(w, x, out, nullptr, tokens);
+    ck(hipGetLastError());
+    constexpr int m = Rows / 8;
+    prefill_fast::dense_narrow_bf16<Rows><<<dim3(4, (tokens + m - 1) / m), Rows / 2>>>(w, x, out + count, tokens);
+    ck(hipGetLastError());
+    std::vector<float> host(count * 2);
+    ck(hipMemcpy(host.data(), out, count * 8, hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < count; i++) {
+        need(std::isfinite(host[i]) && host[i] == host[count + i], "narrow BF16 projection mismatch");
+    }
+    ck(hipFree(buf));
+    ck(hipFree(out));
+}
+
 void fill_quant_bytes(std::vector<unsigned char> & buf, int type, int cols, int rows, int experts) {
     const int blk   = (type == 8) ? 32 : 256;
     const int bytes = (type == 8) ? 34 : (type == 12) ? 144 : (type == 13) ? 176 : 210;
@@ -416,6 +446,8 @@ template <bool GateUp> void test_regstream(int type, int tokens, bool spread = f
 
 int main() {
     try {
+        test_narrow<256>(4047);
+        test_narrow<512>(1999);
         test_dense(0, 2048, 256, 137);
         test_dense(8, 2048, 512, 137);
         test_dense(8, 2048, 1152, 65);
