@@ -6,6 +6,63 @@ projections, residual update, normalization, collapse, stage boundaries
 and the separate Q5_K draft path. Compare native UD-Q4_K_XL, FP16 KV,
 M4 depth three, draft prefix 65,536 and dense target on gfx1151.
 
+## Integrated result
+
+**Keep the combined changes** (`cca7ebe`, qualified at `b62cb40`).
+Use the [Phase 18 panel](phase18.md#combined-result-gung-426) with
+`00ca131` as A, integrated as B, unprofiled under the benchmark lock.
+Native legs use one warmup and three requests per process. HTTP C4
+uses two changing-prompt repetitions per leg with all four slots.
+Values are tok/s; compare means of leg medians within each workload.
+
+| Workload | A1 | B1 | B2 | A2 | A → B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Native 300-output essay | 85.210 | 87.405 | 87.372 | 85.203 | 85.207 → 87.389 | +2.56% |
+| Native 8K prefill | 2732.871 | 2781.648 | 2782.122 | 2729.488 | 2731.180 → 2781.885 | +1.86% |
+| HTTP C4 | 183.013 | 184.664 | 182.677 | 181.597 | 182.305 → 183.671 | +0.75% |
+
+Reverse C4 BAAB: 184.772 / 183.433 / 180.799 / 184.440. All four
+pairs favored B; across both orders **182.211 → 184.138 (+1.06%)**,
+16/16 valid repetitions. All native essay legs used 24.007 GiB,
+149 cycles and 150/301 accepted drafts. Mean reported draft time fell
+1.940 → 1.764 ms/cycle and verification 21.582 → 21.174 ms/cycle.
+The separate opt-in compact screen matched 300/300 at zero KL and
+maximum error, then reached 89.886 [89.868–89.896] at 24.275 GiB
+with the same cycle and acceptance counts. Keep the dense default.
+
+| HTTP decode | Integrated median [range] | Earlier Loom 0.3.0 |
+|---|---:|---:|
+| Short | 87.06 [85.63–87.17] | 98.00 |
+| 2K | 90.42 [89.86–90.57] | 101.28 |
+| 32K | 78.88 [77.60–78.96] | 92.11 |
+
+Three valid repetitions each, no additional storage reads or process
+major faults, median power 85.01–85.06 W. Loom C4 was 218.77 tok/s
+on the same hardware and model in an earlier session. The 90 solo,
+200 C4 and 3,100 prefill goals remain open.
+
+### Qualification
+
+43/43 CTests passed. Five frozen fixtures matched 716/716 greedy
+tokens with zero prompt-final top-k KL and maximum error. All 21
+standard and nine mixed-width 96-cycle runs matched verified rows and
+commit counts. Long and wide MTP, four sparse rollbacks, cancellation,
+stalled-reader reuse and prefill bounds passed. Corrected FP32 reports
+were byte-identical, including the existing 438/2,112 positions above
+0.001 nats. Independent CPU parity and short GDN tails remain open.
+
+### Where time changed
+
+Repeating the 40-output trace below on B gave the same 19 cycles and
+20/38 accepts. Target HC fell **2.585 → 2.218 ms/cycle** (−14.2%);
+draft and catch-up HC fell **0.320 → 0.147** (−54.2%). Target post/up,
+down and normalization now cost 1.071, 0.936 and 0.210 ms/cycle.
+The draft fused post/up averaged 8.83 µs and down 11.65 µs. Direct
+snapshots removed 19 target and 38 draft normalization/update launches
+from the trace. The target total is close to the historical Loom
+2.209 ms figure, but trace boundaries, width mix and precision differ.
+Routed and dense projections remain larger costs in the full request.
+
 ## Recount at the integrated baseline
 
 Use the [solo trace recipe](phase18.md#full-essay-device-accounting)

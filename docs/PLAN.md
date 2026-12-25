@@ -169,11 +169,11 @@ The [combined comparison](phase18.md#combined-result-gung-426) reached
 8K prefill. The three retained changes improve narrow decode. Wider
 verification, prefill and independent numerical parity remain open.
 
-### Phase 19 — [Qwen4 hyperconnections](phase19.md) (In progress)
+### Phase 19 — [Qwen4 hyperconnections](phase19.md) (Investigation complete)
 
-Measure target and draft separately. Evaluate narrow and wide decode,
-prefill and cross-stage fusion against `00ca131`, preserving FP32
-residuals and the existing reduction order.
+Against `00ca131`, native solo improved 85.21 → 87.39 tok/s, changing-prompt
+HTTP C4 182.21 → 184.14 and native 8K prefill 2,731 → 2,782. Retain FP32
+residuals and the existing reduction order. The 90/200/3,100 goals remain open.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
