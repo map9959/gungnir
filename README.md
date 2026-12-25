@@ -50,7 +50,8 @@ below, bold marks the fastest overall result for each metric.
 | MTP total time (s) — 512 / 2,048 / 4,096 + 64 out | 1.466 / 2.642 / 4.416 | 1.304 / 2.509 / 3.489 | 1.231 / 2.068 / **3.129** | **1.193 / 2.055** / 3.140 |
 
 - Standalone `gungnir-bench` high-acceptance MTP (`pp512 / pp2048`) reaches **107.8 / 102.4 tok/s** with original weights (**122.4 / 116.0 tok/s** with MQ4).
-- The MTP benchmarks use adaptive depth up to three draft tokens and `--draft-vocab 65536`. The CLI defaults to the full vocabulary. With a single slot and the original Q6_K head, `--draft-vocab 16384` selects a [contextual shortlist](docs/phase9-head.md#context-shortlist-gpu-trial). The verifier always evaluates the full target vocabulary.
+- The MTP benchmarks use adaptive depth up to three draft tokens and `--draft-vocab 65536`. The CLI defaults to the full vocabulary. With a single slot and the original Q6_K head, `--draft-vocab 16384` selects a [contextual shortlist](docs/phase9-head.md#context-shortlist-gpu-trial). For Chinese or Japanese text, see the [131,072-row trials](docs/phase22-482.md#existing-wider-shortlist).
+- With one slot, the original Q6_K head, `--draft-vocab 65536` and no DFlash2, greedy verification can use an [exact vocabulary screen](docs/phase22-477.md). It skips a row only when its upper bound rules out a win or tie. Survivors use the original Q6_K scores. The screen adds 0.209 GiB when space permits and can slow flat inputs. Set `GUNGNIR_EXPERIMENTAL_TARGET_SCREEN=0` to force dense scoring. Exported logits always use the full head.
 - Gungnir prefills the `blk.40` MTP KV/indexer cache during prompt prefill (keeping `blk.40` lossless under `--repack mq4`), keeps the PLE n-gram table mapped in host RAM with pinned GPU `IQ4_NL` dequantization, and runs graphed Split-KV sparse attention (QSA) above 2,051 tokens.
 
 For a comparison with [Loom](https://loom-fun.dev/models.html?baseline=best#Qwen4-35B-A3B-UD-Q4_K_XL),
