@@ -184,10 +184,10 @@ fall short of 200 and 3,100.
 
 ### Phase 21 — [Qwen4 performance parity with Loom 0.3.0](phase21.md) (In progress)
 
-Compare matched HTTP decode, four-stream throughput and 8K/32K prefill.
-Investigate speculative yield across slots, lossless weight layouts and
-prefill dataflow alongside routed verification, sparse KV and activation
-locality. Treat 200 C4 and 3,100 native 8K tok/s as intermediate checkpoints.
+Qualified `77879fc` against Phase 20. Paired changing-prompt HTTP C4
+186.65 → 201.71 tok/s, native 8K 2,869 → 3,038, native 32K 2,517 → 2,715,
+solo flat at 92.2. The C4 checkpoint passed. Native 3,100 at 8K and
+Loom parity remain open. See the [HTTP panel](phase21.md#http-comparison-and-remaining-gaps).
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

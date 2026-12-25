@@ -164,7 +164,7 @@ replays exclude HTTP admission and streaming. Do not sum their gains.
 |---|---|
 | [Live routes](phase21-461.md) | Preserve grouping. Splitting consumers cost 3.06 ms; removing idle blocks saved only 0.082 ms before setup. |
 | [Wide gate/up](phase21-462.md) | Keep adjacent register streaming for Q4_K and Q5_K at eight rows. Fixed replay 33.042 → 31.211 ms/cycle. |
-| [Wide down](phase21-463.md) | Test 32-row stripes in the combined build. Both replay orders saved ~0.05 ms; sparse synthetic cases regressed. |
+| [Wide down](phase21-463.md) | Keep 32-row stripes in the combined build. Both replay orders saved ~0.05 ms; sparse synthetic cases regressed. |
 | [Sparse KV](phase21-464.md) | Keep empty-row skips and delayed V staging. Four pairs improved 32K prefill by 0.36% overall. |
 | [Sparse scoring](phase21-465.md) | Keep exact eight-lane reduction. 32K TTFT fell 312.3 ms. |
 | [HC tiling](phase21-466.md) | Reject. Both 8K pairs regressed despite faster isolated kernels; TTFT rose 12.83 ms. |
@@ -225,7 +225,71 @@ changes in routed dispatch apply only at width eight; the other widths
 illustrate trace variation. Width-eight wide WMMA still takes 7.183 ms,
 recurrence 1.840 ms and the dense head 1.907 ms.
 
-## Execution order — GUNG-460
+### Paired production results
+
+Unprofiled, same GPU, original weights. A = Phase 20, B = Phase 21.
+Native legs use one warmup and three measured requests, reporting
+leg medians. Use the 300-output printing-press essay and the 8,143-token
+document with one output. C4 uses two measured changing-prompt windows
+per leg with four streams, plus a reverse-order BAAB block. Report
+arithmetic means of leg rates. All rates below are tok/s.
+
+| Workload | A1 | B1 | B2 | A2 | Phase 20 → Phase 21 |
+|---|---:|---:|---:|---:|---:|
+| Solo | 92.208 | 92.174 | 92.223 | 92.139 | 92.174 → 92.199 (flat) |
+| Native 8K | 2,873.26 | 3,037.85 | 3,038.23 | 2,865.38 | 2,869.32 → 3,038.04 (+5.88%) |
+| HTTP C4 | 186.12 | 201.69 | 201.49 | 186.90 | 186.65 → 201.71 (+8.07%, both orders) |
+
+Reverse C4: B3/A3/A4/B4 = 202.02/188.03/185.54/201.64. All 16 timed
+windows were valid. Median sampled power per leg was 84.99–85.01 W.
+All four pairs favored Phase 21 and every B leg cleared 200. The bundle
+includes the 32-row down stripe; this comparison cannot isolate its
+individual HTTP contribution. Matching Loom's 220.08 still requires
+9.11% more throughput.
+
+Solo retained 149 cycles and 150/301 accepted drafts throughout.
+Reported allocations fell from 24.007 to 23.989 GiB on the essay and
+24.025 to 24.008 GiB at 8K. Neither native workload incurred timed
+major faults. Mean 8K TTFT fell 2,837.96 → 2,680.35 ms. Reaching
+3,100 tok/s requires another 53.6 ms reduction at that length.
+
+Native 32K (33,370 tokens, one output, one warmup and one timed
+request per leg) delivered 2,515.58 / 2,712.90 / 2,717.35 / 2,518.32
+tok/s in ABBA order. Mean 2,516.95 → 2,715.12 (+7.87%), TTFT
+13,258.10 → 12,290.42 ms, allocation 24.646 → 24.629 GiB, no timed
+major faults or storage reads.
+
+### HTTP comparison and remaining gaps
+
+Three timed repetitions per engine using the same client and target
+shards. Medians in tok/s. Required gain is Loom / Gungnir − 1.
+
+| HTTP workload | Gungnir [min–max] | Loom | Required gain |
+|---|---:|---:|---:|
+| Short decode | 92.10 [91.83–92.12] | 97.70 | 6.1% |
+| 2K decode | 95.18 [92.42–95.19] | 100.89 | 6.0% |
+| 32K decode | 82.72 [79.11–82.76] | 92.13 | 11.4% |
+| Changing-prompt C4 | 203.39 [200.83–204.61] | 220.08 | 8.2% |
+| 8K prefill | 3,003.94 [3,002.74–3,089.92] | 3,461.47 | 15.2% |
+| 32K prefill | 2,689.26 [2,687.40–2,690.73] | 3,081.76 | 14.6% |
+
+All twelve timed C4 streams completed 400 outputs. This standalone
+panel is separate from the paired C4 mean above. Gungnir's 32K decode
+first request delivered 79.11 tok/s with 12.327 s TTFT versus Loom's
+88.30 with 10.878 s. Gungnir did not report cached counts. Loom reused
+1,024 tokens on repeats. Templates, draft policies and streaming event
+granularity differ. No server major faults in the Gungnir panel; median
+sampled power was 85.00–85.08 W except 8K prefill at 87.42 W.
+
+**Parity remains open.** Reprofile the integrated prefill path before
+choosing the next change. At these prompt lengths, matching Loom still
+requires roughly 360 ms less HTTP TTFT at 8K and 1.58 s less at 32K.
+For C4, measure the remaining 7.18 ms of width-eight dense projections
+and 11.02 ms of routed work on fresh live inputs. For solo, separate
+long-context attention time from changes in speculative yield. No
+accuracy ranking follows from this throughput panel.
+
+## Original execution plan — GUNG-460
 
 Start with the control captures below. Then develop the three priority
 tracks independently; serialize GPU runs. Estimates are screening
