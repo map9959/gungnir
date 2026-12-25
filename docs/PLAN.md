@@ -206,10 +206,11 @@ open. See [rejected experiments](phase23.md#rejection-log) before retesting.
 
 ### Phase 24 — [Qwen4 performance, residency and accuracy](phase24.md) (In progress)
 
-Start at `e003093`. Investigate the remaining projection, attention,
-residual and speculation costs, account for the Loom residency difference,
-and localize numerical discrepancies. Track measured rejections alongside
-paired results and the matched HTTP comparison.
+Qualified `097ebdc` against `e003093`. Native prefill rose from 3,208 to
+3,466 tok/s at 8K and 2,925 to 3,138 at 32K. [Matched HTTP prefill](phase24.md#matched-http-results)
+reached Loom's rates at both lengths. Default solo and C4 stayed flat.
+The 32+1 rain lesson now matches across slots. Overall decode and
+numerical parity remain open. See the [rejection log](phase24.md#rejection-log).
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

@@ -1,5 +1,10 @@
 # Phase 24: Qwen4 performance, residency and accuracy (GUNG-499)
 
+**[Integrated results](#integrated-qualification-gung-501):** native
+prefill improved 8.02% at 8K and 7.28% at 32K. Both HTTP prefill
+medians reached Loom's rates on this panel. Default solo and C4
+throughput were flat against Phase 23. Overall parity remains open.
+
 Start from [Phase 23](phase23.md) at `e003093`, production `8c12c2b`.
 Keep Q4_K_XL, FP16 KV, M4 depth three, 65,536 draft rows, default
 screening and the exact Q6_K target. Use four predictors for C4.
@@ -150,15 +155,94 @@ that contribute no production code.
   save space spilled 80 private bytes per thread. Retest when more
   metadata can be staged without disrupting coalesced loads.
 
-## Qualification
+## Integrated qualification (GUNG-501)
 
-Gate candidate timing on operator tests and frozen oracles. For the
-combined build, check all CTests, 1,016 frozen greedy IDs, per-slot
-tokens and counts, mixed-width replay, swapped histories, pooled
-rollback, cancellation, stalled readers, slot reuse, and the packed
-3,840-row continuation. Compare corrected FP32 reports per workload.
-Any intentional accuracy change needs separate evidence and review.
-Keep the 32 GiB cap and 2 GiB reserve.
+Production `097ebdc`, compared with `e003093`. Original weights,
+32 GiB cap and 2 GiB reserve. All 43 CTests passed.
+
+* The six frozen oracles matched 1,016/1,016 greedy IDs: essay 300,
+  code 128, reasoning 128, JSON 128, long 32 and 8K document 300.
+  The separate Phase 23 document-only 32K oracle matched 128/128
+  with both default and budgeted drafting. Prompt-final top-64 KL
+  and maximum error were zero for every check.
+* All 8,736 IDs and counts matched in the 21 standard replay records.
+  Nine mixed-width records matched verified rows and commit counts.
+  The 96-cycle replays at widths 8/12/16 committed 645/756/841 tokens
+  with median times 30.232/41.463/47.618 ms per cycle. No major
+  faults; 42.88 MiB read in repetition zero and none in later repeats.
+* Invalid batch retry, cancellation, stalled readers, reuse, threshold
+  transitions, sparse rollback, swapped histories, eight predictors,
+  16 verification rows and two 1,920-row spans passed. Short prefill
+  tails had zero continuation KL and maximum error. All four rain
+  slots matched the 64-token solo continuation.
+* Corrected story/source/ledger reports matched Phase 23 byte for
+  byte: 690/704, 700/704 and 700/704 forced top-1 matches. The
+  226/120/92 positions above 0.001 nats and independent CPU parity
+  failures remain open. An accuracy ranking against Loom would
+  require equivalent forced-ID logits.
+
+### Paired production results
+
+Unprofiled runs, A = Phase 23 and B = Phase 24. Each native process
+ran one warmup then three timed requests for solo and 8K, one for 32K.
+Leg medians and arithmetic means in tok/s. No timed major faults.
+
+| Native workload | A1 | B1 | B2 | A2 | Mean A → B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Solo, 300 outputs | 96.027 | 96.099 | 96.037 | 96.038 | 96.033 → 96.068 | +0.04% |
+| 8,143 tokens | 3,210.399 | 3,468.787 | 3,462.665 | 3,206.440 | 3,208.420 → 3,465.726 | +8.02% |
+| 33,370 tokens | 2,925.663 | 3,135.277 | 3,141.057 | 2,924.548 | 2,925.106 → 3,138.167 | +7.28% |
+
+Both pairs improved for each prefill length. Mean leg TTFT fell
+188.43 ms at 8K and 774.53 ms at 32K. Both 32K legs cleared 3,100;
+8K remains 34.27 tok/s below 3,500. Solo retained 149 cycles with
+150/301 accepts in every leg. Engine allocation increased by 0.552
+GiB for these context capacities, to 24.750/24.769/25.390 GiB for
+solo/8K/32K respectively. See [memory admission](phase24-512.md#memory-admission).
+
+Changing-prompt HTTP C4, two steady windows per leg, all 16 valid:
+
+| Order | First | Second | Third | Fourth |
+|---|---:|---:|---:|---:|
+| ABBA | 213.598 | 210.927 | 214.172 | 215.057 |
+| BAAB | 215.567 | 213.859 | 214.755 | 216.483 |
+
+The two orders disagreed. Mean leg rates were **214.317 → 214.287
+tok/s (−0.01%)**. No evidence of a change in default decode speed.
+
+### Matched HTTP results
+
+Gungnir vs Loom, medians in tok/s. Relative change uses Loom as
+denominator. Compare default settings independently of the separate
+draft policy experiment. Native checkpoints use different prompts.
+
+| Workload | Gungnir | Loom | Relative change |
+|---|---:|---:|---:|
+| Short decode | 96.00 | 98.22 | −2.26% |
+| 2K decode | 101.055 | 101.425 | −0.36% |
+| 32K essay decode | 88.45 | 91.65 | −3.49% |
+| Changing-prompt C4 | 212.34 | 215.90 | −1.65% |
+| 8K prefill | 3,460.13 | 3,458.91 | +0.04% |
+| 32K prefill | 3,104.40 | 3,091.87 | +0.41% |
+
+The 8K ranges overlap. At 32K, Gungnir's three measured requests
+ran at 3,105.17/3,104.40/3,103.69 tok/s. Treat the small differences
+as prefill parity on this panel. Gungnir counted 8,181/33,409 prompt
+tokens against Loom's 8,192/33,420. The same input text passes through
+different server templates. C4 windows of 212.94/212.01/212.34
+overlap Loom's wider range. Gungnir's first essay request reached
+86.79 tok/s with 10.607 s TTFT; repeats reached 88.48 and 88.45.
+
+Peak sampled device-wide VRAM plus GTT was 26.758 GiB for Gungnir
+and 29.236 GiB for Loom, a 2.478 GiB difference. C4 peaks were
+25.300 and 28.924 GiB. Gungnir median power was 89.31 W at 8K and
+85.00–85.10 W elsewhere. No HTTP server major faults. Reads were
+11.0/106.6/0.0 MiB for short/2K/32K decode, 128.8 MiB for C4 and
+1.4/0.8 MiB for 8K/32K prefill.
+
+With `GUNGNIR_BUDGET_DRAFT=1`, HTTP short/2K/32K medians were
+93.35/100.76/92.24 tok/s. At 32K this gained 4.28% over default and
+edged Loom by 0.64%, but the short and 2K medians fell. Keep opt-in.
 
 ### Loom control measurements
 
@@ -191,3 +275,43 @@ Loom reported 33,381 prompt tokens, zero cached tokens and 128
 completion tokens in 52 events each time. Decode reached 112.12,
 111.25 and 104.29 tok/s (median **111.25**). TTFT was 12.392,
 10.958 and 11.020 s. This panel excludes the essay instruction.
+
+Gungnir reported 33,370 prompt tokens, no cache count, 128 completion
+tokens and 128 events each time. Rates were 107.72/108.19/108.13
+tok/s (median **108.13**, 2.81% below Loom). TTFT was 10.590/10.556/
+10.578 s. Gungnir returned first text sooner in all three samples.
+The earlier native 109.51 tok/s observation does not establish a
+decode lead on this document.
+
+### Dispatch profiles
+
+Separate `rocprofv3` traces and `FETCH_SIZE` replays. Compare kernel
+durations in ms on the same documents, including the 602-row tail.
+The packed dense family includes both the original packed WMMA and
+the new register-prefetch kernel. GDN includes convolution, scan and
+history update because V convolution moved into the scan. Durations
+can overlap and do not substitute for the paired TTFT measurements.
+
+| Family | Phase 23 8K | Phase 24 8K | Phase 23 32K | Phase 24 32K |
+|---|---:|---:|---:|---:|
+| Routed GEMMs | 581.26 | 529.51 | 2,455.11 | 2,221.27 |
+| Packed dense | 526.92 | 513.22 | 2,189.95 | 2,103.71 |
+| Sparse KV | 187.40 | 170.39 | 1,614.72 | 1,468.96 |
+| Routed and deferred HC | 285.09 | 271.71 | 1,174.13 | 1,099.18 |
+| GDN | 210.93 | 186.20 | 866.31 | 790.74 |
+| Sparse selection | 18.48 | 18.21 | 340.26 | 337.38 |
+| Q8 weight packing | 34.58 | 16.21 | 131.87 | 65.60 |
+| Expert routing | 5.58 | 5.11 | 24.32 | 21.13 |
+
+All 3,232 dispatches matched by ID, symbol and grid at 8K. At 32K
+all 13,289 IDs and symbols matched, but dispatch 6,218 had one extra
+128-thread block in the trace for `ple_cache_publish_kernel`. Its
+grid depends on the number of cache misses. The strict handoff check
+rejected this counter join. Use only trace durations at 32K; no
+32K fetch estimate is reported.
+
+The solo trace recorded 19 cycles at 19.528 ms of device work per
+cycle. Dense projections took 6.114 ms, routed gate/up 3.942 ms and
+down 2.339 ms. The width-eight target took 25.054 ms including a
+1.427 ms head, versus 25.030/1.426 ms in Phase 23. Widths 12 and
+16 took 33.638 and 38.480 ms. Most decode time remains in projections.
