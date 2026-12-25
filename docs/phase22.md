@@ -80,19 +80,42 @@ runtime and do not directly measure DRAM traffic.
   requires reducing projection work or traffic. Retain full exported
   logits and prove that any skipped target cannot win.
 
+### Joined width-eight router and shared gate/up
+
+**Keep.** At eight rows use one 193-block grid: 129 BF16 router blocks
+followed by 64 Q8 shared blocks. Both branches use their existing
+independent arrival counters. No grid wait, extra allocation or change
+to the narrow dispatch. The router test compares logits, top eight,
+grouping, shared Q8 codes, scales and counter resets for both input sets.
+`qwen4-kernels` passed, as did the 300-token frozen essay with zero
+top-k KL and maximum logit error.
+
+Isolate the change against `224b015`, using the same four prompts as
+[GUNG-476](phase22-476.md), 48 cycles, one warmup and two timed runs
+per leg. All counts and per-slot token IDs matched. No major faults
+or storage reads. Warm ms/cycle:
+
+| A1 | B1 | B2 | A2 |
+|---:|---:|---:|---:|
+| 30.8043 | 30.5878 | 30.5539 | 30.8210 |
+| 30.9661 | 30.6743 | 30.6146 | 30.9349 |
+
+Median 30.8780 → 30.6012 ms, 220.627 → 222.622 tok/s (+0.90%).
+Measure combined changes independently on changing-prompt HTTP C4.
+
 ## Parallel investigations
 
 | Ticket | Experiment | Primary measurement |
 |---|---|---|
 | GUNG-475 | Narrow Q8 integer dot reuse and output handoffs | Solo decode |
-| GUNG-476 | Width-eight WMMA, alignment and shared activations | Fixed width eight and HTTP C4 |
+| [GUNG-476](phase22-476.md) | Width-eight WMMA, alignment and shared activations | Fixed width eight and HTTP C4 |
 | GUNG-477 | Exact vocabulary selection and conservative screening | Solo, fallback and residency |
 | GUNG-478 | Sparse decode scoring, selection and KV reuse | Cycle latency and yield by context |
 | GUNG-479 | Dense prefill WMMA tiles and projection epilogues | Native 8K |
 | GUNG-480 | Routed prefill projections and ordered accumulation | Native 8K |
 | GUNG-481 | Sparse prefill KV sharing and score handoffs | Native 32K |
 | GUNG-482 | Predictor input, draft coverage and copy opportunities | Commits and time per cycle |
-| GUNG-483 | Selective weight metadata expansion | Conversion, memory and decode |
+| [GUNG-483](phase22-483.md) | Selective weight metadata expansion | Conversion, memory and decode |
 | GUNG-484 | Expert combine into HC residual and normalization | Full 8K chain |
 | GUNG-485 | Combined qualification | Paired native and HTTP panel |
 

@@ -3084,7 +3084,7 @@ __global__ __launch_bounds__(256) void qwen4_router_shared_q8_kernel(Matrix     
                                                                      int8_t *       out,
                                                                      float *        scale,
                                                                      int *          sh_done) {
-    static_assert(T >= 2 && T <= 4);
+    static_assert((T >= 2 && T <= 4) || T == 8);
     if (blockIdx.x < 129) {
         router_bf16_block<T, true, true, 256, true>(r, h, x, logits, gate, ids, weights, groups, done, T);
     } else {

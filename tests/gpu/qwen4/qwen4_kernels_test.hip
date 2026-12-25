@@ -1853,8 +1853,8 @@ void test_router_bf16_fused() {
 
     struct SharedTrial {
         uint8_t gate[512 * 2176], up[512 * 2176];
-        int8_t  x[4 * kDim], codes[2][4 * 512];
-        float   d[4 * 64], scratch[4 * 512], scales[2][4 * 16];
+        int8_t  x[8 * kDim], codes[2][8 * 512];
+        float   d[8 * 64], scratch[8 * 512], scales[2][8 * 16];
         int     done[16];
     };
 
@@ -1872,7 +1872,7 @@ void test_router_bf16_fused() {
     }
     check_hip(hipMemcpy(trial->up, blocks.data(), blocks.size(), hipMemcpyHostToDevice), "joint up");
     check_hip(hipMemcpy(trial->x, blocks.data(), sizeof(trial->x), hipMemcpyHostToDevice), "joint x");
-    std::vector<float> scales(4 * 64, 0.001f);
+    std::vector<float> scales(8 * 64, 0.001f);
     check_hip(hipMemcpy(trial->d, scales.data(), sizeof(trial->d), hipMemcpyHostToDevice), "joint scales");
     for (int width = 1; width <= kMaxARRows; ++width) {
         for (int pass = 0; pass < 2; ++pass) {
@@ -1894,8 +1894,9 @@ void test_router_bf16_fused() {
             check_hip(hipMemcpy(ref_id.data(), d_id_ref, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "ref id");
             check_hip(hipMemcpy(ref_w.data(), d_w_ref, size_t(width) * 8 * 4, hipMemcpyDeviceToHost), "ref w");
 
-            // Test both DoGroup=false and (for width >= 2) DoGroup=true
-            for (int do_grp = 0; do_grp <= (width == 1 ? 0 : width <= 4 ? 2 : 1); ++do_grp) {
+            // Compare ungrouped, grouped and (where supported) joined dispatch.
+            const int modes = width == 1 ? 0 : (width <= 4 || width == 8) ? 2 : 1;
+            for (int do_grp = 0; do_grp <= modes; ++do_grp) {
                 check_hip(hipMemset(d_or_got, 0xFF, size_t(width) * 256 * 4), "poison r");
                 check_hip(hipMemset(d_os_got, 0xFF, size_t(width) * 4), "poison s");
                 check_hip(hipMemset(d_id_got, 0xFF, size_t(width) * 8 * 4), "poison id");
@@ -1912,7 +1913,9 @@ void test_router_bf16_fused() {
                                                d_id_got, d_w_got, d_grp_got, d_done, trial->scratch, trial->codes[1],
                                                trial->scales[1], trial->done);
                         };
-                        if (width == 2) {
+                        if (width == 8) {
+                            run(std::integral_constant<int, 8>{});
+                        } else if (width == 2) {
                             run(std::integral_constant<int, 2>{});
                         } else if (width == 3) {
                             run(std::integral_constant<int, 3>{});
@@ -1920,8 +1923,8 @@ void test_router_bf16_fused() {
                             run(std::integral_constant<int, 4>{});
                         }
                         int    counters[16];
-                        int8_t codes[2][4 * 512];
-                        float  ds[2][4 * 16];
+                        int8_t codes[2][8 * 512];
+                        float  ds[2][8 * 16];
                         check_hip(hipMemcpy(counters, trial->done, sizeof(counters), hipMemcpyDeviceToHost),
                                   "joint counters");
                         check_hip(hipMemcpy(codes, trial->codes, sizeof(codes), hipMemcpyDeviceToHost), "joint codes");
