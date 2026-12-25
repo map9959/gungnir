@@ -96,7 +96,10 @@ template <int T, bool Filter = false> void test_screen() {
         std::fill_n(p + 192, 16, 127);
     }
     std::copy_n(w.data() + stride, stride, w.data() + 512 * stride);
-    Buffer<uint8_t> weights(w.size()), bank(((rows + 15) / 16) * 16 * 1152), open(rows);
+    constexpr int   bank_stride = Filter ? (T == 8 ? kWideFilterStride : kFilterStride) : 1152;
+    constexpr int   bank_bytes  = ((rows + 15) / 16) * 16 * bank_stride;
+    Buffer<uint8_t> weights(w.size()), bank(bank_bytes + 1), open(rows);
+    check(hipMemset(bank.ptr + bank_bytes, 0xa5, 1));
     Buffer<float>   radius(rows), scratch(T * T + T), scales(T * 64), scores(T * rows), pv(T * kParts);
     Buffer<int8_t>  input(T * 2048);
     Buffer<int32_t> pi(T * kParts), ids(T), list(rows + 1);
@@ -109,7 +112,7 @@ template <int T, bool Filter = false> void test_screen() {
     check(hipMemcpy(weights.ptr, w.data(), w.size(), hipMemcpyHostToDevice));
     qwen4_prepare_mtp_q4_0_head_kernel<true, Filter, T == 8>
         <<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
-    for (int mode = 0; mode < 8; ++mode) {
+    for (int mode = 0; mode < (Filter ? 9 : 8); ++mode) {
         std::vector<int8_t> q(T * 2048, 127);
         std::vector<float>  d(T * 64, mode == 1 ? 3.f : 1.f);
         if (mode == 2) {
@@ -137,6 +140,20 @@ template <int T, bool Filter = false> void test_screen() {
             qwen4_prepare_mtp_q4_0_head_kernel<true, Filter, T == 8>
                 <<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
         }
+        if (mode == 8) {
+            // Force scale clipping and very small residuals in adjacent blocks.
+            // Exercise both signs and the final partial tile.
+            for (int b = 0; b < rows * blocks; ++b) {
+                w[b * 210 + 208] = (b & 1) ? 1 : 0;
+                w[b * 210 + 209] = ((b & 1) ? 0 : 0x38) | ((b & 2) ? 0x80 : 0);
+            }
+            for (auto & v : q) {
+                v = int8_t(rng());
+            }
+            check(hipMemcpy(weights.ptr, w.data(), w.size(), hipMemcpyHostToDevice));
+            qwen4_prepare_mtp_q4_0_head_kernel<true, Filter, T == 8>
+                <<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
+        }
         check(hipMemcpy(input.ptr, q.data(), q.size(), hipMemcpyHostToDevice));
         check(hipMemcpy(scales.ptr, d.data(), d.size() * 4, hipMemcpyHostToDevice));
         auto argmax = [&] {
@@ -155,7 +172,7 @@ template <int T, bool Filter = false> void test_screen() {
         std::vector<float> exact(T * rows), got(T * rows);
         check(hipMemcpy(exact.data(), scores.ptr, exact.size() * 4, hipMemcpyDeviceToHost));
         if constexpr (Filter) {
-            if (mode < 4 || mode == 7) {
+            if (mode < 4 || mode >= 7) {
                 if constexpr (T == 8) {
                     wide_filter_scores<<<(rows + 63) / 64, 128>>>(bank.ptr, input.ptr, scales.ptr, scores.ptr, rows);
                 } else {
@@ -218,6 +235,11 @@ template <int T, bool Filter = false> void test_screen() {
                 throw std::runtime_error("screen survivor mismatch");
             }
         }
+    }
+    uint8_t guard;
+    check(hipMemcpy(&guard, bank.ptr + bank_bytes, 1, hipMemcpyDeviceToHost));
+    if (guard != 0xa5) {
+        throw std::runtime_error("screen bank overrun");
     }
 }
 

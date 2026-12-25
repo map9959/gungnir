@@ -7207,10 +7207,25 @@ struct CompactQ4Head {
     int chunks() const { return (rows + 127) / 128; }
 };
 
-// Signed three-bit coarse filter, two groups per lane. Only exact Q6_K
-// scores participate in final selection. See docs/phase22-477.md.
-inline constexpr int kFilterStride = 896;
-inline constexpr int kWideFilterStride = 1152;
+// Screen scales are a subset of the half grid (sign, low four exponent
+// bits, top three fraction bits). Clip at load time; the certificate uses
+// the decoded value, including any clipping. See docs/phase25-522.md.
+inline constexpr int kFilterStride     = 832;
+// Each tile covers four groups of 16 rows, with an extra bit for the
+// first two groups. Its 64 scale bytes follow the packed words.
+inline constexpr int kWideFilterStride = 960;
+
+__device__ inline int wide_filter_offset(int group) {
+    return group * 192 + min(group, 2) * 64;
+}
+
+__device__ inline float filter_scale(unsigned code) {
+    return __half2float(__ushort_as_half(((code & 128) << 8) | ((code & 127) << 7)));
+}
+
+__device__ inline int filter_code(float v, float s, int bias) {
+    return s == 0 ? 0 : int(fminf(float(bias - 1), fmaxf(float(-bias), nearbyintf(v / s))));
+}
 
 template <bool Wide>
 __device__ inline void pack_filter_group(unsigned char * dst,
@@ -7220,28 +7235,34 @@ __device__ inline void pack_filter_group(unsigned char * dst,
                                          const float (&v)[32],
                                          float & err,
                                          float & mag) {
-    // The fit affects work only. Measure error against the actual stored
-    // scale and codes, including clipped values and half rounding.
-    constexpr int bias = Wide ? 8 : 4;
-    float         s    = maximum / -float(bias);
-    for (int k = 0; k < 3 && s != 0; k++) {
-        float num = 0, den = 0;
-        for (float val : v) {
-            float y = fminf(float(bias - 1), fmaxf(-float(bias), nearbyintf(val / s)));
-            num += val * y;
-            den += y * y;
-        }
-        if (den) {
-            s = num / den;
+    const bool four   = Wide && group % 4 < 2;
+    const int  bias   = four ? 8 : 4;
+    // Search both signs near the full-range scale. This choice only
+    // affects work: measure the residual from the actual stored codes.
+    const int  center = min(127, (__half_as_ushort(__float2half_rn(fabsf(maximum) / bias)) + 64) >> 7);
+    float      best   = INFINITY;
+    unsigned   scale  = 0;
+#pragma unroll 1
+    for (int i = max(1, center - 4); i <= min(127, center + 6); i++) {
+        for (int sign = 0; sign <= 128; sign += 128) {
+            const float s    = filter_scale(i | sign);
+            float       cost = 0;
+            for (float val : v) {
+                const float diff = val - filter_code(val, s, bias) * s;
+                cost += diff * diff;
+            }
+            if (cost < best) {
+                best  = cost;
+                scale = i | sign;
+            }
         }
     }
-    const __half dh = __float2half_rn(s);
-    s               = __half2float(dh);
-    unsigned low[4] = {}, high = 0;
+    const float s      = filter_scale(scale);
+    unsigned    low[4] = {}, high = 0;
     for (int j = 0; j < 32; j++) {
-        const int      y = s == 0 ? 0 : int(fminf(float(bias - 1), fmaxf(-float(bias), nearbyintf(v[j] / s))));
+        const int      y = filter_code(v[j], s, bias);
         const unsigned c = y + bias;
-        if constexpr (Wide) {
+        if (four) {
             low[(j / 16) * 2 + (j / 4) % 2] |= c << ((j % 4) * 8 + (j % 16) / 8 * 4);
         } else {
             low[j / 16] |= (c & 3) << ((j % 4) * 8 + (j % 16) / 4 * 2);
@@ -7252,17 +7273,20 @@ __device__ inline void pack_filter_group(unsigned char * dst,
         mag += v[j] * v[j];
     }
     if constexpr (Wide) {
-        // One group of 16 rows: four planes of packed words, then 16 half scales.
-        auto p = reinterpret_cast<unsigned *>(dst + (row / 16 * 64 + group) * 288);
-        for (int i = 0; i < 4; i++) {
-            p[16 * i + row % 16] = low[i];
+        auto tile        = dst + (row / 16 * 16 + group / 4) * kWideFilterStride;
+        auto p           = reinterpret_cast<unsigned *>(tile + wide_filter_offset(group % 4));
+        p[row % 16]      = low[0];
+        p[16 + row % 16] = low[1];
+        p[32 + row % 16] = four ? low[2] : high;
+        if (four) {
+            p[48 + row % 16] = low[3];
         }
-        reinterpret_cast<__half *>(p + 64)[row % 16] = dh;
+        tile[kWideFilterStride - 64 + group % 4 * 16 + row % 16] = scale;
     } else {
         dst += row * kFilterStride;
         *reinterpret_cast<uint2 *>(dst + 8 * group)          = make_uint2(low[0], low[1]);
         *reinterpret_cast<unsigned *>(dst + 512 + 4 * group) = high;
-        *reinterpret_cast<__half *>(dst + 768 + 2 * group)   = dh;
+        dst[768 + group]                                     = scale;
     }
     mag += 32.f * 529.f * s * s;
 }
@@ -7292,7 +7316,7 @@ __global__ void filter_scores(const unsigned char * bank, const int8_t * q, cons
         auto     p      = bank + row * kFilterStride;
         uint4    a      = *reinterpret_cast<const uint4 *>(p + lane * 16);
         uint2    h      = *reinterpret_cast<const uint2 *>(p + 512 + lane * 8);
-        __half2  s      = *reinterpret_cast<const __half2 *>(p + 768 + lane * 4);
+        unsigned scales = *reinterpret_cast<const uint16_t *>(p + 768 + lane * 2);
         unsigned lo[]   = { a.x, a.y, a.z, a.w };
         unsigned hi[]   = { h.x, h.y };
         float    sum[T] = {};
@@ -7311,7 +7335,7 @@ __global__ void filter_scores(const unsigned char * bank, const int8_t * q, cons
                 }
             }
             for (int t = 0; t < T; t++) {
-                sum[t] += __half2float(i ? s.y : s.x) * (dx[t][i] * float(dot[t]));
+                sum[t] += filter_scale((scales >> (8 * i)) & 255) * (dx[t][i] * float(dot[t]));
             }
         }
         for (int t = 0; t < T; t++) {
@@ -7927,20 +7951,24 @@ __global__ void wide_filter_scores(const unsigned char * bank,
     float sum[4] = {};
 #pragma unroll 4
     for (int g = 0; g < 64; g++) {
-        auto     p   = reinterpret_cast<const unsigned *>(bank + (tile * 64 + g) * 288);
-        Q4WmmaI8 dot = {};
+        const auto base = bank + (tile * 16 + g / 4) * kWideFilterStride;
+        const bool four = g % 4 < 2;
+        auto       p    = reinterpret_cast<const unsigned *>(base + wide_filter_offset(g % 4));
+        Q4WmmaI8   dot  = {};
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             auto     a = *reinterpret_cast<const Q4WmmaI4 *>(q + ((col % 8) * 64 + g) * 32 + i * 16);
             Q4WmmaI4 b;
 #pragma unroll
             for (int j = 0; j < 4; j++) {
-                unsigned code = (p[col + 16 * (2 * i + j % 2)] >> (j / 2 * 4)) & 0x0f0f0f0fu;
-                b[j]          = ((code | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                unsigned code = four ? (p[col + 16 * (2 * i + j % 2)] >> (j / 2 * 4)) & 0x0f0f0f0fu :
+                                       ((p[col + 16 * i] >> (j * 2)) & 0x03030303u) |
+                                           (((p[col + 32] >> (4 * i + j)) & 0x01010101u) << 2);
+                b[j]          = ((code | 0x80808080u) - (four ? 0x08080808u : 0x04040404u)) ^ 0x80808080u;
             }
             dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, dot, false);
         }
-        const float s = __half2float(reinterpret_cast<const __half *>(p + 64)[col]);
+        const float s = filter_scale(base[kWideFilterStride - 64 + g % 4 * 16 + col]);
         for (int k = 0; k < 4; k++) {
             sum[k] += s * (d[(2 * k + hw) * 64 + g] * float(dot[k]));
         }
