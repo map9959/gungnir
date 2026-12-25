@@ -53,9 +53,9 @@ combine launches per cycle and all draft work.
 |---|---|
 | [GUNG-442](phase19-442.md) | Ordered DPP wave sums and width-one specialization. Solo +0.116% over 96 outputs. |
 | [GUNG-443](phase19-443.md) | Reuse Q8 slices and group residual reads. Solo +0.36% over 96 outputs. |
-| GUNG-444 | Wide verification, including width eight |
-| GUNG-445 | Residual traffic at producer boundaries |
+| [GUNG-444](phase19-444.md) | Paired down rows, full width-eight up and uneven tiles. Width-eight latency −0.50%. |
+| [GUNG-445](phase19-445.md) | Publish trunk and solo draft snapshots from normalization. Grouped reads overlap GUNG-443. |
 | [GUNG-446](phase19-446.md) | Keep split dispatch. Cooperative grid stalled; five alternatives lost with rotating weights. |
-| GUNG-447 | Prefill projections and gating |
+| [GUNG-447](phase19-447.md) | Expand down weights into gate scratch and specialize complete gate tiles. 8K prefill +1.96%. |
 | [GUNG-448](phase19-448.md) | Vectorized normalization and packed Q8 stores. Solo +1.14% over 160 outputs. |
-| GUNG-449 | Q5_K draft projections and fused post |
+| [GUNG-449](phase19-449.md) | Q5_K draft down and fused post/up. Solo +0.77% over 160 outputs with GUNG-443 fixed. |
