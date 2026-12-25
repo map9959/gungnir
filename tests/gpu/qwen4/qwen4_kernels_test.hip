@@ -682,7 +682,7 @@ template <int Type> void test_gate_words() {
 }
 
 // Compare each packed fanout against the independent sparse union path.
-template <int Type, bool Stage> void test_routed_gu() {
+template <int Type, bool Stage, bool Adjacent = false> void test_routed_gu() {
     constexpr int              bytes  = m4::device::Format<Type>::bytes;
     constexpr int              stride = 512 * 8 * bytes;
     std::vector<unsigned char> weights(2 * stride);
@@ -737,7 +737,7 @@ template <int Type, bool Stage> void test_routed_gu() {
                                                                  du + i, nullptr, dy + row * 8 * 512, ds + row * 8 * 16,
                                                                  std::min(4, n - row));
         }
-        qwen4_moe_gu_silu_quant_kernel<Type, 2, Stage, !Stage><<<dim3(16, groups.count), 256>>>(
+        qwen4_moe_gu_silu_quant_kernel<Type, 2, Stage, !Stage, Adjacent><<<dim3(16, groups.count), 256>>>(
             gate, up, q, scale, nullptr, nullptr, dg, dy + slots * 512, ds + slots * 16, n);
         check_hip(hipMemcpy(y.data(), dy, y.size(), hipMemcpyDeviceToHost), "routed q");
         check_hip(hipMemcpy(s.data(), ds, s.size() * sizeof(float), hipMemcpyDeviceToHost), "routed scales");
@@ -3615,6 +3615,7 @@ int main() {
     test_gate_words<13>();
     test_routed_gu<12, false>();
     test_routed_gu<13, false>();
+    test_routed_gu<13, false, true>();
     test_routed_gu<12, true>();
     test_routed_gu<13, true>();
     test_routed_down<13>();

@@ -3844,7 +3844,7 @@ __device__ __forceinline__ void routed_staged_dot(Matrix              w,
 // Fused Routed MoE Gate + Up + SiLU*mul + Q8_1 Quantize (eliminates d_eg, d_eu DRAM & silu launch!).
 // Mode 0: solo; Mode 1: ExpertUnion fallback; Mode 2: packed ExpertGroups (T=2..16).
 // Grid: dim3(16, max_entries), Block: 256 (8 waves x 4 rows = 32 rows = 1 exact Q8_1 group!).
-template <int Type, int Mode, bool Stage = false, bool Stream = false>
+template <int Type, int Mode, bool Stage = false, bool Stream = false, bool Adjacent = false>
 __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_gate,
                                                                       Matrix w_up,
                                                                       const int8_t * __restrict__ x_q8,
@@ -3909,6 +3909,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
 
     static_assert(!Stage || (Packed && (Type == 12 || Type == 13)));
     static_assert(!Stream || (!Stage && Packed && (Type == 12 || Type == 13)));
+    static_assert(!Adjacent || (Stream && Type == 13));
     if constexpr (Stage) {
         // Each packed entry has a contiguous prefix of live slots. Transpose
         // into wave order once for all 32 rows and both projections.
@@ -3948,6 +3949,11 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
             project(std::integral_constant<int, 4>{});
         }
     } else if constexpr (Stream) {
+        // Keep the four Q5_K rows of a verification wave together, including
+        // the LDS write that restores row order for the quantizing wave.
+        auto row_index = [=](int ri) {
+            return Adjacent ? wave * 4 + ri : wave + ri * 8;
+        };
         // Stream one K slice through all four rows and both projections.
         // Keep the two plane sums separate until the block scale is applied.
         auto project = [&](auto count) {
@@ -3976,7 +3982,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
                     const auto * p = static_cast<const unsigned char *>(w.data) + size_t(expert_id) * w.expert_stride;
 #pragma unroll
                     for (int ri = 0; ri < 4; ++ri) {
-                        const int                               row = r0 + wave + ri * 8;
+                        const int                               row = r0 + row_index(ri);
                         const m4::device::KFragment<Type, true> f(p + (row * 8 + block) * F::bytes, sub);
                         float                                   sd[N] = {}, sm[N] = {};
 #pragma unroll
@@ -4005,7 +4011,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
                     const float g = q4_wave_sum(acc[0][ri][t]);
                     const float u = q4_wave_sum(acc[1][ri][t]);
                     if (lane == 0)
-                        sm_val[t][wave + ri * 8] = (g / (1.0f + expf(-g))) * u;
+                        sm_val[t][row_index(ri)] = (g / (1.0f + expf(-g))) * u;
                 }
             }
         };
