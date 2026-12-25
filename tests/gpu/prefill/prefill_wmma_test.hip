@@ -3,6 +3,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -442,6 +443,45 @@ template <bool GateUp, int BM = 128> void test_regstream(int type, int tokens, b
     ck(hipFree(out));
 }
 
+void test_long_projection(int rows, int cols, int tokens) {
+    using namespace prefill_fast;
+    std::vector<unsigned char> weights;
+    fill_quant_bytes(weights, 8, cols, rows, 1);
+    std::vector<uint16_t> x(size_t(tokens) * cols);
+    for (auto & v : x) {
+        float    f = rand_f32();
+        uint32_t bits;
+        std::memcpy(&bits, &f, sizeof(f));
+        v = bits >> 16;
+    }
+    void *             w     = nullptr;
+    uint16_t *         tiles = nullptr, *packed = nullptr;
+    float *            out = nullptr;
+    std::vector<float> ref(size_t(tokens) * rows), got(ref.size());
+    ck(hipMalloc(&w, weights.size()));
+    ck(hipMalloc(&tiles, size_t(rows) * cols * 2));
+    ck(hipMalloc(&packed, x.size() * 2));
+    ck(hipMalloc(&out, got.size() * 4));
+    ck(hipMemcpy(w, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    ck(hipMemcpy(packed, x.data(), x.size() * 2, hipMemcpyHostToDevice));
+    const Matrix native{ w, 8, cols, rows }, expanded{ tiles, 30, cols, rows };
+    ck(hipMemset(out, 0xff, got.size() * 4));
+    project_packed_q8(native, packed, tiles, out, tokens, nullptr);
+    ck(hipGetLastError());
+    ck(hipMemcpy(got.data(), out, got.size() * 4, hipMemcpyDeviceToHost));
+    ck(hipMemset(out, 0xff, got.size() * 4));
+    dense_bf16_wmma_128x128<30, 0, true, true, 128, false, true>
+        <<<dim3(rows / 128, (tokens + 127) / 128), 256>>>(expanded, packed, out, nullptr, tokens);
+    ck(hipGetLastError());
+    ck(hipMemcpy(ref.data(), out, ref.size() * 4, hipMemcpyDeviceToHost));
+    need(got == ref && std::all_of(got.begin(), got.end(), [](float f) { return std::isfinite(f); }),
+         "Long packed Q8 mismatch");
+    ck(hipFree(w));
+    ck(hipFree(tiles));
+    ck(hipFree(packed));
+    ck(hipFree(out));
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +512,9 @@ int main() {
             test_regstream<false>(type, 257, true);
         }
 
+        test_long_projection(8192, 2048, 4096);
+        test_long_projection(4096, 2048, 3840);
+        test_long_projection(2048, 4096, 4047);
         std::printf("prefill_wmma_test: ALL PASSED\n");
         return 0;
     } catch (const std::exception & e) {

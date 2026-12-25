@@ -711,6 +711,90 @@ __global__ __launch_bounds__(Rows / 2) void dense_narrow_bf16(Matrix w,
     }
 }
 
+// Four 64x64 waves share two K32 weight stages. Read X directly and
+// prefetch the next weights into registers while computing this tile.
+using PackedK8 = unsigned __attribute__((ext_vector_type(4)));
+
+template <int N, int K>
+__global__ __launch_bounds__(128) void dense_packed_64x64(const PackedK8 * w,
+                                                          const PackedK8 * x,
+                                                          float *          y,
+                                                          int              tokens) {
+    constexpr int width = N == 2048 ? 16 : 8;
+    static_assert(N % (width * 128) == 0);
+    // Work in bands of 16 token tiles; truncate the final band.
+    const int           linear = blockIdx.x + gridDim.x * blockIdx.y;
+    const int           band   = linear / (16 * gridDim.x);
+    const int           h      = min(16, int(gridDim.y) - band * 16);
+    const int           r      = linear % (16 * gridDim.x);
+    const int           n      = (r / (width * h) * width + r % width) * 128;
+    const int           m      = (band * 16 + r % (width * h) / width) * 128;
+    const int           tid = threadIdx.x, lane = tid % 16, wm = tid / 64 * 64, wn = tid / 32 % 2 * 64;
+    F8                  acc[4][4] = {};
+    __shared__ PackedK8 tile[2][128][5];
+    PackedK8            gw[4];
+    auto                fetch = [&](int k) __attribute__((always_inline)) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            gw[i] = w[(k * N + n) * 4 + i * 128 + tid];
+        }
+    };
+    auto write = [&](int k) __attribute__((always_inline)) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int p               = i * 128 + tid;
+            tile[k % 2][p / 4][p % 4] = gw[i];
+        }
+    };
+    fetch(0);
+    write(0);
+    __syncthreads();
+#pragma unroll 1
+    for (int k = 0; k < K / 32; k++) {
+        // Repeat the last valid load to keep a uniform pipeline.
+        fetch(min(k + 1, K / 32 - 1));
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            B16 a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int t = min(m + wm + i * 16 + lane, tokens - 1);
+                for (int z = 0; z < 2; z++) {
+                    reinterpret_cast<PackedK8 *>(&a[i])[z] = x[(k * tokens + t) * 4 + 2 * u + z];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                for (int z = 0; z < 2; z++) {
+                    reinterpret_cast<PackedK8 *>(&b[j])[z] = tile[k % 2][wn + j * 16 + lane][2 * u + z];
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b[j], acc[i][j]);
+                }
+            }
+        }
+        write(k + 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int t = m + wm + i * 16 + e * 2 + tid / 16 % 2;
+            if (t < tokens) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    y[t * N + n + wn + j * 16 + lane] = acc[i][j][e];
+                }
+            }
+        }
+    }
+}
+
 // Requires N divisible by 128 and K divisible by 32. Scratch sizes in BF16
 // elements: N*K for the weights and tokens*K for the packed input.
 inline void project_packed_q8(Matrix           w,
@@ -720,10 +804,27 @@ inline void project_packed_q8(Matrix           w,
                               int              tokens,
                               hipStream_t      stream) {
     pack_q8_weight_tiles<<<w.rows * w.cols / 4096, 256, 0, stream>>>(w, weight_tiles, Matrix{});
+    const dim3 grid(w.rows / 128, (tokens + 127) / 128);
+    if (tokens >= 3840 && tokens <= 4096) {
+        const auto * weights = reinterpret_cast<const PackedK8 *>(weight_tiles);
+        const auto * x       = reinterpret_cast<const PackedK8 *>(packed_x);
+        if (w.cols == 2048 && w.rows == 8192) {
+            dense_packed_64x64<8192, 2048><<<grid, 128, 0, stream>>>(weights, x, y, tokens);
+            return;
+        }
+        if (w.cols == 2048 && w.rows == 4096) {
+            dense_packed_64x64<4096, 2048><<<grid, 128, 0, stream>>>(weights, x, y, tokens);
+            return;
+        }
+        if (w.cols == 4096 && w.rows == 2048) {
+            dense_packed_64x64<2048, 4096><<<grid, 128, 0, stream>>>(weights, x, y, tokens);
+            return;
+        }
+    }
     w.data = weight_tiles;
     w.type = 30;
     dense_bf16_wmma_128x128<30, 0, true, true, 128, false, true>
-        <<<dim3(w.rows / 128, (tokens + 127) / 128), 256, 0, stream>>>(w, packed_x, y, nullptr, tokens);
+        <<<grid, 256, 0, stream>>>(w, packed_x, y, nullptr, tokens);
 }
 
 template <int Type, int Epilogue>
