@@ -204,7 +204,10 @@ void dispatch_hc_up_collapse_decode(Matrix         w_up,
                     <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
             }
         };
-        if (n_tokens <= 8) {
+        if (n_tokens == 8 && w_up.type == 8) {
+            hc_up_collapse_wmma_kernel<8, 8, true>
+                <<<grid, 256, 0, stream>>>(w_up, lo_q8, lo_d, xn, mixed, mixed_q8, mixed_d, n_tokens);
+        } else if (n_tokens <= 8) {
             launch_wmma(std::integral_constant<int, 8>{});
         } else {
             launch_wmma(std::integral_constant<int, 16>{});
@@ -271,11 +274,36 @@ void dispatch_hc_down_splitk(Matrix              w_down,
                     return full(std::integral_constant<int, 3>{});
                 case 4:
                     return full(std::integral_constant<int, 4>{});
+                case 5:
+                    return full(std::integral_constant<int, 5>{});
+                case 6:
+                    return full(std::integral_constant<int, 6>{});
+                case 7:
+                    return full(std::integral_constant<int, 7>{});
                 case 8:
-                case 16:
+                    if (w_down.rows % 2 == 0) {
+                        hc_down_pair8_kernel<<<w_down.rows / 2, 128, 0, stream>>>(w_down, x_q8, x_d, out);
+                        hip_check(hipGetLastError(), "hc_down_pair8");
+                        return;
+                    }
                     return full(std::integral_constant<int, 8>{});
+                case 9:
+                    return full(std::integral_constant<int, 9>{});
+                case 10:
+                    return full(std::integral_constant<int, 10>{});
+                case 11:
+                    return full(std::integral_constant<int, 11>{});
                 case 12:
                     return full(std::integral_constant<int, 12>{});
+                case 13:
+                case 14:
+                case 15:
+                    hc_down_splitk_kernel<8, 8, true, true>
+                        <<<dim3(w_down.rows, 2), 128, 0, stream>>>(w_down, x_q8, x_d, out, n_tokens);
+                    hip_check(hipGetLastError(), "hc_down_splitk_tail");
+                    return;
+                case 16:
+                    return full(std::integral_constant<int, 8>{});
             }
         }
         if (n_tokens > 4 && n_tokens <= 16) {

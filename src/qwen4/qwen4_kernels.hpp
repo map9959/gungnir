@@ -926,7 +926,7 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
 using Q4WmmaI4 = int __attribute__((ext_vector_type(4)));
 using Q4WmmaI8 = int __attribute__((ext_vector_type(8)));
 
-template <int Type, int MaxT = 8>
+template <int Type, int MaxT = 8, bool Full = false>
 __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
                                                                   const int8_t * __restrict__ lo_q8,
                                                                   const float * __restrict__ lo_d,
@@ -938,6 +938,10 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
 #pragma clang fp                       contract(off)
     static_assert(Type == 8 || Type == 100 || Type == 101);
     static_assert(MaxT == 8 || MaxT == 16);
+    static_assert(!Full || MaxT == 8);
+    if constexpr (Full) {
+        n_tokens = MaxT;
+    }
 
     // [stream][token][feature ^ ((token & 1) * 16)] -> 4 KiB (MaxT=8) / 8 KiB (MaxT=16), 0 bank conflicts.
     __shared__ float s_sig[kHC][MaxT][32];
@@ -1006,7 +1010,8 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
         const int8_t * lo_row = lo_q8 + size_t(tok_in) * kHCLowRank;
         float          s02[4] = {}, s13[4] = {};
 
-#pragma nounroll
+        // Expose both K halves together on a full eight-token tile.
+#pragma unroll (Full ? 2 : 1)
         for (int hh = 0; hh < 2; ++hh) {
             auto eval_half = [&](int g, const Q4WmmaI4 & a, float dwc, float o0[4], float o1[4])
                 __attribute__((always_inline)) {
@@ -1246,9 +1251,66 @@ __global__ __launch_bounds__(128) void hc_draft_down_q5_kernel(Matrix         w,
     }
 }
 
+// Each activation vector contributes to two adjacent native Q8 rows. Fold
+// the eight tokens into the lanes vacated by the XOR reduction: after
+// masks 16, 8, 4, lane 4*t holds token t's four remaining sub-blocks.
+__global__ __launch_bounds__(128) void hc_down_pair8_kernel(Matrix w,
+                                                            const int8_t * __restrict__ x,
+                                                            const float * __restrict__ scale,
+                                                            float * __restrict__ out) {
+    __shared__ float partial[2][4][8];
+    const int        row = blockIdx.x * 2, lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    float            acc[2][8] = {};
+#pragma nounroll
+    for (int j = 0; j < 8; j++) {
+        const int blk = wave * 64 + j * 8 + lane / 4;
+        uint2     qw[2];
+        float     dw[2];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const auto * p = static_cast<const unsigned char *>(w.data) + ((row + r) * 256 + blk) * 34;
+            dw[r]          = q4_half_at(p);
+            std::memcpy(&qw[r], p + 2 + 8 * (lane % 4), 8);
+        }
+#pragma unroll
+        for (int t = 0; t < 8; t++) {
+            const int   g = t * 256 + blk;
+            const uint2 v = reinterpret_cast<const uint2 *>(x)[g * 4 + lane % 4];
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                int dot = __builtin_amdgcn_sudot4(true, qw[r].x, true, v.x, 0, false);
+                dot     = __builtin_amdgcn_sudot4(true, qw[r].y, true, v.y, dot, false);
+                acc[r][t] += (dw[r] * scale[g]) * float(dot);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+#pragma unroll
+        for (int m = 16; m >= 4; m >>= 1) {
+#pragma unroll
+            for (int t = 0; t < m / 4; t++) {
+                const float a = acc[r][t], b = acc[r][t + m / 4];
+                acc[r][t] = ((lane & m) ? b : a) + __shfl_xor((lane & m) ? a : b, m, 32);
+            }
+        }
+        float s = acc[r][0];
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (lane % 4 == 0) {
+            partial[r][wave][lane / 4] = s;
+        }
+    }
+    __syncthreads();
+    if (wave == 0 && lane < 16) {
+        const int r = lane / 8, t = lane % 8;
+        out[t * w.rows + row + r] = partial[r][0][t] + partial[r][1][t] + partial[r][2][t] + partial[r][3][t];
+    }
+}
+
 // Full tiles expose all token accumulators to the compiler. The caller
-// must launch exactly n_tokens / MaxT y tiles with no tail in this mode.
-template <int Type, int MaxT = 4, bool Full = false>
+// launches n_tokens / MaxT y tiles, or two overlapping tiles for Tail.
+template <int Type, int MaxT = 4, bool Full = false, bool Tail = false>
 __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
                                                              const int8_t * __restrict__ x_q8,
                                                              const float * __restrict__ x_d,
@@ -1256,8 +1318,12 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
                                                              int n_tokens) {
     __shared__ float sm[4][MaxT];  // [wave][t]
     constexpr bool   narrow = Type == 8 && Full && MaxT <= 4;
-    const int        first  = MaxT * int(blockIdx.y);
-    n_tokens                = Full ? MaxT : min(MaxT, n_tokens - first);
+    // A short final tile ends at the last valid token. Suppress stores
+    // for rows already produced by blockIdx.y == 0.
+    static_assert(!Tail || (Full && Type == 8 && MaxT == 8));
+    const int tile  = MaxT * int(blockIdx.y);
+    const int first = Tail ? min(tile, n_tokens - MaxT) : tile;
+    n_tokens        = Full ? MaxT : min(MaxT, n_tokens - first);
     x_q8 += first * kHCDim;
     x_d += first * (kHCDim / 32);
     out += first * w.rows;
@@ -1344,7 +1410,7 @@ __global__ __launch_bounds__(128) void hc_down_splitk_kernel(Matrix w,
         }
     }
     __syncthreads();
-    if (wave == 0 && lane < n_tokens) {
+    if (wave == 0 && lane < n_tokens && (!Tail || first + lane >= tile)) {
         out[size_t(lane) * w.rows + row] = sm[0][lane] + sm[1][lane] + sm[2][lane] + sm[3][lane];
     }
 }

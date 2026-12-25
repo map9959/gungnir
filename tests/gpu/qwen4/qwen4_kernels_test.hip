@@ -2254,8 +2254,14 @@ void test_gated_prefill() {
         check_hip(hipMemcpy(scales, v.data(), T * (kHCDim / 32) * 4, hipMemcpyHostToDevice), "down scales");
         check_hip(hipMemset(tmp, 0xff, 2 * n * 4), "poison down");
         hc_down_splitk_kernel<8, (T <= 4 ? 4 : 16)><<<kHCDownRows, 128>>>(down, codes, scales, tmp, T);
-        constexpr int tile = T == 16 ? 8 : T;
-        hc_down_splitk_kernel<8, tile, true><<<dim3(kHCDownRows, T / tile), 128>>>(down, codes, scales, tmp + n, T);
+        if constexpr (T == 8) {
+            hc_down_pair8_kernel<<<kHCDownRows / 2, 128>>>(down, codes, scales, tmp + n);
+        } else if constexpr (T >= 13) {
+            hc_down_splitk_kernel<8, 8, true, (T != 16)>
+                <<<dim3(kHCDownRows, 2), 128>>>(down, codes, scales, tmp + n, T);
+        } else {
+            hc_down_splitk_kernel<8, T, true><<<kHCDownRows, 128>>>(down, codes, scales, tmp + n, T);
+        }
         check_hip(hipMemcpy(v.data(), tmp, 2 * n * 4, hipMemcpyDeviceToHost), "down reduction");
         for (int i = 0; i < n; ++i) {
             if (!std::isfinite(v[i]) || v[i] != v[n + i]) {
@@ -2267,8 +2273,17 @@ void test_gated_prefill() {
     check_down(std::integral_constant<int, 2>{});
     check_down(std::integral_constant<int, 3>{});
     check_down(std::integral_constant<int, 4>{});
+    check_down(std::integral_constant<int, 5>{});
+    check_down(std::integral_constant<int, 6>{});
+    check_down(std::integral_constant<int, 7>{});
     check_down(std::integral_constant<int, 8>{});
+    check_down(std::integral_constant<int, 9>{});
+    check_down(std::integral_constant<int, 10>{});
+    check_down(std::integral_constant<int, 11>{});
     check_down(std::integral_constant<int, 12>{});
+    check_down(std::integral_constant<int, 13>{});
+    check_down(std::integral_constant<int, 14>{});
+    check_down(std::integral_constant<int, 15>{});
     check_down(std::integral_constant<int, 16>{});
     std::vector<uint16_t> packed(input.size());
     for (int t = 0; t < rows; ++t) {
@@ -3164,13 +3179,13 @@ void test_hc_up_collapse_wmma_wide() {
             check_hip(hipMemcpy(ref_q.data(), d_ref_q, n_m, hipMemcpyDeviceToHost), "ref_q d2h");
             check_hip(hipMemcpy(ref_d.data(), d_ref_d, n_d * 4, hipMemcpyDeviceToHost), "ref_d d2h");
 
-            auto verify_variant = [&](auto max_t_tag) {
+            auto verify_variant = [&](auto max_t_tag, auto full) {
                 constexpr int MaxT = decltype(max_t_tag)::value;
                 const dim3    grid(kDim / 32, 1);
                 check_hip(hipMemset(d_got_m, 0xff, n_m * 4), "poison got_m");
                 check_hip(hipMemset(d_got_q, 0xff, n_m), "poison got_q");
                 check_hip(hipMemset(d_got_d, 0xff, n_d * 4), "poison got_d");
-                hc_up_collapse_wmma_kernel<Type, MaxT>
+                hc_up_collapse_wmma_kernel<Type, MaxT, decltype(full)::value>
                     <<<grid, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_got_m, d_got_q, d_got_d, w);
                 check_hip(hipMemcpy(got_m.data(), d_got_m, n_m * 4, hipMemcpyDeviceToHost), "got_m d2h");
                 check_hip(hipMemcpy(got_q.data(), d_got_q, n_m, hipMemcpyDeviceToHost), "got_q d2h");
@@ -3194,7 +3209,7 @@ void test_hc_up_collapse_wmma_wide() {
                 if (w == 8 || w == 16) {
                     check_hip(hipMemset(d_got_q, 0xff, n_m), "poison got_q null_m");
                     check_hip(hipMemset(d_got_d, 0xff, n_d * 4), "poison got_d null_m");
-                    hc_up_collapse_wmma_kernel<Type, MaxT>
+                    hc_up_collapse_wmma_kernel<Type, MaxT, decltype(full)::value>
                         <<<grid, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, nullptr, d_got_q, d_got_d, w);
                     check_hip(hipMemcpy(got_q.data(), d_got_q, n_m, hipMemcpyDeviceToHost), "got_q null_m d2h");
                     check_hip(hipMemcpy(got_d.data(), d_got_d, n_d * 4, hipMemcpyDeviceToHost), "got_d null_m d2h");
@@ -3202,7 +3217,7 @@ void test_hc_up_collapse_wmma_wide() {
                         throw std::runtime_error(std::string("hc_up_wmma null mixed mismatch ") + label);
                     }
                     check_hip(hipMemset(d_got_m, 0xff, n_m * 4), "poison got_m null_q");
-                    hc_up_collapse_wmma_kernel<Type, MaxT>
+                    hc_up_collapse_wmma_kernel<Type, MaxT, decltype(full)::value>
                         <<<grid, 256>>>(mat, d_lo_q8, d_lo_d, d_xn, d_got_m, nullptr, nullptr, w);
                     std::vector<float> got_m2(n_m);
                     check_hip(hipMemcpy(got_m2.data(), d_got_m, n_m * 4, hipMemcpyDeviceToHost), "got_m2 d2h");
@@ -3212,9 +3227,14 @@ void test_hc_up_collapse_wmma_wide() {
                 }
             };
             if (w <= 8) {
-                verify_variant(std::integral_constant<int, 8>{});
+                verify_variant(std::integral_constant<int, 8>{}, std::false_type{});
+                if constexpr (Type == 8) {
+                    if (w == 8) {
+                        verify_variant(std::integral_constant<int, 8>{}, std::true_type{});
+                    }
+                }
             }
-            verify_variant(std::integral_constant<int, 16>{});
+            verify_variant(std::integral_constant<int, 16>{}, std::false_type{});
         }
         std::printf("hc_up_collapse_wmma[%s] widths 1..16: min_snr=%.2f dB max_err=%.3e (exact Q8)\n", label, worst_snr,
                     worst_err);
