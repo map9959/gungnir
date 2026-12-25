@@ -1093,8 +1093,11 @@ void test_qsa_topk_selection() {
     float *   d_sc  = nullptr;
     int32_t * d_sel = nullptr;
     int32_t * d_cnt = nullptr;
+    int *     d_pos = nullptr;
+    check_hip(hipMalloc(&d_pos, sizeof(int)), "qsa position");
     constexpr int long_blocks = 8343;
-    check_hip(hipMalloc(&d_sc, long_blocks * 4), "qsa sc");
+    constexpr int max_blocks  = 262144 / kQSARatio;
+    check_hip(hipMalloc(&d_sc, max_blocks * sizeof(float)), "qsa sc");
     check_hip(hipMemcpy(d_sc, h_scores.data(), h_scores.size() * 4, hipMemcpyHostToDevice), "qsa sc h2d");
     check_hip(hipMalloc(&d_sel, size_t(kQSATopK + kQSARatio) * 4), "qsa sel");
     check_hip(hipMalloc(&d_cnt, 4), "qsa cnt");
@@ -1128,16 +1131,20 @@ void test_qsa_topk_selection() {
     for (int b = 0; b < n_blks; ++b) {
         h_scores[b] = b % 3 == 0 ? 2.f : (b % 2 ? -0.f : 0.f);
     }
-    for (int pattern = 0; pattern < 4; ++pattern) {
+    for (int pattern = 0; pattern < 5; ++pattern) {
         if (pattern) {
             h_scores.resize(long_blocks);
             for (int b = 0; b < long_blocks; b++) {
                 h_scores[b] = pattern == 1 ? std::fabs(det(b + 37)) : pattern == 2 ? 0.f : float((b * 59) % 997);
             }
+            if (pattern == 4) {
+                h_scores.assign(max_blocks, 0.f);
+                h_scores.back() = 1.f;
+            }
         }
         const int blocks = int(h_scores.size());
         check_hip(hipMemcpy(d_sc, h_scores.data(), h_scores.size() * 4, hipMemcpyHostToDevice), "mixed scores");
-        for (int tail = 0; tail < 4; ++tail) {
+        for (int tail = 0; tail < (blocks == max_blocks ? 1 : 4); ++tail) {
             const int pos = blocks * 4 + tail - 1;
             qsa_select_topk_kernel<<<1, 256>>>(d_sc, d_sel, d_cnt, pos, 1, blocks);
             check_hip(hipMemcpy(sel.data(), d_sel, sel.size() * 4, hipMemcpyDeviceToHost), "reference partition");
@@ -1149,8 +1156,18 @@ void test_qsa_topk_selection() {
             if (cnt != kQSATopK + tail || !std::equal(sel.begin(), sel.begin() + cnt, fused.begin())) {
                 throw std::runtime_error("QSA fused partition mismatch");
             }
+            check_hip(hipMemcpy(d_pos, &pos, sizeof(pos), hipMemcpyHostToDevice), "decode position");
+            check_hip(hipMemset(d_sel, 0xff, sel.size() * 4), "poison decode IDs");
+            check_hip(hipMemset(d_cnt, 0xff, sizeof(int)), "poison decode count");
+            qsa_select_topk_dev_kernel<<<1, 256>>>(d_sc, d_sel, d_cnt, d_pos, 1, blocks);
+            check_hip(hipMemcpy(fused.data(), d_sel, sel.size() * 4, hipMemcpyDeviceToHost), "decode IDs");
+            check_hip(hipMemcpy(&cnt, d_cnt, 4, hipMemcpyDeviceToHost), "decode count");
+            if (cnt != kQSATopK + tail || !std::equal(sel.begin(), sel.begin() + cnt, fused.begin())) {
+                throw std::runtime_error("QSA decode partition mismatch");
+            }
         }
     }
+    (void) hipFree(d_pos);
     (void) hipFree(d_sc);
     (void) hipFree(d_sel);
     (void) hipFree(d_cnt);
@@ -1480,7 +1497,7 @@ void test_gdn_512_and_qsa_splitkv() {
     check_hip(hipFree(d_od), "free od");
 
     // 2. Verify Split-KV QSA sparse decode matches qsa_sparse_gqa_kernel + qwen4_attn_gate_quant_kernel.
-    constexpr int        cap = 2200, sel_n = 2051, splits = 20;
+    constexpr int        cap = 2200, sel_n = 2051, splits = kQsaSplits;
     std::vector<float>   h_q(4096), h_qgate(8192), h_gate(4096);
     std::vector<__half>  h_kc(size_t(2) * cap * 256), h_vc(size_t(2) * cap * 256);
     std::vector<int32_t> h_sel(kQSATopK + kQSARatio);
@@ -1531,7 +1548,7 @@ void test_gdn_512_and_qsa_splitkv() {
     qwen4_attn_gate_quant_kernel<<<dim3(16, 1), 256>>>(d_ao, d_gate, d_q8_1, d_d1, nullptr, 1);
     qsa_sparse_splitkv_pass1_dev<<<dim3(splits, 2, 1), 256>>>(d_q, d_kc, d_vc, d_sel, d_cnt, d_part, cap, 1, splits,
                                                               false);
-    qsa_sparse_splitkv_reduce_quant<<<dim3(16, 1), 256>>>(d_part, d_qgate, d_q8_2, d_d2, 1, splits);
+    qsa_sparse_splitkv_reduce_quant<<<dim3(16, 1), 256>>>(d_part, d_qgate, d_q8_2, d_d2, 1);
     std::vector<int8_t> q1(4096), q2(4096);
     std::vector<float>  s1(128), s2(128), f1(4096), f2(4096);
     check_hip(hipMemcpy(q1.data(), d_q8_1, 4096, hipMemcpyDeviceToHost), "q1");

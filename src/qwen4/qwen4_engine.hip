@@ -2404,9 +2404,8 @@ struct Qwen4Engine::Impl {
 
         if (!is_prefill) {
             // Graph-capture-safe Split-KV QSA sparse decode path (n_kv > 2051): 40 CTAs + fused gate/Q8_1!
-            constexpr int kQsaSplits = 20;
-            const int *   d_pos      = dev_pos_ptr ? dev_pos_ptr : (d_attn_base + row);
-            const int     max_blks   = cfg.capacity / kQSARatio;
+            const int * d_pos    = dev_pos_ptr ? dev_pos_ptr : (d_attn_base + row);
+            const int   max_blks = cfg.capacity / kQSARatio;
             qwen4_attn_prep_kv_dev_kernel<<<dim3(18, n_tokens), 256, 0, stream>>>(
                 d_qkv_split + row * 8192, d_attn_k + row * 512, d_attn_v + row * 512, lw.q_norm, lw.k_norm, d_attn_q,
                 st.kc, st.vc, d_pos, cfg.capacity, n_tokens, cfg.kv_q8, freq_base, rms_eps);
@@ -2415,16 +2414,16 @@ struct Qwen4Engine::Impl {
             auto * idx_q = d_idx_q + row * kIdxHeads * kIdxDim;
             qsa_norm_rope_q_dev_kernel<<<dim3(kIdxHeads, n_tokens), kIdxDim, 0, stream>>>(idx_q, lw.idx_q_norm, d_pos,
                                                                                           n_tokens, freq_base, rms_eps);
-            qsa_score_blocks_dev_kernel<<<dim3(64, n_tokens), 128, 0, stream>>>(idx_q, st.idx_k_blk, d_qsa_scores,
-                                                                                d_pos, n_tokens, max_blks);
+            // Single-row draft steps need more independent waves to cover pooled-key latency.
+            qsa_score_blocks_dev_kernel<<<dim3(n_tokens == 1 ? 512 : 64, n_tokens), 128, 0, stream>>>(
+                idx_q, st.idx_k_blk, d_qsa_scores, d_pos, n_tokens, max_blks);
             qsa_select_topk_dev_kernel<<<n_tokens, 256, 0, stream>>>(d_qsa_scores, d_qsa_sel, d_qsa_cnt, d_pos,
                                                                      n_tokens, max_blks);
             qsa_sparse_splitkv_pass1_dev<<<dim3(kQsaSplits, 2, n_tokens), 256, 0, stream>>>(
                 d_attn_q, static_cast<const __half *>(st.kc), static_cast<const __half *>(st.vc), d_qsa_sel, d_qsa_cnt,
                 d_sparse_work, cfg.capacity, n_tokens, kQsaSplits, cfg.kv_q8);
             qsa_sparse_splitkv_reduce_quant<<<dim3(16, n_tokens), 256, 0, stream>>>(
-                d_sparse_work, d_qkv_split + row * 8192, d_out4k_q8 + row * 4096, d_out4k_d + row * 128, n_tokens,
-                kQsaSplits);
+                d_sparse_work, d_qkv_split + row * 8192, d_out4k_q8 + row * 4096, d_out4k_d + row * 128, n_tokens);
             hip_check(hipGetLastError(), "run_attention_qsa_decode");
             return;
         }

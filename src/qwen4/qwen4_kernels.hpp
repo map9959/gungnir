@@ -27,6 +27,7 @@ inline constexpr int kIdxHeads   = 4;
 inline constexpr int kIdxDim     = 128;
 inline constexpr int kQSARatio   = 4;
 inline constexpr int kQSATopK    = 2048;
+inline constexpr int kQsaSplits  = 20;
 inline constexpr int kQSAMaxBlks = kQSATopK / kQSARatio;  // 512
 
 // Deferred GDN ring constants (30 GDN layers, 8-slot FP32 ring per slot, lazy flush at rc >= 5).
@@ -5412,7 +5413,7 @@ __global__ __launch_bounds__(256) void qsa_select_topk_dev_kernel(const float * 
                                                                   const int * __restrict__ d_base_pos,
                                                                   int n_tokens,
                                                                   int score_stride) {
-    qsa_select_topk_impl(scores, sel_kv, sel_counts, *d_base_pos, n_tokens, score_stride);
+    qsa_select_topk_impl<true, true>(scores, sel_kv, sel_counts, *d_base_pos, n_tokens, score_stride);
 }
 
 // Device-parameterized Q/K RMSNorm + IMRoPE + KV store (skips gate copy; split-KV reduce reads qgate directly).
@@ -5628,19 +5629,20 @@ __global__ __launch_bounds__(256) void qsa_sparse_splitkv_reduce_quant(const flo
                                                                        const float * __restrict__ qgate,
                                                                        int8_t * __restrict__ out_q8,
                                                                        float * __restrict__ out_d,
-                                                                       int n_tokens,
-                                                                       int num_splits) {
+                                                                       int n_tokens) {
     const int h    = int(blockIdx.x);
     const int t    = int(blockIdx.y);
     const int dim  = int(threadIdx.x);
     const int lane = dim & 31;
     const int wid  = dim >> 5;
     float     m    = -INFINITY;
-    for (int s = 0; s < num_splits; ++s) {
+#pragma unroll
+    for (int s = 0; s < kQsaSplits; ++s) {
         m = fmaxf(m, partials[((size_t(s) * n_tokens + t) * 16 + h) * 258]);
     }
     float d_tot = 0.0f, o_tot = 0.0f;
-    for (int s = 0; s < num_splits; ++s) {
+#pragma unroll
+    for (int s = 0; s < kQsaSplits; ++s) {
         const float * p  = partials + ((size_t(s) * n_tokens + t) * 16 + h) * 258;
         const float   ds = p[1];
         if (ds > 0.0f) {
