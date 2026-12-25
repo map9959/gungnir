@@ -235,6 +235,13 @@ Recursive MTP lost on C++. Scheduling remains behind Loom. The target
 was already shortlisted at 189/247 first rejections across C++ and
 scheduling; evaluate ranking changes against existing hits as well.
 
+### Phase 28 — [DFlash2 proposal selection](phase28.md) (Investigations complete)
+
+Keep the Phase 27 selector. First-position MTP assistance recovered
+370 hits for 111 lost in replay but gained only 0.01% on the original
+native panel. Scheduling stayed in DFlash2 longer and slowed by 1.7%.
+Evaluate fallback using cost per committed token before adding work.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
