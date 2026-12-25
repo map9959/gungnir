@@ -1,11 +1,18 @@
-# Phase 21 plan: Qwen4 wide verification and prefill
+# Phase 21 plan: Qwen4 performance parity with Loom 0.3.0
 
 Baseline [Phase 20](phase20.md), production `824a833`, qualified at
 `0a85101`. Original Q4_K_XL, FP16 KV, dense full-vocabulary target,
 M4 depth three, 65,536 draft prefix, four predictors, 16 verification
 rows. This is an investigation plan. No dispatch changes are enabled.
 
-## Performance budgets
+## Performance objective and intermediate checkpoints
+
+Target Loom throughput on each workload using the same hardware and
+model. Earlier Loom rates are planning references in tok/s: HTTP
+short/2K/32K **98.00 / 101.28 / 92.11**, changing-prompt HTTP C4
+**218.77**, and 8K/32K prefill **3,463 / 3,080**. Use fresh matched
+runs for qualification. The following checkpoints guide experiments;
+reaching them alone leaves the parity objective open.
 
 * Changing-prompt HTTP C4: 188.206 → 200 tok/s requires 5.90% less
   time per committed token at constant yield. That is about 2.0 ms
@@ -175,6 +182,42 @@ targets, not forecasts. Do not add savings from overlapping changes.
   fuse activation packing into the producer and measure the extra
   indexing cost. Both packers together cost just 44.6 ms at 8K.
 
+### 4. Architectural investigations — required in this phase
+
+Start alongside the kernel experiments once the relevant inputs are
+captured. Compare each design with the same control, then test interactions
+with retained kernel changes before integrating.
+
+* **GUNG-470 — speculative yield across slots.** Use GUNG-461 to separate
+  cycle latency from useful tokens committed per cycle. Compare acceptance
+  by depth, verified rows per commit, rollback cost and slot idle time
+  against Loom where observable. At fixed yield, 188.206 → 218.77 tok/s
+  requires about 14% less cycle time. Test allocating extra rows by
+  measured marginal cost, batching compatible draft steps across slots,
+  and overlapping independent work during catch-up. Compare with fixed
+  width eight and the [failed recent-hit policy](phase16-spec.md).
+  Require exact target verification and slot isolation. Report changing-
+  prompt C4, per-slot latency, fairness, cancellation and solo results.
+* **GUNG-471 — lossless weight layouts.** Coordinate with GUNG-462/463.
+  Compare separated Q8 scales and codes, interleaved K-quant headers and
+  payloads, and adjacent expert rows tiled for wave32. Require byte-exact
+  reconstruction of native blocks, identical arithmetic and exact operator
+  outputs. Measure load time, peak conversion memory, resident bytes and
+  dispatch costs across solo, wide and prefill consumers. Replace native
+  storage only when all readers support the layout. Use the native path
+  for unsupported shapes or insufficient memory; avoid retaining a second
+  model copy. Enforce the GPU cap and reserve during conversion too.
+* **GUNG-472 — prefill dataflow across stages.** Extend GUNG-464–467
+  beyond individual kernels. Map buffer lifetimes and bytes read and
+  written from HC through projections, GDN or attention, and MoE back
+  to HC. Compare scheduling dependent stages by token tile, emitting
+  packed activations directly to the next consumer, and reusing scratch
+  after its last read. Preserve FP32 residuals, BF16 rounding points,
+  attention order and GDN chunk boundaries. Measure full 8K and 32K
+  TTFT, traffic and peak memory, including packing and synchronization.
+  Test mixed spans, partial tiles and continuation at the 3,840-row
+  packing threshold.
+
 ### Follow-up and integration
 
 * **GUNG-468 — conditional.** Attribute the remaining generic draft calls
@@ -189,6 +232,13 @@ targets, not forecasts. Do not add savings from overlapping changes.
   packed dense and sparse KV plus scoring would cover only ~172 of the
   required 213 ms at 8K. If still short, inspect GDN scan and convolution
   together, preserving C16 recurrence and existing short-tail dispatch.
+  Include results or measured rejection reasons for GUNG-470–472.
+  After paired Phase 20 comparisons, rerun both engines with matched
+  prompts, token counts, cache state, concurrency and timing boundaries.
+  Record versions, settings, power and run ranges. Report each workload's
+  gap separately; flag unmatched cases and keep unresolved gaps open.
+  Keep native and HTTP results separate. Throughput comparisons cannot
+  establish accuracy parity without equivalent forced-ID Loom logits.
 
 ## Experiment rules
 

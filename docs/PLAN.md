@@ -182,11 +182,12 @@ HTTP C4 183.95 → 188.21 and native 8K prefill 2,776 → 2,867. Keep native
 weights and existing arithmetic. Solo cleared 90; C4 and prefill still
 fall short of 200 and 3,100.
 
-### Phase 21 — [Wide verification and prefill](phase21.md) (Planned)
+### Phase 21 — [Qwen4 performance parity with Loom 0.3.0](phase21.md) (Planned)
 
-Profiled `824a833`. Start with live expert fanout at four streams,
-the sparse KV consumer at 32K, and HC plus routed activation traffic
-at 8K. Keep width eight and current arithmetic as controls.
+Compare matched HTTP decode, four-stream throughput and 8K/32K prefill.
+Investigate speculative yield across slots, lossless weight layouts and
+prefill dataflow alongside routed verification, sparse KV and activation
+locality. Treat 200 C4 and 3,100 native 8K tok/s as intermediate checkpoints.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
