@@ -59,7 +59,7 @@ int main() try {
     input.load(data);
     std::fill_n(initial.begin(), rows * values, std::numeric_limits<float>::quiet_NaN());
     std::generate(initial.begin() + rows * values, initial.end(), randomize);
-    auto run = [&](int split, bool sigmoid) {
+    auto run = [&](int split, bool sigmoid, int length = rows) {
         result.load(initial);
         auto span = [&](int base, int count) {
             gungnir::prefill_gdn_ordered({}, qkv + base * channels, z + base * values, alpha + base * heads,
@@ -85,16 +85,32 @@ int main() try {
         if (split) {
             span(0, split);
         }
-        span(split, rows - split);
+        span(split, length - split);
         std::vector<float> host(initial.size());
         check(hipMemcpy(host.data(), result.p, host.size() * sizeof(float), hipMemcpyDeviceToHost));
-        if (!std::all_of(host.begin(), host.end(), [](float x) { return std::isfinite(x); })) {
+        const auto finite = [](float x) {
+            return std::isfinite(x);
+        };
+        if (!std::all_of(host.begin(), host.begin() + length * values, finite) ||
+            !std::all_of(host.begin() + rows * values, host.end(), finite)) {
             throw std::runtime_error("nonfinite GDN result");
         }
         return host;
     };
     for (bool sigmoid : { false, true }) {
         const auto reference = run(0, sigmoid);
+        // End the solve after each possible row of a C16 tile. Both sides
+        // of the aligned cut must remain above the short-scan threshold.
+        for (int tail = 1; tail <= 16; ++tail) {
+            const int  length = 80 + 64 + tail;
+            const auto whole  = run(0, sigmoid, length);
+            const auto split  = run(80, sigmoid, length);
+            if (!std::equal(whole.begin(), whole.begin() + length * values, reference.begin()) ||
+                !std::equal(whole.begin(), whole.begin() + length * values, split.begin()) ||
+                !std::equal(whole.begin() + rows * values, whole.end(), split.begin() + rows * values)) {
+                throw std::runtime_error("GDN tail changed prefix, aligned continuation or checkpoint");
+            }
+        }
         for (int split : { 65, 79, 80, 81, 95, 96, 97, 112, 448 }) {
             const auto actual = run(split, sigmoid);
             auto first = std::mismatch(reference.begin(), reference.end(), actual.begin()).first - reference.begin();

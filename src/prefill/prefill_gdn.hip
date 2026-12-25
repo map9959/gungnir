@@ -533,8 +533,8 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
         __syncthreads();
 
         if (wave == 0) {
-            // Each half-wave holds the same 16 columns. Broadcast the pivot
-            // column before updating earlier columns in the original FMA order.
+            // Both half-waves hold identical columns. Read the pivot once from
+            // the low half before updating earlier columns in the original FMA order.
             float col[C];
 #pragma unroll
             for (int t = 1; t < C; ++t) {
@@ -544,7 +544,7 @@ __global__ __launch_bounds__(512, 1) void scan_and_gate_v128_c16(GDNConfig c,
             for (int piv = 1; piv < C - 1; ++piv) {
 #pragma unroll
                 for (int t = piv + 1; t < C; ++t) {
-                    const float a = __shfl(col[t], piv, C);
+                    const float a = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(col[t]), piv));
                     if (k_lane < piv) {
                         col[t] = fmaf(a, col[piv], col[t]);
                     }
