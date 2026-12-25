@@ -35,6 +35,8 @@ SELECT id,name,ns,width,
          (instr(name,'false, true>') OR instr(previous,'shared_gu_')))
          OR instr(name,'combine_expert') THEN 'shared + combine'
     WHEN instr(name,'router_') THEN 'router'
+    -- Charge the entire fused input projection to dense, including convolution.
+    WHEN instr(name,'qwen4_gdn_verify_q8_kernel') THEN 'dense'
     WHEN instr(name,'gdn_') THEN 'GDN'
     WHEN instr(name,'ple_') OR (instr(name,'bf16_lds_exact') AND grid_x>4096) THEN 'PLE'
     WHEN instr(name,'q8_gemv') OR instr(name,'qkv_gemv') OR instr(name,'project_kernel')

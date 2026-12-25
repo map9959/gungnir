@@ -34,6 +34,7 @@ WITH ops AS (
   SELECT width,ns,
          CASE WHEN family<>'dense' THEN family
               WHEN instr(name,'qkv_gemv_kernel') THEN 'attention QKV'
+              WHEN instr(name,'qwen4_gdn_verify_q8_kernel') THEN 'GDN input + controls + convolution'
               WHEN instr(name,', true, false>') THEN 'GDN input + controls'
               WHEN instr(name,', false, false>') OR instr(name,'qwen4_output_q8_kernel') THEN 'output'
               ELSE 'other dense' END AS op
