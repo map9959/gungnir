@@ -175,11 +175,12 @@ Against `00ca131`, native solo improved 85.21 → 87.39 tok/s, changing-prompt
 HTTP C4 182.21 → 184.14 and native 8K prefill 2,731 → 2,782. Retain FP32
 residuals and the existing reduction order. The 90/200/3,100 goals remain open.
 
-### Phase 20 — [Qwen4 projections](phase20.md) (In progress)
+### Phase 20 — [Qwen4 projections](phase20.md) (Investigation complete)
 
-Investigate routed experts, dense input and output projections, the
-router and shared expert, draft projections and long prefill against
-`562beee`. Keep native weights and existing arithmetic.
+Against `562beee`, native solo improved 87.46 → 92.21 tok/s, changing-prompt
+HTTP C4 183.95 → 188.21 and native 8K prefill 2,776 → 2,867. Keep native
+weights and existing arithmetic. Solo cleared 90; C4 and prefill still
+fall short of 200 and 3,100.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

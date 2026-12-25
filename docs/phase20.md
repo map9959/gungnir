@@ -4,19 +4,82 @@ Control `562beee`, same production code as `cca7ebe`. Use original
 UD-Q4_K_XL, FP16 KV, M4 depth three, draft prefix 65,536 and dense
 target. Keep the [Phase 19](phase19.md) workload definitions.
 
+## Integrated result
+
+**Keep the combined changes at `824a833`.** A is `562beee`; B is the
+integrated build. Unprofiled ABBA under the benchmark lock. One warmup
+and three measured requests per native leg, two changing-prompt
+repetitions per four-slot HTTP leg. Compare means of leg medians in
+tok/s. The 8K comparison uses one output token.
+
+| Workload | A1 | B1 | B2 | A2 | A → B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Native 300-output essay | 87.448 | 92.201 | 92.221 | 87.481 | 87.465 → 92.211 | +5.43% |
+| Native 8K prefill | 2782.739 | 2865.494 | 2869.356 | 2769.404 | 2776.072 → 2867.425 | +3.29% |
+| HTTP C4 | 182.766 | 186.129 | 186.444 | 181.993 | 182.379 → 186.286 | +2.14% |
+
+Every essay leg used 24.007 GiB, 149 cycles and 150/301 accepted
+drafts. The individual request ranges were 87.435–87.655 for A and
+92.196–92.361 for B. Mean reported verification time dropped from
+21.152 to 20.109 ms/cycle and drafting from 1.761 to 1.632. Both
+8K builds used 24.025 GiB.
+
+Reverse C4 BAAB: 190.576 / 185.124 / 185.907 / 189.673. All four
+pairs favored B, with 16/16 valid repetitions. Both builds ran faster
+in the reverse order. Across both orders **183.947 → 188.206 tok/s
+(+2.31%)**. This is 14.0% below the earlier same-hardware Loom 0.3.0
+result of 218.77 tok/s. The native solo goal of 90 is met; the HTTP
+C4 goal of 200 and native 8K prefill goal of 3,100 remain open.
+
+| HTTP decode | Integrated median [range] | Earlier Loom 0.3.0 |
+|---|---:|---:|
+| Short | 92.13 [90.64–92.14] | 98.00 |
+| 2K | 95.12 [94.60–95.16] | 101.28 |
+| 32K | 82.85 [81.50–82.86] | 92.11 |
+
+Three valid repetitions each, no additional storage reads or process
+major faults, median power 85.02–85.08 W. The opt-in compact screen
+matched 300/300 with zero reported KL and maximum error, then reached
+94.806 [94.775–94.859] native tok/s with the same cycles and acceptance.
+It still uses 24.275 GiB. Keep the dense default.
+
+The integrated 40-output trace matched the baseline's 19 cycles and
+20/38 acceptance. Dense projections fell from 6.510 to 6.164 ms/cycle
+and draft/catch-up from 1.571 to 1.453, with 122 fewer draft launches.
+Routed gate/up and down rose to 4.345 and 2.548 ms/cycle in this trace;
+the joined width-three router and shared grid took 20.140 µs versus
+18.237 µs for the original overlapping pair. Unchanged HC also rose
+from 2.218 to 2.418 ms/cycle. These separate profiler runs disagree
+with some paired timings, so use the unprofiled comparisons above for
+throughput decisions.
+
+### Qualification
+
+43/43 CTests passed. Five frozen fixtures matched 716/716 greedy tokens
+with zero prompt-final top-k KL and maximum error. All 21 standard and
+nine mixed-width 96-cycle runs matched verified rows and commit counts.
+Long and wide MTP, four sparse rollbacks, cancellation, stalled-reader
+reuse and prefill bounds passed. Corrected FP32 reports were byte-identical
+to Phase 19, including 438/2,112 positions above 0.001 nats. Independent
+CPU parity and short GDN tails remain open.
+
 ## Individual engine comparisons
 
-Each row compares a separate build to `562beee`. The short solo tests
-use different output lengths. Compare within each row only.
+Each row compares a separate build to `562beee` except the incremental
+QKV test. The short solo tests use different output lengths. Compare
+within each row only.
 
 | Investigation | Change | Paired tok/s |
 |---|---|---:|
 | [GUNG-451](phase20-451.md) | Fixed GDN input shapes and direct Q8 scale reads | 82.385 → 83.236 |
+| [GUNG-451 QKV](phase20-451-qkv.md) | Reuse the GDN input loop for attention, against GDN alone | 83.372 → 83.528 |
 | [GUNG-452](phase20-452.md) | Adjacent routed Q5_K gate/up rows | 82.603 → 83.638 |
 | [GUNG-453](phase20-453.md) | Direct Q6_K and vector Q5_K routed down loads | 82.656 → 82.938 |
 | [GUNG-454](phase20-454.md) | One wave per 4,096-column output row | 83.138 → 83.952 |
 | [GUNG-455](phase20-455.md) | Pack two Q8 dots into a WMMA at fixed width eight | 202.58 → 204.05 |
 | [GUNG-456](phase20-456.md) | Share draft embedding products and join Q5_K projections | 83.229 → 83.555 |
+| [GUNG-457](phase20-457.md) | Pack long GDN and attention weights in existing scratch (8K prefill) | 2771.42 → 2868.81 |
+| [GUNG-459](#router-and-shared-gateup-gung-459) | Join router and shared workgroups, streamline shared down | 82.735 → 83.191 |
 
 ## Projection accounting (GUNG-458)
 
