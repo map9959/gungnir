@@ -6938,9 +6938,107 @@ struct CompactQ4Head {
     int chunks() const { return (rows + 127) / 128; }
 };
 
+// Signed three-bit coarse filter, two groups per lane. Only exact Q6_K
+// scores participate in final selection. See docs/phase22-477.md.
+inline constexpr int kFilterStride = 896;
+
+__device__ inline void pack_filter_group(unsigned char * dst,
+                                         int             group,
+                                         float           maximum,
+                                         const float (&v)[32],
+                                         float & err,
+                                         float & mag) {
+    // The fit affects work only. Measure error against the actual stored
+    // scale and codes, including clipped values and half rounding.
+    float s = maximum / -4.f;
+    for (int k = 0; k < 3 && s != 0; k++) {
+        float num = 0, den = 0;
+        for (float val : v) {
+            float y = fminf(3.f, fmaxf(-4.f, nearbyintf(val / s)));
+            num += val * y;
+            den += y * y;
+        }
+        if (den) {
+            s = num / den;
+        }
+    }
+    const __half dh = __float2half_rn(s);
+    s               = __half2float(dh);
+    unsigned low[2] = {}, high = 0;
+    for (int j = 0; j < 32; j++) {
+        const int      y = s == 0 ? 0 : int(fminf(3.f, fmaxf(-4.f, nearbyintf(v[j] / s))));
+        const unsigned c = y + 4;
+        low[j / 16] |= (c & 3) << ((j % 4) * 8 + (j % 16) / 4 * 2);
+        high |= (c >> 2) << ((j % 4) * 8 + j / 4);
+        const float diff = v[j] - y * s;
+        err += diff * diff;
+        mag += v[j] * v[j];
+    }
+    *reinterpret_cast<uint2 *>(dst + 8 * group)          = make_uint2(low[0], low[1]);
+    *reinterpret_cast<unsigned *>(dst + 512 + 4 * group) = high;
+    *reinterpret_cast<__half *>(dst + 768 + 2 * group)   = dh;
+    mag += 32.f * 529.f * s * s;
+}
+
+template <int T>
+__global__ void filter_scores(const unsigned char * bank, const int8_t * q, const float * d, float * out, int rows) {
+    int       lane  = threadIdx.x % 32;
+    const int first = (blockIdx.x * 4 + threadIdx.x / 32) * 8;
+    unsigned  x[T][2][8];
+    float     dx[T][2];
+    int       off[T][2];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        for (int i = 0; i < 2; i++) {
+            int g    = t * 64 + lane * 2 + i;
+            dx[t][i] = d[g];
+            int z    = 0;
+            for (int j = 0; j < 8; j++) {
+                x[t][i][j] = reinterpret_cast<const unsigned *>(q)[8 * g + j];
+                z          = __builtin_amdgcn_sudot4(true, 0x01010101u, true, x[t][i][j], z, false);
+            }
+            off[t][i] = -z * 4;
+        }
+    }
+#pragma unroll 1
+    for (int row = first; row < first + 8 && row < rows; row++) {
+        auto     p      = bank + row * kFilterStride;
+        uint4    a      = *reinterpret_cast<const uint4 *>(p + lane * 16);
+        uint2    h      = *reinterpret_cast<const uint2 *>(p + 512 + lane * 8);
+        __half2  s      = *reinterpret_cast<const __half2 *>(p + 768 + lane * 4);
+        unsigned lo[]   = { a.x, a.y, a.z, a.w };
+        unsigned hi[]   = { h.x, h.y };
+        float    sum[T] = {};
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            int dot[T];
+            for (int t = 0; t < T; t++) {
+                dot[t] = off[t][i];
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                unsigned code =
+                    ((lo[2 * i + j / 4] >> (2 * (j % 4))) & 0x03030303u) | (((hi[i] >> j) & 0x01010101u) << 2);
+                for (int t = 0; t < T; t++) {
+                    dot[t] = __builtin_amdgcn_sudot4(true, code, true, x[t][i][j], dot[t], false);
+                }
+            }
+            for (int t = 0; t < T; t++) {
+                sum[t] += __half2float(i ? s.y : s.x) * (dx[t][i] * float(dot[t]));
+            }
+        }
+        for (int t = 0; t < T; t++) {
+            float v = q4_wave_sum(sum[t]);
+            if (!lane) {
+                out[t * rows + row] = v;
+            }
+        }
+    }
+}
+
 // Load-time Q6_K -> split-scale 16B-aligned Q4_0 conversion for the MTP draft shortlist.
 // Grid: total_rows, Block: 64 (1 thread per 32-element block of K = 2,048).
-template <bool Screen = false>
+template <bool Screen = false, bool Filter = false>
 __global__ __launch_bounds__(64) void qwen4_prepare_mtp_q4_0_head_kernel(const unsigned char * __restrict__ src_q6k,
                                                                          unsigned char * __restrict__ dst_q4,
                                                                          int     total_rows,
@@ -6979,35 +7077,41 @@ __global__ __launch_bounds__(64) void qwen4_prepare_mtp_q4_0_head_kernel(const u
         hi              = fmaxf(hi, val);
         lo              = fminf(lo, val);
     }
-    const float  m    = (hi >= -lo) ? hi : lo;
-    const float  d    = m / -8.0f;
-    const __half dh   = __float2half_rn(d);
-    const float  dh_f = __half2float(dh);
-    const float  id   = (dh_f != 0.0f) ? (1.0f / dh_f) : 0.0f;
+    const float m   = (hi >= -lo) ? hi : lo;
+    float       err = 0, mag = 0;
+    if constexpr (Filter) {
+        pack_filter_group(dst_q4 + row * kFilterStride, b, m, v, err, mag);
+    } else {
+        const float  d    = m / -8.0f;
+        const __half dh   = __float2half_rn(d);
+        const float  dh_f = __half2float(dh);
+        const float  id   = (dh_f != 0.0f) ? (1.0f / dh_f) : 0.0f;
 
-    uint8_t packed[16];
+        uint8_t packed[16];
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int q_lo = int(fminf(fmaxf(fmaf(v[j], id, 8.5f), 0.0f), 15.0f));
-        const int q_hi = int(fminf(fmaxf(fmaf(v[j + 16], id, 8.5f), 0.0f), 15.0f));
-        packed[j]      = static_cast<uint8_t>(q_lo | (q_hi << 4));
-    }
-    unsigned char * row_dst = dst_q4 + size_t(row) * 1152;
-    uint4           p4;
-    std::memcpy(&p4, packed, 16);
-    *reinterpret_cast<uint4 *>(row_dst + size_t(b) * 16)          = p4;
-    *reinterpret_cast<uint16_t *>(row_dst + 1024 + size_t(b) * 2) = __half_as_ushort(dh);
-    if constexpr (Screen) {
-        // Include the actual rounded half scale and packed codes. Bound the
-        // unsigned-dot + offset expansion by (15 + 8) * |dh| per element.
-        float err = 0, mag = 0;
-        for (int j = 0; j < 32; ++j) {
-            const int   code = (packed[j & 15] >> (j >= 16 ? 4 : 0)) & 15;
-            const float diff = v[j] - (code - 8) * dh_f;
-            err += diff * diff;
-            mag += v[j] * v[j];
+        for (int j = 0; j < 16; ++j) {
+            const int q_lo = int(fminf(fmaxf(fmaf(v[j], id, 8.5f), 0.0f), 15.0f));
+            const int q_hi = int(fminf(fmaxf(fmaf(v[j + 16], id, 8.5f), 0.0f), 15.0f));
+            packed[j]      = static_cast<uint8_t>(q_lo | (q_hi << 4));
         }
-        mag += 32.f * 529.f * dh_f * dh_f;
+        unsigned char * row_dst = dst_q4 + size_t(row) * 1152;
+        uint4           p4;
+        std::memcpy(&p4, packed, 16);
+        *reinterpret_cast<uint4 *>(row_dst + size_t(b) * 16)          = p4;
+        *reinterpret_cast<uint16_t *>(row_dst + 1024 + size_t(b) * 2) = __half_as_ushort(dh);
+        if constexpr (Screen) {
+            // Include the actual rounded half scale and packed codes. Bound the
+            // unsigned-dot + offset expansion by (15 + 8) * |dh| per element.
+            for (int j = 0; j < 32; ++j) {
+                const int   code = (packed[j & 15] >> (j >= 16 ? 4 : 0)) & 15;
+                const float diff = v[j] - (code - 8) * dh_f;
+                err += diff * diff;
+                mag += v[j] * v[j];
+            }
+            mag += 32.f * 529.f * dh_f * dh_f;
+        }
+    }
+    if constexpr (Screen) {
         __shared__ float2 halves[2];
         err = q4_wave_sum(err);
         mag = q4_wave_sum(mag);
@@ -7440,10 +7544,11 @@ inline void dispatch_mtp_q4_0_head_argmax(CompactQ4Head  head,
 // Greedy verification only. See docs/phase15-screen.md for the error budget.
 struct TargetScreen {
     CompactQ4Head bank{};
-    float *       radius  = nullptr;
-    uint8_t *     open    = nullptr;
-    float *       scratch = nullptr;  // [T,T] gathered scores followed by T activation norms
-    int32_t *     list    = nullptr;  // count followed by up to bank.rows original IDs
+    float *       radius    = nullptr;
+    uint8_t *     open      = nullptr;
+    float *       scratch   = nullptr;  // [T,T] gathered scores followed by T activation norms
+    int32_t *     list      = nullptr;  // count followed by up to bank.rows original IDs
+    bool          three_bit = false;
 };
 
 __global__ void screen_q8_norm(const int8_t * q, const float * d, float * norms, int32_t * list) {
@@ -7475,7 +7580,7 @@ __global__ void screen_q8_norm(const int8_t * q, const float * d, float * norms,
 
 template <int T> __global__ void screen_candidates(TargetScreen screen, const float * coarse) {
     const int i    = blockIdx.x * blockDim.x + threadIdx.x;
-    bool keep = false;
+    bool      keep = false;
     if (i < screen.bank.rows) {
         for (int t = 0; t < T; ++t) {
             const float a = screen.scratch[t * T + t];
@@ -7514,9 +7619,16 @@ inline void screen_target(TargetScreen   screen,
                           int32_t *      ids,
                           hipStream_t    stream) {
     const int chunks = screen.bank.chunks();
-    qwen4_mtp_q4_0_head_argmax_kernel<T, false, true>
-        <<<chunks, 256, 0, stream>>>(screen.bank, q, d, pv, pi, nullptr, logits);
-    qwen4_argmax_stage2_kernel<<<T, 256, 0, stream>>>(pv, pi, ids, chunks);
+    if (screen.three_bit) {
+        filter_scores<T><<<(w.rows + 31) / 32, 128, 0, stream>>>(static_cast<const unsigned char *>(screen.bank.data),
+                                                                 q, d, logits, w.rows);
+        qwen4_argmax_stage1_kernel<<<dim3(128, T), 256, 0, stream>>>(logits, pv, pi, w.rows);
+        qwen4_argmax_stage2_kernel<<<T, 256, 0, stream>>>(pv, pi, ids, 128);
+    } else {
+        qwen4_mtp_q4_0_head_argmax_kernel<T, false, true>
+            <<<chunks, 256, 0, stream>>>(screen.bank, q, d, pv, pi, nullptr, logits);
+        qwen4_argmax_stage2_kernel<<<T, 256, 0, stream>>>(pv, pi, ids, chunks);
+    }
     Matrix anchors = w;
     anchors.rows   = T;
     qwen4_q6k_gemv_kernel<T, true><<<1, 128, 0, stream>>>(anchors, q, d, screen.scratch, ids);
@@ -7525,6 +7637,12 @@ inline void screen_target(TargetScreen   screen,
     if (screen.list) {
         // Reuse coarse scratch (at least 128 slots per query for argmax).
         const int parts = chunks >= 1024 ? 1024 : 128;
+        // The three-bit filter only requires 128 coarse parts. The logits
+        // buffer is dead after compaction and fits both arrays at full size.
+        if (screen.three_bit && w.rows >= 2 * parts) {
+            pv = logits;
+            pi = reinterpret_cast<int32_t *>(logits + T * parts);
+        }
         q6k_greedy_parts<T><<<parts / 4, 128, 0, stream>>>(w, q, d, pv, pi, screen.list);
         qwen4_argmax_stage2_kernel<<<T, 256, 0, stream>>>(pv, pi, ids, parts);
         return;

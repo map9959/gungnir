@@ -77,7 +77,7 @@ void quantize_q8_1_host(const float * src, int8_t * dst_q, float * dst_d, int ro
     }
 }
 
-template <int T> void test_screen() {
+template <int T, bool Filter = false> void test_screen() {
     constexpr int        rows = 513, blocks = 8, stride = blocks * 210;
     std::mt19937         rng(363);
     std::vector<uint8_t> w(rows * stride);
@@ -105,8 +105,9 @@ template <int T> void test_screen() {
            { bank.ptr, rows, rows, 0 },
            radius.ptr, open.ptr, scratch.ptr
     };
+    screen.three_bit = Filter;
     check(hipMemcpy(weights.ptr, w.data(), w.size(), hipMemcpyHostToDevice));
-    qwen4_prepare_mtp_q4_0_head_kernel<true><<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
+    qwen4_prepare_mtp_q4_0_head_kernel<true, Filter><<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
     for (int mode = 0; mode < 8; ++mode) {
         std::vector<int8_t> q(T * 2048, 127);
         std::vector<float>  d(T * 64, mode == 1 ? 3.f : 1.f);
@@ -132,7 +133,8 @@ template <int T> void test_screen() {
             // the coarse tie but must lose when the survivor is rescored.
             --w[stride];
             check(hipMemcpy(weights.ptr, w.data(), w.size(), hipMemcpyHostToDevice));
-            qwen4_prepare_mtp_q4_0_head_kernel<true><<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
+            qwen4_prepare_mtp_q4_0_head_kernel<true, Filter>
+                <<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
         }
         check(hipMemcpy(input.ptr, q.data(), q.size(), hipMemcpyHostToDevice));
         check(hipMemcpy(scales.ptr, d.data(), d.size() * 4, hipMemcpyHostToDevice));
@@ -147,6 +149,22 @@ template <int T> void test_screen() {
         const auto         ref = argmax();
         std::vector<float> exact(T * rows), got(T * rows);
         check(hipMemcpy(exact.data(), scores.ptr, exact.size() * 4, hipMemcpyDeviceToHost));
+        if constexpr (Filter) {
+            if (mode < 4 || mode == 7) {
+                filter_scores<T><<<(rows + 31) / 32, 128>>>(bank.ptr, input.ptr, scales.ptr, scores.ptr, rows);
+                screen_q8_norm<<<T, 32>>>(input.ptr, scales.ptr, scratch.ptr, nullptr);
+                std::vector<float> norms(T), radii(rows);
+                check(hipMemcpy(norms.data(), scratch.ptr, T * 4, hipMemcpyDeviceToHost));
+                check(hipMemcpy(radii.data(), radius.ptr, rows * 4, hipMemcpyDeviceToHost));
+                check(hipMemcpy(got.data(), scores.ptr, got.size() * 4, hipMemcpyDeviceToHost));
+                for (int i = 0; i < T * rows; ++i) {
+                    const float upper = std::fma(radii[i % rows], norms[i / rows], got[i]);
+                    if (!std::isfinite(upper) || !(exact[i] <= upper)) {
+                        throw std::runtime_error("three-bit upper bound failure");
+                    }
+                }
+            }
+        }
         screen_target<T>(screen, mw, input.ptr, scales.ptr, scores.ptr, pv.ptr, pi.ptr, ids.ptr, nullptr);
         if (argmax() != ref) {
             throw std::runtime_error("screen winner mismatch");
@@ -154,7 +172,7 @@ template <int T> void test_screen() {
         check(hipMemcpy(got.data(), scores.ptr, got.size() * 4, hipMemcpyDeviceToHost));
         std::vector<uint8_t> mask(rows);
         check(hipMemcpy(mask.data(), open.ptr, rows, hipMemcpyDeviceToHost));
-        const int count = std::count(mask.begin(), mask.end(), 1);
+        const int count   = std::count(mask.begin(), mask.end(), 1);
         auto      compact = screen;
         compact.list      = list.ptr;
         compact.open      = nullptr;
@@ -186,9 +204,9 @@ template <int T> void test_screen() {
     }
 }
 
-// Exercise the production 1024-part reduction and a full survivor list.
+// Exercise the production reductions and a full survivor list.
 // One flat query forces the union open even when the other three are selective.
-void test_compact_union() {
+template <bool Filter = false> void test_compact_union() {
     constexpr int   rows = 248320, stride = 8 * 210, width = 4;
     Buffer<uint8_t> weights(rows * stride), bank(rows * 1152);
     Buffer<float>   radius(rows), scratch(20), scales(width * 64), scores(width * rows);
@@ -199,6 +217,7 @@ void test_compact_union() {
            { bank.ptr, rows, rows, 0 },
            radius.ptr, nullptr, scratch.ptr, list.ptr
     };
+    screen.three_bit = Filter;
     Buffer<float>      pv(width * screen.bank.chunks());
     Buffer<int32_t>    pi(width * screen.bank.chunks());
     std::vector<float> d(width * 64, 1.f);
@@ -213,7 +232,7 @@ void test_compact_union() {
         p[209] = 4;
     }
     check(hipMemcpy(weights.ptr + (rows - 2) * stride, maxima.data(), maxima.size(), hipMemcpyHostToDevice));
-    qwen4_prepare_mtp_q4_0_head_kernel<true><<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
+    qwen4_prepare_mtp_q4_0_head_kernel<true, Filter><<<rows, 64>>>(weights.ptr, bank.ptr, rows, rows, 0, radius.ptr);
     check(hipMemset(list.ptr, 0xff, (rows + 2) * sizeof(int32_t)));
     for (bool flat : { true, false }) {
         check(hipMemset(input.ptr, 127, width * 2048));
@@ -430,6 +449,11 @@ int main() {
     test_screen<3>();
     test_screen<4>();
     test_compact_union();
+    test_screen<1, true>();
+    test_screen<2, true>();
+    test_screen<3, true>();
+    test_screen<4, true>();
+    test_compact_union<true>();
     run_correctness(19, 256);
     run_correctness(37, 256);
     run_correctness(248320, 2048);

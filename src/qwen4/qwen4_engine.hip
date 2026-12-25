@@ -1392,6 +1392,38 @@ struct Qwen4Engine::Impl {
         if (!cfg.dflash2_path.empty()) {
             allocate_draft();
         }
+        // Install the exact greedy screen only after all required allocations.
+        // Failure to fit this optional cache must leave dense dispatch intact.
+        if (!opt && cfg.parallel == 1 && mtp_q4_head.data && cfg.draft_vocab_limit == 65536 && vocab == 248320 &&
+            cfg.dflash2_path.empty()) {
+            const size_t bank_bytes = size_t(vocab) * kFilterStride;
+            // Radius, union count and IDs, then 20 floats in the remaining padding.
+            const size_t bytes      = bank_bytes + size_t(vocab) * (sizeof(float) + sizeof(int32_t)) + 256;
+            size_t       available, total;
+            hip_check(hipMemGetInfo(&available, &total), "Qwen4 screen memory");
+            if ((!cfg.memory_cap_bytes ||
+                 (bytes <= cfg.memory_cap_bytes && allocated_bytes <= cfg.memory_cap_bytes - bytes)) &&
+                bytes <= available && available - bytes >= cfg.memory_reserve_bytes) {
+                unsigned char * data   = nullptr;
+                auto            status = hipMalloc(&data, bytes);
+                if (status == hipErrorOutOfMemory) {
+                    (void) hipGetLastError();
+                    return;
+                }
+                hip_check(status, "allocate Qwen4 screen");
+                owned.push_back({ data, bytes });
+                allocated_bytes += bytes;
+                memory.weights += bank_bytes + size_t(vocab) * 4;
+                screen.bank      = { data, vocab, vocab, 0 };
+                screen.radius    = reinterpret_cast<float *>(data + bank_bytes);
+                screen.list      = reinterpret_cast<int32_t *>(screen.radius + vocab);
+                screen.scratch   = reinterpret_cast<float *>(screen.list + vocab + 1);
+                screen.three_bit = true;
+                qwen4_prepare_mtp_q4_0_head_kernel<true, true><<<vocab, 64, 0, stream>>>(
+                    static_cast<const unsigned char *>(head.data), data, vocab, vocab, 0, screen.radius);
+                hip_check(hipStreamSynchronize(stream), "prepare Qwen4 screen");
+            }
+        }
     }
 
     // The same layout pass measures and binds each shape. Copies of a cursor
