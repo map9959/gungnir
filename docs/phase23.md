@@ -28,7 +28,7 @@ are sizing estimates. Use unprofiled engine timings for decisions.
 | Ticket | Other parallel work | Primary check |
 |---|---|---|
 | [GUNG-489](phase23-489.md) | Persistent execution, overlap and Loom dispatch audit | Critical path, safety and whole-request latency |
-| GUNG-490 | Context-specialized decode attention | Cycle time and yield at 8K and 32K |
+| [GUNG-490](phase23-490.md) | Context-specialized decode attention | Cycle time and yield at 8K and 32K |
 | [GUNG-491](phase23-491.md) | Routed decode scheduling and lossless layouts | Live routes, width eight, memory cost |
 | [GUNG-493](phase23-493.md) | Exact wide head screening | Winner, ties, worst-case rescoring and residency |
 | [GUNG-494](phase23-494.md) | Concurrent draft proposals | Commits per cycle and changing-prompt C4 |
@@ -59,6 +59,13 @@ same Phase 22 traces gives 25.792/33.699/38.439 ms per pass at widths
 * [GDN decode](phase23-488.md): parallel staging and a wider solo grid
   improved 144-output decode from 89.441 to 89.717 tok/s, with 77 cycles
   and 66/147 accepts in every leg.
+* [Long decode](phase23-490.md): the new selector and split reduction
+  improved 32K decode 108.51 → 109.51 tok/s (+0.92%). The four-row 2K
+  selector took 1.15 µs longer; the reduction more than offset that
+  cost in the operator test.
+* [Wide screening](phase23-493.md): fixed width-eight throughput rose
+  225.779 → 229.493 tok/s (+1.65%) with all slot IDs and counts exact.
+  The optional cache adds 288,051,712 bytes. Exported logits stay dense.
 * [Q5 gate/up](phase23-491.md): streaming one row at a time reduced
   width-eight replay latency from 30.1841 to 30.0348 ms per cycle.
   Both pairs improved and per-slot tokens and counts matched. Changing
