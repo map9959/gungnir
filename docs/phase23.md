@@ -29,7 +29,7 @@ are sizing estimates. Use unprofiled engine timings for decisions.
 |---|---|---|
 | [GUNG-489](phase23-489.md) | Persistent execution, overlap and Loom dispatch audit | Critical path, safety and whole-request latency |
 | GUNG-490 | Context-specialized decode attention | Cycle time and yield at 8K and 32K |
-| GUNG-491 | Routed decode scheduling and lossless layouts | Live routes, width eight, memory cost |
+| [GUNG-491](phase23-491.md) | Routed decode scheduling and lossless layouts | Live routes, width eight, memory cost |
 | GUNG-493 | Exact wide head screening | Winner, ties, worst-case rescoring and residency |
 | [GUNG-494](phase23-494.md) | Concurrent draft proposals | Commits per cycle and changing-prompt C4 |
 | [GUNG-497](phase23-497.md) | Adaptive vocabulary coverage | English, multilingual and mixed held-out prompts |
@@ -70,6 +70,7 @@ condition changes.
 | [GUNG-495: 256×256 tiles](phase23-495.md) | Slower on all three shapes. Both staging layouts fit only one workgroup per CU. Removing spills still lost at N=8192. | Revisit if register and shared memory use can be reduced together. |
 | GUNG-488: decoupled GDN solve | Reproduced the Phase 21 mismatch at packed output word 47,276. | Reject on correctness. Require exact output at this position and across scan tails before timing. |
 | GUNG-490: KV prefetch in sparse decode | The 16-token pipeline spilled 80 bytes per thread and doubled reported fetch traffic. Only eight heads × eight tokens avoided spills, and that still lost at four rows. | Keep the original gather. Require a four-row latency win as well as zero spills. Evaluate selector changes independently. |
+| GUNG-496: staggered K/V loads in sparse prefill | Both spill-free schedules lost to staged masks and a four-pair loader on all five captured masks. At call 147 they took 13.466/13.602 versus 13.018 ms. | Revisit if prefetch can avoid the extra barrier. Sorting groups within each head remains a separate candidate. |
 
 ### Prior findings that constrain this round
 
