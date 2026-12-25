@@ -56,6 +56,9 @@ condition changes.
 |---|---|---|
 | GUNG-495: Q8 weight packing alone | All nine variants produced exact packed weights. The best projected saving was 0.22 ms per 8K prompt, under 0.01% of native TTFT. | Keep existing packing. Revisit if a different layout also speeds up the projection that reads it. |
 | GUNG-491: first routed gate/up replay | All five alternatives reproduced the captured outputs but took longer overall than the native 8.042 ms mean. | Reject these five variants. Require a win across the live route mix before testing a new reader in the engine. |
+| [GUNG-495: 256×256 tiles](phase23-495.md) | Slower on all three shapes. Both staging layouts fit only one workgroup per CU. Removing spills still lost at N=8192. | Revisit if register and shared memory use can be reduced together. |
+| GUNG-488: decoupled GDN solve | Reproduced the Phase 21 mismatch at packed output word 47,276. | Reject on correctness. Require exact output at this position and across scan tails before timing. |
+| GUNG-490: KV prefetch in sparse decode | Four-row gather regressed. The 16-token pipeline spilled 80 bytes per thread and doubled reported fetch traffic. | Keep the original gather until a smaller live working set avoids spills. Evaluate selector changes independently. |
 
 ### Prior findings that constrain this round
 
