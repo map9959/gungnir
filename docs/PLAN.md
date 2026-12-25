@@ -219,11 +219,13 @@ numerical parity remain open. See the [rejection log](phase24.md#rejection-log).
 put 2K, 32K essay and C4 medians above Loom 0.3.0. Short remains
 0.39% behind. Numerical parity and sustained leads remain open.
 
-### Phase 26 — [Fidelity and workload coverage](phase26.md) (In progress)
+### Phase 26 — [Fidelity and workload coverage](phase26.md) (Investigations complete)
 
-Start from `20256b6`. Measure sustained solo decode on six additional
-prompts, investigate forced-logit drift, and test speculative yield
-and four-stream scheduling. Keep short decode and prefill as guards.
+Across six varied prompts, default aggregate throughput trailed Loom
+by 5.43%. Optional sequential confidence gained 3.76% in a separate
+paired comparison. Investigate deeper speculation on high-acceptance
+spans and activation differences before the first expert split.
+Independent numerical parity and sustained 230 tok/s C4 remain open.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

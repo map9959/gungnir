@@ -1,5 +1,11 @@
 # Phase 26: numerical fidelity and workload coverage (GUNG-525)
 
+**Result:** Default aggregate decode throughput trailed Loom by 5.43%
+on six varied prompts. The largest gaps were C++ and scheduling.
+`GUNGNIR_BUDGET_DRAFT=2` gained 3.76% against the default in a
+separate paired test. It remains optional. No change to default
+inference, numerical thresholds or concurrent scheduling.
+
 Baseline `20256b6` ([Phase 25](phase25.md)), original Qwen4-35B-A3B-UD-Q4_K_XL
 on gfx1151. Keep FP16 KV, depth three, 65,536 draft rows, exact target
 verification and the 32 GiB cap with 2 GiB reserve.
@@ -7,7 +13,7 @@ verification and the 32 GiB cap with 2 GiB reserve.
 | Ticket | Question |
 |---|---|
 | [GUNG-526](phase26-526.md) | Matching reference expert membership cut mean KL 81–95% on 34 sampled positions. Both GDN buffers carried routing differences forward. |
-| GUNG-527 | Can solo drafting improve sustained yield across prompt types? |
+| [GUNG-527](phase26-527.md) | Reject the conditional floor and predictor KV refresh. Eight varied short and 2K prompts improved, but repeated short and 32K essays regressed. |
 | [GUNG-528](phase26-528.md) | No change. Seven extra accepts in 880 proposals failed to cover the larger draft head. Fixed replay fell 0.05%; 230 tok/s sustained remains open. |
 | GUNG-529 | How do the engines compare beyond the printing press and lighthouse prompts? |
 
