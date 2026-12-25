@@ -1213,6 +1213,102 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
     }
 }
 
+// Native Q5_K draft projections. Each wave processes a complete output row.
+// Keep the per-plane integer products, scale/minimum sums, block order and
+// final XOR reduction of m4::device::row_task, with no dynamic token mask.
+template <int K, int Streams, int Begin, int End, int Unroll>
+__device__ __forceinline__ void draft_q5_accumulate(Matrix         w,
+                                                    const int8_t * x,
+                                                    const float *  d,
+                                                    int            row,
+                                                    float (&acc)[Streams]) {
+    using F            = m4::device::Format<13>;
+    const int     lane = threadIdx.x % 32, sub = lane % 16;
+    constexpr int blocks = K / F::block;
+#pragma unroll Unroll
+    for (int i = Begin; i < End; ++i) {
+        const int                             block = i * 2 + lane / 16;
+        const m4::device::KFragment<13, true> f(
+            static_cast<const unsigned char *>(w.data) + (row * blocks + block) * F::bytes, sub);
+        float sd[Streams] = {}, sm[Streams] = {};
+#pragma unroll
+        for (int plane = 0; plane < 2; ++plane) {
+            const int g = 2 * (sub / 4) + plane;
+#pragma unroll
+            for (int t = 0; t < Streams; ++t) {
+                const int    group = t * K / 32 + block * 8 + g;
+                const auto * in    = reinterpret_cast<const unsigned *>(x + group * 32) + sub % 4;
+                int          dot   = __builtin_amdgcn_sudot4(false, f.packed(g, 0), true, in[0], 0, false);
+                dot                = __builtin_amdgcn_sudot4(false, f.packed(g, 1), true, in[4], dot, false);
+                int sum            = __builtin_amdgcn_sudot4(false, 0x01010101u, true, in[0], 0, false);
+                sum                = __builtin_amdgcn_sudot4(false, 0x01010101u, true, in[4], sum, false);
+                sd[t] += d[group] * float(dot * f.sc(g));
+                sm[t] += d[group] * float(sum * f.mn(g));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < Streams; ++t) {
+            acc[t] += f.scale(0) * sd[t] - f.scale(2) * sm[t];
+        }
+    }
+}
+
+// Join projections sharing one input (Q/K/V, K/V or gate/up). The loader
+// checks all matrix shapes; output row counts are multiples of four.
+template <int K, int Parts = 1>
+__global__ __launch_bounds__(128) void draft_q5_kernel(const int8_t * x,
+                                                       const float *  d,
+                                                       Matrix         w,
+                                                       float *        out,
+                                                       Matrix         b = {},
+                                                       float *        y = nullptr,
+                                                       Matrix         c = {},
+                                                       float *        z = nullptr) {
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if constexpr (Parts >= 2) {
+        if (row >= w.rows) {
+            row -= w.rows;
+            w   = b;
+            out = y;
+            if constexpr (Parts == 3) {
+                if (row >= w.rows) {
+                    row -= w.rows;
+                    w   = c;
+                    out = z;
+                }
+            }
+        }
+    }
+    float acc[1] = {};
+    draft_q5_accumulate<K, 1, 0, K / 512, 1>(w, x, d, row, acc);
+    const float v = q4_wave_sum(acc[0]);
+    if (threadIdx.x % 32 == 0) {
+        out[row] = v;
+    }
+}
+
+// qwen4_mtp_eh_prep_kernel repeats the same normalized embedding in
+// columns [0,2048) of every stream. Copy its unreduced lane accumulator
+// before consuming each distinct hidden half, preserving the full K order.
+__global__ __launch_bounds__(128) void draft_eh_q5_kernel(Matrix w, const int8_t * x, const float * d, float * out) {
+    const int row  = blockIdx.x * 4 + threadIdx.x / 32;
+    float     e[1] = {};
+    draft_q5_accumulate<4096, 1, 0, 4, 2>(w, x, d, row, e);
+    float acc[kHC];
+#pragma unroll
+    for (int t = 0; t < kHC; ++t) {
+        acc[t] = e[0];
+    }
+    draft_q5_accumulate<4096, kHC, 4, 8, 2>(w, x, d, row, acc);
+#pragma unroll
+    for (int t = 0; t < kHC; ++t) {
+        const float v = q4_wave_sum(acc[t]);
+        if (threadIdx.x % 32 == 0) {
+            out[t * kDim + row] = v;
+        }
+    }
+}
+
 // The Q5_K draft down projection has only 256 or 260 rows. Give each
 // wave one complete row and overlap four iterations of the K loop. Keep
 // the scale/minimum sums and accumulation order of m4::device::row_task.

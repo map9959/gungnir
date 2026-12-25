@@ -100,6 +100,72 @@ void test_iq4nl_embed_hc() {
     (void) hipFree(d_o);
 }
 
+void test_draft_dense_q5() {
+    struct Fixture {
+        uint8_t     weights[(8192 + 512 + 512) * 8 * 176];
+        int8_t      x[kHC * 4096];
+        float       d[kHC * 128];
+        m4::Control one, four;
+        float       ref[9216], out[9216];
+    };
+
+    auto host         = std::make_unique<Fixture>();
+    host->one.tokens  = 1;
+    host->four.tokens = 4;
+    for (int i = 0; i < int(sizeof(host->weights)); ++i) {
+        host->weights[i] = uint8_t(127 * (1 + det(i)));
+    }
+    for (int i = 0; i < int(sizeof(host->weights) / 176); ++i) {
+        const __half scales[] = { __float2half_rn(.00003f * (2 + det(i))), __float2half_rn(.0003f * (2 + det(i + 9))) };
+        std::memcpy(host->weights + i * 176, scales, sizeof(scales));
+    }
+    for (int i = 0; i < kHC * 4096; ++i) {
+        const int j = i % 4096 < kDim ? i % 4096 : i;
+        host->x[i]  = int8_t(127 * det(j + 1));
+        if (i % 32 == 0) {
+            host->d[i / 32] = .002f * (2 + det(j + 2));
+        }
+    }
+    Fixture * gpu;
+    check_hip(hipMalloc(&gpu, sizeof(Fixture)), "draft dense allocation");
+    check_hip(hipMemcpy(gpu, host.get(), sizeof(Fixture), hipMemcpyHostToDevice), "draft dense input");
+    auto verify = [&](int n) {
+        check_hip(hipMemcpy(host->ref, gpu->ref, n * sizeof(float), hipMemcpyDeviceToHost), "draft dense reference");
+        check_hip(hipMemcpy(host->out, gpu->out, n * sizeof(float), hipMemcpyDeviceToHost), "draft dense output");
+        for (int i = 0; i < n; ++i) {
+            if (!std::isfinite(host->ref[i]) || host->ref[i] != host->out[i]) {
+                throw std::runtime_error("draft dense Q5_K mismatch");
+            }
+        }
+        check_hip(hipMemset(gpu->out, 255, sizeof(gpu->out)), "draft dense poison");
+    };
+    Matrix wo{ gpu->weights, 13, 4096, kDim }, down{ gpu->weights, 13, 512, kDim };
+    auto * x   = gpu->x;
+    auto * d   = gpu->d;
+    auto * out = gpu->out;
+    m4::project(wo, x, d, gpu->ref, &gpu->four);
+    draft_eh_q5_kernel<<<kDim / 4, 128>>>(wo, x, d, out);
+    verify(kHCDim);
+    m4::project(wo, x, d, gpu->ref, &gpu->one);
+    draft_q5_kernel<4096><<<kDim / 4, 128>>>(x, d, wo, out);
+    verify(kDim);
+    m4::project(down, x, d, gpu->ref, &gpu->one);
+    draft_q5_kernel<512><<<kDim / 4, 128>>>(x, d, down, out);
+    verify(kDim);
+    Matrix q{ gpu->weights, 13, kDim, 8192 }, k{ gpu->weights + 8192 * 8 * 176, 13, kDim, 512 },
+        v{ gpu->weights + 8704 * 8 * 176, 13, kDim, 512 };
+    m4::project(q, x, d, gpu->ref, &gpu->one);
+    m4::project(k, x, d, gpu->ref + 8192, &gpu->one);
+    m4::project(v, x, d, gpu->ref + 8704, &gpu->one);
+    draft_q5_kernel<kDim, 3><<<2304, 128>>>(x, d, q, out, k, out + 8192, v, out + 8704);
+    verify(9216);
+    m4::project(k, x, d, gpu->ref, &gpu->one);
+    m4::project(v, x, d, gpu->ref + 512, &gpu->one);
+    draft_q5_kernel<kDim, 2><<<256, 128>>>(x, d, k, out, v, out + 512);
+    verify(1024);
+    check_hip(hipFree(gpu), "draft dense free");
+}
+
 void test_hc_draft_q5() {
     struct Fixture {
         uint8_t     weights[kHCDownRows * 32 * 176];
@@ -3507,6 +3573,7 @@ int main() {
     test_bf16_splitk8_projections();
     test_gated_prefill();
     test_iq4nl_embed_hc();
+    test_draft_dense_q5();
     test_hc_draft_q5();
     test_hc_fused_mix_combine<1>();
     test_hc_fused_mix_combine<2>();

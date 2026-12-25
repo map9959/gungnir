@@ -2146,7 +2146,10 @@ struct Qwen4Engine::Impl {
             dispatch_dense_bf16(lw.wk, d_mixed_bf16, d_attn_k, nullptr, n_tokens, 0, stream);
             dispatch_dense_bf16(lw.wv, d_mixed_bf16, d_attn_v, nullptr, n_tokens, 0, stream);
         } else {
-            if (n_tokens >= 1 && n_tokens <= 4 && lw.wq.type == 8 && lw.wk.type == 8 && lw.wv.type == 8) {
+            if (&lw == &mtp_layer && n_tokens == 1 && lw.wq.type == 13 && lw.wk.type == 13 && lw.wv.type == 13) {
+                draft_q5_kernel<kDim, 3><<<(8192 + 512 + 512) / 4, 128, 0, stream>>>(
+                    d_mixed_q8, d_mixed_d, lw.wq, d_qkv_split, lw.wk, d_attn_k, lw.wv, d_attn_v);
+            } else if (n_tokens >= 1 && n_tokens <= 4 && lw.wq.type == 8 && lw.wk.type == 8 && lw.wv.type == 8) {
                 auto launch = [&](auto width) {
                     constexpr int T = decltype(width)::value;
                     qwen4_qkv_gemv_kernel<T><<<(8192 + 512 + 512) / 4, 128, 0, stream>>>(
@@ -2215,6 +2218,8 @@ struct Qwen4Engine::Impl {
         }
         if (is_prefill) {
             dispatch_dense_bf16(lw.wo, d_out4k_bf16, d_block_out, nullptr, n_tokens, 0, stream);
+        } else if (&lw == &mtp_layer && n_tokens == 1 && lw.wo.type == 13) {
+            draft_q5_kernel<4096><<<kDim / 4, 128, 0, stream>>>(d_out4k_q8, d_out4k_d, lw.wo, d_block_out);
         } else {
             project_dense(lw.wo, d_out4k_q8, d_out4k_d, d_block_out, n_tokens);
         }
@@ -2710,15 +2715,21 @@ struct Qwen4Engine::Impl {
                                                 n_tokens, stream);
             }
         } else {
-            project_dense(lw.sh_gate, q, scale, d_sg, n_tokens);
-            project_dense(lw.sh_up, q, scale, d_su, n_tokens);
+            if (&lw == &mtp_layer && n_tokens == 1 && lw.sh_gate.type == 13 && lw.sh_up.type == 13) {
+                draft_q5_kernel<kDim, 2><<<256, 128, 0, stream>>>(q, scale, lw.sh_gate, d_sg, lw.sh_up, d_su);
+            } else {
+                project_dense(lw.sh_gate, q, scale, d_sg, n_tokens);
+                project_dense(lw.sh_up, q, scale, d_su, n_tokens);
+            }
             qwen4_silu_mul_quant_kernel<<<(n_tokens * 16 + 7) / 8, 256, 0, stream>>>(d_sg, d_su, d_sa_q8, d_sa_d,
                                                                                      n_tokens * 16);
         }
         if (fork) {
             hip_check(hipStreamWaitEvent(stream, router_finished, 0), "router join");
         }
-        if (!grouped || !combine_shared_down(lw.sh_down, n_tokens)) {
+        if (&lw == &mtp_layer && n_tokens == 1 && lw.sh_down.type == 13) {
+            draft_q5_kernel<512><<<kDim / 4, 128, 0, stream>>>(d_sa_q8, d_sa_d, lw.sh_down, d_so);
+        } else if (!grouped || !combine_shared_down(lw.sh_down, n_tokens)) {
             project_dense(lw.sh_down, d_sa_q8, d_sa_d, d_so, n_tokens);
         }
         if (grouped) {
@@ -3162,6 +3173,14 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    void project_mtp_eh(float * out) {
+        if (mtp_eh_proj.type == 13) {
+            draft_eh_q5_kernel<<<kDim / 4, 128, 0, stream>>>(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, out);
+        } else {
+            m4::project(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, out, d_ctrl4, nullptr, false, nullptr, stream);
+        }
+    }
+
     // Graphed KV-only catch-up for blk.40 on full speculative acceptance (skips Q/attn/Wo/FFN/head).
     void run_mtp_kv_fill(Qwen4Slot & seq, int32_t token_id, int pos) {
         hip_check(hipMemcpyAsync(d_tokens, &token_id, sizeof(int32_t), hipMemcpyHostToDevice, stream), "mtp kv tok");
@@ -3172,15 +3191,20 @@ struct Qwen4Engine::Impl {
             embed_init_kernel<false><<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens, d_mtp_emb, 1);
             qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, seq.mtp_h, mtp_enorm, mtp_hnorm, d_mtp_eh_q8,
                                                               d_mtp_eh_d, rms_eps);
-            m4::project(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, d_res_hc, d_ctrl4, nullptr, false, nullptr, stream);
+            project_mtp_eh(d_res_hc);
             hip_check(hipMemcpyAsync(d_ctrl, d_ctrl1, sizeof(m4::Control), hipMemcpyDeviceToDevice, stream),
                       "mtp kv c1");
             run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, false, false,
                               1);
             project_bf16(mtp_layer.idx_k_proj, d_mixed, d_idx_k, 1);
             qsa_store_k_dev_kernel<<<1, kIdxDim, 0, stream>>>(d_idx_k, seq.mtp_state.idx_k_cache, d_attn_base, 1);
-            project_dense(mtp_layer.wk, d_mixed_q8, d_mixed_d, d_attn_k, 1);
-            project_dense(mtp_layer.wv, d_mixed_q8, d_mixed_d, d_attn_v, 1);
+            if (mtp_layer.wk.type == 13 && mtp_layer.wv.type == 13) {
+                draft_q5_kernel<kDim, 2><<<256, 128, 0, stream>>>(d_mixed_q8, d_mixed_d, mtp_layer.wk, d_attn_k,
+                                                                  mtp_layer.wv, d_attn_v);
+            } else {
+                project_dense(mtp_layer.wk, d_mixed_q8, d_mixed_d, d_attn_k, 1);
+                project_dense(mtp_layer.wv, d_mixed_q8, d_mixed_d, d_attn_v, 1);
+            }
             qwen4_kv_store_only_kernel<true><<<dim3(2, 1), 256, 0, stream>>>(
                 d_attn_k, d_attn_v, mtp_layer.k_norm, seq.mtp_state.kc, seq.mtp_state.vc, 0, d_attn_base, cfg.capacity,
                 1, cfg.kv_q8, freq_base, rms_eps);
@@ -3246,7 +3270,7 @@ struct Qwen4Engine::Impl {
             embed_init_kernel<false><<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + d, d_mtp_emb, 1);
             qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, seq.mtp_h, mtp_enorm, mtp_hnorm, d_mtp_eh_q8,
                                                               d_mtp_eh_d, rms_eps);
-            m4::project(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, d_res_hc, d_ctrl4, nullptr, false, nullptr, stream);
+            project_mtp_eh(d_res_hc);
             hip_check(hipMemcpyAsync(d_ctrl, d_ctrl1, sizeof(m4::Control), hipMemcpyDeviceToDevice, stream), "mtp c1");
             run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true, false,
                               1);
@@ -3487,8 +3511,7 @@ struct Qwen4Engine::Impl {
                             <<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + r, d_mtp_emb, 1);
                         qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, rt.sequences[r]->mtp_h, mtp_enorm,
                                                                           mtp_hnorm, d_mtp_eh_q8, d_mtp_eh_d, rms_eps);
-                        m4::project(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, d_res_hc + r * kHCDim, d_ctrl4, nullptr,
-                                    false, nullptr, stream);
+                        project_mtp_eh(d_res_hc + r * kHCDim);
                     }
                     run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true,
                                       false, n);
@@ -3630,8 +3653,7 @@ struct Qwen4Engine::Impl {
                         <<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + offsets[r], d_mtp_emb, 1);
                     qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, rt.sequences[r]->mtp_h, mtp_enorm,
                                                                       mtp_hnorm, d_mtp_eh_q8, d_mtp_eh_d, rms_eps);
-                    m4::project(mtp_eh_proj, d_mtp_eh_q8, d_mtp_eh_d, d_res_hc + r * kHCDim, d_ctrl4, nullptr, false,
-                                nullptr, stream);
+                    project_mtp_eh(d_res_hc + r * kHCDim);
                 }
                 run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true,
                                   false, n);
