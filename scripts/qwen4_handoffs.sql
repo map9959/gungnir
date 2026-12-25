@@ -25,7 +25,11 @@ WITH adjacent AS (
          ('qsa_select_topk_kernel','qsa_group_union_kernel'),
          ('qsa_shared_kv_prefill','pack_activation_tiles'),
          ('hc_down_post_kernel','gated_prefill'),
-         ('conv_norm_parallel','conv_update_history')
+         ('conv_norm_parallel','conv_update_history'),
+         -- The fused V scan consumes history before the update. The
+         -- two pairs overlap; do not sum their scan times or fetches.
+         ('conv_norm_parallel','scan_and_gate_v128_c16'),
+         ('scan_and_gate_v128_c16','conv_update_history')
 )
 SELECT producer,reader,count(*) AS pairs,round(sum(ns)/1e6,3) AS producer_ms,
        round(sum(next_ns)/1e6,3) AS consumer_ms,
