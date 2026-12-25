@@ -12,7 +12,7 @@ the three-run HTTP comparison still needs 8.2% more C4 throughput.
 
 Repeat the [single-output prefill](phase21.md#prefill) traces with
 `rocprofv3` and separate `FETCH_SIZE` passes. All 4,530 and 18,836
-dispatch IDs and names matched. Selected device sums in ms:
+dispatch IDs, names and three grid dimensions matched. Selected device sums in ms:
 
 | Family | 8,143 tokens | 33,370 tokens |
 |---|---:|---:|
@@ -38,8 +38,18 @@ Profiled kernel durations exclude host gaps and cannot establish gains.
 
 ### Which boundaries are worth removing?
 
+Run `scripts/qwen4_handoffs.sql` on the timing database with the counter
+database attached as `fetch_db`. The script rejects mismatched captures.
+It reports adjacent dispatches; a consumer can also be the next producer,
+so rows overlap. Raw fetch counters undercount streaming reads on this
+runtime and do not directly measure DRAM traffic.
+
 * `run_ffn_prefill` writes a combined FP32 block, then
   `hc_combine_norm_quant_kernel` reads it for four residual streams.
+  These 80/360 pairs take 227.04/958.34 ms at 8K/32K. This excludes
+  the other HC calls following attention. The pinned Loom program's
+  `flash_next_hc_combine_moe_mix` combines routed accumulation, residual
+  update and inverse RMS before down projection.
   One 4,096-row block is 32 MiB. Test consuming the expert outputs once
   across the four streams. Recomputing eight routed contributions four
   times would erase much of the benefit. Preserve rank order, PLE and
@@ -56,6 +66,9 @@ Profiled kernel durations exclude host gaps and cannot establish gains.
   Its larger-context score filtering has separate sample and filter
   launches. At 32K our selection costs 85.61 ms and reports 11.42 GB
   raw fetch. Preserve FP32 scoring, tie order and the existing union.
+  Separately, 20/80 sparse KV calls immediately precede activation
+  packing (5.36/19.39 ms for packing alone). Direct packed output must
+  account for the full span stride when attention runs in chunks.
 * In the Phase 21 width-eight trace, BF16 routing and shared gate/up
   run separately 40 times each (0.625 + 0.638 ms/pass). Test a single
   grid with independent arrival counters, as at widths two to four.
