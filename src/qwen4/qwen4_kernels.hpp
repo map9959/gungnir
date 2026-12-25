@@ -654,7 +654,7 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
     for (int t = 0; t < Rows; ++t) {
         const float x  = 0.25f * lo[t * stride + tid];
         const float v  = x / (1.0f + expf(-x));
-        const float mx = q4_wave_max(fabsf(v));
+        const float mx = qsa_reduce<true>(fabsf(v));
         const float d  = mx / 127.0f;
         q[t][tid]      = mx == 0.0f ? 0 : int8_t(roundf(v / d));
         if (lane == 0) {
@@ -712,10 +712,11 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
         for (int t = 0; t < Rows; ++t) {
             const auto & p    = partial[t];
             float        gate = (p[0] + p[2]) + (p[1] + p[3]);
-#pragma unroll
-            for (int mask = 4; mask; mask >>= 1) {
-                gate += __shfl_xor(gate, mask, 32);
-            }
+            // Same XOR 4, 2, 1 subtree without LDS permutes.
+            gate += __int_as_float(
+                __builtin_amdgcn_permlane16(0, __float_as_int(gate), 0x32107654, 0xba98fedc, false, false));
+            gate += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(gate), 0x4e, 15, 15, false));
+            gate += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(gate), 0xb1, 15, 15, false));
             if (lane % 8 == 0) {
                 gates[t][s][col] = gate;
             }
@@ -755,7 +756,7 @@ __global__ __launch_bounds__(256) void hc_post_up_q8_kernel(Matrix        up,
         if (mixed) {
             mixed[idx] = v;
         }
-        const float mx = q4_wave_max(fabsf(v));
+        const float mx = qsa_reduce<true>(fabsf(v));
         const float d  = mx / 127.0f;
         mixed_q8[idx]  = mx == 0.0f ? 0 : int8_t(roundf(v / d));
         if (lane == 0) {
