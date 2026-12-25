@@ -3972,7 +3972,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
 
     static_assert(!Stage || (Packed && (Type == 12 || Type == 13)));
     static_assert(!Stream || (!Stage && Packed && (Type == 12 || Type == 13)));
-    static_assert(!Adjacent || (Stream && Type == 13));
+    static_assert(!Adjacent || Stream);
     if constexpr (Stage) {
         // Each packed entry has a contiguous prefix of live slots. Transpose
         // into wave order once for all 32 rows and both projections.
@@ -4012,7 +4012,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
             project(std::integral_constant<int, 4>{});
         }
     } else if constexpr (Stream) {
-        // Keep the four Q5_K rows of a verification wave together, including
+        // Keep the four weight rows of a verification wave together, including
         // the LDS write that restores row order for the quantizing wave.
         auto row_index = [=](int ri) {
             return Adjacent ? wave * 4 + ri : wave + ri * 8;

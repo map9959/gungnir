@@ -2597,16 +2597,16 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    template <int Mode, bool Stage = false, bool Stream = false>
+    template <int Mode, bool Stage = false, bool Stream = false, bool Adjacent = false>
     void dispatch_moe_gu_fused(Matrix wg, Matrix wu, const int8_t * q, const float * d, int n_tokens, int max_entries) {
         const dim3 grid(16, max_entries);
         switch (wg.type) {
             case 12:
-                qwen4_moe_gu_silu_quant_kernel<12, Mode, Stage, Stream>
+                qwen4_moe_gu_silu_quant_kernel<12, Mode, Stage, Stream, Adjacent>
                     <<<grid, 256, 0, stream>>>(wg, wu, q, d, d_top_ids, d_union, d_groups, d_ea_q8, d_ea_d, n_tokens);
                 break;
             case 13:
-                qwen4_moe_gu_silu_quant_kernel<13, Mode, Stage, Stream>
+                qwen4_moe_gu_silu_quant_kernel<13, Mode, Stage, Stream, Adjacent>
                     <<<grid, 256, 0, stream>>>(wg, wu, q, d, d_top_ids, d_union, d_groups, d_ea_q8, d_ea_d, n_tokens);
                 break;
             case 14:
@@ -2665,7 +2665,11 @@ struct Qwen4Engine::Impl {
             }
             if (lw.exp_gate.type == lw.exp_up.type) {
                 const int entries = std::min(128, n_tokens * 8);
-                if (n_tokens >= 8) {
+                if (n_tokens == 8) {
+                    // Four-slot width eight favors adjacent rows and register reuse across both projections.
+                    dispatch_moe_gu_fused<2, false, true, true>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens,
+                                                                entries);
+                } else if (n_tokens > 8) {
                     dispatch_moe_gu_fused<2, true>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens, entries);
                 } else if (overlap_router && n_tokens <= 4 && lw.exp_gate.type == 13) {
                     qwen4_moe_gu_silu_quant_kernel<13, 2, false, true, true>
