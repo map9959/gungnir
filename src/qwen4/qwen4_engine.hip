@@ -2112,13 +2112,13 @@ struct Qwen4Engine::Impl {
         }
         const auto * weights = static_cast<const uint8_t *>(w.data);
         if (rows == 1) {
-            qwen4_output_q8_kernel<1><<<kDim / 4, 128, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
+            qwen4_output_q8_kernel<1><<<kDim, 32, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
         } else if (rows == 2) {
-            qwen4_output_q8_kernel<2><<<kDim / 4, 128, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
+            qwen4_output_q8_kernel<2><<<kDim, 32, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
         } else if (rows == 3) {
-            qwen4_output_q8_kernel<3><<<kDim / 4, 128, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
+            qwen4_output_q8_kernel<3><<<kDim, 32, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
         } else {
-            qwen4_output_q8_kernel<4><<<kDim / 4, 128, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
+            qwen4_output_q8_kernel<4><<<kDim, 32, 0, stream>>>(weights, d_out4k_q8, d_out4k_d, d_block_out);
         }
     }
 

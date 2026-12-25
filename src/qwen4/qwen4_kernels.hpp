@@ -3437,12 +3437,12 @@ __device__ __forceinline__ void q4_q8_gemv_row(int    row,
 // Each quartet reads the same scale directly, avoiding a masked load and
 // broadcast. Keep the 16 dependent FP32 updates in the generic lane order.
 template <int T>
-__global__ __launch_bounds__(128) void qwen4_output_q8_kernel(const uint8_t * __restrict__ w,
-                                                              const int8_t * __restrict__ x,
-                                                              const float * __restrict__ d,
-                                                              float * out) {
-    const int row  = blockIdx.x * 4 + threadIdx.x / 32;
-    const int lane = threadIdx.x % 32, sub = lane % 4;
+__global__ __launch_bounds__(32) void qwen4_output_q8_kernel(const uint8_t * __restrict__ w,
+                                                             const int8_t * __restrict__ x,
+                                                             const float * __restrict__ d,
+                                                             float * out) {
+    const int row  = blockIdx.x;
+    const int lane = threadIdx.x, sub = lane % 4;
     float     acc[T] = {};
 #pragma unroll 1
     for (int j = 0; j < 16; ++j) {

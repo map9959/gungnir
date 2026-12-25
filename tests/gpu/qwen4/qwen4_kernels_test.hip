@@ -2485,7 +2485,7 @@ template <int T> void test_decode_qkv(Matrix k, Matrix v, const int8_t * x, cons
     Matrix output{ w, 8, 4096, kDim, 1, 8 * bytes };
     check_hip(hipMemset(got, 0xff, n * sizeof(float)), "poison block output");
     qwen4_q8_gemv_kernel<T><<<kDim / 4, 128>>>(output, x, d, ref);
-    qwen4_output_q8_kernel<T><<<kDim / 4, 128>>>(w, x, d, got);
+    qwen4_output_q8_kernel<T><<<kDim, 32>>>(w, x, d, got);
     check_hip(hipMemcpy(data.data(), ref, data.size() * sizeof(float), hipMemcpyDeviceToHost), "block outputs");
     check_hip(hipFree(ref), "free QKV");
     check_hip(hipFree(w), "free Q");
