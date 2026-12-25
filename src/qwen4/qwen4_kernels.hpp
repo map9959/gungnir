@@ -936,7 +936,7 @@ __global__ __launch_bounds__(256) void hc_up_collapse_decode_kernel(Matrix w_up,
 using Q4WmmaI4 = int __attribute__((ext_vector_type(4)));
 using Q4WmmaI8 = int __attribute__((ext_vector_type(8)));
 
-template <int Type, int MaxT = 8, bool Full = false>
+template <int Type, int MaxT = 8, int FixedRows = 0>
 __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
                                                                   const int8_t * __restrict__ lo_q8,
                                                                   const float * __restrict__ lo_d,
@@ -948,7 +948,25 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
 #pragma clang fp                       contract(off)
     static_assert(Type == 8 || Type == 100 || Type == 101);
     static_assert(MaxT == 8 || MaxT == 16);
-    static_assert(!Full || MaxT == 8);
+    constexpr bool Full   = FixedRows != 0;
+    constexpr bool paired = FixedRows > 8;
+    static_assert(!Full || (MaxT == 8 && (FixedRows == 8 || FixedRows == 12 || FixedRows == 16)));
+    // Adjacent blocks read the same weight tile. Both process eight valid
+    // rows; at width 12 only the first block publishes the four shared rows.
+    const int second = paired ? int(blockIdx.x) % 2 : 0;
+    if constexpr (paired) {
+        const int first = second * (FixedRows - MaxT);
+        lo_q8 += first * kHCLowRank;
+        lo_d += first * (kHCLowRank / 32);
+        xn += first * kHCDim;
+        if (mixed) {
+            mixed += first * kDim;
+        }
+        if (mixed_q8) {
+            mixed_q8 += first * kDim;
+            mixed_d += first * (kDim / 32);
+        }
+    }
     if constexpr (Full) {
         n_tokens = MaxT;
     }
@@ -963,7 +981,7 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
     const int lane   = tid & 31;
     const int col    = lane & 15;  // 0..15 (feature in half-CTA; 0..7 = h0/2, 8..15 = h1/3)
     const int plane = lane >> 4;  // 0..1 (even vs odd token row; K-half for MaxT=16 zero-dup load)
-    const int grp     = int(blockIdx.x);
+    const int grp     = int(blockIdx.x) / (paired ? 2 : 1);
     const int d0      = grp * 32;
     const int d       = d0 + half * 16 + col;
     const int row     = stream * kDim + d;
@@ -1198,6 +1216,9 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
     // Epilogue: all 8 waves collapse 4 streams with exact fmaf(xn, sig, sum)
     // (128B coalesced xn loads) + write mixed + fused Q8_1 quant.
     for (int t = wave; t < n_tokens; t += 8) {
+        if (second && t < 16 - FixedRows) {
+            continue;
+        }
         const int sc  = lane ^ ((t & 1) * 16);
         float     sum = 0.0f;
 #pragma unroll
@@ -1211,7 +1232,7 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
             mixed[size_t(t) * kDim + d0 + lane] = v;
         }
         if (mixed_q8) {
-            const float mx                         = q4_wave_max(fabsf(v));
+            const float mx                         = Full ? qsa_reduce<true>(fabsf(v)) : q4_wave_max(fabsf(v));
             const float dq                         = mx / 127.0f;
             mixed_q8[size_t(t) * kDim + d0 + lane] = (mx == 0.0f) ? int8_t(0) : int8_t(roundf(v / dq));
             if (lane == 0) {

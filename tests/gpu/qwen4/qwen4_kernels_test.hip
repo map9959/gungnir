@@ -3869,7 +3869,7 @@ void test_hc_up_collapse_wmma_wide() {
 
             auto verify_variant = [&](auto max_t_tag, auto full) {
                 constexpr int MaxT = decltype(max_t_tag)::value;
-                const dim3    grid(kDim / 32, 1);
+                const dim3    grid(kDim / 32 * (decltype(full)::value > 8 ? 2 : 1), 1);
                 check_hip(hipMemset(d_got_m, 0xff, n_m * 4), "poison got_m");
                 check_hip(hipMemset(d_got_q, 0xff, n_m), "poison got_q");
                 check_hip(hipMemset(d_got_d, 0xff, n_d * 4), "poison got_d");
@@ -3894,7 +3894,7 @@ void test_hc_up_collapse_wmma_wide() {
                                              " w=" + std::to_string(w) + " MaxT=" + std::to_string(MaxT));
                 }
                 // Verify null mixed (Q8-only) and null mixed_q8 (FP32-only) paths.
-                if (w == 8 || w == 16) {
+                if (w == 8 || w == 12 || w == 16) {
                     check_hip(hipMemset(d_got_q, 0xff, n_m), "poison got_q null_m");
                     check_hip(hipMemset(d_got_d, 0xff, n_d * 4), "poison got_d null_m");
                     hc_up_collapse_wmma_kernel<Type, MaxT, decltype(full)::value>
@@ -3915,14 +3915,18 @@ void test_hc_up_collapse_wmma_wide() {
                 }
             };
             if (w <= 8) {
-                verify_variant(std::integral_constant<int, 8>{}, std::false_type{});
-                if constexpr (Type == 8) {
-                    if (w == 8) {
-                        verify_variant(std::integral_constant<int, 8>{}, std::true_type{});
-                    }
+                verify_variant(std::integral_constant<int, 8>{}, std::integral_constant<int, 0>{});
+            }
+            if constexpr (Type == 8) {
+                if (w == 8) {
+                    verify_variant(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{});
+                } else if (w == 12) {
+                    verify_variant(std::integral_constant<int, 8>{}, std::integral_constant<int, 12>{});
+                } else if (w == 16) {
+                    verify_variant(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{});
                 }
             }
-            verify_variant(std::integral_constant<int, 16>{}, std::false_type{});
+            verify_variant(std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
         }
         std::printf("hc_up_collapse_wmma[%s] widths 1..16: min_snr=%.2f dB max_err=%.3e (exact Q8)\n", label, worst_snr,
                     worst_err);
