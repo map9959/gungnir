@@ -103,20 +103,45 @@ or storage reads. Warm ms/cycle:
 Median 30.8780 → 30.6012 ms, 220.627 → 222.622 tok/s (+0.90%).
 Measure combined changes independently on changing-prompt HTTP C4.
 
+## Matched Loom control
+
+Repeat [Phase 21](phase21.md#phase-21-loom-control-gung-469) with Loom
+0.3.0, `da364845`, both original GGUF shards, automatic drafting and
+the same pinned `adfbbde8…` client. All three sessions passed the Paris
+smoke check. Median sampled power 84.975–84.992 W, peak sampled VRAM
+plus GTT 29.233 GiB. The long panel initially declined to start while
+the first session's memory was being released. Reran it separately
+with the original admission guard.
+
+| HTTP workload | Loom median tok/s | Timed range |
+|---|---:|---:|
+| Short decode | 98.20 | 96.37–98.24 |
+| 2K decode | 101.50 | 99.15–101.53 |
+| 32K decode | 92.09 | 87.57–92.12 |
+| Changing-prompt C4 | 219.71 | 209.83–220.18 |
+| 8K prefill | 3,468.45 | 3,451.42–3,470.67 |
+| 32K prefill | 3,082.51 | 3,082.49–3,082.73 |
+
+The first 33,400-token decode had no cached prefix, 10.872 s TTFT and
+87.57 tok/s. Both repeats reused 1,024 tokens. C4 whole-session deltas
+including warmup and tails: 9,583 decode tokens over 1,328 traversals
+(7.22 per traversal), 4,559 accepted inputs from 9,503 proposals.
+These counters cover a different interval from the four-way steady window.
+
 ## Parallel investigations
 
 | Ticket | Experiment | Primary measurement |
 |---|---|---|
-| GUNG-475 | Narrow Q8 integer dot reuse and output handoffs | Solo decode |
+| [GUNG-475](phase22-475.md) | Narrow Q8 integer dot reuse and output handoffs | Solo decode |
 | [GUNG-476](phase22-476.md) | Width-eight WMMA, alignment and shared activations | Fixed width eight and HTTP C4 |
 | GUNG-477 | Exact vocabulary selection and conservative screening | Solo, fallback and residency |
 | GUNG-478 | Sparse decode scoring, selection and KV reuse | Cycle latency and yield by context |
-| GUNG-479 | Dense prefill WMMA tiles and projection epilogues | Native 8K |
-| GUNG-480 | Routed prefill projections and ordered accumulation | Native 8K |
-| GUNG-481 | Sparse prefill KV sharing and score handoffs | Native 32K |
-| GUNG-482 | Predictor input, draft coverage and copy opportunities | Commits and time per cycle |
+| [GUNG-479](phase22-479.md) | Dense prefill WMMA tiles and projection epilogues | Native 8K |
+| [GUNG-480](phase22-480.md) | Routed prefill projections and ordered accumulation | Native 8K |
+| [GUNG-481](phase22-481.md) | Sparse prefill KV sharing and score handoffs | Native 32K |
+| [GUNG-482](phase22-482.md) | Predictor input, draft coverage and copy opportunities | Commits and time per cycle |
 | [GUNG-483](phase22-483.md) | Selective weight metadata expansion | Conversion, memory and decode |
-| GUNG-484 | Expert combine into HC residual and normalization | Full 8K chain |
+| [GUNG-484](phase22-484.md) | Expert combine into HC residual and normalization | Full 8K chain |
 | GUNG-485 | Combined qualification | Paired native and HTTP panel |
 
 Check exact operator outputs, finite values, compiled occupancy, LDS

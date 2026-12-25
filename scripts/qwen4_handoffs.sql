@@ -20,7 +20,9 @@ WITH adjacent AS (
   FROM timed WINDOW w AS (ORDER BY id)
 ), boundaries(producer,reader) AS (
   VALUES ('combine_bf16_vec_kernel','hc_combine_norm_quant_kernel'),
+         ('routed_hc_prefill','q8_projection'),
          ('qsa_score_blocks_kernel','qsa_select_topk_kernel'),
+         ('qsa_score_select_kernel','qsa_group_union_kernel'),
          ('qsa_select_topk_kernel','qsa_group_union_kernel'),
          ('qsa_shared_kv_prefill','pack_activation_tiles'),
          ('hc_down_post_kernel','gated_prefill'),
