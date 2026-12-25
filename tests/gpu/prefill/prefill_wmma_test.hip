@@ -560,6 +560,8 @@ int main() {
         test_long_projection(8192, 2048, 4096);
         test_long_projection(4096, 2048, 3840);
         test_long_projection(2048, 4096, 4047);
+        test_long_projection(4096, 2048, 8143);
+        test_long_projection(2048, 4096, 8192);
         std::printf("prefill_wmma_test: ALL PASSED\n");
         return 0;
     } catch (const std::exception & e) {
