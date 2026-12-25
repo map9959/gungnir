@@ -767,7 +767,11 @@ template <int Type, bool Stage, bool Adjacent = false> void test_routed_gu() {
         weights[i] = uint8_t(127 * (1 + det(i)));
     }
     for (int i = 0; i < int(weights.size()); i += bytes) {
-        const __half scales[] = { __float2half_rn(0.0005f), __float2half_rn(0.003f) };
+        // Vary both multipliers across adjacent rows and K pairs so a
+        // reader reusing the previous row's header fails the comparison.
+        const int    block    = i / bytes;
+        const __half scales[] = { __float2half_rn(0.0005f * (1 + 0.25f * det(block))),
+                                  __float2half_rn(0.003f * (1 + 0.25f * det(block + 1))) };
         std::memcpy(weights.data() + i, scales, sizeof(scales));
     }
     // Split one hot expert across groups, including full wide verification batches.

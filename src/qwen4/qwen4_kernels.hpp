@@ -4124,13 +4124,16 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
         auto row_index = [=](int ri) {
             return Adjacent ? wave * 4 + ri : wave + ri * 8;
         };
-        // Stream one K slice through all four rows and both projections.
+        // At width eight Q5_K trades activation reuse for a smaller register
+        // footprint. Keep the same four adjacent rows per wave.
+        constexpr bool Single       = Adjacent && Type == 13;
+        constexpr int  Rows         = Single ? 1 : 4;
         // Keep the two plane sums separate until the block scale is applied.
-        auto project = [&](auto count) {
-            constexpr int N        = decltype(count)::value;
-            using F                = m4::device::Format<Type>;
-            const int sub          = lane & 15;
-            float     acc[2][4][N] = {};
+        auto           project_rows = [&](auto count, int first) {
+            constexpr int N           = decltype(count)::value;
+            using F                   = m4::device::Format<Type>;
+            const int sub             = lane & 15;
+            float     acc[2][Rows][N] = {};
 #pragma unroll 1
             for (int b = 0; b < 4; ++b) {
                 const int   block = 2 * b + lane / 16;
@@ -4151,8 +4154,8 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
                     const auto & w = proj ? w_up : w_gate;
                     const auto * p = static_cast<const unsigned char *>(w.data) + size_t(expert_id) * w.expert_stride;
 #pragma unroll
-                    for (int ri = 0; ri < 4; ++ri) {
-                        const int                               row = r0 + row_index(ri);
+                    for (int ri = 0; ri < Rows; ++ri) {
+                        const int                               row = r0 + row_index(first + ri);
                         const m4::device::KFragment<Type, true> f(p + (row * 8 + block) * F::bytes, sub);
                         float                                   sd[N] = {}, sm[N] = {};
 #pragma unroll
@@ -4175,15 +4178,20 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
                 }
             }
 #pragma unroll
-            for (int ri = 0; ri < 4; ++ri) {
+            for (int ri = 0; ri < Rows; ++ri) {
 #pragma unroll
                 for (int t = 0; t < N; ++t) {
-                    const float g = q4_wave_sum(acc[0][ri][t]);
-                    const float u = q4_wave_sum(acc[1][ri][t]);
+                    const float g = Single ? qsa_reduce<false>(acc[0][ri][t]) : q4_wave_sum(acc[0][ri][t]);
+                    const float u = Single ? qsa_reduce<false>(acc[1][ri][t]) : q4_wave_sum(acc[1][ri][t]);
                     if (lane == 0)
-                        sm_val[t][row_index(ri)] = (g / (1.0f + expf(-g))) * u;
+                        sm_val[t][row_index(first + ri)] = (g / (1.0f + expf(-g))) * u;
                 }
             }
+        };
+        auto project = [&](auto count) {
+#pragma unroll 1
+            for (int first = 0; first < 4; first += Rows)
+                project_rows(count, first);
         };
         if (tok_lim == 1) {
             project(std::integral_constant<int, 1>{});
