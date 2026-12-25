@@ -1011,7 +1011,8 @@ __global__ __launch_bounds__(256) void hc_up_collapse_wmma_kernel(Matrix w_up,
         float          s02[4] = {}, s13[4] = {};
 
         // Expose both K halves together on a full eight-token tile.
-#pragma unroll (Full ? 2 : 1)
+        constexpr int unroll = Full ? 2 : 1;
+#pragma unroll unroll
         for (int hh = 0; hh < 2; ++hh) {
             auto eval_half = [&](int g, const Q4WmmaI4 & a, float dwc, float o0[4], float o1[4])
                 __attribute__((always_inline)) {
