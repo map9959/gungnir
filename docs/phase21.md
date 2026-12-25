@@ -155,6 +155,25 @@ the input, KV time grew 9.36× and score time 19.57×. KV plus scoring
 account for 19.7% of the 32K trace and 8.8% at 8K. Saving 10% on
 both would recover about 256 ms at 32K but only 24 ms at 8K.
 
+## Individual experiment results
+
+These comparisons use separate builds against Phase 20. The fixed
+replays exclude HTTP admission and streaming. Do not sum their gains.
+
+| Investigation | Decision |
+|---|---|
+| [Live routes](phase21-461.md) | Preserve grouping. Splitting consumers cost 3.06 ms; removing idle blocks saved only 0.082 ms before setup. |
+| [Wide gate/up](phase21-462.md) | Keep adjacent register streaming for Q4_K and Q5_K at eight rows. Fixed replay 33.042 → 31.211 ms/cycle. |
+| [HC tiling](phase21-466.md) | Reject. Both 8K pairs regressed despite faster isolated kernels; TTFT rose 12.83 ms. |
+| [Shared expert packing](phase21-467.md) | Keep paired Q8 packing in retired scratch. 8K TTFT fell 29.76 ms. Leave routed tile scheduling unchanged. |
+| [Four-slot draft](phase21-468.md) | Keep fixed Q5_K projections and HC fusion. Width-eight replay 198.07 → 199.78 tok/s. |
+| [Speculative scheduling](phase21-470.md) | Keep width eight. History and confidence policies lost throughput; independent commit reversed sign across pairs. |
+| [Prefill dataflow](phase21-472.md) | Keep compact tiled GDN and packed projection handoffs. 8K TTFT fell 102.5 ms. |
+
+The first combined build (`8a8e4fc`) passed mixed-span continuation
+with post-prefill speculation at 3,840 rows. The GDN beta/alpha path
+uses the unpaired packer; only the shared gate/up pair interleaves rows.
+
 ## Execution order — GUNG-460
 
 Start with the control captures below. Then develop the three priority
