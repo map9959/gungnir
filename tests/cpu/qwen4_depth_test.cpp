@@ -11,6 +11,24 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    using gungnir::qwen4::verification_prefix;
+    float p[] = { 0.8f, 0.625f, 0.99f };
+    if (verification_prefix(p, 2) != 2 || verification_prefix(p, 3) != 2) {
+        throw std::runtime_error("joint survival threshold");
+    }
+    p[1] = 1;
+    if (verification_prefix(p, 3) != 3) {
+        throw std::runtime_error("unexpected third proposal trim");
+    }
+    p[0] = 0.4f;
+    if (verification_prefix(p, 3) != 1) {
+        throw std::runtime_error("unexpected second proposal");
+    }
+    DraftDepth budget(3);
+    for (int i = 0; i < 8; ++i) {
+        budget.observe_width(1, 0, 20);
+    }
+    expect(budget, 0);
     gungnir::qwen4::DraftCoverage coverage;
     if (coverage.prefix({ 65535, 65536, 131071, 248044, 248319 }) != 65536 ||
         coverage.prefix({ 65536, 131071, 131072 }) != 131072 || coverage.prefix({ 131072, 248043 }) != 131072 ||

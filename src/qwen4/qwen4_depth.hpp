@@ -6,6 +6,19 @@
 
 namespace gungnir::qwen4 {
 
+// Keep the first proposal. Estimate joint survival of the remaining
+// prefix from the compact head, before spending target rows on it.
+inline int verification_prefix(const float * probabilities, int depth) {
+    float joint = probabilities[0];
+    for (int i = 1; i < depth; ++i) {
+        joint *= probabilities[i];
+        if (!(joint >= 0.5f)) {
+            return i;
+        }
+    }
+    return depth;
+}
+
 // Count only published target IDs, including the pending anchor. Ignore
 // prompt language, unverified proposals and the always-present control tail.
 class DraftCoverage {
@@ -85,6 +98,13 @@ class DraftDepth {
     explicit DraftDepth(int maximum) : limit(std::clamp(maximum, 1, 3)), current(std::min(limit, 2)) {}
 
     int depth() const { return current; }
+
+    // An external prefix decision replaces the suggested depth. Charge
+    // its actual width and retain the same sustained-miss AR backoff.
+    void observe_width(int width, int accepted, double ms) {
+        current = width;
+        observe(accepted, ms);
+    }
 
     void observe(int accepted, double ms) {
         auto & cost = costs[current];

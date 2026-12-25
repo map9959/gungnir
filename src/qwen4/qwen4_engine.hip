@@ -3626,7 +3626,8 @@ struct Qwen4Engine::Impl {
                       int         depth,
                       int         head_rows_limit,
                       int32_t *   out_drafts,
-                      int         logit_row = -1) {
+                      int         logit_row = -1,
+                      bool        budget    = false) {
         if (depth <= 0) {
             return 0;
         }
@@ -3744,6 +3745,44 @@ struct Qwen4Engine::Impl {
                 }
             }
             seq.draft_limit = head_rows_limit;
+        }
+
+        // For solo budgeted verification, capture a two-step prefix and a
+        // separate third proposal. The explicit probability floor is disabled,
+        // so its step graph slots are available. No host fence between 1 and 2.
+        if (budget && depth >= 2) {
+            float probs[3]{};
+            for (int end = 2; end <= depth; ++end) {
+                const int first = end == 2 ? 0 : 2;
+                auto &    exec  = (is_sparse ? seq.draft_step_qsa : seq.draft_step)[end - 1];
+                if (!exec) {
+                    hipGraph_t g = nullptr;
+                    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "budget graph begin");
+                    for (int d = first; d < end; ++d) {
+                        emit_step(d, is_sparse ? (kQSATopK + kQSARatio) : 0, true);
+                    }
+                    hip_check(hipStreamEndCapture(stream, &g), "budget graph end");
+                    hip_check(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0), "budget graph instantiate");
+                    (void) hipGraphDestroy(g);
+                }
+                hip_check(hipGraphLaunch(exec, stream), "budget launch");
+                hip_check(hipMemcpyAsync(out_drafts + first, d_tokens + first + 1, (end - first) * sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, stream),
+                          "budget ids");
+                hip_check(hipMemcpyAsync(probs + first, d_draft_prob + first, (end - first) * sizeof(float),
+                                         hipMemcpyDeviceToHost, stream),
+                          "budget probabilities");
+                hip_check(hipStreamSynchronize(stream), "budget sync");
+                const int keep = verification_prefix(probs, end);
+                if (keep < end || end == depth) {
+                    if (is_sparse) {
+                        // Catch-up can overwrite the first discarded key with a
+                        // verified hidden state. Re-pool its block on next use.
+                        seq.mtp_state.pooled_blks = (start_pos + keep) / kQSARatio;
+                    }
+                    return keep;
+                }
+            }
         }
 
         if (cfg.mtp_min_prob > 0.0f && depth >= 2) {
@@ -4779,16 +4818,20 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     }
     bool cancelled = on_token && !on_token(token);
 
-    int        pos = res.prompt_tokens;
-    auto &     seq = impl_->slots[0];
-    DraftDepth policy(std::min(3, draft_depth));
+    int           pos = res.prompt_tokens;
+    auto &        seq = impl_->slots[0];
+    DraftDepth    policy(std::min(3, draft_depth));
     DraftCoverage coverage;
+    const char *  budget_opt = std::getenv("GUNGNIR_BUDGET_DRAFT");
+    const bool budget = budget_opt && !std::strcmp(budget_opt, "1") && draft_depth == 3 && impl_->cfg.parallel == 1 &&
+                        impl_->cfg.mtp_min_prob == 0 && !impl_->draft.bank && !impl_->draft_extension.data &&
+                        impl_->cfg.draft_vocab_limit == 65536 && impl_->mtp_q4_head.data && !impl_->d_draft_ids;
 
     if (!res.stopped_eog && !cancelled) {
         while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
-            const int rem = std::min(max_tokens - int(res.tokens.size()), impl_->cfg.capacity - pos);
-            const int target_d =
-                use_block ? draft_depth : (impl_->cfg.mtp_min_prob > 0.0f ? std::min(3, draft_depth) : policy.depth());
+            const int  rem            = std::min(max_tokens - int(res.tokens.size()), impl_->cfg.capacity - pos);
+            const bool use_confidence = impl_->cfg.mtp_min_prob > 0.0f || (budget && policy.depth() > 0);
+            const int target_d = use_block ? draft_depth : (use_confidence ? std::min(3, draft_depth) : policy.depth());
             const int req_depth =
                 std::min({ target_d, std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
             const auto start       = Clock::now();
@@ -4802,7 +4845,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             } else if (req_depth > 0 && !copied) {
                 const int limit =
                     impl_->draft_extension.data ? coverage.prefix(res.tokens) : impl_->cfg.draft_vocab_limit;
-                depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row);
+                depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row, budget);
             }
             const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
             const bool warm   = (depth > 0 ? (sparse ? impl_->spec_qsa_graph_exec : impl_->spec_graph_exec) :
@@ -4868,7 +4911,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 impl_->save_mtp_hidden(seq, accepted);
             }
             const auto finish = Clock::now();
-            if (!block_cycle && impl_->cfg.mtp_min_prob <= 0.0f && depth == policy.depth()) {
+            if (budget && depth > 0) {
+                policy.observe_width(depth, accepted, warm ? elapsed_ms(start, finish) : 0.0);
+            } else if (!block_cycle && impl_->cfg.mtp_min_prob <= 0.0f && depth == policy.depth()) {
                 policy.observe(accepted, warm ? elapsed_ms(start, finish) : 0.0);
             }
             if (trace) {
