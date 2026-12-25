@@ -2697,13 +2697,48 @@ template <int T> void test_decode_gdn(Matrix tile, Matrix ba, const int8_t * x, 
     qwen4_q8_gemv_kernel<T, true><<<3088, 128>>>(q, x, d, got, ba, got + T * 12288);
     std::vector<float> data(2 * n);
     check_hip(hipMemcpy(data.data(), ref, data.size() * sizeof(float), hipMemcpyDeviceToHost), "GDN results");
-    check_hip(hipFree(ref), "free GDN outputs");
-    check_hip(hipFree(w), "free GDN weights");
     for (int i = 0; i < n; ++i) {
         if (!std::isfinite(data[i]) || data[i] != data[n + i]) {
             throw std::runtime_error("decode GDN mismatch");
         }
     }
+    // Convolve the same projected rows with nonuniform history. Check both
+    // Q/K normalization and unnormalized V, including the first guard word.
+    constexpr int      count  = T * 8192;
+    constexpr int      params = 8192 * 7;
+    std::vector<float> buf(params + 2 * count + 1);
+    for (int i = 0; i < params; ++i) {
+        buf[i] = float((i * 113) % 257 - 128) * 0.001f;
+    }
+    float * cw;
+    check_hip(hipMalloc(&cw, buf.size() * sizeof(float)), "conv buffers");
+    float * history  = cw + 8192 * 4;
+    float * expected = cw + params;
+    float * actual   = expected + count;
+    check_hip(hipMemcpy(cw, buf.data(), params * sizeof(float), hipMemcpyHostToDevice), "conv parameters");
+    check_hip(hipMemset(actual, 0xff, (count + 1) * sizeof(float)), "poison conv");
+    qwen4_gdn_conv_norm_kernel<<<64, 128>>>(got, cw, history, nullptr, expected, T, false, 1e-6f);
+    check_hip(hipMemset(got, 0xff, n * sizeof(float)), "poison fused GDN");
+    qwen4_gdn_verify_q8_kernel<T>
+        <<<64 + (4096 + 64) / 16, 512>>>(q.data, ba.data, x, d, cw, history, got, got + T * 12288, actual, 1e-6f);
+    check_hip(hipMemcpy(data.data() + n, got, n * sizeof(float), hipMemcpyDeviceToHost), "fused projections");
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(data[i]) || data[i] != data[n + i]) {
+            throw std::runtime_error("fused GDN mismatch");
+        }
+    }
+    check_hip(hipMemcpy(buf.data(), expected, (2 * count + 1) * sizeof(float), hipMemcpyDeviceToHost), "conv results");
+    check_hip(hipFree(cw), "free conv");
+    for (int i = 0; i < count; ++i) {
+        if (!std::isfinite(buf[i]) || buf[i] != buf[count + i]) {
+            throw std::runtime_error("verify convolution mismatch");
+        }
+    }
+    if (!std::isnan(buf[2 * count])) {
+        throw std::runtime_error("verify convolution overrun");
+    }
+    check_hip(hipFree(ref), "free GDN outputs");
+    check_hip(hipFree(w), "free GDN weights");
 }
 
 void test_shared_gu_silu_128cta() {

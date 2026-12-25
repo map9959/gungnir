@@ -3131,6 +3131,8 @@ struct Qwen4Engine::Impl {
                 float *    conv_buf = use_cap ? (d_cap_conv_out + size_t(gdn_ord) * decode_rows * 8192) : d_qkv_split;
                 float *    ba_buf   = use_cap ? (d_cap_ba + size_t(gdn_ord) * decode_rows * 64) : d_ba;
 
+                const bool verify_conv =
+                    !tile && deferred_gdn && n_tokens <= 4 && lw.qkv_gate.type == 8 && lw.beta_alpha.type == 8;
                 if (lw.qkv_gate.type != 8 || lw.beta_alpha.type != 8 || n_tokens > 16) {
                     project_dense(lw.qkv_gate, d_mixed_q8, d_mixed_d, qkv_buf, n_tokens);
                     project_dense(lw.beta_alpha, d_mixed_q8, d_mixed_d, ba_buf, n_tokens);
@@ -3140,8 +3142,14 @@ struct Qwen4Engine::Impl {
                 } else {
                     auto launch = [&](auto width) {
                         constexpr int T = decltype(width)::value;
-                        qwen4_q8_gemv_kernel<T, true><<<(12288 + 64) / 4, 128, 0, stream>>>(
-                            lw.qkv_gate, d_mixed_q8, d_mixed_d, qkv_buf, lw.beta_alpha, ba_buf);
+                        if (verify_conv) {
+                            qwen4_gdn_verify_q8_kernel<T><<<64 + (4096 + 64) / 16, 512, 0, stream>>>(
+                                lw.qkv_gate.data, lw.beta_alpha.data, d_mixed_q8, d_mixed_d, lw.conv_w,
+                                states[i].conv_hist, qkv_buf, ba_buf, conv_buf, rms_eps);
+                        } else {
+                            qwen4_q8_gemv_kernel<T, true><<<(12288 + 64) / 4, 128, 0, stream>>>(
+                                lw.qkv_gate, d_mixed_q8, d_mixed_d, qkv_buf, lw.beta_alpha, ba_buf);
+                        }
                     };
                     switch (n_tokens) {
                         case 1:
@@ -3202,8 +3210,10 @@ struct Qwen4Engine::Impl {
                         d_out4k_q8, d_out4k_d, n_tokens, upd, rms_eps, states[i].ring);
                 } else {
                     const bool upd = commit_state && !deferred_gdn;
-                    qwen4_gdn_conv_norm_kernel<<<64, 128, 0, stream>>>(qkv_buf, lw.conv_w, states[i].conv_hist, nullptr,
-                                                                       conv_buf, n_tokens, upd, rms_eps);
+                    if (!verify_conv) {
+                        qwen4_gdn_conv_norm_kernel<<<64, 128, 0, stream>>>(qkv_buf, lw.conv_w, states[i].conv_hist,
+                                                                           nullptr, conv_buf, n_tokens, upd, rms_eps);
+                    }
                     qwen4_gdn_recur_sigmoid_quant_kernel<<<32, 512, 0, stream>>>(
                         conv_buf, qkv_buf, ba_buf, lw.dt_bias, lw.decay_a, lw.ssm_norm, states[i].gdn_state, nullptr,
                         d_out4k_q8, d_out4k_d, n_tokens, upd, rms_eps, states[i].ring);

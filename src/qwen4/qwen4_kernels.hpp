@@ -3526,7 +3526,7 @@ __global__ __launch_bounds__(32) void qwen4_output_q8_kernel(const uint8_t * __r
     }
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-        const float sum = q4_wave_sum(acc[t]);
+        const float sum = qsa_reduce<false>(acc[t]);
         if (!lane) {
             out[t * kDim + row] = sum;
         }
@@ -3572,6 +3572,107 @@ __device__ __forceinline__ void q4_q8_input_row(const void * data,
         const float sum = q4_wave_sum(acc[t]);
         if (!lane) {
             out[t * rows + row] = sum;
+        }
+    }
+}
+
+// Deferred solo verification: each of the first 64 blocks owns one complete
+// Q/K/V head. Keep projections in LDS through the convolution handoff, but
+// also publish the raw rows for prefix commit. Gate and beta/alpha need no
+// convolution and keep their usual one-wave-per-row traversal.
+template <int T>
+__global__ __launch_bounds__(512) void qwen4_gdn_verify_q8_kernel(const void * weights,
+                                                                  const void * ba,
+                                                                  const int8_t * __restrict__ x,
+                                                                  const float * __restrict__ d,
+                                                                  const float * __restrict__ conv_w,
+                                                                  const float * __restrict__ history,
+                                                                  float * __restrict__ out,
+                                                                  float * __restrict__ aux,
+                                                                  float * __restrict__ conv,
+                                                                  float eps) {
+    constexpr int waves = 16;
+    const int     tid = threadIdx.x, lane = tid % 32, wave = tid / 32, head = blockIdx.x;
+    if (head >= 64) {
+        const int  row  = (head - 64) * waves + 8192 + wave;
+        const bool tail = row >= 12288;
+        q4_q8_input_row<T>(tail ? ba : weights, tail ? row - 12288 : row, tail ? 64 : 12288, x, d, tail ? aux : out);
+        return;
+    }
+    const auto *     base = static_cast<const unsigned char *>(weights);
+    __shared__ float raw[T][128];
+    // Each wave covers eight channels. Reuse each activation load twice
+    // without extending the live ranges across all eight accumulators.
+#pragma unroll 1
+    for (int j = 0; j < 128; j += 2 * waves) {
+        const int row       = head * 128 + j + wave;
+        float     acc[T][2] = {};
+#pragma unroll 1
+        for (int i = 0; i < 64; i += 8) {
+            const int g = i + lane / 4;
+            int2      input[T];
+            float     scale[T];
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const int idx = t * 64 + g;
+                std::memcpy(&input[t], x + idx * 32 + 8 * (lane % 4), 8);
+                scale[t] = d[idx];
+            }
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                const auto * block = base + ((row + r * waves) * 64 + g) * 34;
+                const float  dw    = q4_half_at(block);
+                int2         q;
+                std::memcpy(&q, block + 2 + 8 * (lane % 4), 8);
+#pragma unroll
+                for (int t = 0; t < T; t++) {
+                    int dot   = __builtin_amdgcn_sudot4(true, q.x, true, input[t].x, 0, false);
+                    dot       = __builtin_amdgcn_sudot4(true, q.y, true, input[t].y, dot, false);
+                    acc[t][r] = fmaf(dw * scale[t], float(dot), acc[t][r]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                const float v = qsa_reduce<false>(acc[t][r]);
+                if (!lane) {
+                    raw[t][j + r * waves + wave] = v;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    __shared__ float sm[T][4];
+    float            vals[T];
+    const int        ch = head * 128 + tid;
+    if (tid < 128) {
+        float  h0 = history[ch * 3], h1 = history[ch * 3 + 1], h2 = history[ch * 3 + 2];
+        float4 w;
+        std::memcpy(&w, conv_w + ch * 4, sizeof(w));
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            const float v       = raw[t][tid];
+            out[t * 12288 + ch] = v;
+            const float c       = fmaf(w.x, h0, fmaf(w.y, h1, fmaf(w.z, h2, w.w * v)));
+            vals[t]             = c / (1.f + expf(-c));
+            h0                  = h1;
+            h1                  = h2;
+            h2                  = v;
+            const float ss      = qsa_reduce<false>(vals[t] * vals[t]);
+            if (!lane) {
+                sm[t][wave] = ss;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 128) {
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            const float inv     = rsqrtf(sm[t][0] + sm[t][1] + sm[t][2] + sm[t][3] + eps);
+            const float scale   = head < 16 ? inv * (1.f / sqrtf(128.f)) : head < 32 ? inv : 1.f;
+            conv[t * 8192 + ch] = vals[t] * scale;
         }
     }
 }
