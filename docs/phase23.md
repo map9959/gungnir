@@ -15,7 +15,7 @@ outside these rows.
 | Family | 8,143 tokens | 33,370 tokens | Ticket |
 |---|---:|---:|---|
 | Routed expert GEMMs | 585.56 | 2,473.67 | [GUNG-487](phase23-487.md) |
-| Packed dense WMMA | 528.95 | 2,184.89 | GUNG-495 |
+| Packed dense WMMA | 528.95 | 2,184.89 | [GUNG-495](phase23-495.md) |
 | Sparse KV attention | 206.60 | 1,838.00 | GUNG-496 |
 | Routed HC update | 189.84 | 796.11 | GUNG-492 |
 | GDN scan and gate | 184.64 | 757.60 | [GUNG-488](phase23-488.md) |
@@ -40,6 +40,11 @@ routed projection and 1.906 ms was the head. At unchanged yield,
 closing the C4 HTTP gap requires 8.48% less time per token. Even a
 free head would remove only 7.40% of the target pass. Track speculation
 and dispatch overhead independently of the head.
+
+For comparisons with screening, [wide dispatch accounting](../scripts/qwen4_wide.sql)
+now includes both final argmax stages for every width. Reprocessing the
+same Phase 22 traces gives 25.792/33.699/38.439 ms per pass at widths
+8/12/16, including 1.944/2.016/2.049 ms for the complete dense head.
 
 ## Retained changes
 
@@ -81,7 +86,7 @@ condition changes.
 | [GUNG-487: explicit byte conversion](phase23-487.md) | Q6_K down dropped from 1,719 to 1,544 static vector instructions, but waits increased and latency rose 2.905 → 2.965 ms. | Revisit with independent work to hide the conversion dependency. |
 | [GUNG-494: transfer a verification row between slots](phase23-494.md) | Commits rose 657 → 666 (+1.37%) while cycle cost rose 1.49%. Native throughput fell 0.12%. HTTP averaged +1.32% but the two pairs disagreed. | Keep one proposal per slot at C4. Revisit if the second draft round avoids synchronization or yields more hits on held-out requests. |
 | [GUNG-493: three-bit wide screen](phase23-493.md) | WMMA retained 33,863 rows on average versus 139 for four bits. The dot4 version spilled 24 bytes per thread. | Revisit with tighter bounds. The four-bit probe still cost 1.468 ms extra when every score tied. |
-| [GUNG-495: rotating stages](phase23-495.md) | Under 1 ms per 8K prompt on repeat. Staging weights alone helped more, but simplifying the probe lost most of that improvement. | Check instruction order and the paired engine result before choosing a layout. |
+| [GUNG-495: rotating stages and weight staging](phase23-495.md) | Rotating stages saved under 1 ms per 8K prompt on repeat. Staging weights saved only 1.46 ms (0.055%) in engine ABBA. | Keep current dispatch. Revisit if the engine reproduces the 237-VGPR probe's issue order and both chunk gains. |
 | GUNG-495: Q8 weight packing alone | All nine variants produced exact packed weights. The best projected saving was 0.22 ms per 8K prompt, under 0.01% of native TTFT. | Keep existing packing. Revisit if a different layout also speeds up the projection that reads it. |
 | GUNG-491: first routed gate/up replay | All five alternatives reproduced the captured outputs but took longer overall than the native 8.042 ms mean. | Reject these five variants. Require a win across the live route mix before testing a new reader in the engine. |
 | [GUNG-495: 256×256 tiles](phase23-495.md) | Slower on all three shapes. Both staging layouts fit only one workgroup per CU. Removing spills still lost at N=8192. | Revisit if register and shared memory use can be reduced together. |
