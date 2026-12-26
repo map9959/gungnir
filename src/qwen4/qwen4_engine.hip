@@ -4970,7 +4970,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     }
     bool        use_block  = impl_->draft.bank && prompt_tokens.size() < 8192;
     const bool  trim_block = use_block && draft_depth == 7 && impl_->adaptive_block;
-    BlockBudget cost;
+    BlockBudget cost(max_tokens, kQSATopK + kQSARatio - 1 - int(prompt_tokens.size()));
 
     GenerationResult res{};
     res.prompt_tokens = int(prompt_tokens.size());

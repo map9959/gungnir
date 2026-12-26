@@ -10,19 +10,31 @@ namespace gungnir::qwen4 {
 // Request-local DFlash2 budget calibrated on gfx1151. Weight every
 // committed token equally, even when block lengths vary.
 class BlockBudget {
+    static constexpr int extended_cycles = 48;
+    int                  min_cycles      = 3;
     double ms     = 0;
     int    tokens = 0, cycles = 0;
     int    missing = 0;
     bool   trial   = false;
 
   public:
+    // The first few blocks can precede much more predictable output.
+    // Keep the short trial for small requests and near the sparse boundary.
+    BlockBudget() = default;
+
+    BlockBudget(int output_limit, int dense_positions) {
+        if (output_limit >= 512 && dense_positions >= 8 * extended_cycles) {
+            min_cycles = extended_cycles;
+        }
+    }
+
     bool fallback(int depth, int accepted, double elapsed, bool warm, const int32_t * committed = nullptr) {
         // Substitute estimated cycle times by depth for cold graph captures.
         constexpr double cold[] = { 17.2, 22, 23.6, 25.3, 29.8, 31.8, 33.2, 32.2 };
         ms += warm && std::isfinite(elapsed) && elapsed > 0 ? elapsed : cold[depth];
         tokens += accepted + 1;
         ++cycles;
-        // Require three samples. Relax the initial 125 tok/s requirement
+        // Relax the initial 125 tok/s requirement
         // for established runs to tolerate short low-yield spans.
         double budget = cycles <= 8 ? 8.0 : 9.0;
         if (committed) {
@@ -39,7 +51,8 @@ class BlockBudget {
                 budget = std::min(18.0, budget + 12.0 * missing / tokens);
             }
         }
-        return cycles >= (trial ? 12 : 3) && ms > budget * tokens;
+        const int required = committed ? std::max(min_cycles, trial ? 12 : 3) : 3;
+        return cycles >= required && ms > budget * tokens;
     }
 };
 

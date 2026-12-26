@@ -57,6 +57,14 @@ int main() {
     BlockBudget   covered, excluded, transient, too_slow;
     const int32_t low[]  = { 65535, 248044, 65536 };
     const int32_t high[] = { 65536, 248043 };
+    BlockBudget   delayed(512, 384), short_request(511, 384), near_sparse(512, 383), legacy(512, 384);
+    for (int i = 1; i <= 49; ++i) {
+        if (delayed.fallback(2, 1, 32, true, low) != (i >= 48) ||
+            short_request.fallback(2, 1, 32, true, low) != (i >= 3) ||
+            near_sparse.fallback(2, 1, 32, true, low) != (i >= 3) || legacy.fallback(2, 1, 32, true) != (i >= 3)) {
+            throw std::runtime_error("DFlash2 trial length");
+        }
+    }
     for (int i = 0; i < 16; ++i) {
         if (covered.fallback(2, 1, 32, true, low) != (i >= 2) || excluded.fallback(1, 1, 32, true, high) ||
             transient.fallback(1, 1, 32, true, i == 0 ? high : low) != (i >= 11) ||
