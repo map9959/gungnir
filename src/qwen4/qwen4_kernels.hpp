@@ -3297,7 +3297,7 @@ __device__ __forceinline__ void q6k_score(Matrix w, int row, const int8_t * x_q8
     }
 }
 
-template <int T, bool Gather = false, bool Screen = false>
+template <int T, bool Gather = false, bool Screen = false, bool CheckId = false>
 __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
                                                              const int8_t * __restrict__ x_q8,
                                                              const float * __restrict__ x_d,
@@ -3320,8 +3320,16 @@ __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
             return;
         }
     }
-    float sum[T] = {};
-    q6k_score(w, Gather && row >= prefix ? ids[row - prefix] : row, x_q8, x_d, sum);
+    float     sum[T] = {};
+    const int id     = Gather && row >= prefix ? ids[row - prefix] : row;
+    if constexpr (CheckId) {
+        // DFlash2 can return a vocabulary-size sentinel for a missing
+        // candidate. Other gathers may use a reduced output row count.
+        if (id < 0 || id >= w.rows) {
+            return;
+        }
+    }
+    q6k_score(w, id, x_q8, x_d, sum);
 #pragma unroll
     for (int t = 0; t < T; ++t) {
         if (lane == 0) {

@@ -242,6 +242,12 @@ Keep the Phase 27 selector. First-position MTP assistance recovered
 native panel. Scheduling stayed in DFlash2 longer and slowed by 1.7%.
 Evaluate fallback using cost per committed token before adding work.
 
+### Phase 29 — [Cost per committed token](phase29.md) (Investigations complete)
+
+Optional `GUNGNIR_ADAPTIVE_DFLASH2=2` adds MTP-assisted selection and
+timed fallback. HTTP C++ and scheduling gained 2.71% and 1.03% over
+option 1. Aggregate throughput tied sequential MTP. Keep defaults.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

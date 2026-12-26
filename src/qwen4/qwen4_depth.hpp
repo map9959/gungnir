@@ -1,10 +1,30 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
 namespace gungnir::qwen4 {
+
+// Request-local DFlash2 budget calibrated on gfx1151. Weight every
+// committed token equally, even when block lengths vary.
+class BlockBudget {
+    double ms     = 0;
+    int    tokens = 0, cycles = 0;
+
+  public:
+    bool fallback(int depth, int accepted, double elapsed, bool warm) {
+        // Substitute estimated cycle times by depth for cold graph captures.
+        constexpr double cold[] = { 17.2, 22, 23.6, 25.3, 29.8, 31.8, 33.2, 32.2 };
+        ms += warm && std::isfinite(elapsed) && elapsed > 0 ? elapsed : cold[depth];
+        tokens += accepted + 1;
+        ++cycles;
+        // Require three samples. Relax the initial 125 tok/s requirement
+        // for established runs to tolerate short low-yield spans.
+        return cycles >= 3 && ms > (cycles <= 8 ? 8.0 : 9.0) * tokens;
+    }
+};
 
 // All seven mask rows are already available. Estimate how many target
 // rows to spend on them from the conditional top-16 selector scores.

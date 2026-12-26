@@ -140,6 +140,17 @@ void test_selector() {
             throw std::runtime_error("selector confidence mismatch");
         }
     }
+    Buffer<float> votes(16);
+    std::fill(votes.host.begin(), votes.host.end(), 0.f);
+    votes.host[15] = 100.f;
+    votes.upload();
+    gungnir::qwen4::df2::select<<<1, 256>>>(logits.ptr, ids.ptr, hidden.ptr, codes.ptr, codes.ptr, tokens.ptr, n,
+                                            confidence.ptr, votes.ptr);
+    tokens.read();
+    confidence.read();
+    if (tokens.host[1] != ids.host[15] || !(confidence.host[0] > .999f) || tokens.host[2] == ids.host[31]) {
+        throw std::runtime_error("first-position blend");
+    }
     // Exercise repeated winners from one lane, tied partition heads,
     // and the last (partially populated) partition.
     std::fill(logits.host.begin(), logits.host.end(), -1.f);

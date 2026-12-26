@@ -12,6 +12,37 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    using gungnir::qwen4::BlockBudget;
+    BlockBudget established;
+    for (int i = 0; i < 8; ++i) {
+        if (established.fallback(7, 3, 32, true)) {
+            throw std::runtime_error("initial cost threshold");
+        }
+    }
+    if (established.fallback(7, 0, 40, true) || !established.fallback(7, 0, 40, true)) {
+        throw std::runtime_error("established cost threshold");
+    }
+    BlockBudget cost;
+    if (cost.fallback(7, 3, 32, true) || cost.fallback(7, 3, 32, true) || cost.fallback(7, 3, 32, true) ||
+        !cost.fallback(7, 3, 33, true)) {
+        throw std::runtime_error("cost boundary");
+    }
+    BlockBudget cold;
+    for (int i = 0; i < 9; ++i) {
+        if (cold.fallback(3, 3, 200, false)) {
+            throw std::runtime_error("cold graph");
+        }
+    }
+    BlockBudget weighted;
+    if (weighted.fallback(7, 7, 32, true) || weighted.fallback(1, 0, 21, true) || weighted.fallback(1, 0, 21, true)) {
+        throw std::runtime_error("committed-token weighting");
+    }
+    BlockBudget slow;
+    for (int i = 0; i < 3; ++i) {
+        if (slow.fallback(7, 3, 33, true) != (i == 2)) {
+            throw std::runtime_error("slow blocks");
+        }
+    }
     using gungnir::qwen4::block_prefix;
     float confidence[] = { 1, 1, 1, 1, 1, 1, 1 };
     for (int limit = 0; limit <= 7; ++limit) {

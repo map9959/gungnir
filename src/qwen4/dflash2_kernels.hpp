@@ -203,7 +203,8 @@ __global__ void select(const float *  logits,
                        const int8_t * succ,
                        int *          tokens,
                        int            vocab,
-                       float *        confidence = nullptr) {
+                       float *        confidence   = nullptr,
+                       const float *  first_scores = nullptr) {
     const int t    = threadIdx.x;
     int       prev = tokens[0];
     for (int r = 0; r < 7; ++r) {
@@ -217,9 +218,15 @@ __global__ void select(const float *  logits,
         for (int i = 8; i; i >>= 1) {
             val += __shfl_xor(val, i, 16);
         }
-        const float score = (t % 16 == 0 && id < vocab) ? logits[r * vocab + id] + val : -INFINITY;
-        const float best  = block_reduce<true>(score);
-        prev              = -int(block_reduce<true>(score == best ? -float(id) : -float(vocab)));
+        float score = -INFINITY;
+        if (t % 16 == 0 && id < vocab) {
+            score = logits[r * vocab + id] + val;
+            if (r == 0 && first_scores) {
+                score = 0.5f * (score + first_scores[t / 16]);
+            }
+        }
+        const float best = block_reduce<true>(score);
+        prev             = -int(block_reduce<true>(score == best ? -float(id) : -float(vocab)));
         if (prev >= vocab || !isfinite(best)) {
             prev = 0;
         }

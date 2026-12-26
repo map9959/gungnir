@@ -690,7 +690,9 @@ struct Qwen4Engine::Impl {
         }
     } draft{};
 
-    bool adaptive_block = false;
+    bool           adaptive_block = false;
+    bool           assist_block   = false;
+    hipGraphExec_t assist_exec    = nullptr;
 
     BatchMemory  memory{};
     EngineConfig cfg;
@@ -1436,8 +1438,9 @@ struct Qwen4Engine::Impl {
         if (!cfg.dflash2_path.empty()) {
             allocate_draft();
             const char * mode = std::getenv("GUNGNIR_ADAPTIVE_DFLASH2");
-            adaptive_block    = mode && !std::strcmp(mode, "1") && cfg.mtp_min_prob == 0 &&
+            adaptive_block    = mode && (!std::strcmp(mode, "1") || !std::strcmp(mode, "2")) && cfg.mtp_min_prob == 0 &&
                              cfg.draft_vocab_limit == 65536 && mtp_q4_head.data;
+            assist_block = adaptive_block && !std::strcmp(mode, "2");
         }
         // Install the exact greedy screen only after all required allocations.
         // Failure to fit this optional cache must leave dense dispatch intact.
@@ -1758,6 +1761,24 @@ struct Qwen4Engine::Impl {
         hip_check(hipGetLastError(), "DFlash2 warm");
     }
 
+    void score_first_candidates(Qwen4Slot & seq) {
+        // The anchor is already in d_tokens. The committed KV fill overwrites
+        // this one provisional position. Keep the verified hidden row intact.
+        hip_check(hipMemcpyAsync(d_attn_base, &seq.mtp_pos, sizeof(int), hipMemcpyHostToDevice, stream), "assist pos");
+        if (!assist_exec) {
+            hipGraph_t graph = nullptr;
+            hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "assist begin");
+            emit_mtp_hidden(seq, 0, 0, nullptr);
+            // Reuse the dead mask buffer beyond the seven confidence outputs.
+            qwen4_q6k_gemv_kernel<1, true, false, true>
+                <<<4, 128, 0, stream>>>(head, d_mixed_q8, d_mixed_d, draft.norm + 16, draft.ids);
+            hip_check(hipStreamEndCapture(stream, &graph), "assist end");
+            hip_check(hipGraphInstantiate(&assist_exec, graph, nullptr, nullptr, 0), "assist instantiate");
+            (void) hipGraphDestroy(graph);
+        }
+        hip_check(hipGraphLaunch(assist_exec, stream), "assist launch");
+    }
+
     int propose(int pos, int * batch, int limit, bool adaptive) {
         auto & d = draft;
         std::fill(batch + 1, batch + 8, 248077);
@@ -1796,10 +1817,14 @@ struct Qwen4Engine::Impl {
         project_dense(head, d.quant, d.scale, d.logits, 7);
         df2::top16<false><<<dim3(128, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
         df2::top16<true><<<dim3(1, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
-        df2::select<<<1, 256, 0, stream>>>(d.logits, d.ids, d.selector,
-                                           static_cast<const int8_t *>(d.matrix("selector_predecessor.weight").data),
-                                           static_cast<const int8_t *>(d.matrix("selector_successor.weight").data),
-                                           d_tokens, vocab, adaptive ? d.norm : nullptr);
+        const bool assist = adaptive && assist_block && pos <= kQSATopK + kQSARatio - 1;
+        if (assist) {
+            score_first_candidates(slots[0]);
+        }
+        df2::select<<<1, 256, 0, stream>>>(
+            d.logits, d.ids, d.selector, static_cast<const int8_t *>(d.matrix("selector_predecessor.weight").data),
+            static_cast<const int8_t *>(d.matrix("selector_successor.weight").data), d_tokens, vocab,
+            adaptive ? d.norm : nullptr, assist ? d.norm + 16 : nullptr);
         hip_check(hipGetLastError(), "DFlash2 propose");
         hip_check(hipMemcpyAsync(batch + 1, d_tokens + 1, 7 * sizeof(int), hipMemcpyDeviceToHost, stream),
                   "DFlash2 ids");
@@ -1814,6 +1839,9 @@ struct Qwen4Engine::Impl {
     }
 
     ~Impl() {
+        if (assist_exec) {
+            (void) hipGraphExecDestroy(assist_exec);
+        }
         for (auto & g : tile_graphs) {
             if (g.prefix) {
                 (void) hipGraphExecDestroy(g.prefix);
@@ -3708,6 +3736,19 @@ struct Qwen4Engine::Impl {
 
     int draft_history_rows() const { return cfg.draft_vocab_limit == 32768 ? 512 : 0; }
 
+    void emit_mtp_hidden(Qwen4Slot & seq, int d, int host_pos, float * snapshot) {
+        embed_init_kernel<false><<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + d, d_mtp_emb, 1);
+        qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, seq.mtp_h, mtp_enorm, mtp_hnorm, d_mtp_eh_q8,
+                                                          d_mtp_eh_d, rms_eps);
+        project_mtp_eh(d_res_hc);
+        hip_check(hipMemcpyAsync(d_ctrl, d_ctrl1, sizeof(m4::Control), hipMemcpyDeviceToDevice, stream), "mtp c1");
+        run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true, false, 1);
+        run_attention(mtp_layer, seq.mtp_state, host_pos, 1, false, nullptr, 0, d_attn_base + d);
+        run_hc_mix_decode(mtp_layer.hc_ffn_norm, mtp_layer.hc_ffn_down_inject, mtp_layer.hc_ffn_up, true, true, 1);
+        run_ffn_decode(mtp_layer, 1);
+        run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, true, 1, false, snapshot);
+    }
+
     // Run up to `depth` chained blk.40 MTP draft steps on GPU.
     // Returns the actual number of drafted tokens (1..depth), stopping early when
     // cfg.mtp_min_prob > 0 and a draft token's softmax probability drops below the floor.
@@ -3759,17 +3800,7 @@ struct Qwen4Engine::Impl {
             }
         }
         auto emit_step = [&](int d, int host_pos, bool compute_prob) {
-            embed_init_kernel<false><<<dim3(kDim / 256, 1), 256, 0, stream>>>(embedding, d_tokens + d, d_mtp_emb, 1);
-            qwen4_mtp_eh_prep_kernel<<<kHC, 256, 0, stream>>>(d_mtp_emb, seq.mtp_h, mtp_enorm, mtp_hnorm, d_mtp_eh_q8,
-                                                              d_mtp_eh_d, rms_eps);
-            project_mtp_eh(d_res_hc);
-            hip_check(hipMemcpyAsync(d_ctrl, d_ctrl1, sizeof(m4::Control), hipMemcpyDeviceToDevice, stream), "mtp c1");
-            run_hc_mix_decode(mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down_inject, mtp_layer.hc_attn_up, true, false,
-                              1);
-            run_attention(mtp_layer, seq.mtp_state, host_pos, 1, false, nullptr, 0, d_attn_base + d);
-            run_hc_mix_decode(mtp_layer.hc_ffn_norm, mtp_layer.hc_ffn_down_inject, mtp_layer.hc_ffn_up, true, true, 1);
-            run_ffn_decode(mtp_layer, 1);
-            run_hc_mix_decode(mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up, false, true, 1, false, seq.mtp_h);
+            emit_mtp_hidden(seq, d, host_pos, seq.mtp_h);
             if (draft_extension.data && head_rows_limit > mtp_q4_head.prefix_rows) {
                 auto extra = draft_extension;
                 extra.rows = head_rows_limit - mtp_q4_head.prefix_rows;
@@ -4909,8 +4940,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     if (!impl_->has_mtp_block || draft_depth <= 0) {
         return generate_ar(prompt_tokens, max_tokens, ignore_eos, on_token);
     }
-    bool       use_block  = impl_->draft.bank && prompt_tokens.size() < 8192;
-    const bool trim_block = use_block && draft_depth == 7 && impl_->adaptive_block;
+    bool        use_block  = impl_->draft.bank && prompt_tokens.size() < 8192;
+    const bool  trim_block = use_block && draft_depth == 7 && impl_->adaptive_block;
+    BlockBudget cost;
 
     GenerationResult res{};
     res.prompt_tokens = int(prompt_tokens.size());
@@ -5019,7 +5051,10 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             res.spec_accepted += accepted;
             pos += (accepted + 1);
             if (use_block) {
-                if ((res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles) || pos >= 8192) {
+                const bool fallback = impl_->assist_block && trim_block ?
+                                          cost.fallback(depth, accepted, elapsed_ms(start, Clock::now()), warm) :
+                                          res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles;
+                if (fallback || pos >= 8192) {
                     use_block = false;
                 }
             } else {
