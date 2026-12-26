@@ -196,6 +196,31 @@ The integrated release build with the unchanged policy passed 43/43
 CTests including the 50-prompt file check, plus all 300 frozen
 oracle tokens with zero top-k KL and maximum error.
 
+### Short museum hardware profile
+
+Run the first scheduling prompt with `gungnir-bench --max-tokens 128
+--warmup 0 --reps 1 --spec-stats` and the same model and drafter.
+The initial profiler setup emitted no dispatch data. With the
+[Phase 30 runtime libraries](phase30.md), separate rocprofv3 trace
+and `FETCH_SIZE` runs both reported 41 cycles, 113 proposals and 86
+acceptances. Match by dispatch ID and kernel name starting at the
+first draft embedding after prefill and ring initialization. All
+28,780 dispatches matched by name. Summed kernel durations came
+from the trace; bytes came from the counter run (KiB × 1,024).
+
+| Kernel family | Time (ms) | Fetch (GB) |
+|---|---:|---:|
+| Routed gate/up with SiLU and quantization | 205.72 | 21.32 |
+| `stream_down` | 118.59 | 12.82 |
+| GDN verification | 146.87 | 16.70 |
+| All decode kernels | 884.05 | 89.42 |
+
+The three families account for 53% of traced kernel time. This
+short request used only three DFlash2 cycles before fallback. The
+profile mostly describes MTP and cannot price wider DFlash2 blocks
+on the 512-token workload. Counter collection slowed generation;
+exclude both profiled runs from throughput comparisons.
+
 ## Concurrent serving
 
 Repeat [changing-prompt C4](continuous-batching.md#loom-p4-and-c4-decode-workloads)
