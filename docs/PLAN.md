@@ -315,6 +315,11 @@ Track GUNG-557 through GUNG-563 separately: independent FP32 replay,
 coding and table decode, short-prefix reuse, four-stream throughput
 and answer quality. Record measured shortfalls alongside improvements.
 
+### Phase 40 — [One-token decode fidelity](phase40.md)
+
+Measure how activation rounding before GDN and HC projections affects
+forced distributions and free generation on the same FP32 fixtures.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
