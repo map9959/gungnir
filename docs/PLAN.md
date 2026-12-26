@@ -309,6 +309,12 @@ on fixed prefixes and measure the cost of repeated conversation history.
 Test exact cold versus restored logits, generated IDs and live first-text
 latency. Keep the independent FP32 fidelity gate open.
 
+### Phase 39 — [Outstanding Qwen4 goals](phase39.md)
+
+Track GUNG-557 through GUNG-563 separately: independent FP32 replay,
+coding and table decode, short-prefix reuse, four-stream throughput
+and answer quality. Record measured shortfalls alongside improvements.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

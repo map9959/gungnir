@@ -1,0 +1,6 @@
+Implement a reusable bounded asynchronous work queue in TypeScript with cancellation, shutdown and backpressure. Include complete tests for all error cases, then explain each concurrency invariant.
+Create a Markdown table with one row per integer from 1 through 100. Columns: integer, square, cube, and fourth power. Output the complete table and verify three rows.
+Write a complete C++20 library for merging overlapping time intervals, with provenance for each merged interval. Include a parser, examples, tests and an explanation of complexity.
+Produce a CSV table of 100 sensor records with columns id,minute,temperature,humidity. Use consecutive ids starting at 1000, minutes in steps of five from zero, temperature cycling from 20 through 24, and humidity cycling from 50 through 59. Include all rows.
+Write a Go package that reads a large newline-delimited JSON file, aggregates event counts by day and emits sorted results. Handle errors and time zones and include a full test suite.
+Write a Markdown table of the first 80 positive even numbers with columns index, decimal, binary, hexadecimal and octal. Use all 80 rows and conclude with a detailed explanation of how to verify the conversions.
