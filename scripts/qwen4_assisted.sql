@@ -13,7 +13,7 @@ WITH markers AS (
   SELECT *,
     max(id) FILTER (WHERE instr(name,'embed_init_kernel<false>')
                         AND instr(following,'df2::norm')) OVER w AS first,
-    max(id) FILTER (WHERE instr(name,'qwen4_q6k_wmma_kernel')
+    max(id) FILTER (WHERE (instr(name,'qwen4_q6k_wmma_kernel') OR instr(name,'filter_scores<7>'))
                         AND instr(following,'df2::top16<false>')) OVER w AS head,
     max(id) FILTER (WHERE instr(name,'df2::top16<true>')) OVER w AS shortlist,
     max(id) FILTER (WHERE instr(name,'embed_init_kernel<false>')
@@ -31,7 +31,9 @@ FROM proposal;
 WITH stages AS (
   SELECT first, ns, CASE
     WHEN id<head THEN 'mask network'
+    WHEN id=head AND instr(name,'filter_scores<7>') THEN 'draft three-bit head'
     WHEN id=head THEN 'draft Q6_K head'
+    WHEN id<shortlist AND NOT instr(name,'df2::top16<false>') THEN 'Q6_K rescore and indexing'
     WHEN id<=shortlist THEN 'top 16'
     WHEN id<assist THEN 'position copy'
     WHEN id<last THEN 'MTP assist'

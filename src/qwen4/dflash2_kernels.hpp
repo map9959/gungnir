@@ -191,6 +191,25 @@ template <bool Final> __global__ void top16(const float * logits, int vocab, int
     }
 }
 
+// Each mask contributes 128 partitions of 16 IDs to one shared Q6_K
+// gather. Empty partitions use the vocabulary size as a sentinel. Map
+// those to a valid weight row for the gather only, never for the merge.
+inline constexpr int kMaskCandidates = 128 * 16;
+inline constexpr int kGatherRows     = 7 * kMaskCandidates;
+
+__global__ void gather_ids(const int * partial, int * rows, int vocab) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    rows[i]     = partial[i] < vocab ? partial[i] : 0;
+}
+
+__global__ void restore_scores(const int * partial, const float * scores, float * logits, int vocab) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = i / kMaskCandidates;
+    if (partial[i] < vocab) {
+        logits[r * vocab + partial[i]] = scores[r * kGatherRows + i];
+    }
+}
+
 __device__ float entry(const int8_t * table, int id, int d) {
     const int8_t * p = table + id * 272 + (d / 32) * 34;
     return __half2float(*reinterpret_cast<const __half *>(p)) * p[2 + d % 32];

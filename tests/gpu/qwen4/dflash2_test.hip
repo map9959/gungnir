@@ -170,6 +170,29 @@ void test_selector() {
             throw std::runtime_error("top16 ties");
         }
     }
+    Buffer<int>   rows(kGatherRows);
+    Buffer<float> scores(7 * kGatherRows);
+    gather_ids<<<kGatherRows / 256, 256>>>(partial.ptr, rows.ptr, n);
+    partial.read();
+    rows.read();
+    for (int i = 0; i < kGatherRows; ++i) {
+        const int id = partial.host[i];
+        if (rows.host[i] != (id < n ? id : 0)) {
+            throw std::runtime_error("gather ID");
+        }
+        const int r = i / kMaskCandidates;
+        if (id < n) {
+            scores.host[r * kGatherRows + i] = float(i + 1);
+            logits.host[r * n + id]          = float(i + 1);
+        }
+    }
+    scores.upload();
+    restore_scores<<<kGatherRows / 256, 256>>>(partial.ptr, scores.ptr, logits.ptr, n);
+    const auto expected = logits.host;
+    logits.read();
+    if (logits.host != expected) {
+        throw std::runtime_error("masked Q6_K score placement");
+    }
 }
 }  // namespace
 

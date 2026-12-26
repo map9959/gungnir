@@ -692,6 +692,7 @@ struct Qwen4Engine::Impl {
 
     bool           adaptive_block = false;
     bool           assist_block   = false;
+    bool           compact_block  = false;
     hipGraphExec_t assist_exec    = nullptr;
 
     BatchMemory  memory{};
@@ -1440,7 +1441,9 @@ struct Qwen4Engine::Impl {
             const char * mode = std::getenv("GUNGNIR_ADAPTIVE_DFLASH2");
             adaptive_block    = mode && (!std::strcmp(mode, "1") || !std::strcmp(mode, "2")) && cfg.mtp_min_prob == 0 &&
                              cfg.draft_vocab_limit == 65536 && mtp_q4_head.data;
-            assist_block = adaptive_block && !std::strcmp(mode, "2");
+            assist_block         = adaptive_block && !std::strcmp(mode, "2");
+            const char * compact = std::getenv("GUNGNIR_COMPACT_DFLASH2");
+            compact_block        = adaptive_block && compact && !std::strcmp(compact, "1");
         }
         // Install the exact greedy screen only after all required allocations.
         // Failure to fit this optional cache must leave dense dispatch intact.
@@ -1814,8 +1817,30 @@ struct Qwen4Engine::Impl {
         df2::norm<<<7, 256, 0, stream>>>(d.x + 2048, d.weight("output_norm.weight"), d.norm);
         draft_quant(d.norm, 7, 2048);
         draft_linear("selector_hidden.weight", d.selector, 7);
-        project_dense(head, d.quant, d.scale, d.logits, 7);
+        // The solo screen bank is optional. Use it only for proposals;
+        // the target's exact screen and dense export paths are unchanged.
+        const bool compact = adaptive && compact_block && screen.three_bit && screen.bank.data && vocab == 248320;
+        if (compact) {
+            filter_scores<7><<<(vocab + 31) / 32, 128, 0, stream>>>(
+                static_cast<const unsigned char *>(screen.bank.data), d.quant, d.scale, d.logits, vocab);
+        } else {
+            project_dense(head, d.quant, d.scale, d.logits, 7);
+        }
         df2::top16<false><<<dim3(128, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
+        if (compact) {
+            // Reuse the dead FFN gate and the eighth logit row. Q6_K
+            // evaluates every gathered row against all seven masks.
+            static_assert(df2::kGatherRows * sizeof(int) <= 8 * 6144 * sizeof(float));
+            static_assert(7 * df2::kGatherRows <= 248320 && df2::kGatherRows % 256 == 0);
+            auto *  rows      = reinterpret_cast<int *>(d.gate);
+            float * scores    = d.logits + 7 * vocab;
+            Matrix  shortlist = head;
+            shortlist.rows    = df2::kGatherRows;
+            df2::gather_ids<<<df2::kGatherRows / 256, 256, 0, stream>>>(d.partial, rows, vocab);
+            qwen4_q6k_wmma_kernel<false, true>
+                <<<df2::kGatherRows / 32, 64, 0, stream>>>(shortlist, d.quant, d.scale, scores, 7, rows);
+            df2::restore_scores<<<df2::kGatherRows / 256, 256, 0, stream>>>(d.partial, scores, d.logits, vocab);
+        }
         df2::top16<true><<<dim3(1, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
         const bool assist = adaptive && assist_block && pos <= kQSATopK + kQSARatio - 1;
         if (assist) {
