@@ -543,7 +543,7 @@ class Generator {
                               const std::function<bool()> & cancelled,
                               const std::string &           session) {
         if (batch) {
-            return batch->generate(prompt, limit, callback, cancelled);
+            return batch->generate(prompt, limit, callback, cancelled, session);
         }
         // The HTTP worker limit bounds the waiters for the legacy single slot.
         std::unique_lock lock(single, std::defer_lock);
@@ -829,9 +829,11 @@ int main(int argc, char ** argv) {
         }
         cfg.enable_mtp = (mode == "m4");
         if (cfg.prefix_cache &&
-            (!cfg.enable_mtp || depth < 1 || cfg.parallel != 1 || cfg.kv_q8 || cfg.capacity <= 4096)) {
+            (!cfg.enable_mtp || depth < 1 || cfg.kv_q8 ||
+             (cfg.parallel == 1 ? cfg.capacity <= 4096 : cfg.prefill_chunk != 256 || cfg.capacity <= 256))) {
             throw std::invalid_argument(
-                "--prefix-cache requires single-slot M4, positive depth, FP16 KV and --ctx >4096");
+                "--prefix-cache requires M4, positive depth, FP16 KV and either solo context >4096 or batch chunks of "
+                "256 with context >256");
         }
         if (cfg.spec_stats && cfg.parallel != 1) {
             throw std::invalid_argument("--request-stats requires --parallel 1; use --batch-stats for multiple slots");

@@ -724,6 +724,22 @@ void Engine::batch_reset(int slot) {
     hip_check(hipStreamSynchronize(nullptr), "slot reset");
 }
 
+int Engine::batch_restore_prefix(const std::vector<int32_t> & prompt, const std::string & session) {
+    auto & e = *impl_;
+    if (!e.qwen4 || e.cfg.parallel < 2 || e.consumed[0]) {
+        throw std::logic_error("expected reset Qwen4 batch slot zero");
+    }
+    return e.consumed[0] = e.qwen4->batch_restore_prefix(prompt, session);
+}
+
+void Engine::batch_save_prefix(const std::string & session) {
+    auto & e = *impl_;
+    if (!e.qwen4 || e.cfg.parallel < 2 || e.can_speculate[0]) {
+        throw std::logic_error("expected non-final Qwen4 prefill");
+    }
+    e.qwen4->batch_save_prefix(session);
+}
+
 int32_t Engine::batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last) {
     auto & e = *impl_;
     if (e.cfg.parallel < 2 || slot < 0 || slot >= e.cfg.parallel || !tokens || position != e.consumed[slot] ||

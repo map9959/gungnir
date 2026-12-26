@@ -1449,11 +1449,13 @@ struct Qwen4Engine::Impl {
             relative_block        = assist_block && (!relative || !std::strcmp(relative, "1"));
         }
         if (cfg.prefix_cache) {
-            if (cfg.parallel != 1 || !slots[0].mtp_h || cfg.kv_q8 || cfg.capacity <= 4096) {
-                throw std::invalid_argument("prefix cache requires single-slot Qwen4 M4, FP16 KV and context >4096");
+            if (!slots[0].mtp_h || cfg.kv_q8 ||
+                (cfg.parallel == 1 ? cfg.capacity <= 4096 : cfg.prefill_chunk != 256 || cfg.capacity <= 256)) {
+                throw std::invalid_argument("prefix cache requires Qwen4 M4, FP16 KV and a non-final chunk");
             }
             const auto before = allocated_bytes;
-            checkpoint.data   = alloc<uint8_t>(transfer_prefix(prefill_ub, false));
+            checkpoint.data =
+                alloc<uint8_t>(transfer_prefix(cfg.parallel == 1 ? prefill_ub : std::min(4096, cfg.capacity), false));
             memory.histories += allocated_bytes - before;
         }
         // Install the exact greedy screen only after all required allocations.
@@ -4402,7 +4404,7 @@ struct Qwen4Engine::Impl {
         slots[0].token_history = prompt;
         int last_cnt           = 0;
         const int  first              = chunk_rows(n);
-        const bool eligible           = checkpoint.data && fill_mtp && !session.empty() && first < n;
+        const bool eligible = cfg.parallel == 1 && checkpoint.data && fill_mtp && !session.empty() && first < n;
         const bool warm               = fill_draft && first > n - 2048;
         const bool hit                = eligible && session == checkpoint.session && (!warm || checkpoint.warmed) &&
                          checkpoint.ids.size() == size_t(first) &&
@@ -4536,6 +4538,40 @@ void Qwen4Engine::reset() {
 
 void Qwen4Engine::batch_reset(int slot) {
     impl_->reset(slot);
+}
+
+int Qwen4Engine::batch_restore_prefix(const std::vector<int32_t> & prompt, const std::string & session) {
+    auto & e   = *impl_;
+    auto & c   = e.checkpoint;
+    auto & seq = e.slots[0];
+    if (e.cfg.parallel < 2 || !seq.token_history.empty()) {
+        throw std::logic_error("expected reset batch slot");
+    }
+    if (!c.data || session.empty() || c.session != session || c.ids.size() >= prompt.size() ||
+        !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) {
+        return 0;
+    }
+    seq.token_history = c.ids;
+    seq.prompt_size   = int(c.ids.size());
+    e.transfer_prefix(seq.prompt_size, true);
+    hip_check(hipStreamSynchronize(e.stream), "batch prefix restore");
+    return seq.prompt_size;
+}
+
+void Qwen4Engine::batch_save_prefix(const std::string & session) {
+    auto &       e   = *impl_;
+    auto &       c   = e.checkpoint;
+    const auto & seq = e.slots[0];
+    int          n   = int(seq.token_history.size());
+    if (!c.data || e.cfg.parallel < 2 || session.empty() || n <= 0 || n > 4096 || n % 256 || seq.mtp_pos != n - 1 ||
+        seq.ring_dirty) {
+        throw std::logic_error("invalid batch checkpoint boundary");
+    }
+    c.session.clear();
+    c.ids = seq.token_history;
+    e.transfer_prefix(n, false);
+    hip_check(hipStreamSynchronize(e.stream), "batch prefix save");
+    c.session = session;
 }
 
 int32_t Qwen4Engine::batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last) {

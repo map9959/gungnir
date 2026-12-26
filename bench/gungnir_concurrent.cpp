@@ -41,6 +41,7 @@ struct Options {
     bool        agents = false, disconnect = false, raw = false, require_overlap = false;
     bool        single = false;
     bool        prefix = false;
+    bool        batch_prefix = false;
 };
 
 std::string escape(std::string_view text) {
@@ -531,7 +532,15 @@ double c4_pass(const Options & opts, const std::string & essay) {
     for (const auto & s : streams) {
         std::cout << s.tokens << '/' << s.arrivals.size() << (s.usage_seen ? " " : "* ");
     }
-    std::cout << "agg_tps=" << rate << std::endl;
+    std::cout << "first_ms=";
+    for (const auto & s : streams) {
+        std::cout << 1000 * seconds(s.arrivals.front(), s.start) << ',';
+    }
+    std::cout << " stream_tps=";
+    for (const auto & s : streams) {
+        std::cout << s.decode_rate() << ',';
+    }
+    std::cout << " agg_tps=" << rate << std::endl;
     return rate;
 }
 
@@ -759,7 +768,7 @@ bool single_benchmark(const Options & opts) {
 bool prefix_benchmark(const Options & opts) {
     std::string       records;
     const std::string key(32, 'a');  // Public synthetic fixture only.
-    for (int i = 0; i < 380; ++i) {
+    for (int i = 0; i < (opts.batch_prefix ? 75 : 380); ++i) {
         records += "Shelf " + std::to_string(i) + " contains " + std::to_string(i % 37) + " blue folders.\n";
     }
     for (int rep = 0; rep <= opts.reps; ++rep) {
@@ -772,8 +781,10 @@ bool prefix_benchmark(const Options & opts) {
             std::string deltas;
             s.deltas = &deltas;
             run(opts, req, s, [] { return Clock::now(); });
-            if (!s.valid(req.tokens) || s.prompt <= 4096 ||
-                (reuse && rep ? s.cached != 4096 : !reuse && s.cached > 0)) {
+            const int expected = opts.batch_prefix ? ((s.prompt - 1) / 256) * 256 : 4096;
+            if (!s.valid(req.tokens) || expected <= 0 || s.prompt <= expected ||
+                (opts.batch_prefix && s.prompt >= 4096) ||
+                (reuse && rep ? s.cached != expected : !reuse && s.cached > 0)) {
                 throw std::runtime_error("unexpected prefix response: HTTP " + std::to_string(s.status) +
                                          " prompt=" + std::to_string(s.prompt) + " cached=" + std::to_string(s.cached));
             }
@@ -844,7 +855,7 @@ int main(int argc, char ** argv) {
                   "[--disconnect] "
                   "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --single\n"
-                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --prefix\n"
+                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --prefix|--batch-prefix\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom "
                   "short|diverse|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
@@ -863,8 +874,9 @@ int main(int argc, char ** argv) {
             return 0;
         } else if (arg == "--single") {
             opts.single = true;
-        } else if (arg == "--prefix") {
+        } else if (arg == "--prefix" || arg == "--batch-prefix") {
             opts.prefix = true;
+            opts.batch_prefix = arg == "--batch-prefix";
         } else if (arg == "--prompt-file" && i + 1 < argc) {
             opts.prompt_file = argv[++i];
         } else if (arg == "--output-tokens" && i + 1 < argc) {

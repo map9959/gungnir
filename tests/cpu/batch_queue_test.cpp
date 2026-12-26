@@ -1,5 +1,6 @@
 #include "batch.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <future>
 
@@ -9,6 +10,8 @@ namespace gungnir {
 struct Engine::Impl {
     EngineConfig config;
     Tokenizer    tokenizer;
+    std::vector<int32_t> live, saved;
+    std::string          session;
 };
 
 static std::promise<void> entered, resume;
@@ -48,11 +51,37 @@ BatchMemory Engine::batch_memory() const {
     return {};
 }
 
-void Engine::batch_reset(int) {}
+void Engine::batch_reset(int) {
+    impl_->live.clear();
+}
+
+int Engine::batch_restore_prefix(const std::vector<int32_t> & prompt, const std::string & session) {
+    const auto & saved = impl_->saved;
+    if (session == impl_->session && saved.size() < prompt.size() &&
+        std::equal(saved.begin(), saved.end(), prompt.begin())) {
+        impl_->live = saved;
+        return int(saved.size());
+    }
+    return 0;
+}
+
+void Engine::batch_save_prefix(const std::string & session) {
+    if (session.empty() || impl_->live.size() % 256 || impl_->live.size() > 4096) {
+        throw std::logic_error("bad checkpoint");
+    }
+    impl_->session = session;
+    impl_->saved   = impl_->live;
+}
 
 void Engine::batch_prefill_multi(const PrefillSpan * spans, int count, int32_t * seeds) {
     if (count != 1) {
         throw std::logic_error("unexpected prefill count");
+    }
+    if (config().prefix_cache) {
+        if (spans[0].position != int(impl_->live.size())) {
+            throw std::logic_error("wrong cursor");
+        }
+        impl_->live.insert(impl_->live.end(), spans[0].tokens, spans[0].tokens + spans[0].count);
     }
     seeds[0] = spans[0].tokens[0];
     if (seeds[0] == 1) {
@@ -103,6 +132,31 @@ int main() try {
         }
         throw;
     }
+    cfg.prefix_cache = true;
+    Engine               second(cfg);
+    BatchScheduler       cached(second, 0);
+    std::vector<int32_t> ids(512, 3);
+    auto                 check = [&](const std::string & session, int expected) {
+        auto r = cached.generate(ids, 1, {}, {}, session);
+        if (r.cached_tokens != expected || r.prompt_tokens != int(ids.size()) ||
+            r.tokens != std::vector<int32_t>{ 3 }) {
+            throw std::logic_error("wrong prefix result");
+        }
+    };
+    check("one", 0);
+    check("one", 256);
+    ids.push_back(3);
+    check("one", 256);
+    check("", 0);
+    check("one", 512);
+    check("two", 0);
+    ids[50] = 2;
+    check("two", 0);
+    cached.generate(ids, 1, [](int32_t) { return false; }, {}, "two");
+    check("two", 0);
+    ids.resize(4200, 3);
+    check("two", 512);
+    check("two", 4096);
     return 0;
 } catch (const std::exception & e) {
     std::fprintf(stderr, "batch queue: %s\n", e.what());

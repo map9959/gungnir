@@ -19,7 +19,8 @@ class BatchScheduler {
     GenerationResult generate(const std::vector<int32_t> &  prompt,
                               int                           max_tokens,
                               const TokenCallback &         on_token  = {},
-                              const std::function<bool()> & cancelled = {});
+                              const std::function<bool()> & cancelled = {},
+                              const std::string &           session   = {});
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -16,7 +16,7 @@ struct EngineConfig {
     std::string tokenizer_path;  // Optional explicit tokenizer.json; empty = load from GGUF metadata via toks
     int         capacity           = 8448;
     int         prefill_block_rows = 8192;      // Upper bound; backend and memory limits may lower it.
-    bool        prefix_cache       = false;     // One single-slot Qwen4 M4 checkpoint, keyed by caller session.
+    bool        prefix_cache       = false;     // One Qwen4 M4 checkpoint, keyed by caller session.
     int         prefill_attn_mode  = 1;         // 0 = exact, 1 = flash
     int         prefill_gdn_mode   = 1;         // 0 = step, 1 = ordered batch
     bool        enable_mtp         = false;     // Load blk.40 + M4 trunk/predictor if present
@@ -114,6 +114,9 @@ class Engine {
     // Single GPU owner only. All pointers here are host pointers; a call completes
     // before a slot can be reused. Positions count consumed tokens, not samples.
     void    batch_reset(int slot);
+    // Slot zero only. Restore after reset; save after full non-final chunks.
+    int     batch_restore_prefix(const std::vector<int32_t> & prompt, const std::string & session);
+    void    batch_save_prefix(const std::string & session);
     int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
     void    batch_prefill_multi(const PrefillSpan * spans, int n_spans, int32_t * out_seeds);
     void    batch_decode(const int * slots,

@@ -15,6 +15,8 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 struct Request {
+    std::string                        session;
+    std::shared_ptr<std::atomic<bool>> cache_valid;
     std::vector<int32_t>    prompt;
     int                     limit, cursor = 0, pending = -1;
     bool                    speculative = false;
@@ -39,7 +41,7 @@ struct Request {
             result.decode_tps = 1000.0 * (result.tokens.size() - 1) / result.decode_ms;
         }
         if (result.prefill_ms > 0) {
-            result.prefill_tps = 1000.0 * result.prompt_tokens / result.prefill_ms;
+            result.prefill_tps = 1000.0 * (result.prompt_tokens - result.cached_tokens) / result.prefill_ms;
         }
         if (stats) {
             std::fprintf(stderr,
@@ -60,6 +62,9 @@ struct Request {
             return remaining;
         }
         if (Clock::now() - last_progress > 10s) {
+            if (cache_valid) {
+                *cache_valid = false;
+            }
             cancelled   = true;
             throw_stall = true;
         }
@@ -79,6 +84,8 @@ struct BatchScheduler::Impl {
     std::condition_variable cv;
     std::deque<Job>         waiting;
     std::vector<Job>        active;
+    // A late disconnect can invalidate the checkpoint without retaining a whole request.
+    std::shared_ptr<std::atomic<bool>> checkpoint_valid;
     bool                    stop = false;
     std::exception_ptr      failure;
     size_t                  next_prefill = 0, next_decode = 0;
@@ -101,6 +108,9 @@ struct BatchScheduler::Impl {
     }
 
     void cancel(const Job & job) {
+        if (job->cache_valid) {
+            *job->cache_valid = false;
+        }
         job->cancelled = true;
         // The owner may be busy or have no free slots. Release queue capacity
         // now; only the owner can retire an already admitted request.
@@ -308,14 +318,26 @@ struct BatchScheduler::Impl {
                     if (!j || j->pending >= 0 || j->cancelled) {
                         continue;
                     }
-                    const int remaining = int(j->prompt.size()) - j->cursor;
-                    const int n         = std::min(cfg.prefill_chunk, remaining);
-                    if (!spans.empty() && (n > budget || n > 64)) {
+                    const int initial = std::min(cfg.prefill_chunk, int(j->prompt.size()) - j->cursor);
+                    if (!spans.empty() && (initial > budget || initial > 64)) {
                         break;
                     }
                     if (!j->cursor) {
                         engine.batch_reset(s);
                     }
+                    // Full 256-row chunks always run alone. Leave at least
+                    // one row for normal seed generation, even on exact repeats.
+                    if (!s && !j->cursor && j->cache_valid && checkpoint_valid && *checkpoint_valid && spans.empty()) {
+                        const auto start        = Clock::now();
+                        j->cursor               = engine.batch_restore_prefix(j->prompt, j->session);
+                        j->result.cached_tokens = j->cursor;
+                        j->result.prefill_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                        if (j->cursor) {
+                            checkpoint_valid = j->cache_valid;
+                        }
+                    }
+                    const int remaining = int(j->prompt.size()) - j->cursor;
+                    const int n         = std::min(cfg.prefill_chunk, remaining);
                     spans.push_back({ s, j->prompt.data() + j->cursor, n, j->cursor, n == remaining });
                     next_prefill = (s + 1) % active.size();
                     budget -= n;
@@ -333,6 +355,14 @@ struct BatchScheduler::Impl {
                         auto &       j  = active[sp.slot];
                         j->result.prefill_ms += elapsed;
                         j->cursor += sp.count;
+                        if (!sp.slot && j->cache_valid && !sp.last &&
+                            j->cursor == std::min(4096, (int(j->prompt.size()) - 1) / 256 * 256)) {
+                            const auto start = Clock::now();
+                            engine.batch_save_prefix(j->session);
+                            checkpoint_valid = j->cache_valid;
+                            j->result.prefill_ms +=
+                                std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                        }
                         if (sp.last) {
                             j->speculative = depth > 0 && live < cfg.max_batch_rows &&
                                              sp.slot < cfg.speculative_slots && live <= cfg.speculative_slots &&
@@ -386,12 +416,17 @@ bool BatchScheduler::healthy() const {
 GenerationResult BatchScheduler::generate(const std::vector<int32_t> &  prompt,
                                           int                           limit,
                                           const TokenCallback &         callback,
-                                          const std::function<bool()> & cancelled) {
+                                          const std::function<bool()> & cancelled,
+                                          const std::string &           session) {
     if (prompt.empty() || limit < 0 || prompt.size() + size_t(limit) > size_t(impl_->engine.capacity()) ||
         std::any_of(prompt.begin(), prompt.end(), [&](int id) { return id < 0 || id >= impl_->engine.vocab_size(); })) {
         throw std::invalid_argument("invalid batch request length");
     }
     auto j                  = std::make_shared<Request>();
+    if (impl_->engine.config().prefix_cache && !session.empty()) {
+        j->session     = session;
+        j->cache_valid = std::make_shared<std::atomic<bool>>(true);
+    }
     j->stats                = impl_->engine.config().batch_stats;
     j->result.prompt_tokens = int(prompt.size());
     if (!limit) {

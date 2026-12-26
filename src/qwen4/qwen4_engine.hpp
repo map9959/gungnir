@@ -34,6 +34,8 @@ class Qwen4Engine {
 
     // Synchronous host API. Positions count committed inputs, excluding the pending token.
     void    batch_reset(int slot);
+    int     batch_restore_prefix(const std::vector<int32_t> & prompt, const std::string & session);
+    void    batch_save_prefix(const std::string & session);
     int32_t batch_prefill(int slot, const int32_t * tokens, int count, int position, bool last);
     void    batch_prefill_multi(const PrefillSpan * spans, int n_spans, int32_t * out_seeds);
     // Optionally copy count x vocab_size() diagnostic logits to the host.
