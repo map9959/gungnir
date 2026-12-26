@@ -295,6 +295,10 @@ DFlash2 fallback on 16 HTTP prompts and check longer answers and resets.
 Track reference margins and expert routing, exercise 50 fixed prompts
 and measure concurrent decoding and recovery after client disconnects.
 
+Before selecting a new experiment, check the [Qwen4 optimization history
+and decisions](optimization-history.md). It supersedes the Phase 31
+priority list for planning and records the Phase 36 Hindi tokenizer finding.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
