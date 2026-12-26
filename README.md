@@ -12,33 +12,32 @@ for Strix Halo bandwidth math and empirical findings.
 
 ### Qwen4 vs. Loom 0.3.0
 
-Gungnir decoded **101.95 tok/s** across six varied requests, **6.27%
-ahead** of [Loom](https://loom-fun.dev/models.html?baseline=best#Qwen4-35B-A3B-UD-Q4_K_XL)
-on the same Strix Halo with the original `Qwen4-35B-A3B-UD-Q4_K_XL`
-weights. Chinese drove the gain. Excluding that request, Gungnir trailed
-by 1.71%. Peak sampled VRAM plus GTT was **25.99 GiB** for Gungnir
-and 28.82 GiB for Loom.
+Across [16 prompts](docs/phase34-prompts.txt), Gungnir decoded
+**115.47 tok/s** and [Loom](https://loom-fun.dev/models.html?baseline=best#Qwen4-35B-A3B-UD-Q4_K_XL)
+114.79 on the same Strix Halo with the original `Qwen4-35B-A3B-UD-Q4_K_XL`
+weights. The two-run ranges overlapped. Excluding Chinese, Gungnir
+trailed by 2.20%. Peak sampled VRAM plus GTT was **25.99 GiB** for
+Gungnir and 28.82 GiB for Loom.
 
 | Single-stream HTTP decode | Gungnir (tok/s) | Loom (tok/s) | Gungnir vs. Loom |
 | :--- | ---: | ---: | ---: |
-| C++ | 137.35 | **139.70** | −1.69% |
-| Museum scheduling | 124.01 | **162.70** | −23.78% |
-| Fiction | **93.98** | 87.60 | +7.29% |
-| French | **92.27** | 88.82 | +3.88% |
-| Chinese | **78.59** | 58.12 | +35.22% |
-| JSON | **107.44** | 106.80 | +0.60% |
-| All six, pooled by decode time | **101.95** | 95.93 | +6.27% |
+| Museum scheduling | 142.97 | **164.11** | −12.88% |
+| Scheduling, all eight | 136.11 | **146.27** | −6.95% |
+| Other eight (code, prose, languages, structured output) | **100.26** | 94.46 | +6.14% |
+| All 16, pooled by decode time | **115.47** | 114.79 | +0.59% |
+| Original six-prompt subset | **102.45** | 96.49 | +6.17% |
 
-[Phase 32](docs/phase32.md#same-hardware-loom-check) compared two Gungnir
-runs with one subsequent Loom run using its automatic full preset. Each
-request generated 512 tokens; timing covered the 511 after the first.
-The engines received the same user messages, but Loom's template added
-11 prompt tokens and the generated answers differed.
+[Phase 35](docs/phase35.md#final-build-versus-loom-030) lists all results.
+Two runs per engine used greedy decoding with thinking off and Loom's
+automatic full preset. Each request generated 512 tokens; timing covered
+the 511 after the first. The engines reported matching prompt lengths
+but generated different answers.
 
-In the [Phase 33 scheduling follow-up](docs/phase33.md#scheduling-sensitivity),
-Loom led on all eight prompts. On the original museum problem Gungnir
-spent less time per pass (22.43 vs. 25.57 ms), but accepted 61 fewer
-draft tokens and needed 183 passes to Loom's 122.
+Qwen4 now uses the model's effort turn and assistant prefix. With that
+format, [delaying the switch to MTP](docs/phase35.md#delayed-handoff)
+reduced museum verification passes from 168 to 132 with identical text.
+The longer trial applies automatically with an output budget of at least
+512 tokens and room for 48 blocks before sparse attention.
 
 To use the measured Gungnir configuration, supply the model and its
 Q8_0 DFlash2 checkpoint. [Phase 33](docs/phase33.md#using-the-drafter)
@@ -267,6 +266,15 @@ Serve OpenAI-compatible `/v1/chat/completions` (streaming & non-streaming):
 ./build/gungnir-serve --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
   --mode m4 --draft-vocab 65536 --repack mq4 --port 8005
 ```
+
+For `qwen4exp` models, `gungnir-serve` and `gungnir-bench` use
+Qwen4's effort turn and assistant prefix. Thinking stays off by default.
+Set `reasoning_effort` to `off`, `low`, `high` or `xhigh` at the top level
+or under `chat_template_kwargs`. `enable_thinking: true` selects `high`
+when no effort is specified. Conflicting settings return HTTP 400.
+Use `preserve_thinking: false` to clear assistant reasoning before the
+last user turn. The server accepts text messages; special-token strings
+in Qwen4 message bodies are encoded literally.
 
 ### Continuous batching for concurrent agents
 

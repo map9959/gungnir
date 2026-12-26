@@ -285,6 +285,11 @@ The compact head and relative fallback are automatic when eligible.
 Investigate response-dependent speculation, Qwen4 chat formatting,
 recovery after switching to MTP and repeatability on one live server.
 
+### Phase 35 — [Qwen4 chat and delayed fallback](phase35.md)
+
+Use model-specific text chat formatting. Compare automatic and delayed
+DFlash2 fallback on 16 HTTP prompts and check longer answers and resets.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

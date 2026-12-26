@@ -1,0 +1,8 @@
+Write a 900-word essay comparing two possible endings of an imaginary novel about a lighthouse. Explore each character's motivations and quote invented dialogue.
+Explain virtual memory in German in at least 900 words. Compare page faults with cache misses and include three worked examples with numbers.
+Plan a weekly rota for seven nurses numbered 1 to 7. Assign one morning, one afternoon and one night shift daily. Give a Markdown table followed by a detailed day-by-day verification.
+Write an entire Go command-line utility with tests and comments to read a CSV address book and group names by city, using only standard packages.
+Write a surreal story about the baker of a floating town, his apprentice and a cloud. Use a different metaphor in every paragraph.
+Explain to a student how wind shapes desert dunes with interesting examples from three continents.
+Décrivez les étapes de construction d'une petite maison en pierre et les difficultés propres à la montagne.
+Produce a JSON array of 25 flowers, each with an id, common name, color, and three growing tips. Output only the array.
