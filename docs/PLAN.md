@@ -255,6 +255,20 @@ Fresh HTTP counters give 138 versus 152 passes on C++ and 183 versus
 122 on scheduling for assisted Gungnir versus automatic Loom. Test a
 compact draft projection separately from target verification.
 
+### Phase 31 — [DFlash2 investigation](phase31.md)
+
+Separate prediction quality, proposal cost and the handoff to MTP.
+Keep the Phase 30 implementation priorities in this order:
+
+| Priority | Work | Measure |
+|---|---|---|
+| P0 | Compact draft head with Q6_K rescoring | C++ ms/pass and accepted prefix retention |
+| P0 | Structured-output speculation and drafter selection | Scheduling passes and wall time |
+| P1 | DFlash2 mask-network fusion and weight traffic | Device time and end-to-end C++ gain |
+| P1 | Width-four dense and routed projections | Sequential MTP on both focus requests |
+| P1 | Width-eight routed experts | Changing-prompt C4 toward 230 tok/s |
+| P2 | Sparse attention KV reuse | 8K and 32K prompt throughput and first text |
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
