@@ -178,6 +178,24 @@ Seven-proposal blocks increased from 534/542 to 582/582, and
 total passes fell from 2,724/2,722 to 2,699/2,699. The apparent
 0.85% throughput improvement is smaller than the baseline spread.
 
+Hold out lines 21, 22, 25, 27, 31, 32, 35, 37, 41, 42, 45, 47
+from the adaptive trial (code, reasoning, records and tables).
+These had already been measured in the HTTP panel. At 512 tokens,
+ABBA gave 149.59, 150.26, 150.88, 151.15 tok/s with identical IDs.
+The candidate needed 1,518 passes per leg versus 1,528 and 1,526.
+It spent 586 passes at full width versus 555. The saving of nine
+passes on average yielded just +0.13% pooled throughput, well inside
+the baseline range. Retain the original threshold of 1.5.
+
+At 128 tokens on the original 16 trial inputs, ABBA gave 111.12,
+112.70, 112.78, 112.00 tok/s and 790, 789, 789, 790 passes. Every
+leg used 32 full-width blocks and matched the baseline IDs. The
+short test alone shows little change in the work performed.
+
+The integrated release build with the unchanged policy passed 43/43
+CTests including the 50-prompt file check, plus all 300 frozen
+oracle tokens with zero top-k KL and maximum error.
+
 ## Concurrent serving
 
 Repeat [changing-prompt C4](continuous-batching.md#loom-p4-and-c4-decode-workloads)
