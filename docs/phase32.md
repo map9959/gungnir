@@ -50,7 +50,41 @@ outside MTP coverage. The new budget is opt-in and only applies to
 assisted mode 2. Four ranking alternatives failed to improve trimmed
 scheduling pass counts. Keep the existing selector.
 
-## Wide decode and prefill
+## Combined opt-in validation
+
+Release build `dcecf7d` passed 43/43 CTests. With both options and
+adaptive mode 2, five frozen oracles matched 716/716 IDs (essay, code,
+reasoning, JSON, 16K), zero top-k KL and maximum error. All 5,120
+native replay IDs matched across the ten prior prompts. These are
+regression checks against fixed outputs, not independent numerical
+parity with another engine.
+
+Five fresh native requests, 512 outputs each, 4,096 context. A = Phase
+29 assisted, B = both options. Order A1 then B1/B2/A2; separate locks
+with builds and other jobs between A1 and B1. Both libraries reported
+26,465,818,112 allocated bytes. All legs matched A1's 2,560 IDs.
+Pooled throughput improved 13.84% across this multilingual set.
+
+| Request | A tok/s | B tok/s | Change |
+|---|---:|---:|---:|
+| Japanese submarine cables | 66.73 / 68.86 | 63.51 / 67.65 | −3.34% |
+| Korean urban heat | 60.42 / 61.86 | 67.93 / 69.50 | +12.39% |
+| Arabic desalination | 59.48 / 60.84 | 73.90 / 75.45 | +24.12% |
+| Chinese volunteer schedule | 85.10 / 87.07 | 119.43 / 121.53 | +39.97% |
+| Rust interval merging | 142.13 / 146.55 | 147.18 / 150.78 | +3.22% |
+
+On Japanese, the timing decision varied by one block (13 versus 14)
+and the complete request took 426 versus 361 passes. A took 360
+both times. Coverage is an imperfect cost predictor: 293 of 512
+Japanese IDs fell outside MTP coverage. Keep opt-in. The Chinese
+schedule is a separate prompt from the original museum request.
+
+## Projection kernels and prefill
+
+* [Width-four projections](phase32-549.md): dense payload rates
+  reached 217–225 GB/s. Raising the Q4_K gate/up occupancy bound
+  cut register usage but slowed both C++ (−0.33%) and scheduling
+  (−0.51%). Reverted.
 
 * [Width-eight routed experts](phase32-550.md): unpacking pairs of
   scales reduced VGPRs but increased cycle time by 1.03%. Reverted
