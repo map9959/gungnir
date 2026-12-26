@@ -218,7 +218,7 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
   decode throughput as well as the median. See the [50 prompts](phase36-prompts.txt).
 - Each p4 row warms up with a separate 300-token request. Decode tok/s is
   `(completion_tokens - 1) / (HTTP completion time - first text time)`.
-  A response below half the requested length gets one retry with a new prefix.
+  Without `--output-tokens`, a response below half the requested length gets one retry with a new prefix.
   A second short response or a reported cache hit above half the prompt drops
   that sample. Check `valid` before comparing medians; `NA` means no samples.
 - `c4` launches four fresh timestamped essay prompts capped at 400 tokens each.
@@ -229,7 +229,7 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
   estimate above. A failed pass or empty overlap is skipped; zero valid
   timed passes returns failure.
 - Both modes count a nonempty reasoning or content delta once. They request
-  usage and fall back to event counts only when absent (`usage=0` or `*`
+  usage and, outside fixed-work runs, fall back to event counts only when absent (`usage=0` or `*`
   in C4); `-1` means an unreported prompt or cache count. Event fallback
   can undercount speculative output. The client expects a finish reason
   (`stop` or `length`) and `[DONE]` to reject interrupted streams.

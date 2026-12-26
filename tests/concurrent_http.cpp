@@ -10,8 +10,14 @@ void check(bool ok) {
     }
 }
 
-int main() {
+int main(int argc, char ** argv) {
     using namespace std::chrono_literals;
+    if (argc == 2) {
+        std::ifstream input(argv[1]);
+        auto          prompts = read_prompts(input);
+        std::sort(prompts.begin(), prompts.end());
+        check(prompts.size() == 50 && std::adjacent_find(prompts.begin(), prompts.end()) == prompts.end());
+    }
     std::istringstream panel(" first \r\n日本語\nlast");
     check(read_prompts(panel) == std::vector<std::string>({ " first ", "日本語", "last" }));
     for (auto text : { "", "first\n\nlast" }) {
