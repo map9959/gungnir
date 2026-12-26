@@ -50,6 +50,7 @@ int main() {
     require(summary.matches == 1 && summary.over_limit == 19 && summary.worst_step == 0);
     require(summary.p95() == 19 * 0.001 && summary.max_abs == 20);
     summary.add({ 1, 1, 0 }, 1, 0.001);
+    require(summary.matched_over_limit == 1);
     require(summary.p95() == 20 * 0.001 && summary.worst_step == 20);
     for (auto text : { "0 1 0", "1 1 -1 0", "1 1 248320 0", "1 1 7", "1 1 7 8 extra", "8448 1" }) {
         rejects([&] {
@@ -64,6 +65,7 @@ int main() {
     b           = a;
     b[1] += 1;
     const auto score = compare(a, b);
+    require(score.reference_margin == 0 && compare(b, a).reference_margin == 1);
     require(score.token == 1 && score.max_abs == 1 && std::abs(score.kld - std::log(std::cosh(0.5))) < 1e-12);
     Row shifted = a;
     for (auto & x : shifted) {

@@ -61,7 +61,11 @@ one active slot. It compares the incremental logits at each forced prefix.
 Each row must match argmax and satisfy full-vocabulary KL(external || Gungnir)
 in nats. Maximum absolute logit error is diagnostic. On a mismatch each
 `*_gap` measures how far that runtime's winner outranks the other runtime's
-winner in its own logits. `forced_matches` counts individual correct choices
+winner in its own logits. `reference_margin` is the difference between
+the highest and second-highest external logits, including zero for tied
+leaders. `matched_over_limit` counts positions with a correct greedy ID
+but KL above the limit. Neither diagnostic changes the pass criteria.
+`forced_matches` counts individual correct choices
 across all rows, including those after divergence. A separate native M3
 generation must match **all** greedy IDs with EOS ignored. This checks
 free-running token selection separately from the forced comparisons. Exit

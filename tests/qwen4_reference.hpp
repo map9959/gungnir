@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <istream>
+#include <limits>
 #include <numeric>
 #include <ostream>
 #include <stdexcept>
@@ -94,16 +95,19 @@ template <class Visit> void replay(const Trace & t, std::istream & data, Visit v
 struct Score {
     int32_t token;
     double  kld, max_abs;
+    double  reference_margin = 0;
 };
 
 struct Summary {
     size_t              matches = 0, over_limit = 0, worst_step = 0;
+    size_t              matched_over_limit = 0;
     double              sum = 0, max_kld = 0, max_abs = 0;
     std::vector<double> values;
 
     void add(const Score & score, int expected, double limit) {
         matches += score.token == expected;
         over_limit += score.kld > limit;
+        matched_over_limit += score.token == expected && score.kld > limit;
         if (score.kld > max_kld) {
             worst_step = values.size();
             max_kld    = score.kld;
@@ -127,15 +131,21 @@ inline std::ostream & operator<<(std::ostream & out, const Summary & s) {
     const auto p95 = s.p95();
     return out << "forced_matches=" << s.matches << "/" << s.values.size() << " over_limit=" << s.over_limit
                << " mean_kld=" << s.sum / s.values.size() << " max_kld=" << s.max_kld << " max_abs=" << s.max_abs
-               << " p95_kld=" << p95 << " worst_step=" << s.worst_step;
+               << " p95_kld=" << p95 << " worst_step=" << s.worst_step
+               << " matched_over_limit=" << s.matched_over_limit;
 }
 
 inline Score compare(const Row & ref, const Row & candidate) {
-    const double  a     = ref[argmax(ref)];
+    const int32_t winner    = argmax(ref);
+    const double  a         = ref[winner];
+    double        runner_up = -std::numeric_limits<double>::infinity();
     const int32_t token = argmax(candidate);
     const double  b     = candidate[token];
     double        p = 0, q = 0, weighted = 0, max_abs = 0;
     for (int i = 0; i < vocab; ++i) {
+        if (i != winner) {
+            runner_up = std::max(runner_up, double(ref[i]));
+        }
         const double x = ref[i] - a, y = candidate[i] - b;
         const double w = std::exp(x);
         p += w;
@@ -144,7 +154,7 @@ inline Score compare(const Row & ref, const Row & candidate) {
         max_abs = std::max(max_abs, std::abs(double(ref[i]) - candidate[i]));
     }
     // KL(P||Q) = E_P[x-y] + log(Zq/Zp) for max-shifted logits.
-    return { token, std::max(0., weighted / p + std::log(q / p)), max_abs };
+    return { token, std::max(0., weighted / p + std::log(q / p)), max_abs, a - runner_up };
 }
 
 // Same little-endian GNOR v1 layout as gungnir-bench, starting at step i.

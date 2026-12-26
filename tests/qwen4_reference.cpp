@@ -78,7 +78,7 @@ int main(int argc, char ** argv) try {
         }
         const auto s = compare(ref, candidate);
         std::cout << "step=" << i << " expected=" << t.greedy[i] << " actual=" << s.token << " full_kld=" << s.kld
-                  << " max_abs=" << s.max_abs;
+                  << " max_abs=" << s.max_abs << " reference_margin=" << s.reference_margin;
         if (s.token != t.greedy[i]) {
             std::cout << " reference_gap=" << ref[t.greedy[i]] - ref[s.token]
                       << " candidate_gap=" << candidate[s.token] - candidate[t.greedy[i]];
