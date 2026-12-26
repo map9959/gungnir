@@ -248,6 +248,13 @@ Optional `GUNGNIR_ADAPTIVE_DFLASH2=2` adds MTP-assisted selection and
 timed fallback. HTTP C++ and scheduling gained 2.71% and 1.03% over
 option 1. Aggregate throughput tied sequential MTP. Keep defaults.
 
+### Phase 30 — [Decode and prefill profile](phase30.md)
+
+C++ needs cheaper proposals; scheduling needs more tokens per pass.
+Fresh HTTP counters give 138 versus 152 passes on C++ and 183 versus
+122 on scheduling for assisted Gungnir versus automatic Loom. Test a
+compact draft projection separately from target verification.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
