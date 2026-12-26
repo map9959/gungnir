@@ -267,6 +267,12 @@ rows were finite and equal. The CPU scheduler test also exercises
 an exact chunk multiple, an unkeyed bypass, a session switch, an edit,
 callback cancellation, checkpoint advancement and the 4,096 limit.
 
+A diagnostic build also copied the full final prefill row immediately
+after selecting the seed, before decode overwrote the buffer. All 24
+cold/keyed pairs were finite and equal across the vocabulary. Together
+with the 96 decode comparisons this covers 120 rows. The diagnostic
+copy is excluded from production and timing runs.
+
 ### Streaming results
 
 Two-slot MTP, one active client. A is bypass, B is hit, both on
