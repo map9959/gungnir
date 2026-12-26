@@ -152,6 +152,9 @@ add_executable(gungnir-prefix-cost EXCLUDE_FROM_ALL bench/prefix_cost.cpp)
 target_link_libraries(gungnir-prefix-cost PRIVATE gungnir_engine)
 target_compile_options(gungnir-prefix-cost PRIVATE ${GUNGNIR_FLAGS})
 
+add_executable(gungnir-quality EXCLUDE_FROM_ALL bench/quality.cpp)
+target_compile_features(gungnir-quality PRIVATE cxx_std_20)
+
 add_executable(gungnir-prefix-check EXCLUDE_FROM_ALL bench/prefix_check.cpp)
 target_link_libraries(gungnir-prefix-check PRIVATE gungnir_engine)
 target_compile_options(gungnir-prefix-check PRIVATE ${GUNGNIR_FLAGS})
