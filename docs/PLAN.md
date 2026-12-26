@@ -290,6 +290,11 @@ recovery after switching to MTP and repeatability on one live server.
 Use model-specific text chat formatting. Compare automatic and delayed
 DFlash2 fallback on 16 HTTP prompts and check longer answers and resets.
 
+### Phase 36 — [Fidelity and workload coverage](phase36.md)
+
+Track reference margins and expert routing, exercise 50 fixed prompts
+and measure concurrent decoding and recovery after client disconnects.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
