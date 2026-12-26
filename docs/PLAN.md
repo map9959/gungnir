@@ -280,6 +280,11 @@ The width-eight and sparse KV candidates were reverted.
 `--dflash2 PATH` selects the single-stream assisted configuration.
 The compact head and relative fallback are automatic when eligible.
 
+### Phase 34 — [Matched continuations and serving reliability](phase34.md)
+
+Investigate response-dependent speculation, Qwen4 chat formatting,
+recovery after switching to MTP and repeatability on one live server.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
