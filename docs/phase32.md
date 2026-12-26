@@ -79,8 +79,56 @@ both times. Coverage is an imperfect cost predictor: 293 of 512
 Japanese IDs fell outside MTP coverage. Keep opt-in. The Chinese
 schedule is a separate prompt from the original museum request.
 
+### Combined HTTP results
+
+Same A and B, single GPU lock, ABBA, fresh servers with request stats.
+Changing-prompt [six-request panel](phase26.md), 512 outputs, 511
+timed tokens after the seed. Pool by total decode time. All 24
+requests were valid, with no decode storage reads or major faults.
+Sampled peak VRAM plus GTT was 25.986 GiB in both configurations.
+
+| Request | A tok/s | B tok/s | Change | Passes A → B |
+|---|---:|---:|---:|---:|
+| C++ | 132.78 | 137.35 | +3.44% | 138 → 138 |
+| Scheduling | 123.68 | 124.01 | +0.27% | 183 → 183 |
+| Fiction | 93.75 | 93.98 | +0.25% | 258 → 258 |
+| French | 92.07 | 92.27 | +0.21% | 262 → 261 |
+| Chinese | 63.82 | 78.59 | +23.15% | 438 → 272 |
+| JSON | 108.02 | 107.44 | −0.53% | 215 → 217 |
+| All | 96.66 | 101.95 | +5.47% | |
+
+Panel times A1/B1/B2/A2: 31.687 / 30.038 / 30.112 / 31.752 s.
+Both pairs improved. Chinese accounted for about 1.51 of the 1.64 s
+saved. Scheduling still accepted 328 drafts; JSON accepted two fewer.
+These gains are relative to the assisted configuration, not the
+shipping default.
+
+### Same-hardware Loom check
+
+One separate fresh Loom 0.3.0 automatic server, full preset, same
+weights, client and six user prompts. All six first attempts valid,
+zero cached prompt tokens, 44.8 MiB of server reads during the panel.
+Peak VRAM plus GTT 28.819 GiB. Pass counts come from request counters.
+The template adds 11 tokens and answers can differ.
+
+| Request | Combined tok/s | Loom tok/s | Difference | Passes G / L |
+|---|---:|---:|---:|---:|
+| C++ | 137.35 | 139.70 | −1.69% | 138 / 152 |
+| Scheduling | 124.01 | 162.70 | −23.78% | 183 / 122 |
+| Fiction | 93.98 | 87.60 | +7.29% | 258 / 280 |
+| French | 92.27 | 88.82 | +3.88% | 261 / 273 |
+| Chinese | 78.59 | 58.12 | +35.22% | 272 / 429 |
+| JSON | 107.44 | 106.80 | +0.60% | 217 / 204 |
+| All | 101.95 | 95.93 | +6.27% | |
+
+This compares two combined runs against one subsequent Loom run.
+Removing Chinese changes +6.27% to −1.71%. Scheduling remains the
+largest deficit, and this panel does not establish a general lead.
+
 ## Projection kernels and prefill
 
+* [DFlash2 mask FFNs](phase32-548.md): MQ4 reduced mask time by
+  19.5%, but C++ needed three more passes and lost 0.29%. Reverted.
 * [Width-four projections](phase32-549.md): dense payload rates
   reached 217–225 GB/s. Raising the Q4_K gate/up occupancy bound
   cut register usage but slowed both C++ (−0.33%) and scheduling
