@@ -43,6 +43,16 @@ int main() {
             throw std::runtime_error("slow blocks");
         }
     }
+    BlockBudget   covered, excluded, transient, too_slow;
+    const int32_t low[]  = { 65535, 248044, 65536 };
+    const int32_t high[] = { 65536, 248043 };
+    for (int i = 0; i < 16; ++i) {
+        if (covered.fallback(2, 1, 32, true, low) != (i >= 2) || excluded.fallback(1, 1, 32, true, high) ||
+            transient.fallback(1, 1, 32, true, i == 0 ? high : low) != (i >= 11) ||
+            too_slow.fallback(1, 1, 37, true, high) != (i >= 11)) {
+            throw std::runtime_error("relative block budget");
+        }
+    }
     using gungnir::qwen4::block_prefix;
     float confidence[] = { 1, 1, 1, 1, 1, 1, 1 };
     for (int limit = 0; limit <= 7; ++limit) {

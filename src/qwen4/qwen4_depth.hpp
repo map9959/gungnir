@@ -12,9 +12,11 @@ namespace gungnir::qwen4 {
 class BlockBudget {
     double ms     = 0;
     int    tokens = 0, cycles = 0;
+    int    missing = 0;
+    bool   trial   = false;
 
   public:
-    bool fallback(int depth, int accepted, double elapsed, bool warm) {
+    bool fallback(int depth, int accepted, double elapsed, bool warm, const int32_t * committed = nullptr) {
         // Substitute estimated cycle times by depth for cold graph captures.
         constexpr double cold[] = { 17.2, 22, 23.6, 25.3, 29.8, 31.8, 33.2, 32.2 };
         ms += warm && std::isfinite(elapsed) && elapsed > 0 ? elapsed : cold[depth];
@@ -22,7 +24,22 @@ class BlockBudget {
         ++cycles;
         // Require three samples. Relax the initial 125 tok/s requirement
         // for established runs to tolerate short low-yield spans.
-        return cycles >= 3 && ms > (cycles <= 8 ? 8.0 : 9.0) * tokens;
+        double budget = cycles <= 8 ? 8.0 : 9.0;
+        if (committed) {
+            // The anchor and accepted prefix are final. Never count rejected
+            // proposals or the control tail included in the compact MTP head.
+            for (int i = 0; i <= accepted; ++i) {
+                missing += committed[i] >= 65536 && committed[i] < 248044;
+            }
+            // Frequent exclusions force MTP toward one commit per pass.
+            // Interpolate toward its ~18 ms single-token cost. Allow a
+            // short trial for noisy starts, then reassess on every block.
+            if (missing >= 2 && 4 * missing >= tokens) {
+                trial  = true;
+                budget = std::min(18.0, budget + 12.0 * missing / tokens);
+            }
+        }
+        return cycles >= (trial ? 12 : 3) && ms > budget * tokens;
     }
 };
 

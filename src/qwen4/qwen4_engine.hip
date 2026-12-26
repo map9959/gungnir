@@ -4966,8 +4966,10 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
         return generate_ar(prompt_tokens, max_tokens, ignore_eos, on_token);
     }
     bool        use_block  = impl_->draft.bank && prompt_tokens.size() < 8192;
-    const bool  trim_block = use_block && draft_depth == 7 && impl_->adaptive_block;
-    BlockBudget cost;
+    const bool   trim_block    = use_block && draft_depth == 7 && impl_->adaptive_block;
+    const char * relative      = trim_block && impl_->assist_block ? std::getenv("GUNGNIR_RELATIVE_DFLASH2") : nullptr;
+    const bool   relative_cost = relative && !std::strcmp(relative, "1");
+    BlockBudget  cost;
 
     GenerationResult res{};
     res.prompt_tokens = int(prompt_tokens.size());
@@ -5077,7 +5079,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             pos += (accepted + 1);
             if (use_block) {
                 const bool fallback = impl_->assist_block && trim_block ?
-                                          cost.fallback(depth, accepted, elapsed_ms(start, Clock::now()), warm) :
+                                          cost.fallback(depth, accepted, elapsed_ms(start, Clock::now()), warm,
+                                                        relative_cost ? batch : nullptr) :
                                           res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles;
                 if (fallback || pos >= 8192) {
                     use_block = false;
