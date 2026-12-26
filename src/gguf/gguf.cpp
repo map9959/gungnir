@@ -723,10 +723,12 @@ std::string GGUFFile::synthesize_tokenizer_json() const {
     const std::vector<int32_t> * types =
         has_kv("tokenizer.ggml.token_type") ? &kv("tokenizer.ggml.token_type").as_int32_array() : nullptr;
 
-    // Qwen2 / Qwen3 / Qwen3.5 byte-level BPE pre-tokenizer regex (runs on toks compiled AVX2 scanner).
+    // Qwen4 groups combining marks with letters. Use the tokenizer tag
+    // independently of the model architecture used for chat framing.
     const std::string qwen_regex =
-        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}|"
-        " ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        kv_string("tokenizer.ggml.pre") == "qwen4" ?
+            R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)" :
+            R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
     std::string json;
     json.reserve(tokens.size() * 24 + merges.size() * 20 + 4096);

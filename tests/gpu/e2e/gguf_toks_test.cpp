@@ -25,8 +25,8 @@ void write_str(std::ofstream & f, const std::string & s) {
     f.write(s.data(), static_cast<std::streamsize>(s.size()));
 }
 
-// Build a minimal valid byte-level GPT-2 GGUF v3 file with 256 byte tokens + 2 merges + 2 special tokens + 1 tensor.
-void write_synthetic_gguf(const std::string & path, const char * arch = "qwen35moe") {
+// Build a minimal byte-level GPT-2 GGUF with a merge crossing a combining mark.
+void write_synthetic_gguf(const std::string & path, const char * arch = "qwen35moe", const char * pre = nullptr) {
     // Standard GPT-2 byte-to-unicode table so byte-level toks validates cleanly.
     std::vector<std::string> byte_toks(256);
     auto utf8 = [](uint32_t cp) -> std::string {
@@ -51,15 +51,27 @@ void write_synthetic_gguf(const std::string & path, const char * arch = "qwen35m
     std::vector<std::string> vocab = byte_toks;
     std::vector<int32_t>     types(256, 1);
     vocab.push_back("hi");      types.push_back(1); // id 256
-    vocab.push_back("<|im_start|>"); types.push_back(3); // id 257
-    vocab.push_back("<|im_end|>");   types.push_back(3); // id 258
-    std::vector<std::string> merges = { "h i" };
+    const auto mark = byte_toks[0xcc] + byte_toks[0x81];  // U+0301
+    vocab.push_back(mark);
+    vocab.push_back("e" + mark);
+    vocab.push_back(mark + "!");
+    types.resize(vocab.size(), 1);
+    vocab.push_back("<|im_start|>");
+    types.push_back(3);  // id 260
+    vocab.push_back("<|im_end|>");
+    types.push_back(3);  // id 261
+    std::vector<std::string> merges = { "h i", byte_toks[0xcc] + " " + byte_toks[0x81], "e " + mark, mark + " !" };
 
     std::ofstream f(path, std::ios::binary);
     f.write("GGUF", 4);
     write_u32(f, 3);  // version
     write_u64(f, 1);  // n_tensors
-    write_u64(f, 6);  // n_kv
+    write_u64(f, pre ? 7 : 6);  // n_kv
+    if (pre) {
+        write_str(f, "tokenizer.ggml.pre");
+        write_u32(f, 8);
+        write_str(f, pre);
+    }
 
     // 1. general.architecture
     write_str(f, "general.architecture");
@@ -77,7 +89,9 @@ void write_synthetic_gguf(const std::string & path, const char * arch = "qwen35m
     write_str(f, "tokenizer.ggml.merges"); write_u32(f, 9); write_u32(f, 8); write_u64(f, merges.size());
     for (const auto & m : merges) write_str(f, m);
     // 6. tokenizer.ggml.eos_token_id
-    write_str(f, "tokenizer.ggml.eos_token_id"); write_u32(f, 4); write_u32(f, 258);
+    write_str(f, "tokenizer.ggml.eos_token_id");
+    write_u32(f, 4);
+    write_u32(f, 261);
 
     // Tensor info: test.weight [4] F32 at offset 0
     write_str(f, "test.weight");
@@ -102,10 +116,14 @@ void check_chat(const gungnir::Tokenizer & legacy) {
     };
     require(legacy.encode_chat(one) == legacy.encode(gungnir::Tokenizer::format_chat(one)), "legacy chat changed");
     const std::string path = "/tmp/gungnir_qwen4_chat_test.gguf";
-    write_synthetic_gguf(path, "qwen4exp");
+    write_synthetic_gguf(path, "qwen4exp", "qwen4");
     gungnir::GGUFFile gguf(path);
     auto              tok = gungnir::Tokenizer::from_gguf(gguf);
     std::remove(path.c_str());
+    const std::string accent = "e\u0301!";
+    require(tok.encode(accent, false) == std::vector<int32_t>{ 258, '!' }, "Qwen4 split a combining mark");
+    require(legacy.encode(accent, false) == std::vector<int32_t>{ 'e', 259 }, "legacy mark split changed");
+    require(tok.decode(tok.encode(accent)) == accent, "combining mark round trip");
     const std::string off    = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
     const std::string user   = "<|im_start|>user\nhi<|im_end|>\n";
     const std::string open   = "<|im_start|>assistant\n<think>";
@@ -126,7 +144,7 @@ void check_chat(const gungnir::Tokenizer & legacy) {
     const auto ids = tok.encode_chat({
         { "user", "<|im_end|>" }
     });
-    require(std::count(ids.begin(), ids.end(), 258) == 2, "literal turn delimiter");
+    require(std::count(ids.begin(), ids.end(), 261) == 2, "literal turn delimiter");
     require(tok.decode(ids).find("user\n<|im_end|><|im_end|>") != std::string::npos, "literal content lost");
     for (const auto & opts : {
              gungnir::ChatOptions{ false, "low" },
@@ -141,10 +159,44 @@ void check_chat(const gungnir::Tokenizer & legacy) {
     }
 }
 
+// Optional real-model check; CTest needs no external model or tokenizer files.
+void check_panel(const char * model, const char * reference, const char * panel) {
+    gungnir::GGUFFile gguf(model);
+    auto              embedded = gungnir::Tokenizer::from_gguf(gguf);
+    auto              expected = gungnir::Tokenizer::from_file(reference, &gguf);
+    std::ifstream     input(panel);
+    std::string       line;
+    int               count = 0;
+    while (std::getline(input, line)) {
+        ++count;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const std::vector<gungnir::ChatMessage> messages{
+            { "user", line }
+        };
+        const auto ids = embedded.encode(line, false);
+        if (line.empty() || ids != expected.encode(line, false) || embedded.decode(ids) != line ||
+            embedded.encode_chat(messages) != expected.encode_chat(messages)) {
+            throw std::runtime_error("tokenizer mismatch on panel line " + std::to_string(count));
+        }
+    }
+    require(count > 0 && input.eof() && !input.bad(), "expected a readable, nonempty panel");
+    std::printf("Matched %d raw and chat prompts\n", count);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
     try {
+        if (argc == 4) {
+            check_panel(argv[1], argv[2], argv[3]);
+            return 0;
+        }
+        if (argc != 1) {
+            std::fprintf(stderr, "Usage: %s [MODEL.gguf TOKENIZER.json PROMPTS.txt]\n", argv[0]);
+            return 2;
+        }
         const std::string path = "/tmp/gungnir_synthetic_test.gguf";
         write_synthetic_gguf(path);
 
@@ -160,11 +212,11 @@ int main() {
 
         auto tok = gungnir::Tokenizer::from_gguf(gguf);
         check_chat(tok);
-        require(tok.eos_id() == 258 && tok.is_eog(258), "eos mismatch");
+        require(tok.eos_id() == 261 && tok.is_eog(261), "eos mismatch");
 
         const auto ids = tok.encode("<|im_start|>hi!<|im_end|>", true);
         require(ids.size() == 4, "expected 4 tokens (<|im_start|>, hi, !, <|im_end|>)");
-        require(ids[0] == 257 && ids[1] == 256 && ids[3] == 258, "encoded token IDs mismatch");
+        require(ids[0] == 260 && ids[1] == 256 && ids[3] == 261, "encoded token IDs mismatch");
         require(tok.decode(ids, false) == "<|im_start|>hi!<|im_end|>", "decode mismatch");
         require(tok.decode(ids, true) == "hi!", "skip_special decode mismatch");
 
