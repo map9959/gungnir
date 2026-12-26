@@ -148,6 +148,10 @@ add_executable(gungnir-verify-width EXCLUDE_FROM_ALL bench/verify_width.cpp)
 target_link_libraries(gungnir-verify-width PRIVATE gungnir_engine)
 target_compile_options(gungnir-verify-width PRIVATE ${GUNGNIR_FLAGS})
 
+add_executable(gungnir-prefix-cost EXCLUDE_FROM_ALL bench/prefix_cost.cpp)
+target_link_libraries(gungnir-prefix-cost PRIVATE gungnir_engine)
+target_compile_options(gungnir-prefix-cost PRIVATE ${GUNGNIR_FLAGS})
+
 add_executable(gungnir-serve src/engine/server.cpp)
 target_link_libraries(gungnir-serve PRIVATE gungnir_engine Threads::Threads)
 target_compile_options(gungnir-serve PRIVATE ${GUNGNIR_FLAGS})
