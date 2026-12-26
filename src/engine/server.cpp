@@ -303,10 +303,35 @@ struct ChatRequest {
     std::vector<ChatMessage> messages;
     int                      max_tokens = 256;
     bool                     stream     = false;
-    bool                     thinking   = false;
+    ChatOptions              options;
 };
 
-ChatRequest parse_chat_request(const std::string & body) {
+bool parse_chat_option(JsonCursor & c, const std::string & key, ChatOptions & options) {
+    if (key != "enable_thinking" && key != "reasoning_effort" && key != "preserve_thinking") {
+        return false;
+    }
+    c.skip_ws();
+    if (c.s.compare(c.p, 4, "null") == 0) {
+        c.p += 4;
+        return true;
+    }
+    auto set = [&](auto & field, auto value) {
+        if (field && *field != value) {
+            throw std::invalid_argument("conflicting " + key);
+        }
+        field = std::move(value);
+    };
+    if (key == "enable_thinking") {
+        set(options.thinking, c.parse_bool());
+    } else if (key == "reasoning_effort") {
+        set(options.effort, c.parse_string());
+    } else {
+        set(options.preserve_thinking, c.parse_bool());
+    }
+    return true;
+}
+
+ChatRequest parse_chat_request(const std::string & body, bool qwen4) {
     JsonCursor  c{ body, 0 };
     ChatRequest req;
     c.skip_ws();
@@ -324,8 +349,32 @@ ChatRequest parse_chat_request(const std::string & body) {
             req.max_tokens = c.parse_int();
         } else if (key == "stream") {
             req.stream = c.parse_bool();
-        } else if (key == "enable_thinking") {
-            req.thinking = c.parse_bool();
+        } else if (qwen4 && key == "chat_template_kwargs") {
+            c.skip_ws();
+            if (c.p >= body.size() || body[c.p++] != '{') {
+                throw std::invalid_argument("expected chat options object");
+            }
+            c.skip_ws();
+            if (c.p < body.size() && body[c.p] != '}') {
+                while (true) {
+                    const auto option = c.parse_string();
+                    c.skip_ws();
+                    if (c.p >= body.size() || body[c.p++] != ':') {
+                        throw std::invalid_argument("expected ':'");
+                    }
+                    if (!parse_chat_option(c, option, req.options)) {
+                        c.skip_value();
+                    }
+                    c.skip_ws();
+                    if (c.p >= body.size() || body[c.p] != ',') {
+                        break;
+                    }
+                    ++c.p;
+                }
+            }
+            if (c.p >= body.size() || body[c.p++] != '}') {
+                throw std::invalid_argument("unterminated chat options");
+            }
         } else if (key == "messages") {
             c.skip_ws();
             if (c.p >= body.size() || body[c.p++] != '[') {
@@ -338,17 +387,32 @@ ChatRequest parse_chat_request(const std::string & body) {
                     throw std::runtime_error("message must be object");
                 }
                 ChatMessage msg;
+                bool        has_reasoning_content = false;
                 c.skip_ws();
                 while (c.p < body.size() && body[c.p] != '}') {
                     const std::string mk = c.parse_string();
                     c.skip_ws();
-                    if (body[c.p++] != ':') {
+                    if (c.p >= body.size() || body[c.p++] != ':') {
                         throw std::runtime_error("expected ':'");
                     }
                     if (mk == "role") {
                         msg.role = c.parse_string();
                     } else if (mk == "content") {
                         msg.content = c.parse_string();
+                    } else if (qwen4 && (mk == "reasoning_content" || mk == "reasoning")) {
+                        c.skip_ws();
+                        std::string reasoning;
+                        if (body.compare(c.p, 4, "null") == 0) {
+                            c.p += 4;
+                        } else {
+                            reasoning = c.parse_string();
+                        }
+                        if (mk == "reasoning_content" || !has_reasoning_content) {
+                            msg.reasoning = std::move(reasoning);
+                        }
+                        if (mk == "reasoning_content") {
+                            has_reasoning_content = true;
+                        }
                     } else {
                         c.skip_value();
                     }
@@ -370,7 +434,7 @@ ChatRequest parse_chat_request(const std::string & body) {
             if (c.p >= body.size() || body[c.p++] != ']') {
                 throw std::runtime_error("unterminated messages array");
             }
-        } else {
+        } else if ((!qwen4 && key != "enable_thinking") || !parse_chat_option(c, key, req.options)) {
             c.skip_value();
         }
         c.skip_ws();
@@ -602,18 +666,17 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
         send_json(fd, 404, "Not Found", "{\"error\":\"not found\"}");
         return;
     }
-    const auto req = parse_chat_request(body);
+    const auto req = parse_chat_request(body, tokenizer.uses_qwen4_chat());
     if (req.max_tokens < 0 || req.max_tokens >= cfg.capacity) {
         throw std::invalid_argument("max_tokens must be nonnegative and smaller than capacity");
     }
-    const auto           rendered = Tokenizer::format_chat(req.messages, req.thinking);
     std::vector<int32_t> prompt;
     {
         std::lock_guard lock(tokenizer_mu);
         if (disconnected(fd)) {
             return;
         }
-        prompt = tokenizer.encode(rendered, true);
+        prompt = tokenizer.encode_chat(req.messages, req.options);
     }
     if (prompt.size() > static_cast<size_t>(cfg.capacity - req.max_tokens)) {
         throw std::invalid_argument("prompt + max_tokens exceeds capacity");

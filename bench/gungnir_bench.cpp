@@ -344,13 +344,12 @@ double topk_kl_divergence(const std::vector<std::pair<int32_t, float>> & ref,
 }
 
 std::vector<int32_t> encode_prompt_text(const Engine & engine, const std::string & prompt, bool chat, bool thinking) {
-    const std::string text = chat ? Tokenizer::format_chat(
-                                        {
-                                            { "user", prompt }
+    return chat ? engine.tokenizer().encode_chat(
+                      {
+                          { "user", prompt }
     },
-                                        thinking) :
-                                    prompt;
-    return engine.tokenizer().encode(text, true);
+                      { thinking }) :
+                  engine.tokenizer().encode(prompt, true);
 }
 
 std::vector<int32_t> build_prompt_tokens(const Engine & engine, const Options & o) {

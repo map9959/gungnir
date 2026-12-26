@@ -31,6 +31,7 @@ Tokenizer::Tokenizer(Tokenizer && other) noexcept :
     ctx_(other.ctx_),
     info_(other.info_),
     eos_id_(other.eos_id_),
+    qwen4_(other.qwen4_),
     eog_ids_(std::move(other.eog_ids_)) {
     other.ctx_ = nullptr;
 }
@@ -43,6 +44,7 @@ Tokenizer & Tokenizer::operator=(Tokenizer && other) noexcept {
         ctx_       = other.ctx_;
         info_      = other.info_;
         eos_id_    = other.eos_id_;
+        qwen4_     = other.qwen4_;
         eog_ids_   = std::move(other.eog_ids_);
         other.ctx_ = nullptr;
     }
@@ -63,6 +65,7 @@ void Tokenizer::finish_init(const GGUFFile * gguf) {
     };
 
     if (gguf) {
+        qwen4_ = gguf->has_kv("general.architecture") && gguf->kv_string("general.architecture") == "qwen4exp";
         if (gguf->has_kv("tokenizer.ggml.eos_token_id")) {
             eos_id_ = static_cast<int32_t>(gguf->kv("tokenizer.ggml.eos_token_id").as_int());
             add_eog(eos_id_);
@@ -170,6 +173,65 @@ std::string Tokenizer::piece(int32_t id) const {
 
 bool Tokenizer::is_eog(int32_t id) const {
     return std::find(eog_ids_.begin(), eog_ids_.end(), id) != eog_ids_.end();
+}
+
+std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMessage> & messages,
+                                            const ChatOptions &              options) const {
+    if (!qwen4_) {
+        return encode(format_chat(messages, options.thinking.value_or(false)));
+    }
+    // Keep the server's thinking-off default. An explicit effort also selects the thinking mode.
+    const auto effort = options.effort.value_or(options.thinking.value_or(false) ? "high" : "off");
+    if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh") {
+        throw std::invalid_argument("expected reasoning_effort off, low, high or xhigh");
+    }
+    if (options.thinking && *options.thinking != (effort != "off")) {
+        throw std::invalid_argument("conflicting reasoning_effort and enable_thinking");
+    }
+    std::vector<int32_t> ids;
+    auto                 append = [&](const std::string & text, bool special) {
+        if (text.empty()) {
+            return;
+        }
+        const auto part = encode(text, special);
+        ids.insert(ids.end(), part.begin(), part.end());
+    };
+    auto trim = [](const std::string & text) {
+        constexpr auto ws    = " \t\n\r\f\v";
+        const auto     start = text.find_first_not_of(ws);
+        return start == std::string::npos ? std::string{} : text.substr(start, text.find_last_not_of(ws) - start + 1);
+    };
+    size_t last_user = 0;
+    if (!options.preserve_thinking.value_or(true)) {
+        for (size_t i = 0; i < messages.size(); ++i) {
+            if (messages[i].role == "user") {
+                last_user = i;
+            }
+        }
+    }
+    // Only trusted framing may introduce control IDs. Encode each body independently.
+    append("<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n", true);
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto & m    = messages[i];
+        const auto   role = m.role == "developer" ? "system" : m.role;
+        if (role != "user" && role != "system" && role != "assistant" && role != "tool") {
+            throw std::invalid_argument("unsupported Qwen4 message role");
+        }
+        append("<|im_start|>" + role + "\n", true);
+        if (role == "assistant") {
+            append("<think>", true);
+            if (i >= last_user) {
+                append(trim(m.reasoning), false);
+            }
+            append("</think>", true);
+            append(trim(m.content), false);
+        } else {
+            append(m.content, false);
+        }
+        append(role == "tool" ? "\n<|im_end|>\n" : "<|im_end|>\n", true);
+    }
+    append(effort == "off" ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>", true);
+    return ids;
 }
 
 std::string Tokenizer::format_chat(const std::vector<ChatMessage> & messages, bool enable_thinking) {

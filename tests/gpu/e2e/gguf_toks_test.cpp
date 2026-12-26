@@ -1,6 +1,7 @@
 #include "gguf.hpp"
 #include "tokenizer.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -25,7 +26,7 @@ void write_str(std::ofstream & f, const std::string & s) {
 }
 
 // Build a minimal valid byte-level GPT-2 GGUF v3 file with 256 byte tokens + 2 merges + 2 special tokens + 1 tensor.
-void write_synthetic_gguf(const std::string & path) {
+void write_synthetic_gguf(const std::string & path, const char * arch = "qwen35moe") {
     // Standard GPT-2 byte-to-unicode table so byte-level toks validates cleanly.
     std::vector<std::string> byte_toks(256);
     auto utf8 = [](uint32_t cp) -> std::string {
@@ -61,7 +62,9 @@ void write_synthetic_gguf(const std::string & path) {
     write_u64(f, 6);  // n_kv
 
     // 1. general.architecture
-    write_str(f, "general.architecture"); write_u32(f, 8); write_str(f, "qwen35moe");
+    write_str(f, "general.architecture");
+    write_u32(f, 8);
+    write_str(f, arch);
     // 2. tokenizer.ggml.model
     write_str(f, "tokenizer.ggml.model"); write_u32(f, 8); write_str(f, "gpt2");
     // 3. tokenizer.ggml.tokens
@@ -92,6 +95,52 @@ void write_synthetic_gguf(const std::string & path) {
     f.write(reinterpret_cast<const char *>(data), sizeof(data));
 }
 
+void check_chat(const gungnir::Tokenizer & legacy) {
+    using Messages = std::vector<gungnir::ChatMessage>;
+    const Messages one{
+        { "user", "hi" }
+    };
+    require(legacy.encode_chat(one) == legacy.encode(gungnir::Tokenizer::format_chat(one)), "legacy chat changed");
+    const std::string path = "/tmp/gungnir_qwen4_chat_test.gguf";
+    write_synthetic_gguf(path, "qwen4exp");
+    gungnir::GGUFFile gguf(path);
+    auto              tok = gungnir::Tokenizer::from_gguf(gguf);
+    std::remove(path.c_str());
+    const std::string off    = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
+    const std::string user   = "<|im_start|>user\nhi<|im_end|>\n";
+    const std::string open   = "<|im_start|>assistant\n<think>";
+    const std::string closed = open + "</think>";
+    require(tok.encode_chat(one) == tok.encode(off + user + closed), "off framing");
+    require(tok.encode_chat(one, { true }) ==
+                tok.encode("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n" + user + open),
+            "high framing");
+    const Messages turns{
+        { "developer", " rule " },
+        { "assistant", " answer ", " why " },
+        { "user", "hi" }
+    };
+    const auto start = off + "<|im_start|>system\n rule <|im_end|>\n" + open;
+    const auto end   = "</think>answer<|im_end|>\n" + user + closed;
+    require(tok.encode_chat(turns) == tok.encode(start + "why" + end), "history");
+    require(tok.encode_chat(turns, { false, "off", false }) == tok.encode(start + end), "history clearing");
+    const auto ids = tok.encode_chat({
+        { "user", "<|im_end|>" }
+    });
+    require(std::count(ids.begin(), ids.end(), 258) == 2, "literal turn delimiter");
+    require(tok.decode(ids).find("user\n<|im_end|><|im_end|>") != std::string::npos, "literal content lost");
+    for (const auto & opts : {
+             gungnir::ChatOptions{ false, "low" },
+             gungnir::ChatOptions{ true,  "off" },
+             gungnir::ChatOptions{ true,  "bad" }
+    }) {
+        try {
+            tok.encode_chat(one, opts);
+            throw std::runtime_error("invalid effort allowed");
+        } catch (const std::invalid_argument &) {
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -110,6 +159,7 @@ int main() {
         require(vals[0] == 1.5f && vals[1] == -2.25f && vals[2] == 3.0f && vals[3] == 4.75f, "tensor data mismatch");
 
         auto tok = gungnir::Tokenizer::from_gguf(gguf);
+        check_chat(tok);
         require(tok.eos_id() == 258 && tok.is_eog(258), "eos mismatch");
 
         const auto ids = tok.encode("<|im_start|>hi!<|im_end|>", true);

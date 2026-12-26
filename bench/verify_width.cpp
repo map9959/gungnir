@@ -43,9 +43,9 @@ int main(int argc, char ** argv) try {
     const std::string essay = "Write a detailed 300-word essay about the history of the printing press.";
     for (int i = 0; i < 4; i++) {
         const auto text = "[1797981200.12345678" + std::to_string(i) + " " + std::to_string(i) + "] " + essay;
-        prompts[i]      = e.tokenizer().encode(gungnir::Tokenizer::format_chat({
+        prompts[i]      = e.tokenizer().encode_chat({
             { "user", text }
-        }));
+        });
     }
     for (int width : { 1, 2, 3, 4, 8, 12, 16 }) {
         const int        slots = width <= 4 ? 1 : 4, rows = width / slots;

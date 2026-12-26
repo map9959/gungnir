@@ -502,10 +502,9 @@ void mixed_mtp(Engine & engine, bool extended, bool replay = false) {
 std::vector<int32_t> rain_lesson(Engine & engine) {
     const std::string lesson =
         "Write a detailed 500 word science lesson for children about rain with five examples and a quiz.";
-    return engine.tokenizer().encode(gungnir::Tokenizer::format_chat({
-                                         { "user", lesson }
-    }),
-                                     true);
+    return engine.tokenizer().encode_chat({
+        { "user", lesson }
+    });
 }
 
 // Reproduce the scheduler's solo and C4 widths without depending on arrival timing.
