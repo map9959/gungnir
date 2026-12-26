@@ -37,6 +37,7 @@ struct Options {
     std::string label = "local";
     int         reps  = 1;
     int         turns = 1, tool_tokens = 0;
+    int         output_tokens = 0;
     bool        agents = false, disconnect = false, raw = false, require_overlap = false;
     bool        single = false;
 };
@@ -239,6 +240,10 @@ struct Stream : concurrent::Trace {
                    0;
     }
 
+    bool valid_fixed_decode(int expected) const {
+        return valid(expected) && usage_seen && !stopped && cached <= 0 && decode_rate() > 0;
+    }
+
     double prefill_rate() const {
         if (!usage_seen || prompt <= 0 || cached > 0 || arrivals.empty() || arrivals.front() <= start) {
             throw std::runtime_error("prefill requires uncached prompt usage and a positive first-text latency");
@@ -263,7 +268,9 @@ template <class Wait> void run(const Options & opts, const Request & request, St
         // Cold long-context requests can exceed 90 s before the first text event.
         const bool long_context =
             opts.loom == "32k" || opts.loom == "32k-doc" || opts.loom == "pf32k" || opts.loom == "pf16k";
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, long_context ? 240L : 90L);
+        // Allow long fixed-work bursts to finish even at ten tokens/s per client.
+        const long timeout = std::max(long_context ? 240L : 90L, 30L + opts.output_tokens / 10);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout);
     }
     s.start = wait();
     if (curl && headers) {
@@ -343,7 +350,7 @@ bool batch(const Options & opts, int rep, int n, Stats & stats) {
         };
     } else {
         for (int i = 0; i < n * (rep ? opts.turns : 1); ++i) {
-            requests.push_back({ i % 16 });
+            requests.push_back({ i % 16, opts.output_tokens ? opts.output_tokens : 64 });
         }
     }
     std::vector<Stream> streams(requests.size());
@@ -667,17 +674,39 @@ bool loom_benchmark(const Options & opts) {
         std::ifstream file(opts.prompt_file);
         prompts = read_prompts(file);
     }
-    int  limit    = opts.loom == "diverse" ? 512 : opts.loom == "short" ? 300 : opts.loom == "2k" ? 256 : 128;
+    int  limit    = opts.output_tokens     ? opts.output_tokens :
+                    opts.loom == "diverse" ? 512 :
+                    opts.loom == "short"   ? 300 :
+                    opts.loom == "2k"      ? 256 :
+                                             128;
     bool complete = true;
     for (int rep = 1; rep <= opts.reps; ++rep) {
         auto warm = fetch(opts, "[warm-up seed p4] " + p.essay, 300);
         std::cout << "rep=" << rep << " warmup_decode_tps=" << warm.decode_rate() << std::endl;
         Samples rates;
+        double  decode_seconds = 0;
         for (size_t i = 0; i < prompts.size(); ++i) {
+            if (opts.output_tokens) {
+                // Fixed-work regression panel: never retry with a different prefix.
+                const auto s = fetch(opts, prompts[i], limit);
+                if (!s.valid_fixed_decode(limit)) {
+                    std::cerr << "invalid fixed sample=" << i << " HTTP=" << s.status << " tokens=" << s.tokens
+                              << " cached=" << s.cached << '\n';
+                    return false;
+                }
+                decode_seconds += seconds(s.end, s.arrivals.front());
+                rates.push_back(s.decode_rate());
+                std::cout << "sample=" << i << " prompt=" << s.prompt << " completion=" << s.tokens
+                          << " decode_tps=" << s.decode_rate() << std::endl;
+                continue;
+            }
             if (auto rate =
                     decode(prompts[i], limit, i, [&](const auto & text, int n) { return fetch(opts, text, n); })) {
                 rates.push_back(*rate);
             }
+        }
+        if (opts.output_tokens) {
+            std::cout << "pooled_decode_tps=" << (limit - 1) * double(rates.size()) / decode_seconds << ' ';
         }
         std::cout << opts.label << " p4=" << opts.loom << " valid=" << rates.size() << '/' << prompts.size()
                   << " median_tps=" << (rates.empty() ? "NA" : std::to_string(median(rates))) << '\n';
@@ -771,6 +800,7 @@ int main(int argc, char ** argv) {
                   "short|diverse|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
                   "N] [--prompt-file FILE (diverse only)]\n"
+                  "--output-tokens N sets a fixed length (2..8192) for bursts or strict --loom diverse panels.\n"
                   "--turns repeats each client's request without a barrier. --tool-tokens approximates tool context.\n"
                   "Default: local 1, http://127.0.0.1:18476/v1/chat/completions. --raw writes legacy rows to stdout.\n"
                   "TTFT and gaps use nonempty content events. Agent TPS excludes aborted output.\n";
@@ -786,6 +816,13 @@ int main(int argc, char ** argv) {
             opts.single = true;
         } else if (arg == "--prompt-file" && i + 1 < argc) {
             opts.prompt_file = argv[++i];
+        } else if (arg == "--output-tokens" && i + 1 < argc) {
+            std::string_view v(argv[++i]);
+            auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), opts.output_tokens);
+            if (ec != std::errc{} || end != v.data() + v.size() || opts.output_tokens < 2 ||
+                opts.output_tokens > 8192) {
+                return usage();
+            }
         } else if (arg == "--loom" && i + 2 < argc) {
             opts.loom = argv[++i];
             opts.data = argv[++i];
@@ -844,7 +881,8 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    if ((!opts.prompt_file.empty() && opts.loom != "diverse") || (opts.single && !opts.loom.empty()) ||
+    if ((opts.output_tokens && (opts.single || opts.agents || (!opts.loom.empty() && opts.loom != "diverse"))) ||
+        (!opts.prompt_file.empty() && opts.loom != "diverse") || (opts.single && !opts.loom.empty()) ||
         ((opts.single || !opts.loom.empty()) && (opts.agents || opts.raw || opts.clients || opts.turns != 1)) ||
         (opts.warmups != 6 && opts.loom != "c4") || (opts.agents && (opts.raw || opts.turns != 1 || opts.clients))) {
         return usage();

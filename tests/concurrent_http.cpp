@@ -69,6 +69,18 @@ int main() {
     missing.event("data: [DONE]", t + 3s);
     missing.finish_loom(300);
     check(missing.tokens == 2 && !missing.usage_seen);
+    Stream fixed = s;
+    check(!fixed.valid_fixed_decode(150));
+    fixed.length  = true;
+    fixed.stopped = false;
+    check(!fixed.valid_fixed_decode(150));
+    fixed.cached = 0;
+    check(fixed.valid_fixed_decode(150) && !fixed.valid_fixed_decode(151));
+    fixed.usage_seen = false;
+    check(!fixed.valid_fixed_decode(150));
+    fixed.usage_seen = true;
+    fixed.end        = fixed.arrivals.front();
+    check(!fixed.valid_fixed_decode(150));
     int  attempts = 0;
     auto rate     = decode("test", 300, 0, [&](const std::string & text, int n) {
         check(n == 300 && text == (attempts ? "[retry seed p4] test" : "test"));

@@ -212,6 +212,10 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
   line in a UTF-8 file. This replaces the six timed prompts. Compare
   corresponding `sample` indices across servers. The command fails
   if any repetition has fewer valid samples than requested.
+  Add `--output-tokens 512` for the fixed-work regression protocol:
+  require reported usage, a length finish, exactly 512 output tokens,
+  no reported cache hits and no retries. The client reports pooled
+  decode throughput as well as the median. See the [50 prompts](phase36-prompts.txt).
 - Each p4 row warms up with a separate 300-token request. Decode tok/s is
   `(completion_tokens - 1) / (HTTP completion time - first text time)`.
   A response below half the requested length gets one retry with a new prefix.

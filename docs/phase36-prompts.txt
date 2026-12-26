@@ -1,0 +1,50 @@
+Implement a streaming CSV parser in Rust. Explain the state transitions for quoted fields, include a worked example spanning two buffers, and write unit tests for all edge cases.
+A ferry can carry two vehicles at a time. Cars A, B, C, D, E, F take 1, 2, 5, 8, 12, 17 minutes to load respectively. Each trip costs the maximum loading time of its passengers and at least one car must return with the ferry until all are across. Find and prove an optimal plan.
+Write a 900-word story about an umbrella repair shop in a city where rain falls upward. Include three conversations and a reversal in the final paragraph.
+用中文详细解释为什么月球总是以同一面朝向地球。请分别讨论潮汐力、角动量和能量耗散，并给出两个常见误解。至少一千字。
+Return a JSON array of 40 fictional hiking trails. Each object must contain id, name, length_km, ascent_m, difficulty and an array of three landmarks. No Markdown.
+Explain the difference between correlation and causation to a class of 14-year-olds. Give five detailed scenarios and design a classroom experiment for each.
+Create a Markdown table converting 0 through 80 miles in steps of two into kilometers and meters. Use exactly 1.609344 km per mile and round displayed values to two decimals. Explain your checks.
+Écrivez une lettre de 800 mots à un ami qui déménage à Lyon. Décrivez les transports, les marchés, les quartiers et les promenades au bord des fleuves.
+Translate a realistic conversation between a hotel guest and a receptionist into Spanish, German and Italian. Invent at least 15 turns involving a lost suitcase and a changed flight, and show each language side by side.
+Draft a detailed incident review for a library that lost access to its catalog for six hours following a storage failure. Include the timeline, customer impact, evidence, contributing factors and an action table.
+Write a Python implementation of a stable priority queue with deletion by handle. Include type annotations, complexity analysis, invariants and a randomized test against a simple reference.
+Four observatories A through D must each monitor three of six nights. Exactly two observe each night and no pair repeats. Provide a roster, prove coverage and describe how many rosters are possible with labeled nights.
+Write a 900-word mystery narrated by an antique clock. The only human characters are a tailor, a violinist and a mail carrier. Use the changing time as a clue.
+日本語で、冬の日本海側に雪が多い理由を高校生向けに説明してください。季節風、海水温、地形の影響を具体例とともに二千字程度で述べてください。
+Emit 60 CSV records with columns order_id,date,quantity,unit_price,subtotal. Begin with order_id 400, use consecutive dates from 2024-02-10, cycle quantities from 1 to 5 and use a unit price of 3.75. Output only CSV.
+Explain why bread rises. Compare yeast, baking powder and steam, give a recipe illustrating each mechanism and describe how to diagnose a failed batch.
+For every integer from 1 to 50, show the integer, its square, its cube and the sum of digits of its cube in a Markdown table. Follow with an independent way to check the values.
+Erkläre in mindestens 800 Wörtern, wie ein Wasserkraftwerk funktioniert. Vergleiche Laufwasserkraftwerke, Speicherkraftwerke und Pumpspeicher anhand von Beispielen.
+Create a Portuguese-English phrasebook for a passenger taking a night train. Give 40 useful phrases grouped by situation, literal translations and short notes on formality.
+Design a six-week beginner woodworking course. Include learning outcomes, hand tools, safe workshop procedures, weekly projects and a detailed assessment rubric.
+Implement an immutable interval tree in C++20 with point queries and overlap searches. Provide a complete example, tests and a discussion of worst-case complexity.
+A triangular park has sides 13, 14 and 15 meters. Find its area, all three altitudes, its inradius and its circumradius. Give two independent derivations and verify the numerical values.
+Write a 900-word scene in which a radio operator on a remote island hears tomorrow's weather forecast in their own voice. Use only dialogue and sound cues.
+اكتب مقالة باللغة العربية من ثمانمائة كلمة عن تاريخ صناعة الورق وانتقالها بين الثقافات مع أمثلة على أثرها في التعليم والتجارة.
+Produce a YAML catalog of 30 imaginary board games. Give each a unique slug, title, minimum and maximum player count, minutes, components and two concise rules. Return only YAML.
+Explain how an acoustic guitar produces sound, from a vibrating string to the listener's ear. Work through a numerical example of tuning, harmonics and resonance.
+Build a 40-row amortization schedule for a loan of 8000 at 0.5 percent interest per month and a monthly payment of 225. Show opening balance, interest, principal paid and closing balance, rounding to cents each month.
+Escribe una guía de 900 palabras sobre cómo organizar un huerto urbano en una azotea pequeña. Incluye riego, exposición solar, calendario y mantenimiento.
+Write a bilingual English and Japanese museum guide to a fictional exhibition about maps. Include eight exhibit descriptions, accessibility notes and a glossary with readings.
+Prepare a detailed design review for replacing a paper reservation book at a community theater with an offline desktop application. Include conflicting edits, backups, migration and acceptance criteria.
+Write a Go package that merges sorted event streams using a heap. Handle equal timestamps deterministically and show how cancellation propagates. Include tests and example output.
+Ten players form five doubles teams each round. Give a nine-round schedule in which each player partners every other player exactly once. Prove the construction and show how to verify it programmatically.
+Write a 900-word folktale about a village that elects a different animal mayor each season. Give each mayor a distinct voice and a problem the next mayor inherits.
+用中文撰写一篇关于活字印刷与雕版印刷的比较文章，讨论技术原理、成本、传播和历史影响，至少一千二百字。
+Generate an XML document containing 35 different train stations. Each station needs an integer id, a name, two platforms, three departure times and an accessibility flag. Output only the document.
+Explain how a compass works at the equator, near the magnetic poles and aboard a steel ship. Include diagrams described in words, common mistakes and a simple experiment.
+Create a table of the first 45 Fibonacci numbers starting with F0=0. Include the index, value, parity and remainder modulo seven. Explain the recurrence and check the last three rows.
+한국어로 한옥의 구조와 계절에 따른 생활 방식의 관계를 설명하는 긴 글을 작성하세요. 온돌, 마루, 처마, 마당을 모두 다루고 지역별 사례를 들어 주세요.
+Create 30 pairs of English and French example sentences demonstrating false friends. Explain each trap, provide a corrected translation and group the examples by subject.
+Write a practical field manual for documenting historic buildings with photographs. Include a preparation checklist, shot list, file naming scheme, example metadata records and a review workflow.
+Implement a TypeScript function that converts a flat list of nodes with parent IDs into a forest. Include cycle detection, duplicate ID handling, validation tests and a complexity analysis.
+A box has 4 red, 5 blue and 6 green marbles. Draw four without replacement. Find the probability of exactly two colors, all three colors and one color. Derive the answer twice and explain how to simulate it.
+Write a 900-word first-person travel narrative about following an abandoned aqueduct across a desert. Include an unexpected encounter, sensory detail and a quiet ending.
+हिंदी में लगभग आठ सौ शब्दों का लेख लिखिए जिसमें भारत की अलग-अलग जलवायु में घरों की बनावट, सामग्री और बरसात से बचाव के तरीकों की तुलना हो।
+Return 36 newline-delimited JSON objects for weather observations at half-hour intervals from midnight UTC on 2025-01-01. Include timestamp, temperature_c, wind_kmh and cloud_cover_pct. No code fences.
+Explain how a mechanical watch keeps time. Follow energy from the mainspring through the gear train, escapement and balance wheel, including examples of common timing errors.
+Construct a Markdown table of 48 consecutive dates beginning on 2023-12-15. Include the weekday, ISO week number, day of year and whether each date falls on a weekend.
+Scrivi un saggio di 900 parole sul ruolo delle piazze nella vita quotidiana delle città italiane. Confronta almeno quattro città e descrivi i cambiamenti nel tempo.
+Write a Russian-English glossary of 35 terms used in classical music rehearsals. Give a short definition and a natural example sentence in both languages for every term.
+Create a detailed project plan for digitizing 1200 handwritten recipe cards. Include an effort estimate, transcription rules, example records, handling of ambiguous quantities and quality sampling.
