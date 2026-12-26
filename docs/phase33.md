@@ -29,3 +29,37 @@ thinking off, essay warmup then eight user messages in the order below,
 512 generated tokens, 511 after the seed. Compare request counters
 and streamed response text. Loom reported no cached prompt tokens.
 Prompt formatting differs, so these are end-to-end comparisons.
+
+| Prompt | Gungnir tok/s | Loom tok/s | Passes G / L | Accepted G / L |
+|---|---:|---:|---:|---:|
+| Original museum | 124.52 | 163.83 | 183 / 122 | 328 / 389 |
+| Append “Please show your reasoning clearly.” | 127.26 | 176.23 | 169 / 112 | 342 / 399 |
+| Rephrase as gallery routes W–Z | 116.44 | 132.40 | 191 / 162 | 320 / 349 |
+| Substitute factory jobs and workstations | 118.99 | 125.69 | 187 / 182 | 324 / 329 |
+| Five rooms, eight tours | 117.45 | 152.65 | 189 / 134 | 322 / 377 |
+| Ask for a Python enumerator and tests | 134.39 | 144.56 | 164 / 144 | 347 / 367 |
+| Seven-team round robin | 122.90 | 126.85 | 186 / 182 | 325 / 329 |
+| Five friends exchanging books | 111.98 | 160.70 | 209 / 127 | 302 / 384 |
+
+All 16 requests completed on the first attempt. Passes plus accepts
+equal 511 in every row. For the original, Loom proposed 513 versus
+498 and accepted 61 more. It spent 25.57 ms/pass versus 22.43 for
+Gungnir. The largest pass difference was on book exchange.
+
+The responses differed within the first three bytes in all eight
+cases. Loom counted 11 extra prompt tokens each. In the museum case
+Loom emitted a Markdown schedule and began recounting visits; Gungnir
+was explaining the constraints. Lines starting with `|` accounted for
+382 versus zero characters. Repetitive formatting could help acceptance,
+but the factory answer also had a table and only a five-pass advantage.
+The data show sensitivity to wording and continuation, with no evidence
+that the exact original is singled out. One run per request cannot
+identify tuning history or separate drafter quality from text difficulty.
+An identical-prefix replay would address the latter.
+
+## Checks
+
+43/43 CTests passed. Both automatic settings and the legacy opt-out
+matched 300 oracle tokens with zero top-k KL and maximum error.
+Automatic native replay matched 1,024 C++ and scheduling IDs. Both
+CLIs rejected explicit M3 and incompatible depth three with DFlash2.
