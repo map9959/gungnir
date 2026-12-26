@@ -269,6 +269,12 @@ Keep the Phase 30 implementation priorities in this order:
 | P1 | Width-eight routed experts | Changing-prompt C4 toward 230 tok/s |
 | P2 | Sparse attention KV reuse | 8K and 32K prompt throughput and first text |
 
+### Phase 32 — [Qwen4 implementation and measurements](phase32.md)
+
+Two independent, opt-in DFlash2 experiments: compact draft projection
+with Q6_K rescoring and relative fallback based on MTP coverage.
+The width-eight and sparse KV candidates were reverted.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
