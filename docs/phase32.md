@@ -128,7 +128,9 @@ largest deficit, and this panel does not establish a general lead.
 ## Projection kernels and prefill
 
 * [DFlash2 mask FFNs](phase32-548.md): MQ4 reduced mask time by
-  19.5%, but C++ needed three more passes and lost 0.29%. Reverted.
+  19.5%, but C++ needed three more passes and lost 0.29%. A separate
+  convolution and quantization fusion saved 0.022 ms in drafting
+  with mixed end-to-end timings. Neither change was retained.
 * [Width-four projections](phase32-549.md): dense payload rates
   reached 217–225 GB/s. Raising the Q4_K gate/up occupancy bound
   cut register usage but slowed both C++ (−0.33%) and scheduling
