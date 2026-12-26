@@ -40,6 +40,7 @@ struct Options {
     int         output_tokens = 0;
     bool        agents = false, disconnect = false, raw = false, require_overlap = false;
     bool        single = false;
+    bool        prefix = false;
 };
 
 std::string escape(std::string_view text) {
@@ -70,10 +71,12 @@ struct Request {
     bool        cancel  = false;
     std::string text{};
     int         padding = 0;
+    std::string session{};
 
     std::string body() const {
         if (!text.empty()) {
             return R"({"model":"qwen","temperature":0,"max_tokens":)" + std::to_string(tokens) +
+                   (session.empty() ? "" : ",\"cache_session\":\"" + escape(session) + "\"") +
                    R"(,"stream":true,"stream_options":{"include_usage":true},"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":")" +
                    escape(text) + R"("}]})";
         }
@@ -119,6 +122,7 @@ int count(std::string_view s) {
 }
 
 struct Stream : concurrent::Trace {
+    std::string * deltas = nullptr;
     bool         loom = false, usage_seen = false, stopped = false;
     int          cached   = -1;
     int          stall_ms = 0;
@@ -178,6 +182,10 @@ struct Stream : concurrent::Trace {
             return;
         }
         arrivals.push_back(arrival);
+        if (deltas) {
+            deltas->append(value(line, "\"content\""));
+            deltas->push_back('\n');
+        }
         if (arrivals.size() == 1) {
             release_joiners();
             if (stall_ms) {
@@ -746,7 +754,47 @@ bool single_benchmark(const Options & opts) {
     return true;
 }
 
+// Prime one checkpoint, then compare the same suffix with and without
+// the session key. Capture serialized content deltas, excluding request IDs.
+bool prefix_benchmark(const Options & opts) {
+    std::string       records;
+    const std::string key(32, 'a');  // Public synthetic fixture only.
+    for (int i = 0; i < 380; ++i) {
+        records += "Shelf " + std::to_string(i) + " contains " + std::to_string(i % 37) + " blue folders.\n";
+    }
+    for (int rep = 0; rep <= opts.reps; ++rep) {
+        Request req{ 0, 32 };
+        req.text = records + "Write a detailed 500 word inventory report for department " + std::to_string(rep) + ".";
+        std::string reference;
+        for (bool reuse : { false, true, true, false }) {
+            req.session = reuse ? key : "";
+            Stream      s;
+            std::string deltas;
+            s.deltas = &deltas;
+            run(opts, req, s, [] { return Clock::now(); });
+            if (!s.valid(req.tokens) || s.prompt <= 4096 ||
+                (reuse && rep ? s.cached != 4096 : !reuse && s.cached > 0)) {
+                throw std::runtime_error("unexpected prefix response: HTTP " + std::to_string(s.status) +
+                                         " prompt=" + std::to_string(s.prompt) + " cached=" + std::to_string(s.cached));
+            }
+            if (reference.empty()) {
+                reference = deltas;
+            }
+            if (reference != deltas) {
+                throw std::runtime_error("prefix content changed");
+            }
+            std::cout << "rep=" << rep << " prompt=" << s.prompt << " cached=" << std::max(0, s.cached)
+                      << " first_ms=" << 1000 * seconds(s.arrivals.front(), s.start)
+                      << " total_ms=" << 1000 * seconds(s.end, s.start) << std::endl;
+        }
+    }
+    return true;
+}
+
 bool benchmark(const Options & opts) {
+    if (opts.prefix) {
+        return prefix_benchmark(opts);
+    }
     if (opts.single) {
         return single_benchmark(opts);
     }
@@ -796,6 +844,7 @@ int main(int argc, char ** argv) {
                   "[--disconnect] "
                   "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --single\n"
+                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --prefix\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom "
                   "short|diverse|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
@@ -814,6 +863,8 @@ int main(int argc, char ** argv) {
             return 0;
         } else if (arg == "--single") {
             opts.single = true;
+        } else if (arg == "--prefix") {
+            opts.prefix = true;
         } else if (arg == "--prompt-file" && i + 1 < argc) {
             opts.prompt_file = argv[++i];
         } else if (arg == "--output-tokens" && i + 1 < argc) {
@@ -881,7 +932,9 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    if ((opts.output_tokens && (opts.single || opts.agents || (!opts.loom.empty() && opts.loom != "diverse"))) ||
+    if ((opts.prefix && (opts.single || opts.agents || opts.raw || opts.clients || opts.turns != 1 ||
+                         !opts.loom.empty() || opts.output_tokens)) ||
+        (opts.output_tokens && (opts.single || opts.agents || (!opts.loom.empty() && opts.loom != "diverse"))) ||
         (!opts.prompt_file.empty() && opts.loom != "diverse") || (opts.single && !opts.loom.empty()) ||
         ((opts.single || !opts.loom.empty()) && (opts.agents || opts.raw || opts.clients || opts.turns != 1)) ||
         (opts.warmups != 6 && opts.loom != "c4") || (opts.agents && (opts.raw || opts.turns != 1 || opts.clients))) {

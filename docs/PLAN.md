@@ -304,6 +304,11 @@ priority list for planning and records the Phase 36 Hindi tokenizer finding.
 Use Qwen4's model-specific Unicode split, trace the first expert mismatch
 on fixed prefixes and measure the cost of repeated conversation history.
 
+### Phase 38 — [Single-slot conversation checkpoint](phase38.md)
+
+Test exact cold versus restored logits, generated IDs and live first-text
+latency. Keep the independent FP32 fidelity gate open.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
