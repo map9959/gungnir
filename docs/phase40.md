@@ -100,7 +100,38 @@ first 31, then diverged at token 32. The checker measures the common
 prefix and does not compare later positions after divergence.
 
 **Reject the combined change.** Keep the frozen oracle and production
-arithmetic unchanged. The independent FP32 gate remains open. Before
-another projection change, compare expert membership on the first
-divergent essay prefix and on the five new FP32 misses (story steps
-213, 374, 395 and 666; ledger step 401). These are zero-based positions.
+arithmetic unchanged. The independent FP32 gate remains open.
+
+## Expert selection on shared prefixes
+
+Copy the eight expert IDs after each layer's FFN in the HIP graph,
+then sort each set before comparing. Both instrumented builds repeated
+their original essay oracle results. Through the 31 decode passes
+with identical input IDs, 274 of 1,240 sets changed. The first pass
+matched throughout. On the second pass layer 3 replaced expert 60
+with 75. By the end of that pass 13 layers had selected different
+sets, yet the two builds continued to choose the same output token.
+On pass 31 (predicting token 32), nine layers differed, starting
+at layer 21 where 50 replaced 209. These comparisons show where
+membership differed, not which change caused the token flip. The
+prompt and earlier decode passes also influence the recurrent state.
+
+For forced replay, index by the actual batch position relative to
+the first forced input, starting at one. Counting graph launches
+would skip the first uncached tile and sparse ledger calls. Read
+the sets after `decode_batch` on both paths. The instrumented story
+and ledger reports matched the corresponding uninstrumented reports
+byte for byte. These are the five new wrong winners against FP32:
+
+| Trace | Step | FP32 winner margin | First differing layer | Different sets / 40 |
+|---|---:|---:|---:|---:|
+| Story | 213 | .17733 | 12 | 8 |
+| Story | 374 | .19056 | 5 | 9 |
+| Story | 395 | .08733 | 20 | 7 |
+| Story | 666 | .00670 | 12 | 18 |
+| Ledger | 401 | .23876 | 11 | 12 |
+
+The two native builds selected different sets in 54 of 200 layers
+on these rows. There is no common first layer. The margin is from
+the independent FP32 logits; the sets compare production against
+the combined trial. Neither set is known to be the reference choice.
