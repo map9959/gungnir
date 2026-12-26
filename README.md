@@ -10,8 +10,71 @@ for Strix Halo bandwidth math and empirical findings.
 
 ## Benchmarks (`gfx1151`, Radeon 8060S, 100W PPT)
 
-All comparisons below use the same AMD Strix Halo (`gfx1151`, 40 CUs,
-LPDDR5X-8000, 100W PPT), identical GGUFs, and current builds of upstream
+### Qwen4 vs. Loom 0.3.0
+
+Gungnir decoded **101.95 tok/s** across six varied requests, **6.27%
+ahead** of [Loom](https://loom-fun.dev/models.html?baseline=best#Qwen4-35B-A3B-UD-Q4_K_XL)
+on the same Strix Halo with the original `Qwen4-35B-A3B-UD-Q4_K_XL`
+weights. Chinese drove the gain. Excluding that request, Gungnir trailed
+by 1.71%. Peak sampled VRAM plus GTT was **25.99 GiB** for Gungnir
+and 28.82 GiB for Loom.
+
+| Single-stream HTTP decode | Gungnir (tok/s) | Loom (tok/s) | Gungnir vs. Loom |
+| :--- | ---: | ---: | ---: |
+| C++ | 137.35 | **139.70** | −1.69% |
+| Museum scheduling | 124.01 | **162.70** | −23.78% |
+| Fiction | **93.98** | 87.60 | +7.29% |
+| French | **92.27** | 88.82 | +3.88% |
+| Chinese | **78.59** | 58.12 | +35.22% |
+| JSON | **107.44** | 106.80 | +0.60% |
+| All six, pooled by decode time | **101.95** | 95.93 | +6.27% |
+
+[Phase 32](docs/phase32.md#same-hardware-loom-check) compared two Gungnir
+runs with one subsequent Loom run using its automatic full preset. Each
+request generated 512 tokens; timing covered the 511 after the first.
+The engines received the same user messages, but Loom's template added
+11 prompt tokens and the generated answers differed.
+
+In the [Phase 33 scheduling follow-up](docs/phase33.md#scheduling-sensitivity),
+Loom led on all eight prompts. On the original museum problem Gungnir
+spent less time per pass (22.43 vs. 25.57 ms), but accepted 61 fewer
+draft tokens and needed 183 passes to Loom's 122.
+
+To use the measured Gungnir configuration, supply the model and its
+Q8_0 DFlash2 checkpoint. [Phase 33](docs/phase33.md#using-the-drafter)
+made assisted selection, compact drafting and relative fallback automatic
+for eligible single-stream runs:
+
+```sh
+./build/gungnir-serve --model "$MODEL" --dflash2 "$DRAFT"
+```
+
+#### Earlier same-device comparisons
+
+These runs used Gungnir's MTP path without DFlash2. Four-stream decode
+measures [overlapping requests](docs/continuous-batching.md#loom-p4-and-c4-decode-workloads).
+The four-stream and prefill ranges overlapped.
+
+| HTTP workload | Gungnir (tok/s) | Loom (tok/s) | Source |
+| :--- | ---: | ---: | :--- |
+| Four concurrent streams, aggregate decode | **221.07** | 217.83 | [Phase 30](docs/phase30.md#wide-verification-c4-and-prefill) |
+| Short essay decode | 97.88 | **98.26** | [Phase 25](docs/phase25.md) |
+| 2K essay decode | **103.77** | 101.57 | [Phase 25](docs/phase25.md) |
+| 32K essay decode | **100.29** | 92.35 | [Phase 25](docs/phase25.md) |
+| 32K document continuation | 109.80 | **113.31** | [Phase 25](docs/phase25.md) |
+| 8K prefill | 3,462.79 | **3,466.84** | [Phase 25](docs/phase25.md) |
+| 32K prefill | **3,107.37** | 3,097.86 | [Phase 25](docs/phase25.md) |
+
+**Correctness:** [Phase 33](docs/phase33.md#checks) passed 43/43 CTests
+and matched all 300 frozen oracle tokens with zero top-k KL and maximum
+error. Independent numerical parity remains open: the [Phase 26 reference
+check](docs/phase26.md) exceeded the 0.001-nat limit at 438 of 2,112
+positions. The throughput comparisons do not measure answer quality.
+
+### `llama.cpp` and `strix-llama.cpp` comparison setup
+
+The following comparisons use the same AMD Strix Halo (`gfx1151`, 40 CUs,
+LPDDR5X-8000, 100W PPT), identical GGUFs, and pinned builds of upstream
 `llama.cpp` ROCm [`8fc9d4a`](https://github.com/ggml-org/llama.cpp/commit/8fc9d4a)
 and `strix-llama.cpp` Vulkan
 [`0d74e79`](https://github.com/halo-box/strix-llama.cpp/commit/0d74e79).
@@ -54,24 +117,12 @@ below, bold marks the fastest overall result for each metric.
 - With the original Q6_K head, `--draft-vocab 65536` and no DFlash2, greedy verification can use an exact vocabulary screen. It skips a row only when its upper bound rules out a win or tie. Survivors use the original Q6_K scores. When space permits, the [compact screens](docs/phase25-522.md) add 0.194 GiB for solo or 0.224 GiB for eligible eight-row multi-slot verification. Flat inputs can be slower. Set `GUNGNIR_EXPERIMENTAL_TARGET_SCREEN=0` to force dense scoring. Exported logits always use the full head.
 - For solo multilingual requests, `GUNGNIR_ADAPTIVE_DRAFT=1` with `--draft-vocab 65536` enables [adaptive draft coverage](docs/phase23-497.md). With the default probability threshold and no DFlash2, recent output IDs can trigger wider draft scans. The optional extension costs 200.5 MiB in addition to the solo screen and falls back to the fixed prefix if space is tight.
 - Solo depth-three MTP with `--draft-vocab 65536` uses [sequential draft confidence](docs/phase25-514.md) by default for prompts of at least 4,096 tokens. Set `GUNGNIR_BUDGET_DRAFT=0` to disable confidence, `=1` for the [paired policy](docs/phase24-504.md) or `=2` for [sequential confidence at any length](docs/phase26.md#confidence-on-varied-short-prompts). The latter helped varied 512-token generations but slowed the repeated short essay. Both policies require the default probability threshold, no DFlash2 and no active adaptive vocabulary extension.
-- **Single-stream DFlash2:** run `build/gungnir-serve --model "$MODEL" --dflash2 "$DRAFT"` or use the same arguments with `gungnir-bench`. Both select M4, depth seven and a 65,536-row MTP prefix automatically. Explicit CLI values take precedence.
-- Eligible greedy runs with the original Q6_K head automatically use [assisted selection, compact drafting and relative fallback](docs/phase32.md). The optional three-bit screen costs 0.194 GiB; without it, drafting uses the dense head. Full target verification remains exact. DFlash2 hands off to MTP by position 8,192. For a legacy comparison, set `GUNGNIR_ADAPTIVE_DFLASH2=0`.
+- With `--dflash2 "$DRAFT"`, both `gungnir-serve` and `gungnir-bench` select M4, depth seven and a 65,536-row MTP prefix automatically. Explicit CLI values take precedence. The optional three-bit screen costs 0.194 GiB; without it, drafting uses the dense head. Full target verification remains exact. DFlash2 hands off to MTP by position 8,192. For a legacy comparison, set `GUNGNIR_ADAPTIVE_DFLASH2=0`.
 - Single-stream Qwen4 with FP16 KV and no DFlash2 can use [8,192-row prefill](docs/phase24-512.md) when context and memory allow. This reserves about 0.55 GiB extra even for short requests. Set `EngineConfig::prefill_block_rows` to 4,096 to retain the smaller workspace.
 - Gungnir prefills the `blk.40` MTP KV/indexer cache during prompt prefill (keeping `blk.40` lossless under `--repack mq4`), keeps the PLE n-gram table mapped in host RAM with pinned GPU `IQ4_NL` dequantization, and runs graphed Split-KV sparse attention (QSA) above 2,051 tokens.
 
-For a comparison with [Loom](https://loom-fun.dev/models.html?baseline=best#Qwen4-35B-A3B-UD-Q4_K_XL),
-use the [pinned p4 prompts and four-stream overlap benchmark](docs/continuous-batching.md#loom-p4-and-c4-decode-workloads).
-The single-stream table above uses 64 output tokens, and the burst rates below
-include queueing and prefill. See the [Phase 9 measurements](docs/phase9.md)
-for draft acceptance, profiling and regression checks.
-
-[Phase 25](docs/phase25.md#integrated-qualification-gung-515) measured
-**97.88 / 103.77 / 100.29 tok/s** for short, 2K and 32K essay HTTP
-decode, **222.07 tok/s** across four changing-prompt streams and
-**3,463 / 3,107 tok/s** for 8K/32K prefill. Same-device Loom 0.3.0
-medians were 98.26 / 101.57 / 92.35, 218.99 and 3,467 / 3,098.
-The C4 and prefill ranges overlap. Independent numerical parity
-remains open.
+<details>
+<summary>Earlier Qwen4 benchmarks and accuracy checks (Phases 9–15)</summary>
 
 [Phase 15](docs/phase15.md) measured **78.21 tok/s** on short HTTP decode,
 **169.31 tok/s** across four streams and **2,705/2,361 tok/s** for 8K/32K
@@ -136,16 +187,13 @@ prose, code and long input. Greedy prefixes matched 34/64, 64/64 and 4/4
 respectively. Matching Gungnir's own M3 reference establishes internal
 consistency only.
 
-For predictable structured output, `gungnir-bench --mode m4 --depth 7
---dflash2 "$DRAFT" --draft-vocab 65536 --model "$MODEL"` enables the
-[experimental single-stream DFlash2 drafter](docs/phase9-dflash2.md).
-`gungnir-serve` accepts the same flags with `--parallel 1` for
-[single-stream hybrid HTTP](docs/phase10.md#single-stream-hybrid-http-comparison).
-The initial MQ4 trials improved counting and regular JSON by 52% and 44%,
+The initial [DFlash2](docs/phase9-dflash2.md) MQ4 trials improved counting and regular JSON by 52% and 44%,
 but slowed binary search and multiplication tables by 7–8%. Use `--repack mq4`
 to reproduce those trials. With original weights and [synchronized timing](docs/phase9-hybrid-int.md#repeat-with-final-cache-synchronization),
 counting improved from 100.21 to 152.13 tok/s (+51.8%) while prose fell
 from 69.25 to 67.83 tok/s (−2.1%). The default MTP path needs no draft checkpoint.
+
+</details>
 
 ### Continuous Batching Performance
 
