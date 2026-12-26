@@ -693,6 +693,7 @@ struct Qwen4Engine::Impl {
     bool           adaptive_block = false;
     bool           assist_block   = false;
     bool           compact_block  = false;
+    bool           relative_block = false;
     hipGraphExec_t assist_exec    = nullptr;
 
     BatchMemory  memory{};
@@ -1439,11 +1440,13 @@ struct Qwen4Engine::Impl {
         if (!cfg.dflash2_path.empty()) {
             allocate_draft();
             const char * mode = std::getenv("GUNGNIR_ADAPTIVE_DFLASH2");
-            adaptive_block    = mode && (!std::strcmp(mode, "1") || !std::strcmp(mode, "2")) && cfg.mtp_min_prob == 0 &&
+            adaptive_block = (!mode || !std::strcmp(mode, "1") || !std::strcmp(mode, "2")) && cfg.mtp_min_prob == 0 &&
                              cfg.draft_vocab_limit == 65536 && mtp_q4_head.data;
-            assist_block         = adaptive_block && !std::strcmp(mode, "2");
-            const char * compact = std::getenv("GUNGNIR_COMPACT_DFLASH2");
-            compact_block        = adaptive_block && compact && !std::strcmp(compact, "1");
+            assist_block          = adaptive_block && (!mode || !std::strcmp(mode, "2"));
+            const char * compact  = std::getenv("GUNGNIR_COMPACT_DFLASH2");
+            compact_block         = adaptive_block && (compact ? !std::strcmp(compact, "1") : assist_block);
+            const char * relative = std::getenv("GUNGNIR_RELATIVE_DFLASH2");
+            relative_block        = assist_block && (!relative || !std::strcmp(relative, "1"));
         }
         // Install the exact greedy screen only after all required allocations.
         // Failure to fit this optional cache must leave dense dispatch intact.
@@ -4966,10 +4969,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
         return generate_ar(prompt_tokens, max_tokens, ignore_eos, on_token);
     }
     bool        use_block  = impl_->draft.bank && prompt_tokens.size() < 8192;
-    const bool   trim_block    = use_block && draft_depth == 7 && impl_->adaptive_block;
-    const char * relative      = trim_block && impl_->assist_block ? std::getenv("GUNGNIR_RELATIVE_DFLASH2") : nullptr;
-    const bool   relative_cost = relative && !std::strcmp(relative, "1");
-    BlockBudget  cost;
+    const bool  trim_block = use_block && draft_depth == 7 && impl_->adaptive_block;
+    BlockBudget cost;
 
     GenerationResult res{};
     res.prompt_tokens = int(prompt_tokens.size());
@@ -5080,7 +5081,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             if (use_block) {
                 const bool fallback = impl_->assist_block && trim_block ?
                                           cost.fallback(depth, accepted, elapsed_ms(start, Clock::now()), warm,
-                                                        relative_cost ? batch : nullptr) :
+                                                        impl_->relative_block ? batch : nullptr) :
                                           res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles;
                 if (fallback || pos >= 8192) {
                     use_block = false;

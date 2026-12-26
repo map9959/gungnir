@@ -1,3 +1,4 @@
+#include "dflash2_defaults.hpp"
 #include "qwen4_depth.hpp"
 
 #include <limits>
@@ -12,6 +13,16 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    for (int flags = 0; flags < 8; ++flags) {
+        const gungnir::DFlash2Defaults cli{ bool(flags & 1), bool(flags & 2), bool(flags & 4) };
+        std::string                    mode  = "m3";
+        int                            depth = cli.depth_set ? 5 : 3, vocab = 0;
+        cli.apply(mode, depth, vocab);
+        if (mode != (cli.mode_set ? "m3" : "m4") || depth != (cli.depth_set ? 5 : 7) ||
+            vocab != (cli.vocab_set || cli.depth_set ? 0 : 65536)) {
+            throw std::runtime_error("DFlash2 CLI defaults");
+        }
+    }
     using gungnir::qwen4::BlockBudget;
     BlockBudget established;
     for (int i = 0; i < 8; ++i) {

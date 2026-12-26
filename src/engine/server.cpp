@@ -1,4 +1,5 @@
 #include "batch.hpp"
+#include "dflash2_defaults.hpp"
 #include "engine.hpp"
 #include "memory_stats.hpp"
 
@@ -654,12 +655,13 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
 
 int main(int argc, char ** argv) {
     try {
-        EngineConfig cfg;
-        std::string  host           = "127.0.0.1";
-        int          port           = 8005;
-        std::string  mode           = "m3";
-        int          depth          = 3;
-        bool         spec_slots_set = false;
+        EngineConfig             cfg;
+        gungnir::DFlash2Defaults defaults;
+        std::string              host           = "127.0.0.1";
+        int                      port           = 8005;
+        std::string              mode           = "m3";
+        int                      depth          = 3;
+        bool                     spec_slots_set = false;
 
         auto need = [&](int & i, const char * flag) -> std::string {
             if (i + 1 >= argc) {
@@ -695,9 +697,11 @@ int main(int argc, char ** argv) {
             } else if (a == "--request-stats") {
                 cfg.spec_stats = true;
             } else if (a == "--mode") {
-                mode = need(i, "--mode");
+                mode              = need(i, "--mode");
+                defaults.mode_set = true;
             } else if (a == "--depth") {
-                depth = std::stoi(need(i, "--depth"));
+                depth              = std::stoi(need(i, "--depth"));
+                defaults.depth_set = true;
             } else if (a == "--dflash2") {
                 cfg.dflash2_path = need(i, "--dflash2");
                 if (cfg.dflash2_path.empty()) {
@@ -705,6 +709,7 @@ int main(int argc, char ** argv) {
                 }
             } else if (a == "--draft-vocab") {
                 cfg.draft_vocab_limit = std::stoi(need(i, "--draft-vocab"));
+                defaults.vocab_set    = true;
             } else if (a == "--mtp-min-prob") {
                 cfg.mtp_min_prob = std::stof(need(i, "--mtp-min-prob"));
                 if (!std::isfinite(cfg.mtp_min_prob) || cfg.mtp_min_prob < 0.0f || cfg.mtp_min_prob > 1.0f) {
@@ -725,8 +730,12 @@ int main(int argc, char ** argv) {
                          "[--mtp-min-prob 0] [--kv-q8] "
                          "[--repack none|rq8|mq4-dense|mq4] [--parallel 1] [--max-batch-rows 16] "
                          "[--prefill-chunk 256] [--speculative-slots 1] [--batch-cooperative] [--batch-stats] "
-                         "[--request-stats]\n");
+                         "[--request-stats]\n"
+                         "With --dflash2: defaults to --mode m4 --depth 7 --draft-vocab 65536.\n");
             return 2;
+        }
+        if (!cfg.dflash2_path.empty()) {
+            defaults.apply(mode, depth, cfg.draft_vocab_limit);
         }
         if (mode != "m3" && mode != "m4") {
             throw std::invalid_argument("--mode must be m3 or m4");

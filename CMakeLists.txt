@@ -321,7 +321,7 @@ gungnir_add_gpu_test(dflash2-kernels gungnir-dflash2-kernels-test tests/gpu/qwen
 target_link_libraries(gungnir-qwen4-kernels-test PRIVATE gungnir_qwen4 gungnir_m4 gungnir_m2)
 
 add_executable(gungnir-qwen4-depth-test tests/cpu/qwen4_depth_test.cpp)
-target_include_directories(gungnir-qwen4-depth-test PRIVATE src/qwen4)
+target_include_directories(gungnir-qwen4-depth-test PRIVATE src/qwen4 src/engine)
 add_test(NAME qwen4-depth COMMAND gungnir-qwen4-depth-test)
 
 add_executable(gungnir-gguf-toks-test tests/gpu/e2e/gguf_toks_test.cpp)

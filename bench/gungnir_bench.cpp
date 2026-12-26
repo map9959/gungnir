@@ -1,3 +1,4 @@
+#include "dflash2_defaults.hpp"
 #include "engine.hpp"
 #include "memory_stats.hpp"
 
@@ -62,7 +63,7 @@ void usage() {
                  "  --prompt-tokens N     Build deterministic prompt of exact length N tokens\n"
                  "  --max-tokens N        Output tokens to generate (default: 128)\n"
                  "  --depth 0..7          MTP depth 0..3; DFlash2 depth 4..7\n"
-                 "  --dflash2 PATH        Qwen4 Q8_0 drafter for single-stream M4\n"
+                 "  --dflash2 PATH        Qwen4 drafter; defaults to M4, depth 7, draft vocab 65536\n"
                  "  --draft-vocab N       MTP draft rows (0 = full vocabulary, default); Qwen4 single-stream\n"
                  "                        Q6_K uses contextual selection at 16384, otherwise a prefix\n"
                  "  --mtp-min-prob P      MTP draft confidence early-stop floor in [0, 1] (default: 0 = off)\n"
@@ -82,8 +83,9 @@ void usage() {
 }
 
 Options parse_args(int argc, char ** argv) {
-    Options o;
-    auto    need = [&](int & i, const char * flag) -> std::string {
+    gungnir::DFlash2Defaults defaults;
+    Options                  o;
+    auto                     need = [&](int & i, const char * flag) -> std::string {
         if (i + 1 >= argc) {
             throw std::invalid_argument(std::string("missing value for ") + flag);
         }
@@ -96,7 +98,8 @@ Options parse_args(int argc, char ** argv) {
         } else if (a == "--tokenizer") {
             o.tokenizer = need(i, "--tokenizer");
         } else if (a == "--mode") {
-            o.mode = need(i, "--mode");
+            o.mode            = need(i, "--mode");
+            defaults.mode_set = true;
         } else if (a == "--prompt") {
             o.prompt = need(i, "--prompt");
         } else if (a == "--prompt-file") {
@@ -121,11 +124,16 @@ Options parse_args(int argc, char ** argv) {
         } else if (a == "--max-tokens") {
             o.max_tokens = std::stoi(need(i, "--max-tokens"));
         } else if (a == "--depth") {
-            o.depth = std::stoi(need(i, "--depth"));
+            o.depth            = std::stoi(need(i, "--depth"));
+            defaults.depth_set = true;
         } else if (a == "--dflash2") {
             o.dflash2 = need(i, "--dflash2");
+            if (o.dflash2.empty()) {
+                throw std::invalid_argument("--dflash2 requires a checkpoint path");
+            }
         } else if (a == "--draft-vocab") {
-            o.draft_vocab = std::stoi(need(i, "--draft-vocab"));
+            o.draft_vocab      = std::stoi(need(i, "--draft-vocab"));
+            defaults.vocab_set = true;
         } else if (a == "--mtp-min-prob") {
             o.mtp_min_prob = std::stof(need(i, "--mtp-min-prob"));
             if (!std::isfinite(o.mtp_min_prob) || o.mtp_min_prob < 0.0f || o.mtp_min_prob > 1.0f) {
@@ -165,6 +173,9 @@ Options parse_args(int argc, char ** argv) {
         } else {
             throw std::invalid_argument("unknown argument: " + a);
         }
+    }
+    if (!o.dflash2.empty()) {
+        defaults.apply(o.mode, o.depth, o.draft_vocab);
     }
     if (o.model.empty()) {
         throw std::invalid_argument("--model is required");

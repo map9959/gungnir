@@ -275,6 +275,11 @@ Two independent, opt-in DFlash2 experiments: compact draft projection
 with Q6_K rescoring and relative fallback based on MTP coverage.
 The width-eight and sparse KV candidates were reverted.
 
+### Phase 33 — [Automatic DFlash2 settings and scheduling sensitivity](phase33.md)
+
+`--dflash2 PATH` selects the single-stream assisted configuration.
+The compact head and relative fallback are automatic when eligible.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
