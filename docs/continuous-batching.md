@@ -94,10 +94,11 @@ repeated text. Allow context for the prompt plus its output (e.g. `--ctx 8448`).
 Run `./build/gungnir-concurrent local 3 --single` against a fresh server
 with `--parallel 1 --ctx 4608`. Use `--mode m3` for AR or `--mode m4
 --depth 3 --draft-vocab 65536` for MTP. Repeat with `--repack none` and
-`--repack mq4`. The client asks for a science lesson about rain at 33,
+`--repack mq4`. The client asks for a science lesson about rain at the
+shortest length (33 tokens for the original template, 44 for Qwen4),
 512, 2,048 and 4,096 prompt tokens. At each length it discards one warm-up
 and reports medians for first text, decode (63 tokens divided by the time
-from first text to HTTP completion), and total latency. The 33-token row
+from first text to HTTP completion), and total latency. The first row
 warms the short decode path. A prompt count mismatch, a reported cache hit
 or fewer than 64 output tokens invalidates the run.
 
@@ -206,8 +207,11 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
   scheduling, fiction, French, Chinese, JSON), each capped at 512 tokens.
   Run `gungnir-concurrent LABEL 1 --url FULL_ENDPOINT --loom diverse DIR`
   against each fresh server. The client reads `prompts.txt` for warmup.
-  Compare corresponding `sample` indices across servers. The command
-  fails if any repetition has fewer than six valid samples.
+  Append `--prompt-file docs/phase34-prompts.txt` for the 16-message
+  scheduling and diverse panel, or supply one nonempty user message per
+  line in a UTF-8 file. This replaces the six timed prompts. Compare
+  corresponding `sample` indices across servers. The command fails
+  if any repetition has fewer valid samples than requested.
 - Each p4 row warms up with a separate 300-token request. Decode tok/s is
   `(completion_tokens - 1) / (HTTP completion time - first text time)`.
   A response below half the requested length gets one retry with a new prefix.

@@ -30,7 +30,7 @@ double seconds(Time end, Time start) {
 }
 
 struct Options {
-    std::string loom, data;
+    std::string loom, data, prompt_file;
     int         warmups = 6;
     int         clients = 0, stall_ms = 0;
     std::string url   = "http://127.0.0.1:18476/v1/chat/completions";
@@ -595,6 +595,23 @@ int prefill_size(std::string_view row) {
     return 0;
 }
 
+std::vector<std::string> read_prompts(std::istream & input) {
+    std::vector<std::string> prompts;
+    for (std::string line; std::getline(input, line);) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            throw std::runtime_error("empty line in prompt file");
+        }
+        prompts.push_back(std::move(line));
+    }
+    if (input.bad() || !input.eof() || prompts.empty()) {
+        throw std::runtime_error("expected a readable, nonempty prompt file");
+    }
+    return prompts;
+}
+
 bool loom_benchmark(const Options & opts) {
     std::cout << std::fixed << std::setprecision(6);
     if (const int n = prefill_size(opts.loom)) {
@@ -643,7 +660,13 @@ bool loom_benchmark(const Options & opts) {
                   << '\n';
         return true;
     }
-    auto prompts  = p.render(opts.loom, opts.data);
+    std::vector<std::string> prompts;
+    if (opts.prompt_file.empty()) {
+        prompts = p.render(opts.loom, opts.data);
+    } else {
+        std::ifstream file(opts.prompt_file);
+        prompts = read_prompts(file);
+    }
     int  limit    = opts.loom == "diverse" ? 512 : opts.loom == "short" ? 300 : opts.loom == "2k" ? 256 : 128;
     bool complete = true;
     for (int rep = 1; rep <= opts.reps; ++rep) {
@@ -663,16 +686,20 @@ bool loom_benchmark(const Options & opts) {
     return opts.loom != "diverse" || complete;
 }
 
-// The original single-stream panel uses a 33-token ChatML request, with
-// seven tokens per context sentence and one per additional "Clear ".
+// Measure the template overhead on the short warmup. Context sentences
+// still contribute seven tokens and each additional "Clear " contributes one.
 bool single_benchmark(const Options & opts) {
-    for (int target : { 33, 512, 2048, 4096 }) {
-        Request request{ 0, 64, (target - 33) / 7 };
-        request.padding = (target - 33) % 7;
+    int base = 0;
+    for (int target : { 0, 512, 2048, 4096 }) {
+        Request request{ 0, 64, (target - base) / 7 };
+        request.padding = (target - base) % 7;
         Samples first, rates, total;
         for (int rep = 0; rep <= opts.reps; ++rep) {
             Stream s;
             run(opts, request, s, [] { return Clock::now(); });
+            if (!target && (s.prompt == 33 || s.prompt == 44)) {
+                base = target = s.prompt;
+            }
             if (!s.valid(request.tokens) || s.prompt != target || s.cached > 0 || s.decode_rate() <= 0) {
                 std::cerr << "Invalid single-stream response: HTTP=" << s.status << " expected=" << target
                           << " prompt=" << s.prompt << " cached=" << s.cached << " output=" << s.tokens << '\n';
@@ -743,7 +770,7 @@ int main(int argc, char ** argv) {
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom "
                   "short|diverse|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
-                  "N]\n"
+                  "N] [--prompt-file FILE (diverse only)]\n"
                   "--turns repeats each client's request without a barrier. --tool-tokens approximates tool context.\n"
                   "Default: local 1, http://127.0.0.1:18476/v1/chat/completions. --raw writes legacy rows to stdout.\n"
                   "TTFT and gaps use nonempty content events. Agent TPS excludes aborted output.\n";
@@ -757,6 +784,8 @@ int main(int argc, char ** argv) {
             return 0;
         } else if (arg == "--single") {
             opts.single = true;
+        } else if (arg == "--prompt-file" && i + 1 < argc) {
+            opts.prompt_file = argv[++i];
         } else if (arg == "--loom" && i + 2 < argc) {
             opts.loom = argv[++i];
             opts.data = argv[++i];
@@ -815,7 +844,7 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    if ((opts.single && !opts.loom.empty()) ||
+    if ((!opts.prompt_file.empty() && opts.loom != "diverse") || (opts.single && !opts.loom.empty()) ||
         ((opts.single || !opts.loom.empty()) && (opts.agents || opts.raw || opts.clients || opts.turns != 1)) ||
         (opts.warmups != 6 && opts.loom != "c4") || (opts.agents && (opts.raw || opts.turns != 1 || opts.clients))) {
         return usage();

@@ -2,6 +2,8 @@
 #define GUNGNIR_CONCURRENT_TEST
 #include "../bench/gungnir_concurrent.cpp"
 
+#include <sstream>
+
 void check(bool ok) {
     if (!ok) {
         throw std::runtime_error("HTTP benchmark test failed");
@@ -10,6 +12,16 @@ void check(bool ok) {
 
 int main() {
     using namespace std::chrono_literals;
+    std::istringstream panel(" first \r\n日本語\nlast");
+    check(read_prompts(panel) == std::vector<std::string>({ " first ", "日本語", "last" }));
+    for (auto text : { "", "first\n\nlast" }) {
+        std::istringstream bad(text);
+        try {
+            read_prompts(bad);
+            return 1;
+        } catch (const std::runtime_error &) {
+        }
+    }
     Options opts;
     opts.loom = "2k";
     opts.data = "missing-input-directory";
