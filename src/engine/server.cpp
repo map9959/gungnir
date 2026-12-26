@@ -300,6 +300,7 @@ struct JsonCursor {
 };
 
 struct ChatRequest {
+    std::string              cache_session;
     std::vector<ChatMessage> messages;
     int                      max_tokens = 256;
     bool                     stream     = false;
@@ -347,6 +348,13 @@ ChatRequest parse_chat_request(const std::string & body, bool qwen4) {
         }
         if (key == "max_tokens" || key == "max_completion_tokens") {
             req.max_tokens = c.parse_int();
+        } else if (key == "cache_session") {
+            auto id = c.parse_string();
+            if (!req.cache_session.empty() || id.size() != 32 ||
+                id.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                throw std::invalid_argument("expected one 32-character lowercase hex cache_session");
+            }
+            req.cache_session = std::move(id);
         } else if (key == "stream") {
             req.stream = c.parse_bool();
         } else if (qwen4 && key == "chat_template_kwargs") {
@@ -507,6 +515,9 @@ constexpr char busy_response[] =
 
 std::string usage(const GenerationResult & result) {
     return "\"usage\":{\"prompt_tokens\":" + std::to_string(result.prompt_tokens) +
+           (result.cached_tokens ?
+                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(result.cached_tokens) + "}" :
+                "") +
            ",\"completion_tokens\":" + std::to_string(result.tokens.size()) +
            ",\"total_tokens\":" + std::to_string(result.prompt_tokens + result.tokens.size()) + "}";
 }
@@ -529,7 +540,8 @@ class Generator {
     GenerationResult generate(const std::vector<int32_t> &  prompt,
                               int                           limit,
                               const TokenCallback &         callback,
-                              const std::function<bool()> & cancelled) {
+                              const std::function<bool()> & cancelled,
+                              const std::string &           session) {
         if (batch) {
             return batch->generate(prompt, limit, callback, cancelled);
         }
@@ -549,8 +561,9 @@ class Generator {
                     }
                     return !cancelled() && (!callback || callback(token));
                 };
-                auto result = engine.config().enable_mtp ? engine.generate_m4(prompt, limit, depth, false, publish) :
-                                                           engine.generate_m3(prompt, limit, false, publish);
+                auto result = engine.config().enable_mtp ?
+                                  engine.generate_m4(prompt, limit, depth, false, publish, session) :
+                                  engine.generate_m3(prompt, limit, false, publish);
                 if (stats) {
                     const auto after    = bench::MemoryStats::capture();
                     double     draft_ms = 0, verify_ms = 0;
@@ -612,7 +625,7 @@ class TokenStream {
                "\"model\":\"" +
                model + "\",\"choices\":[{\"index\":0,\"delta\":") {}
 
-    void run(Generator & scheduler, const std::vector<int32_t> & prompt, int limit) {
+    void run(Generator & scheduler, const std::vector<int32_t> & prompt, int limit, const std::string & session) {
         bool writable = true;
         try {
             auto result = scheduler.generate(
@@ -621,7 +634,7 @@ class TokenStream {
                     writable = write_token(token);
                     return writable;
                 },
-                [&] { return disconnected(fd); });
+                [&] { return disconnected(fd); }, session);
             if (!writable || disconnected(fd)) {
                 return;
             }
@@ -667,6 +680,9 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
         return;
     }
     const auto req = parse_chat_request(body, tokenizer.uses_qwen4_chat());
+    if (!req.cache_session.empty() && !cfg.prefix_cache) {
+        throw std::invalid_argument("cache_session requires --prefix-cache");
+    }
     if (req.max_tokens < 0 || req.max_tokens >= cfg.capacity) {
         throw std::invalid_argument("max_tokens must be nonnegative and smaller than capacity");
     }
@@ -688,10 +704,11 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
             std::unique_lock lock(tokenizer_mu);
             TokenStream      stream(fd, tokenizer, id, model);
             lock.unlock();
-            stream.run(scheduler, prompt, req.max_tokens);
+            stream.run(scheduler, prompt, req.max_tokens, req.cache_session);
             return;
         }
-        const auto result = scheduler.generate(prompt, req.max_tokens, {}, [&] { return disconnected(fd); });
+        const auto result =
+            scheduler.generate(prompt, req.max_tokens, {}, [&] { return disconnected(fd); }, req.cache_session);
         if (disconnected(fd)) {
             return;
         }
@@ -751,6 +768,8 @@ int main(int argc, char ** argv) {
                 spec_slots_set        = true;
             } else if (a == "--max-batch-rows") {
                 cfg.max_batch_rows = std::stoi(need(i, "--max-batch-rows"));
+            } else if (a == "--prefix-cache") {
+                cfg.prefix_cache = true;
             } else if (a == "--prefill-chunk") {
                 cfg.prefill_chunk = std::stoi(need(i, "--prefill-chunk"));
             } else if (a == "--batch-cooperative") {
@@ -793,7 +812,7 @@ int main(int argc, char ** argv) {
                          "[--mtp-min-prob 0] [--kv-q8] "
                          "[--repack none|rq8|mq4-dense|mq4] [--parallel 1] [--max-batch-rows 16] "
                          "[--prefill-chunk 256] [--speculative-slots 1] [--batch-cooperative] [--batch-stats] "
-                         "[--request-stats]\n"
+                         "[--request-stats] [--prefix-cache]\n"
                          "With --dflash2: defaults to --mode m4 --depth 7 --draft-vocab 65536.\n");
             return 2;
         }
@@ -809,6 +828,11 @@ int main(int argc, char ** argv) {
                 "--parallel and --max-batch-rows must be 1..16; --prefill-chunk and --ctx must be positive");
         }
         cfg.enable_mtp = (mode == "m4");
+        if (cfg.prefix_cache &&
+            (!cfg.enable_mtp || depth < 1 || cfg.parallel != 1 || cfg.kv_q8 || cfg.capacity <= 4096)) {
+            throw std::invalid_argument(
+                "--prefix-cache requires single-slot M4, positive depth, FP16 KV and --ctx >4096");
+        }
         if (cfg.spec_stats && cfg.parallel != 1) {
             throw std::invalid_argument("--request-stats requires --parallel 1; use --batch-stats for multiple slots");
         }
@@ -831,6 +855,9 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Loading model %s (mode=%s, ctx=%d)...\n", cfg.model_path.c_str(), mode.c_str(),
                      cfg.capacity);
         Engine engine(cfg);
+        if (cfg.prefix_cache && (!engine.tokenizer().uses_qwen4_chat() || !engine.has_mtp())) {
+            throw std::invalid_argument("--prefix-cache requires Qwen4 with MTP");
+        }
         if (cfg.parallel > 1) {
             const auto       m   = engine.batch_memory();
             constexpr double mib = 1 << 20;

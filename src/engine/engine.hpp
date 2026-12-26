@@ -16,6 +16,7 @@ struct EngineConfig {
     std::string tokenizer_path;  // Optional explicit tokenizer.json; empty = load from GGUF metadata via toks
     int         capacity           = 8448;
     int         prefill_block_rows = 8192;      // Upper bound; backend and memory limits may lower it.
+    bool        prefix_cache       = false;     // One single-slot Qwen4 M4 checkpoint, keyed by caller session.
     int         prefill_attn_mode  = 1;         // 0 = exact, 1 = flash
     int         prefill_gdn_mode   = 1;         // 0 = step, 1 = ordered batch
     bool        enable_mtp         = false;     // Load blk.40 + M4 trunk/predictor if present
@@ -58,6 +59,7 @@ struct SpecCycleStats {
 struct GenerationResult {
     std::vector<int32_t> tokens;
     int                  prompt_tokens   = 0;
+    int                  cached_tokens   = 0;
     double               prefill_ms      = 0.0;
     double               queue_ms        = 0.0;
     double               ttft_ms         = 0.0;
@@ -140,10 +142,11 @@ class Engine {
                                  int                          max_tokens,
                                  int                          draft_depth = 3,
                                  bool                         ignore_eos  = false,
-                                 const TokenCallback &        on_token    = {});
+                                 const TokenCallback &        on_token    = {},
+                                 const std::string &          session     = {});
 
     // Run prefill + last-token step and return full host FP32 logits for oracle/KLD verification.
-    std::vector<float> eval_last_logits(const std::vector<int32_t> & prompt_tokens);
+    std::vector<float> eval_last_logits(const std::vector<int32_t> & prompt_tokens, const std::string & session = {});
 
   private:
     struct Impl;

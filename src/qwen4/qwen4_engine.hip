@@ -1448,6 +1448,14 @@ struct Qwen4Engine::Impl {
             const char * relative = std::getenv("GUNGNIR_RELATIVE_DFLASH2");
             relative_block        = assist_block && (!relative || !std::strcmp(relative, "1"));
         }
+        if (cfg.prefix_cache) {
+            if (cfg.parallel != 1 || !slots[0].mtp_h || cfg.kv_q8 || cfg.capacity <= 4096) {
+                throw std::invalid_argument("prefix cache requires single-slot Qwen4 M4, FP16 KV and context >4096");
+            }
+            const auto before = allocated_bytes;
+            checkpoint.data   = alloc<uint8_t>(transfer_prefix(prefill_ub, false));
+            memory.histories += allocated_bytes - before;
+        }
         // Install the exact greedy screen only after all required allocations.
         // Failure to fit this optional cache must leave dense dispatch intact.
         const bool wide_screen = predictors >= 2 && dec >= 8;
@@ -4320,10 +4328,72 @@ struct Qwen4Engine::Impl {
         return std::min(remaining, prefill_ub);
     }
 
+    struct {
+        uint8_t *            data = nullptr;
+        std::string          session;
+        std::vector<int32_t> ids;
+        int                  pooled[41]{};
+        bool                 warmed = false;
+    } checkpoint;
+
+    // The same walk sizes, saves and restores the first non-final chunk.
+    // Reset has cleared deferred decode rings. MTP trails the trunk by one.
+    size_t transfer_prefix(int rows, bool restore) {
+        auto & seq   = slots[0];
+        size_t bytes = 0;
+        auto   copy  = [&](auto * ptr, size_t count) {
+            size_t n = count * sizeof(*ptr);
+            if (checkpoint.data && n) {
+                void * bank = checkpoint.data + bytes;
+                void * live = ptr;
+                hip_check(
+                    hipMemcpyAsync(restore ? live : bank, restore ? bank : live, n, hipMemcpyDeviceToDevice, stream),
+                    "prefix checkpoint");
+            }
+            bytes += n;
+        };
+        copy(seq.gdn_state_bank, size_t(kGdnLayers) * kGdnStateLayerFloats);
+        copy(seq.conv_hist_bank, size_t(kGdnLayers) * kConvHistLayerFloats);
+        if (has_ple) {
+            copy(seq.ple_conv_hist, 9 * kHCDim);
+        }
+        copy(seq.mtp_h, kHCDim);
+        for (int i = 0; i <= n_layers; ++i) {
+            const bool mtp = i == n_layers;
+            auto &     st  = mtp ? seq.mtp_state : seq.states[i];
+            if (!st.is_attn) {
+                continue;
+            }
+            const size_t len = rows - int(mtp);
+            // K and V are head-major with a full capacity stride.
+            for (auto * base : { st.kc, st.vc }) {
+                for (int h = 0; h < 2; ++h) {
+                    copy(static_cast<__half *>(base) + size_t(h) * cfg.capacity * 256, len * 256);
+                }
+            }
+            copy(st.idx_k_cache, len * kIdxDim);
+            if (restore) {
+                st.pooled_blks = checkpoint.pooled[i];
+            } else {
+                checkpoint.pooled[i] = st.pooled_blks;
+            }
+            copy(st.idx_k_blk, (checkpoint.data ? size_t(st.pooled_blks) : len / kQSARatio) * kIdxDim);
+        }
+        if (restore) {
+            seq.mtp_pos = rows - 1;
+        }
+        if (draft.bank && (!checkpoint.data || checkpoint.warmed)) {
+            copy(draft.ring, 5 * 2048 * 512);
+        }
+        return bytes;
+    }
+
     int32_t run_prefill_all(const std::vector<int32_t> & prompt,
                             bool                         fill_mtp     = false,
                             int *                        last_row_out = nullptr,
-                            bool                         fill_draft   = false) {
+                            bool                         fill_draft   = false,
+                            const std::string &          session      = {},
+                            int *                        cached       = nullptr) {
         reset();
         const int n = int(prompt.size());
         if (n <= 0 || n >= cfg.capacity) {
@@ -4331,11 +4401,32 @@ struct Qwen4Engine::Impl {
         }
         slots[0].token_history = prompt;
         int last_cnt           = 0;
-        for (int off = 0; off < n;) {
+        const int  first              = chunk_rows(n);
+        const bool eligible           = checkpoint.data && fill_mtp && !session.empty() && first < n;
+        const bool warm               = fill_draft && first > n - 2048;
+        const bool hit                = eligible && session == checkpoint.session && (!warm || checkpoint.warmed) &&
+                         checkpoint.ids.size() == size_t(first) &&
+                         std::equal(checkpoint.ids.begin(), checkpoint.ids.end(), prompt.begin());
+        // Publish only after the stream completes. A failed save cannot be reused.
+        if (eligible) {
+            checkpoint.session.clear();
+        }
+        if (hit) {
+            transfer_prefix(first, true);
+        }
+        if (cached) {
+            *cached = hit ? first : 0;
+        }
+        for (int off = hit ? first : 0; off < n;) {
             const int cnt = chunk_rows(n - off);
             prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
             if (fill_draft && off + cnt > n - 2048) {
                 warm_draft(off, cnt);
+            }
+            if (eligible && off == 0) {
+                checkpoint.warmed = warm;
+                checkpoint.ids.assign(prompt.begin(), prompt.begin() + first);
+                transfer_prefix(first, false);
             }
             last_cnt = cnt;
             off += cnt;
@@ -4348,6 +4439,9 @@ struct Qwen4Engine::Impl {
         hip_check(hipMemcpyAsync(&first_tok, d_argmax + row, sizeof(int32_t), hipMemcpyDeviceToHost, stream),
                   "first tok d2h");
         hip_check(hipStreamSynchronize(stream), "prefill sync");
+        if (eligible) {
+            checkpoint.session = session;
+        }
         return first_tok;
     }
 
@@ -4896,9 +4990,11 @@ void Qwen4Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int
     e.commit_spec_state(spans, span_committed, count);
 }
 
-std::vector<float> Qwen4Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {
+std::vector<float> Qwen4Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens,
+                                                 const std::string &          session) {
     int row = 0;
-    (void) impl_->run_prefill_all(prompt_tokens, false, &row);
+    (void) impl_->run_prefill_all(prompt_tokens, !session.empty(), &row,
+                                  impl_->draft.bank && prompt_tokens.size() < 8192 && !session.empty(), session);
     std::vector<float> out(size_t(impl_->vocab));
     hip_check(hipMemcpy(out.data(), impl_->d_logits + size_t(row) * impl_->vocab, out.size() * sizeof(float),
                         hipMemcpyDeviceToHost),
@@ -4961,7 +5057,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                                            int                          max_tokens,
                                            int                          draft_depth,
                                            bool                         ignore_eos,
-                                           const TokenCallback &        on_token) {
+                                           const TokenCallback &        on_token,
+                                           const std::string &          session) {
     if (draft_depth < 0 || draft_depth > (impl_->draft.bank ? 7 : 3) || (impl_->draft.bank && draft_depth < 4)) {
         throw std::invalid_argument("Expected MTP depth 0..3 or DFlash2 depth 4..7");
     }
@@ -4979,11 +5076,12 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     }
     const auto t0        = Clock::now();
     int        logit_row = 0;
-    int32_t    token     = impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row, use_block);
+    int32_t    token =
+        impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row, use_block, session, &res.cached_tokens);
     const auto t_first   = Clock::now();
     res.prefill_ms       = elapsed_ms(t0, t_first);
     res.ttft_ms          = res.prefill_ms;
-    res.prefill_tps      = (res.prefill_ms > 0.0) ? (1000.0 * res.prompt_tokens / res.prefill_ms) : 0.0;
+    res.prefill_tps = res.prefill_ms > 0.0 ? 1000.0 * (res.prompt_tokens - res.cached_tokens) / res.prefill_ms : 0.0;
 
     res.tokens.reserve(size_t(max_tokens));
     res.tokens.push_back(token);
@@ -5152,6 +5250,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     // Include the last asynchronous rollback and cache updates in request
     // timing without adding a synchronization between speculative cycles.
     hip_check(hipStreamSynchronize(impl_->stream), "speculative generation completion");
+    if (cancelled && !session.empty() && session == impl_->checkpoint.session) {
+        impl_->checkpoint.session.clear();
+    }
     const auto t_end = Clock::now();
     res.total_ms     = elapsed_ms(t0, t_end);
     res.decode_ms    = elapsed_ms(t_first, t_end);

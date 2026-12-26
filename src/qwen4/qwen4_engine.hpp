@@ -65,9 +65,10 @@ class Qwen4Engine {
                                   int                          max_tokens,
                                   int                          draft_depth = 3,
                                   bool                         ignore_eos  = false,
-                                  const TokenCallback &        on_token    = {});
+                                  const TokenCallback &        on_token    = {},
+                                  const std::string &          session     = {});
 
-    std::vector<float> eval_last_logits(const std::vector<int32_t> & prompt_tokens);
+    std::vector<float> eval_last_logits(const std::vector<int32_t> & prompt_tokens, const std::string & session = {});
 
   private:
     friend class ::gungnir::Engine;

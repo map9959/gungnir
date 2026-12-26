@@ -1119,9 +1119,9 @@ void Engine::batch_speculate_multi(const SpecRequest * reqs, int count, int * ou
     }
 }
 
-std::vector<float> Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens) {
+std::vector<float> Engine::eval_last_logits(const std::vector<int32_t> & prompt_tokens, const std::string & session) {
     if (impl_->qwen4) {
-        return impl_->qwen4->eval_last_logits(prompt_tokens);
+        return impl_->qwen4->eval_last_logits(prompt_tokens, session);
     }
     impl_->reset_state();
     impl_->run_prefill(prompt_tokens, nullptr);
@@ -1205,9 +1205,10 @@ GenerationResult Engine::generate_m4(const std::vector<int32_t> & prompt_tokens,
                                      int                          max_tokens,
                                      int                          draft_depth,
                                      bool                         ignore_eos,
-                                     const TokenCallback &        on_token) {
+                                     const TokenCallback &        on_token,
+                                     const std::string &          session) {
     if (impl_->qwen4) {
-        return impl_->qwen4->generate_mtp(prompt_tokens, max_tokens, draft_depth, ignore_eos, on_token);
+        return impl_->qwen4->generate_mtp(prompt_tokens, max_tokens, draft_depth, ignore_eos, on_token, session);
     }
     if (!impl_->mtp_ready) {
         throw std::runtime_error("MTP is not enabled or blk.40 is absent from this GGUF");
