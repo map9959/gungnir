@@ -213,6 +213,24 @@ Both table legs beat both controls. The coding ranges overlap,
 and the slower first control accounts for much of the pooled gain.
 The new prompts have no corresponding Loom measurements.
 
+Finally repeat the 50-prompt panel in ABBA order with fresh servers.
+All 200 responses reached 512 tokens.
+
+| HTTP tok/s | A1 | B1 | B2 | A2 | Pooled A → B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Whole panel | 107.97 | 108.19 | 108.33 | 108.04 | 108.01 → 108.26 | +0.24% |
+| Code | 126.57 | 127.32 | 127.32 | 126.57 | 126.57 → 127.32 | +0.60% |
+| Tables | 181.84 | 184.04 | 184.44 | 181.79 | 181.82 → 184.24 | +1.33% |
+| Structured records | 156.57 | 157.39 | 158.20 | 156.97 | 156.77 → 157.80 | +0.66% |
+
+Keep the automatic screen. Both candidate runs beat both controls
+on each row above. Explanations dipped 0.29% (107.99 → 107.68);
+other categories changed by −0.01% to +0.38%. These small differences
+come from two runs per arm. The earlier Loom measurements were outside
+this ABBA sequence. Neither the code nor table rate reached those
+earlier Loom rates, and the faster controls preclude attributing the
+entire change since the paired comparison to the screen.
+
 ## GUNG-561: shorter prefixes on the batch path
 
 The batch scheduler already runs 256-token chunks. Changing the

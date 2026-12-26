@@ -882,6 +882,7 @@ struct Qwen4Engine::Impl {
     float *       extension_values = nullptr;
     int32_t *     extension_ids    = nullptr;
     TargetScreen  screen{};
+    TargetScreen  block_screen{};
 
     hipStream_t    stream       = nullptr;
     hipStream_t    index_stream = nullptr;
@@ -1460,9 +1461,7 @@ struct Qwen4Engine::Impl {
         }
         // Install the exact greedy screen only after all required allocations.
         // Failure to fit this optional cache must leave dense dispatch intact.
-        const bool wide_screen = predictors >= 2 && dec >= 8;
-        if (!opt && (cfg.parallel == 1 || wide_screen) && mtp_q4_head.data && cfg.draft_vocab_limit == 65536 &&
-            vocab == 248320 && (cfg.dflash2_path.empty() || adaptive_block)) {
+        auto install_screen = [&](TargetScreen & screen, bool wide_screen) {
             const size_t bank_bytes = size_t(vocab) * (wide_screen ? kWideFilterStride : kFilterStride);
             // Count and T*T + T floats need 292 bytes at width eight.
             const size_t bytes =
@@ -1496,6 +1495,16 @@ struct Qwen4Engine::Impl {
                         static_cast<const unsigned char *>(head.data), data, vocab, vocab, 0, screen.radius);
                 }
                 hip_check(hipStreamSynchronize(stream), "prepare Qwen4 screen");
+            }
+        };
+        const bool wide_screen = predictors >= 2 && dec >= 8;
+        if (!opt && (cfg.parallel == 1 || wide_screen) && mtp_q4_head.data && cfg.draft_vocab_limit == 65536 &&
+            vocab == 248320 && (cfg.dflash2_path.empty() || adaptive_block)) {
+            install_screen(screen, wide_screen);
+            // DFlash2 uses the narrow bank for mask ranking and short passes.
+            // Only a full eight-row greedy verification needs the second layout.
+            if (draft.bank && screen.three_bit && dec >= 8) {
+                install_screen(block_screen, true);
             }
         }
         const char * adaptive = std::getenv("GUNGNIR_ADAPTIVE_DRAFT");
@@ -3356,8 +3365,9 @@ struct Qwen4Engine::Impl {
     }
 
     void target_head(int rows, bool greedy_verify = false) {
-        if (greedy_verify && screen.wide && rows == 8) {
-            screen_wide_target(screen, head, d_mixed_q8, d_mixed_d, d_logits, d_amx_val, d_amx_idx, d_argmax, stream);
+        if (greedy_verify && rows == 8 && (screen.wide || block_screen.wide)) {
+            screen_wide_target(screen.wide ? screen : block_screen, head, d_mixed_q8, d_mixed_d, d_logits, d_amx_val,
+                               d_amx_idx, d_argmax, stream);
             return;
         }
         if (greedy_verify && screen.bank.data && rows <= 4 && !screen.wide) {
