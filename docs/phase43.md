@@ -200,3 +200,27 @@ Repeat the Phase 42 comparison with the automatic scheduler on
 both sides. Separate timestamped essays from fixed prompts. Use
 the [four-prompt client](continuous-batching.md#loom-p4-and-c4-decode-workloads)
 to reproduce the latter without modifying the benchmark source.
+
+| Group | Windows/build | Baseline mean (range) tok/s | Candidate mean (range) tok/s | First text ms, A / B |
+|---|---:|---:|---:|---:|
+| Essays | 10 | 220.88 (216.89–227.77) | 220.33 (216.19–226.74) | 219.95 / 220.11 |
+| Tables | 4 | 266.19 (265.26–267.39) | 282.35 (280.88–283.53) | 299.36 / 299.65 |
+| Code | 4 | 219.56 (219.02–219.99) | 219.56 (218.86–220.05) | 220.77 / 220.93 |
+| Additional tables | 4 | 287.96 (286.87–289.18) | 308.12 (306.84–309.21) | 304.67 / 304.22 |
+| Additional code | 4 | 240.64 (239.07–241.91) | 242.50 (241.17–244.82) | 221.94 / 223.29 |
+
+**Keep the 16-row change.** The table groups gained 6.07% and 7.00%
+over Phase 42 in this comparison, with both pairs positive. The
+changing essay test did not reach 16 rows. Essay throughput per
+stream was 52.55–59.09 vs 53.06–57.66 tok/s. The aggregate ranges
+overlap and the 230 tok/s mean remains open.
+
+All 208 timed streams completed 400 tokens. Code streams had
+388–400 events with the same counts by prompt across legs. All
+servers reported 23.91 GiB at startup. No scheduler errors or
+cancellations were logged. All 6,400 native output IDs matched
+the prior references. `gungnir-batch-test "$model" --four --mtp`
+reported zero maximum KL and absolute error, infinite SNR, and
+zero AR KL after seven rejected spans. The combined engine passed
+43/43 CTests and matched 300/300 oracle tokens with zero top-k KL
+and maximum absolute difference.
