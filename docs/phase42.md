@@ -42,6 +42,56 @@ and exchanged both halves twice. Keep the native layout, integer
 dots, FP32 order, reductions and quantizer. A 5% improvement on
 the width-four Q4 work would save about 0.14 ms per pass.
 
+Disassembling the gfx1151 code objects confirmed the change. In
+both streaming Q4 kernels, static `ds_bpermute` instructions fell
+from 133 to 5 and `quad_perm` rose from 40 to 72. The adjacent
+and nonadjacent variants went from 91 and 78 `s_waitcnt` instructions
+respectively to 61 each. Both still used 223 VGPRs, 46 SGPRs,
+zero private bytes and 114 global loads. These are static counts;
+the number of executed instructions depends on expert fanout.
+The candidate passed 43/43 CTests and all 300 oracle tokens with
+zero top-k KL and maximum absolute error.
+
+Native `generate_m4`, 4,096 context, depth seven, 65,536 draft
+vocabulary, no separate warmup, ignore EOS. Use the 16 alternating
+prompts below. All 8,192 IDs per leg matched A1.
+
+| tok/s | A1 | B1 | B2 | A2 | Pooled change |
+|---|---:|---:|---:|---:|---:|
+| Code | 132.865 | 133.152 | 133.116 | 133.086 | +0.12% |
+| Tables | 195.876 | 195.839 | 195.691 | 195.583 | +0.02% |
+| Both | 158.332 | 158.523 | 158.449 | 158.392 | +0.08% |
+
+The priority queue request used 99 DFlash2 cycles in A1 and 60
+in every other leg. Total passes changed from 188 to 190. The
+other requests matched in both counts. The timing-based fallback
+therefore complicates attributing the small code difference.
+
+`gungnir-verify-width "$model" 12 --tokens` matched counts and
+tokens across ABBA for widths 1–4, 8, 12 and 16. Average the two
+warm repetitions per process. Four-slot width eight took 26.213,
+26.173, 26.207 and 26.197 ms/cycle. Width 16 took 41.007, 41.006,
+41.034 and 41.025 ms. Both paired differences changed sign.
+Leave `f7a2792` on the trial branch.
+
+### Matched verification passes
+
+On the unchanged baseline, alternate eight code and eight table
+prompts, then issue five structured records. Use the five original
+pairs from [Phase 36](phase36-prompts.txt) followed by the three
+additional pairs from the Phase 39 screen. Start fresh servers in
+Gungnir, Loom, Loom, Gungnir order. Use the Phase 41 fixed-work
+settings, a 300-token essay warmup and 512 outputs per prompt.
+
+Difference Loom's cumulative `traversals`, `draft_proposed_tokens`
+and `draft_accepted_inputs` after each response, starting with the
+warmup. Subtract one prefill traversal. Take Gungnir cycles, drafted
+and accepted counts from `--request-stats`. Require passes plus
+accepted inputs to equal 511 per sample. Divide total commitments
+and HTTP decode time by total passes separately. The resulting ms
+per pass includes proposal, verification, commit and delivery.
+Different widths and continuations can change both columns.
+
 ## GUNG-562: price four independent assisted drafts
 
 Test the [four-stream proposal budget](optimization-history.md#what-would-justify-concurrent-dflash2)
