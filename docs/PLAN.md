@@ -331,6 +331,11 @@ concurrent serving separately before qualifying changes together.
 Measure routed Q4_K verification cost and test how many tokens
 four independent assisted drafts can commit under the 16-row cap.
 
+### Phase 43 — [Verification and proposal traffic](phase43.md)
+
+Profile sustained eight-row verification, estimate the cost of
+dropping tail rows and test adaptive DFlash2 vocabulary coverage.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
