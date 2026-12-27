@@ -326,6 +326,11 @@ Pair natural answers and fixed-work throughput on the same hardware.
 Measure speculative verification, short single-slot checkpoints, and
 concurrent serving separately before qualifying changes together.
 
+### Phase 42 — [Table, code and four-stream throughput](phase42.md)
+
+Measure routed Q4_K verification cost and test how many tokens
+four independent assisted drafts can commit under the 16-row cap.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.
