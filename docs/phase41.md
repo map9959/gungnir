@@ -326,3 +326,24 @@ proposal body once and upload the current position with the mask IDs.
 This should reduce host launch work without changing any proposal
 arithmetic. Keep the optional MTP vote and selection outside capture.
 Check token IDs and cold cost as well as sustained throughput.
+
+`9221c4b` passed 43/43 CTests and the 300-token frozen oracle
+with zero top-k KL and maximum error. Run native generation in ABBA
+order, A = baseline, B = graph. Use the ten alternating code and
+table prompts from Phase 36 followed by the six from Phase 39,
+512 outputs each, ignoring EOS, resetting between prompts without
+a separate warmup. Each leg matched all 8,192 IDs from A1.
+
+| Native tok/s | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Eight code | 131.53 | 133.05 | 133.00 | 132.95 |
+| Eight tables | 194.71 | 195.74 | 195.79 | 195.33 |
+| All 16 | 157.00 | 158.42 | 158.40 | 158.21 |
+| Draft time (ms) | 7,646 | 7,644 | 7,660 | 7,645 |
+
+On the first ten, code moved 127.47→127.66 and tables
+184.06→184.57. On the last six, code moved 141.03→143.04 and
+tables 216.50→217.79. The first request took 605–606 ms of drafting
+including first use. Draft time overall did not decrease; A1 on
+the last six was unusually slow (168.99 vs 172.65 on A2). Recheck
+the apparent gain across the full HTTP workload.
