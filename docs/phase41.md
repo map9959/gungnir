@@ -91,10 +91,15 @@ bash scripts/compare_quality.sh "$panel" "$first_on" "$second_on" thinking-resul
 
 `first` and `second` in each output directory contain ID, domain,
 finish reason and pass bit. Before review, writing has score −1 and
-is excluded. Show the reviewer only `review`. After review use
-`key` (ID, 1 if swapped) to fill in the writing bits. Pipe `paste
-results/first results/second` through `"$panel" --paired` with
-Gungnir first. Use `--paired-subset` on the thinking subset.
+is excluded. Show the reviewer only `review`. Record one line per
+pair: ID, left and right four-digit binary scores in rubric order,
+then the rationale. After review, decode the private `key` (ID, 1
+if swapped) and include writing in the paired totals:
+
+```sh
+bash scripts/score_writing.sh "$panel" results rubric.txt
+bash scripts/score_writing.sh "$panel" thinking-results thinking-rubric.txt subset
+```
 
 ## Verification cost (GUNG-564)
 
