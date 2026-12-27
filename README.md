@@ -16,9 +16,13 @@ The [Phase 41 comparison](docs/phase41.md) found **158/200 vs
 151/200** passes on greedy natural answers with thinking off. The
 one-sided upper bound on Gungnir's quality deficit was 2.60 percentage
 points, within the five-point margin on this panel. Summed response
-time was 106.47 vs 102.17 seconds. On a separate 50-prompt fixed-work
-panel the engines effectively tied at 105.97 vs 105.87 tok/s.
-Gungnir trailed on code (−7.35%) and tables (−10.86%).
+time was 106.47 vs 102.17 seconds in that run.
+
+With [Phase 43 adaptive drafting](docs/phase43.md#fresh-comparison-with-loom-030),
+Gungnir decoded **109.29 vs 107.33 tok/s** on the 50-prompt fixed-work
+panel (+1.83%). It was faster on 29 prompts in both comparisons.
+Most of the time saved came from non-Latin prose. Gungnir still
+trailed on code (−4.57%) and tables (−7.80%).
 
 #### Earlier scheduling-heavy comparison
 

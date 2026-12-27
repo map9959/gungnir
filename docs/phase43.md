@@ -133,6 +133,51 @@ to 5.21 seconds. European languages fell 79.00→78.87 tok/s and
 non-Latin prose 77.773→77.765. The six faster additions change the
 mix; the 112 tok/s goal still applies to the original 50.
 
+### Fresh comparison with Loom 0.3.0
+
+Run the retained solo engine against Loom on the same device in
+Gungnir, Loom, Loom, Gungnir order. Repeat the 56 prompts and warmup,
+thinking off. Follow [Phase 42](phase42.md#matched-verification-passes)
+for proposal and pass accounting. Loom used `vision-mtp-32k` and
+29,184 MiB. Gungnir used 4,096 context and reported 24.87 GiB allocated.
+Loom's device-wide VRAM plus GTT sample peaked at 28.82 GiB. The
+measurements have different scopes.
+
+All 224 fixed samples passed. Prompt lengths matched on every
+request, and both Gungnir legs reproduced the recorded content.
+Loom may generate different text. Divide total tokens after the
+first by summed HTTP decode seconds, including delivery.
+
+| tok/s | G1 | L1 | L2 | G2 | Pooled G / L |
+|---|---:|---:|---:|---:|---:|
+| Code | 129.51 | 135.69 | 135.72 | 129.51 | 129.51 / 135.71 |
+| Reasoning | 146.75 | 148.54 | 148.35 | 146.63 | 146.69 / 148.45 |
+| Fiction | 87.95 | 89.06 | 88.93 | 87.90 | 87.92 / 88.99 |
+| Non-Latin prose | 77.83 | 71.20 | 71.12 | 77.82 | 77.83 / 71.16 |
+| Records | 160.34 | 166.06 | 165.58 | 160.32 | 160.33 / 165.82 |
+| Explanation | 108.72 | 105.81 | 105.76 | 108.96 | 108.84 / 105.79 |
+| Tables | 188.98 | 205.06 | 204.82 | 188.91 | 188.95 / 204.94 |
+| European languages | 78.98 | 75.13 | 75.10 | 78.98 | 78.98 / 75.11 |
+| Translation | 105.01 | 101.09 | 101.08 | 104.93 | 104.97 / 101.08 |
+| Planning | 101.71 | 98.00 | 97.91 | 101.68 | 101.70 / 97.96 |
+| Original 50 | 109.29 | 107.38 | 107.28 | 109.29 | 109.29 / 107.33 |
+| Additional code | 146.70 | 149.57 | 149.54 | 146.61 | 146.65 / 149.56 |
+| Additional tables | 222.62 | 230.92 | 230.96 | 222.54 | 222.58 / 230.94 |
+| All 56 | 113.96 | 112.29 | 112.20 | 113.95 | 113.95 / 112.24 |
+
+On the original 50, Gungnir won the same 29 prompts in both
+comparisons. The +1.83% pooled lead depends on workload mix.
+Non-Latin prose accounted for 6.15 of 8.55 seconds saved across
+the two runs. Removing those five prompts leaves 114.43 vs 113.75
+tok/s (+0.60%). The measured change due to the filter alone is
+the +0.77% from the preceding comparison.
+
+Code still trails by 4.57% even with fewer passes (1,602 vs 1,636):
+each pass averaged 24.63 vs 23.02 ms. Tables trail by 7.80% on
+944 vs 914 passes at 28.65 vs 27.28 ms. At unchanged yield, parity
+requires saving another 1.12 ms per code pass and 2.24 ms per table
+pass. Both additional groups also trail. Keep both tickets open.
+
 ## GUNG-562: width-16 expert locality
 
 [Phase 42](phase42.md) now reaches 16 rows regularly on concurrent
