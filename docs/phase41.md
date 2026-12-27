@@ -1,0 +1,84 @@
+# Phase 41: real-world comparison
+
+Production baseline `3c89c98`. Phase 40 only added documentation.
+Use original Q4_K_XL shards, FP16 KV, gfx1151, the existing 32 GiB
+cap and 2 GiB reserve. Keep [the 50-prompt speed test](phase36.md)
+and the [32-item regression suite](phase39.md) separate from this
+quality test. Use the old panels for development only. Do not select
+optimizations or alter grading based on the new answers.
+
+## Frozen evaluation protocol
+
+The primary panel is 200 greedy, natural-stop requests per engine,
+thinking off, 768-token maximum. Use one server at a time and include
+the model name required by each endpoint. The separate thinking check
+uses items 5, 15, …, 195 with a 2,048-token maximum. Compare the same
+items with thinking off; report separately. No prefix keys. Record
+prompt and generated counts, finish reasons and elapsed times. A
+transport error invalidates a pair; retain the failed attempt and
+repeat it after resolving the cause. A length stop fails the item.
+
+| IDs (1-based) | Domain | Grading |
+|---|---|---|
+| 1–30 | C++ generation | All 32 vectors must pass |
+| 31–50 | C++ repair | Same tests, with erroneous function in prompt |
+| 51–75 | Mathematics | Exact integer |
+| 76–95 | Logic | Exact short answer |
+| 96–120 | Structured data | Exact requested serialization |
+| 121–145 | Multilingual | Exact native-script answer or requested digits |
+| 146–165 | Retrieval | Exact tag in 200–500 records at five depths |
+| 166–180 | Conversation | Exact response to a follow-up after a fixed acknowledgement |
+| 181–200 | Writing | Blind review |
+
+Trim outer ASCII whitespace and normalize CRLF. Allow a single outer
+code fence only for C++. Compile and run each answer inside a disposable
+Linux namespace with no network, host working tree or writable host
+mount. The toolchain under `/usr` is read-only. Apply memory, output,
+process and time limits. Run only on a dedicated evaluation machine;
+namespace isolation shares the host kernel. Compiler errors, crashes
+and timeouts fail the item. Abort on sandbox setup failure. Compare
+stdout to expected results outside the sandbox.
+
+Before revealing model labels, shuffle left/right independently per
+writing item. Score each answer independently on instruction adherence
+(including the 120-word limit), coherence, factual consistency and
+specificity, one point each. Require adherence and at least three
+points. Count words by whitespace. Record rationale and flag subjective
+decisions. Do not infer a writing result from a missing review.
+
+Report both wins and losses. For the five-point non-inferiority test,
+bound P(second alone correct) from above and P(first alone correct)
+from below with exact one-sided 97.5% binomial limits. Subtract for
+a conservative one-sided 95% upper bound on the deficit. Require the
+bound below 0.05 on the complete panel. Report each domain separately.
+This inference assumes independent draws. Similar templates, fixed
+prompts and subjective grading limit generalization even on a pass.
+If inconclusive, use a fresh independent panel, without regrading
+or repeatedly adding examples until a pass.
+
+## Reproduction
+
+From the repository root on Linux with GCC, jq and bubblewrap:
+
+```sh
+g++ -std=c++17 -O2 bench/panel41.cpp -o /tmp/opencode/panel41
+panel=/tmp/opencode/panel41
+"$panel" --self-test
+"$panel" --emit >requests.jsonl
+"$panel" --thinking | sed -n '5~10p' >thinking.jsonl
+```
+
+Save each endpoint's replies as `1.json` through `200.json` in
+separate directories. Run for each `$dir`:
+
+```sh
+set -o pipefail
+for i in {1..200}; do
+  jq -ej '.choices[0] | .finish_reason, "\u0000", .message.content, "\u0000"' "$dir/$i.json" || exit 1
+done | "$panel" --grade >"$dir/scores"
+paste "$first/scores" "$second/scores" | "$panel" --paired
+```
+
+The four columns are ID, domain, finish reason and pass bit. Before
+review, writing has score −1 and is excluded. Fill in all writing
+bits after review and repeat `--paired` with Gungnir first.
