@@ -400,3 +400,19 @@ tables 216.50→217.79. The first request took 605–606 ms of drafting
 including first use. Draft time overall did not decrease; A1 on
 the last six was unusually slow (168.99 vs 172.65 on A2). Recheck
 the apparent gain across the full HTTP workload.
+
+**Reject the graph.** All 200 HTTP requests completed. The
+throughput change reversed between pairs overall, on code and on
+tables. Across each pair of legs drafting took 63.82 seconds on A
+and 64.04 seconds on B. The extra graph did not establish a saving.
+
+| HTTP tok/s | A1 | B1 | B2 | A2 | Pooled A → B |
+|---|---:|---:|---:|---:|---:|
+| All | 108.09 | 108.28 | 108.34 | 108.42 | 108.25 → 108.31 |
+| Code | 127.23 | 127.79 | 127.71 | 127.82 | 127.52 → 127.75 |
+| Tables | 184.11 | 184.42 | 184.47 | 184.54 | 184.32 → 184.44 |
+| Records | 157.89 | 157.02 | 157.20 | 157.27 | 157.58 → 157.11 |
+
+These are Gungnir-only trials. Use the earlier matched comparison
+for Loom parity. The 112 overall, 135 code and 205 table goals
+remain open.
