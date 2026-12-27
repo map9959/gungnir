@@ -868,7 +868,7 @@ template <int Type, bool Stage, bool Adjacent = false> void test_routed_gu() {
         std::memcpy(weights.data() + i, scales, sizeof(scales));
     }
     // Split one hot expert across groups, including full wide verification batches.
-    constexpr int       rows = Stage ? 16 : (Adjacent ? 8 : 7);
+    constexpr int       rows = Stage || Adjacent ? 16 : 7;
     std::vector<int8_t> x(rows * kDim);
     std::vector<float>  d(x.size() / 32);
     for (int i = 0; i < int(x.size()); ++i) {
@@ -1033,7 +1033,7 @@ void test_router() {
     float *x, *w;
     int *  y;
     check_hip(hipMalloc(&x, sizeof(input)), "router input");
-    check_hip(hipMalloc(&y, sizeof(ids)), "router IDs");
+    check_hip(hipMalloc(&y, 16 * 8 * sizeof(int)), "router IDs");
     check_hip(hipMalloc(&w, sizeof(weights)), "router weights");
     check_hip(hipMemcpy(x, input, sizeof(input), hipMemcpyHostToDevice), "router upload");
     qwen4_route_kernel<<<8, 32>>>(x, y, w);
@@ -1069,26 +1069,30 @@ void test_router() {
             }
         }
     }
-    // Experts 0..7 have eight through one consumers respectively.
-    int split_ids[64];
-    for (int i = 0; i < 64; ++i) {
-        split_ids[i] = i / 8 + i % 8 < 8 ? i % 8 : 8 + i;
-    }
-    check_hip(hipMemcpy(y, split_ids, sizeof(split_ids), hipMemcpyHostToDevice), "split IDs");
-    group_experts<<<1, 256>>>(y, 8, groups);
-    ExpertGroups split;
-    check_hip(hipMemcpy(&split, groups, sizeof(split), hipMemcpyDeviceToHost), "split groups");
-    if (split.count != 40) {
-        throw std::runtime_error("wrong split group count");
-    }
-    for (int expert = 0; expert < 4; ++expert) {
-        int j = 0;
-        while (j < split.count && split.entries[j].id != expert) {
-            ++j;
+    for (int rows : { 8, 16 }) {
+        // Expert e in [0,8) has rows-e consumers. Other IDs are singletons.
+        int split_ids[128];
+        for (int i = 0; i < rows * 8; ++i) {
+            split_ids[i] = i / 8 + i % 8 < rows ? i % 8 : 8 + i;
         }
-        if (j + 1 >= split.count || split.entries[j + 1].id != expert || split.entries[j].token_mask != 15 ||
-            split.entries[j + 1].token_mask != (1u << (4 - expert)) - 1) {
-            throw std::runtime_error("split expert groups must be adjacent and full group first");
+        check_hip(hipMemcpy(y, split_ids, rows * 8 * sizeof(int), hipMemcpyHostToDevice), "split IDs");
+        group_experts<<<1, 256>>>(y, rows, groups);
+        ExpertGroups split;
+        check_hip(hipMemcpy(&split, groups, sizeof(split), hipMemcpyDeviceToHost), "split groups");
+        if (split.count != (rows == 8 ? 40 : 56)) {
+            throw std::runtime_error("wrong split group count");
+        }
+        for (int expert = 0; expert < 8; ++expert) {
+            int j = 0;
+            while (j < split.count && split.entries[j].id != expert) {
+                ++j;
+            }
+            for (int left = rows - expert; left > 0; left -= 4, ++j) {
+                if (j >= split.count || split.entries[j].id != expert ||
+                    split.entries[j].token_mask != (1u << std::min(left, 4)) - 1) {
+                    throw std::runtime_error("split expert groups must be adjacent and full group first");
+                }
+            }
         }
     }
     check_hip(hipFree(groups), "release groups");

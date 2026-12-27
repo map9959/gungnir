@@ -2775,9 +2775,10 @@ __device__ __forceinline__ void group_rows_with_scratch(const int *    ids,
     const int  expert = active ? ids[i] : 0;
     const int  rank   = active ? atomicAdd(counts + expert, 1) : 0;
     __syncthreads();
-    // Width eight can split a popular expert across two groups. Reserve
-    // both together so consecutive grid rows reuse its projections.
-    if (rows == 8) {
+    // Reserve all groups for a popular expert together so consecutive
+    // grid rows can reuse its projections (up to four groups at width 16).
+    const bool adjacent = rows == 8 || rows == 16;
+    if (adjacent) {
         if (active && rank == 0) {
             indices[expert][0] = atomicAdd(total, (counts[expert] + 3) / 4);
         }
@@ -2789,7 +2790,7 @@ __device__ __forceinline__ void group_rows_with_scratch(const int *    ids,
         groups->count = *total;
     }
     if (active) {
-        const int index = rows == 8 ? indices[expert][0] + rank / 4 : indices[expert][rank / 4];
+        const int index = adjacent ? indices[expert][0] + rank / 4 : indices[expert][rank / 4];
         auto &    entry = groups->entries[index];
         if (rank % 4 == 0) {
             entry.id         = expert;
@@ -4237,7 +4238,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_gu_silu_quant_kernel(Matrix w_g
         auto row_index = [=](int ri) {
             return Adjacent ? wave * 4 + ri : wave + ri * 8;
         };
-        // At width eight Q5_K trades activation reuse for a smaller register
+        // Adjacent Q5_K trades activation reuse for a smaller register
         // footprint. Keep the same four adjacent rows per wave.
         constexpr bool Single       = Adjacent && Type == 13;
         constexpr int  Rows         = Single ? 1 : 4;

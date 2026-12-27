@@ -3069,8 +3069,8 @@ struct Qwen4Engine::Impl {
             }
             if (lw.exp_gate.type == lw.exp_up.type) {
                 const int entries = std::min(128, n_tokens * 8);
-                if (n_tokens == 8) {
-                    // Four-slot width eight favors adjacent rows and register reuse across both projections.
+                if (n_tokens == 8 || n_tokens == 16) {
+                    // Four-slot verification reuses registers across both projections.
                     dispatch_moe_gu_fused<2, false, true, true>(lw.exp_gate, lw.exp_up, d_mixed_q8, d_mixed_d, n_tokens,
                                                                 entries);
                 } else if (n_tokens > 8) {

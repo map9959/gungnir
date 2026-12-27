@@ -186,7 +186,7 @@ inline void launch_stream_down(Matrix               w,
                                const ExpertGroups * groups,
                                int                  tokens,
                                hipStream_t          stream) {
-    if (tokens == 8) {
+    if (tokens == 8 || tokens == 16) {
         constexpr int stripe = 32;
         stream_down<Type, stripe><<<dim3(kDim / stripe, 8 * tokens), 128, 0, stream>>>(w, q, d, out, groups);
     } else {
