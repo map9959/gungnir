@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -22,6 +23,7 @@ struct Request {
     bool                    speculative = false;
     bool                    stats       = false;
     int                     draft_depth = 0;
+    uint32_t                           first_hits  = 0;
     std::atomic<bool>       cancelled{ false };
     std::mutex              mu;
     std::condition_variable cv;
@@ -210,8 +212,23 @@ struct BatchScheduler::Impl {
                 SpecRequest spec_reqs[16]{};
                 bool        spec_keep[16]{};
                 int         n_spec    = 0;
-                const int   multi_cap = speculative >= 4 ? 1 : (speculative >= 2 ? 2 : depth);
                 const int   snapshots = engine.batch_memory().snapshot_rows;
+                // Price a full 16-row pass only for four predictable streams.
+                // Count the first proposal at either width so the signal
+                // remains comparable after switching. New jobs start cold.
+                bool        wide      = live == 4 && speculative == 4 && depth == 3 && cfg.max_batch_rows >= 16 &&
+                            snapshots >= 12 && cfg.mtp_min_prob == 0;
+                if (wide) {
+                    int hits = 0;
+                    for (int i = 0; i < count; ++i) {
+                        const int    s = ready[i];
+                        const auto & j = active[s];
+                        hits += __builtin_popcount(j->first_hits);
+                        wide &= room[s] >= 4 && j->limit - int(j->result.tokens.size()) >= 4;
+                    }
+                    wide &= hits >= 116;
+                }
+                const int   multi_cap = wide ? 3 : speculative >= 4 ? 1 : (speculative >= 2 ? 2 : depth);
                 const bool  shared    = snapshots && speculative > 1;
                 // Water-fill in rotating order. A blocked or finishing request
                 // yields its unused share before the next depth is considered.
@@ -222,7 +239,7 @@ struct BatchScheduler::Impl {
                         for (int i = 0; i < count && budget; ++i) {
                             const int    s = ready[i];
                             const auto & j = active[s];
-                            if (j->speculative && d <= j->draft_depth && d < room[s] &&
+                            if (j->speculative && (wide || d <= j->draft_depth) && d < room[s] &&
                                 d < j->limit - int(j->result.tokens.size())) {
                                 ++drafts[s];
                                 --budget;
@@ -240,8 +257,8 @@ struct BatchScheduler::Impl {
                         const int  share     = shared ? drafts[s] :
                                                keep   ? std::min(multi_cap, (spare + speculative - 1) / speculative) :
                                                         0;
-                        const int  requested = std::min(
-                            { 1 + std::min(share, j->draft_depth), room[s], j->limit - int(j->result.tokens.size()) });
+                        const int  requested = std::min({ 1 + (wide ? share : std::min(share, j->draft_depth)), room[s],
+                                                          j->limit - int(j->result.tokens.size()) });
                         spare -= requested - 1;
                         --speculative;
                         spec_reqs[n_spec] = { s, j->pending, j->cursor, requested };
@@ -283,6 +300,7 @@ struct BatchScheduler::Impl {
                         j->cursor += n;
                         j->speculative = spec_keep[idx];
                         if (live > 1 && width > 1) {
+                            j->first_hits = (j->first_hits << 1) | unsigned(n > 1);
                             if (n == width) {
                                 j->draft_depth = std::min(depth, j->draft_depth + 1);
                             } else {
