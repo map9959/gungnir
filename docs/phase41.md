@@ -7,6 +7,13 @@ and the [32-item regression suite](phase39.md) separate from this
 quality test. Use the old panels for development only. Do not select
 optimizations or alter grading based on the new answers.
 
+**Decision:** The primary quality panel met the five-point margin.
+The matched runs did not establish faster general serving. Keep the
+existing automatic speculation and scheduler defaults. Retain the
+opt-in exact checkpoints and the Qwen4 thinking response fix. The
+independent FP32 gate, code and table parity, 112 tok/s overall and
+230 tok/s four-stream targets remain open.
+
 ## Frozen evaluation protocol
 
 The primary panel is 200 greedy, natural-stop requests per engine,

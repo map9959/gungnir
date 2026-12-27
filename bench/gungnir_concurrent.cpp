@@ -833,7 +833,9 @@ bool retries(const Options & opts) {
         req.padding = (target - warm.prompt) % 7;
         for (int rep = 0; rep < opts.reps; ++rep) {
             std::string       reference;
-            const std::string key = std::to_string(rep);
+            // Adjacent sizes share thousands of IDs. Keep the save leg cold
+            // even when there is only one repetition per size.
+            const std::string key = std::to_string(target) + "a" + std::to_string(rep);
             for (int leg : { 0, 1, 2, 3, 4 }) {
                 req.session = leg == 0 || leg == 4 ? "" : std::string(32 - key.size(), '0') + key;
                 Stream      s;

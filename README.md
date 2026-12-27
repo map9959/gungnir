@@ -12,6 +12,16 @@ for Strix Halo bandwidth math and empirical findings.
 
 ### Qwen4 vs. Loom 0.3.0
 
+The [Phase 41 comparison](docs/phase41.md) found **158/200 vs
+151/200** passes on greedy natural answers with thinking off. The
+one-sided upper bound on Gungnir's quality deficit was 2.60 percentage
+points, within the five-point margin on this panel. Summed response
+time was 106.47 vs 102.17 seconds. On a separate 50-prompt fixed-work
+panel the engines effectively tied at 105.97 vs 105.87 tok/s.
+Gungnir trailed on code (−7.35%) and tables (−10.86%).
+
+#### Earlier scheduling-heavy comparison
+
 Across [16 prompts](docs/phase34-prompts.txt), Gungnir decoded
 **115.47 tok/s** and [Loom](https://loom-fun.dev/models.html?baseline=best#Qwen4-35B-A3B-UD-Q4_K_XL)
 114.79 on the same Strix Halo with the original `Qwen4-35B-A3B-UD-Q4_K_XL`
