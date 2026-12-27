@@ -7355,9 +7355,16 @@ __device__ inline void pack_filter_group(unsigned char * dst,
 }
 
 template <int T>
-__global__ void filter_scores(const unsigned char * bank, const int8_t * q, const float * d, float * out, int rows) {
+__global__ void filter_scores(const unsigned char * bank,
+                              const int8_t *        q,
+                              const float *         d,
+                              float *               out,
+                              int                   rows,
+                              int                   prefix = 0,
+                              int                   tail   = 0) {
     int       lane  = threadIdx.x % 32;
-    const int first = (blockIdx.x * 4 + threadIdx.x / 32) * 8;
+    const int offset = (blockIdx.x * 4 + threadIdx.x / 32) * 8;
+    const int first  = offset < prefix ? offset : offset + tail - prefix;
     unsigned  x[T][2][8];
     float     dx[T][2];
     int       off[T][2];

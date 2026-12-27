@@ -128,6 +128,19 @@ class DraftCoverage {
     }
 };
 
+// Restrict only the proposal filter after a run of covered tokens.
+// Keep the last 2,048-ID partition containing all control tokens.
+inline constexpr int kBlockPrefix = 98304;
+inline constexpr int kBlockTail   = 247808;
+
+inline bool covered_block(const std::vector<int32_t> & output) {
+    if (output.size() < 16) {
+        return false;
+    }
+    const auto first = output.end() - std::min<size_t>(output.size(), 32);
+    return std::none_of(first, output.end(), [](int id) { return id >= kBlockPrefix && id < kBlockTail; });
+}
+
 // Match a generated suffix (including the pending anchor) against the prompt.
 // Require agreement on the entire proposed span; a repeated heading alone
 // cannot disambiguate two different continuations.

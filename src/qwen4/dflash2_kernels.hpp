@@ -152,10 +152,17 @@ __global__ void attention(const float *  q,
 
 // Each partition retains sixteen candidates. Reusing the same reduction on
 // the union yields an exact top-16 with deterministic token-ID tie breaks.
-template <bool Final> __global__ void top16(const float * logits, int vocab, int * partial, int * ids) {
+template <bool Final>
+__global__ void top16(const float * logits, int vocab, int * partial, int * ids, int prefix = 0, int tail = 0) {
     const int t = threadIdx.x, row = blockIdx.y;
     logits += row * vocab;
     partial += row * 128 * 16;
+    if (!Final && int(blockIdx.x) * 2048 >= prefix && int(blockIdx.x) * 2048 < tail) {
+        if (t < 16) {
+            partial[blockIdx.x * 16 + t] = vocab;
+        }
+        return;
+    }
     int   local[8];
     float scores[8];
     for (int i = 0; i < 8; ++i) {

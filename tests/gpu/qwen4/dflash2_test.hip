@@ -193,6 +193,26 @@ void test_selector() {
     if (logits.host != expected) {
         throw std::runtime_error("masked Q6_K score placement");
     }
+    // A skipped partition can still contain the preceding pass's winner.
+    for (int r = 0; r < 7; ++r) {
+        logits.host[r * n + 98304] = 1.e8f;
+        logits.host[r * n + n - 1] = 1.e7f;
+    }
+    logits.upload();
+    top16<false><<<dim3(128, 7), 256>>>(logits.ptr, n, partial.ptr, ids.ptr, 98304, 247808);
+    top16<true><<<dim3(1, 7), 256>>>(logits.ptr, n, partial.ptr, ids.ptr);
+    ids.read();
+    partial.read();
+    for (int r = 0; r < 7; ++r) {
+        if (ids.host[r * 16] != n - 1) {
+            throw std::runtime_error("control partition lost");
+        }
+        for (int i = 48 * 16; i < 121 * 16; ++i) {
+            if (partial.host[r * kMaskCandidates + i] != n) {
+                throw std::runtime_error("stale proposal ID");
+            }
+        }
+    }
 }
 }  // namespace
 

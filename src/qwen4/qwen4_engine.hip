@@ -1830,7 +1830,7 @@ struct Qwen4Engine::Impl {
         hip_check(hipGraphLaunch(assist_exec, stream), "assist launch");
     }
 
-    int propose(int pos, int * batch, int limit, bool adaptive) {
+    int propose(int pos, int * batch, int limit, bool adaptive, bool covered) {
         auto & d = draft;
         std::fill(batch + 1, batch + 8, 248077);
         hip_check(hipMemcpyAsync(d_tokens, batch, 8 * sizeof(int), hipMemcpyHostToDevice, stream), "DFlash2 anchor");
@@ -1868,13 +1868,15 @@ struct Qwen4Engine::Impl {
         // The solo screen bank is optional. Use it only for proposals;
         // the target's exact screen and dense export paths are unchanged.
         const bool compact = adaptive && compact_block && screen.three_bit && screen.bank.data && vocab == 248320;
+        const int prefix = compact && covered ? kBlockPrefix : 0;
+        const int tail   = compact && covered ? kBlockTail : 0;
         if (compact) {
-            filter_scores<7><<<(vocab + 31) / 32, 128, 0, stream>>>(
-                static_cast<const unsigned char *>(screen.bank.data), d.quant, d.scale, d.logits, vocab);
+            filter_scores<7><<<(vocab - tail + prefix + 31) / 32, 128, 0, stream>>>(
+                static_cast<const unsigned char *>(screen.bank.data), d.quant, d.scale, d.logits, vocab, prefix, tail);
         } else {
             project_dense(head, d.quant, d.scale, d.logits, 7);
         }
-        df2::top16<false><<<dim3(128, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids);
+        df2::top16<false><<<dim3(128, 7), 256, 0, stream>>>(d.logits, vocab, d.partial, d.ids, prefix, tail);
         if (compact) {
             // Reuse the dead FFN gate and the eighth logit row. Q6_K
             // evaluates every gathered row against all seven masks.
@@ -5229,7 +5231,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const bool copied = !block_cycle && impl_->cfg.mtp_min_prob == 0 && impl_->cfg.draft_vocab_limit == 65536 &&
                                 prompt_draft(seq.token_history, res.prompt_tokens, token, req_depth, batch + 1);
             if (use_block && req_depth > 0) {
-                depth = impl_->propose(pos, batch, req_depth, trim_block);
+                depth = impl_->propose(pos, batch, req_depth, trim_block, covered_block(res.tokens));
             } else if (req_depth > 0 && !copied) {
                 const int limit =
                     impl_->draft_extension.data ? coverage.prefix(res.tokens) : impl_->cfg.draft_vocab_limit;
