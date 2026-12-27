@@ -190,14 +190,34 @@ delivered 400/400 events. The last 20 requests per server accepted
 |---|---:|---:|---:|---:|---:|
 | G1 | 225.06 | 221.37 | 217.07 | 221.93 | 220.75 |
 | G2 | 215.98 | 221.42 | 219.50 | 219.81 | 222.95 |
+| Loom 1 | 222.21 | 214.91 | 221.94 | 224.55 | 223.95 |
+| Loom 2 | 215.56 | 218.00 | 221.41 | 214.03 | 217.75 |
 
-Mean steady throughput was 220.58 tok/s (sample SD 2.67), below
+Gungnir mean steady throughput was 220.58 tok/s (sample SD 2.67), below
 230. Individual streams ranged from 52.26 to 56.67 tok/s. One
 stream in each window received first text in 91–93 ms, the other
 three in 258–264 ms. Test whether a bounded idle wait can share the
 first prefill and reduce that disparity. The server allocated 23.91
 GiB; 604 device samples including warmup averaged 86.27 W and
 peaked at 25.26 GiB VRAM plus GTT.
+
+Loom averaged 219.43 tok/s (sample SD 3.86) on two later servers
+with the same client and full preset. Individual rates ranged
+52.50–61.20 tok/s. All four streams received first text in
+120–125 ms. Peak sampled VRAM plus GTT was 29.65 GiB. Exclude a
+startup returning an empty reply before warmup; retry under the
+same limits. The 0.53% Gungnir advantage is smaller than the
+variation between windows. Loom can combine tokens in one event;
+the overlap calculation apportions tokens across events.
+
+### Batching experiments
+
+In `7f83b69`, delay idle admission up to 300 µs for short prompts.
+The four-slot scheduler passed stalled reader, cancellation and
+reuse tests. On 20 valid windows (five per server, ABBA), mean
+steady throughput moved 221.15→222.59 tok/s but changed sign
+between pairs. Mean first text moved 220.40→220.98 ms; the first
+request still ran separately. Reject the unconditional wait.
 
 ### Bursts and disconnects
 
