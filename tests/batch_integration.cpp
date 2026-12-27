@@ -779,7 +779,7 @@ int main(int argc, char ** argv) try {
                      "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--four|--wide] "
                      "[--mtp] [--long] [--scheduler] [--check-reserve] [--check-dispatch] "
                      "[--prefill-bounds|--prefill-fallback|--prefill-tails]\n"
-                     "  --prefill-bounds --long: paired spans at 2048 and 3840 total rows\n",
+                     "  --prefill-bounds --long: paired spans at 1024, 2048 and 3840 total rows\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
     }
@@ -853,9 +853,9 @@ int main(int argc, char ** argv) try {
             // continuation. Exercise packing with the smallest eligible arena.
             cfg.capacity           = 4096;
             cfg.parallel           = 2;
-            for (int chunk : { 1024, 1920 }) {
+            for (int chunk : { 512, 1024, 1920 }) {
                 cfg.prefill_chunk      = chunk;
-                cfg.prefill_block_rows = chunk == 1024 ? 2048 : 4096;
+                cfg.prefill_block_rows = chunk == 1920 ? 4096 : 2 * chunk;
                 cfg.speculative_slots  = cfg.parallel;
                 Engine engine(cfg);
                 prefill_bounds(engine, false);

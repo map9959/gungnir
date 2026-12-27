@@ -797,7 +797,7 @@ __global__ __launch_bounds__(128) void dense_packed_64x64(const PackedK8 * w,
     }
 }
 
-inline constexpr int kPackedQ8Rows = 2048;
+inline constexpr int kPackedQ8Rows = 1024;
 
 // Requires N divisible by 128 and K divisible by 32. Scratch sizes in BF16
 // elements: N*K for the weights and tokens*K for the packed input.

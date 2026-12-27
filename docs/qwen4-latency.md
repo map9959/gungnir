@@ -41,7 +41,87 @@ The full-model
 with 4,097 tokens. Compare the first verification pass's draft and
 acceptance counts to a cold request as well as the verified IDs.
 
-Hardware checks are pending. Compare the checkpoint probe, full
-logits and continuations, then cold retrieval ABBA, the streaming
-subset and the complete natural panel. `eval_last_logits` without a
-session bypasses draft warmup, so its wall time cannot measure this change.
+`3501671` passed the checkpoint probe, 43/43 CTests and all 716
+frozen oracle tokens with zero top-k KL and maximum absolute error.
+All 24 finite logit rows and 384 continuation IDs matched the
+[prior boundary fixtures](phase43.md#gung-570-cold-retrieval-prefill).
+`eval_last_logits` without a session bypasses draft warmup, so its wall
+time cannot measure this change. In the 5,436-row baseline trace,
+2,816 wide Q8 draft kernels took 34.55 ms in the first chunk; 924
+took 11.45 ms in the remainder. Their raw fetch counts were 3.66
+and 1.20 GB respectively.
+
+**Keep the draft window change.** Repeat the [cold retrieval
+comparison](phase43.md#paired-timings) against `ec14d85`. Start
+one server per leg with 8,192 context and no prefix caching.
+All 80 answers, stop reasons and usage counts matched the frozen
+responses. Each leg used 35 decode cycles and allocated 24.97 GiB.
+
+| HTTP seconds | A1 | B1 | B2 | A2 | Mean change |
+|---|---:|---:|---:|---:|---:|
+| 2,134–2,136 | 3.811 | 3.707 | 3.699 | 3.702 | −1.42% |
+| 3,234–3,236 | 5.314 | 5.220 | 5.220 | 5.287 | −1.52% |
+| 4,334–4,336 | 7.209 | 7.055 | 7.052 | 7.183 | −1.98% |
+| 5,434–5,436 | 9.161 | 8.936 | 8.918 | 9.127 | −2.37% |
+| All 20 | 25.495 | 24.918 | 24.890 | 25.299 | −1.94% |
+
+Mean summed HTTP time fell from 25.397 to 24.904 seconds.
+Internal prefill fell from 24.273 to 23.799 seconds. Eighteen
+prompts were faster in both pairs. The shortest group's improvement
+was concentrated in A1/B1. These are complete retrieval responses,
+separate from time to first text on the full streaming subset.
+
+## Packed projections for the second chunk
+
+At 5,436 tokens the baseline trace and `FETCH_SIZE` collection
+matched 11,752 dispatches by ID, name and grid. The 4,096-row chunk
+spent 129.28 ms on the 40 packed wide input projections and 100.42 ms
+on 38 fused routed HC updates. The 1,340-row remainder spent 55.25 ms
+on wide inputs, 38.31 ms in 80 HC combines, 12.15 ms combining expert
+outputs and 49.91 ms in HC projections and gates. Try the packed path
+from 1,024 rows, preserving the exact chunk split. A 15% saving across
+these four groups would recover 23 ms per affected request. Use the
+consumed QKV rows past the block output for expanded GDN weights
+when the Z allocation alone would be too small.
+
+The trial passed 43/43 CTests, 716/716 frozen IDs with zero top-k KL
+and maximum absolute error, and paired spans at 1,024, 2,048 and
+3,840 total rows with and without MTP. Compare to `ec14d85` with and
+without DFlash2 on 1,023, 1,024, 1,025, 1,338, 1,339, 1,340, 1,536,
+2,047, 2,048, 5,119, 5,120, 5,436 and 6,143 tokens. All 26 complete
+logit rows matched exactly and were finite. All 416 continuation
+IDs matched. No chunk boundary, expert tile or persistent weight changed.
+
+**Keep packed prefill from 1,024 rows.** Repeat the retrieval test
+against `3501671`. Only the five longest prompts had a chunk in the
+new range. Each was faster in both comparisons by 26–36 ms.
+
+| HTTP seconds | A1 | B1 | B2 | A2 | Mean change |
+|---|---:|---:|---:|---:|---:|
+| 5,434–5,436 | 8.914 | 8.756 | 8.766 | 8.920 | −1.75% |
+| All 20 | 24.882 | 24.728 | 24.729 | 24.879 | −0.61% |
+
+Across all 20, internal prefill fell from 23.785 to 23.630 seconds.
+All 80 responses matched. Each leg again had 35 cycles and 24.97 GiB
+allocated. The 4,334–4,336 group still uses the original 238–240-row
+remainder path.
+
+## Short expert tiles
+
+At 53 input tokens the baseline kernel trace and `FETCH_SIZE` collection
+matched all 1,496 dispatches. Routed gate/up and down took 38.13 ms
+and fetched 6.78 raw GB. Just 424 assignments were spread across up
+to 256 experts. Try 32-row tiles throughout the grid at up to 256
+tokens. This reduces the per-wave accumulator count from eight fragments
+to two and the activation prefetch from four vectors to one. It can
+also cause another tile to read the same expert.
+
+**Reject.** Compare against `ec14d85` under the benchmark lock using
+synthetic shelf records, 8,192 context and DFlash2. Check full logits
+and 16-token continuations at 26 lengths from 5 to 512 before timing
+three more passes of one-token generation per leg. All rows and IDs
+matched, including three unchanged controls. The trial passed 43/43
+CTests and the 300-token oracle with zero top-k KL and maximum error.
+Mean warm prefill across the 23 affected lengths rose from 96.00 to
+97.20 ms (+1.25%). All 23 means regressed, including 78.65 to 79.34 ms
+at 53 and 140.80 to 143.45 ms at 240.

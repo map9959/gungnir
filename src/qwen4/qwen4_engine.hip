@@ -396,12 +396,14 @@ __global__ __launch_bounds__(256) void split_qkv_z_prefill_kernel(const float * 
     }
 }
 
-// At 16 or more token tiles, amortize weight conversion across the grid.
+// At eight or more token tiles, amortize weight conversion across the grid.
 // The unused merged projection has 24576 BF16 words per token, enough for
 // packed X and one 8192 x 2048 weight matrix. Z reuses both buffers.
 constexpr int kPackProjectionRows = prefill_fast::kPackedQ8Rows;
-// The GDN output projection reuses Z for a 4096 x 2048 BF16 matrix.
-static_assert(kPackProjectionRows * 4096 * sizeof(float) >= 4096 * kDim * sizeof(uint16_t));
+static_assert(kPackProjectionRows * (24576 - kDim) >= 8192 * kDim);
+// After the scan or attention, the split QKV tail can hold both the
+// 4096-wide packed input and one 4096 x 2048 BF16 output projection.
+static_assert(kPackProjectionRows * ((kHCDim - kDim) * 2 - 4096) >= 4096 * kDim);
 
 void project_wide_q8(Matrix           w,
                      const uint16_t * x,
@@ -3352,9 +3354,10 @@ struct Qwen4Engine::Impl {
                                     gdn_work_fl, n_tokens, base_pos, cfg.capacity, rms_eps, stream, d_gdn_out,
                                     /*sigmoid_gate=*/true, packed);
                 if (packed && n_tokens >= kPackProjectionRows) {
-                    // The scan has consumed Z. Its storage is disjoint from
-                    // the block output, which aliases the start of QKV.
-                    prefill_fast::project_packed_q8(lw.ssm_out, d_gdn_out, reinterpret_cast<uint16_t *>(d_z_split),
+                    // Z has room for the expanded weights at 2048 rows.
+                    // In smaller arenas use the dead QKV tail past block_out.
+                    auto * scratch = prefill_ub >= 2048 ? d_z_split : d_qkv_split + prefill_ub * kDim;
+                    prefill_fast::project_packed_q8(lw.ssm_out, d_gdn_out, reinterpret_cast<uint16_t *>(scratch),
                                                     d_block_out, n_tokens, stream);
                     hip_check(hipGetLastError(), "project_packed_q8");
                 } else if (packed) {
@@ -4492,7 +4495,7 @@ struct Qwen4Engine::Impl {
             prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
             if (fill_draft) {
                 const bool save_ring = eligible && off == 0 && warm;
-                const int start = draft_warm_start(cnt, n - off - cnt, save_ring);
+                const int  start     = draft_warm_start(cnt, n - off - cnt, save_ring);
                 if (start < cnt) {
                     warm_draft(off, cnt, start);
                 }
