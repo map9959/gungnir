@@ -1,0 +1,20 @@
+181 1111 1111 Both politely decline and give two concrete replacement times.
+182 1111 0101 Left warns against direct viewing and specifies eclipse glasses. Right exceeds 120 words and suggests distance can make viewing safe.
+183 1111 1111 Both convey bustle through sounds, smells and physical sensations. I read the railings as tactile.
+184 0001 0001 Neither deduction works: sleeping does not imply hearing the impact, and the other watch changes location inconsistently. Right also runs long.
+185 1101 1101 Both give two relevant tradeoffs but overstate immediate rerouting or guaranteed operating savings.
+186 1101 1111 Both include the required times and uncertainty. Left invents normal operation of all other features.
+187 1111 1101 Both illustrate confounding. Right incorrectly makes observable correlation universal for causal relationships. I accepted a standalone example for “new”.
+188 0101 1111 Left runs long and promises no incidental costs without justification. Right gives a timed schedule with both groups teaching.
+189 1111 1111 Both connect three concrete actions to purchase, storage and leftover waste.
+190 1111 1111 Both negotiate a dated split delivery in dialogue.
+191 1101 1101 Both distinguish viewing geometry from eclipses but conflate the phase cycle with the orbital period.
+192 1101 1101 Both use neutral reporting language but invent absent staff. Right also adds a damage and injury statement.
+193 1111 1011 I read the repeated openings as loss after reunion and rejection of a changed person. Right's switch back after she leaves is abrupt.
+194 1101 1101 Both explain lookup and costs but overstate maintenance: unrelated updates need not change every index.
+195 0101 0101 Both exceed the limit and invent local staff and procedures despite practical steps.
+196 1111 1111 Both balance flexible training against lost informal learning with specific examples.
+197 1111 0111 Both offer internally consistent hypothetical replacement procedures. Right exceeds the limit by one word.
+198 1111 1111 Both imply the animal through scent, tail and household routine without naming it.
+199 1101 1101 Both give usable controlled comparisons but overstate certainty from controls or small samples.
+200 0101 0101 Both invent a weekly winding interval. Right also exceeds the word limit.

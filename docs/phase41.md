@@ -68,6 +68,57 @@ tokens with zero prompt top-k KL and maximum absolute error.
 [Phase 37](phase37.md) reports byte for byte (438 KL exceedances,
 22 different winners). The independent gate is still open.
 
+## Natural answers (GUNG-563)
+
+**The thinking-off panel passed the five-point test.** Gungnir
+scored 158/200 and Loom 151/200. With 12 Gungnir-only successes
+and five Loom-only successes the upper bound on Gungnir's deficit
+was 2.60 percentage points. This is one fixed, partly templated
+panel with a single blinded AI reviewer. It cannot establish general
+superiority or parity within each domain.
+
+| Domain | n | Gungnir | Loom | Wins | Losses | Gungnir s | Loom s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Code | 30 | 29 | 28 | 1 | 0 | 16.77 | 16.08 |
+| Repair | 20 | 15 | 15 | 0 | 0 | 12.34 | 13.52 |
+| Math | 25 | 13 | 9 | 5 | 1 | 4.89 | 5.80 |
+| Logic | 20 | 11 | 9 | 3 | 1 | 2.59 | 2.18 |
+| Structured | 25 | 21 | 23 | 0 | 2 | 3.94 | 3.55 |
+| Multilingual | 25 | 25 | 25 | 0 | 0 | 2.77 | 2.73 |
+| Retrieval | 20 | 20 | 20 | 0 | 0 | 26.57 | 23.23 |
+| Conversation | 15 | 7 | 8 | 0 | 1 | 2.18 | 1.90 |
+| Writing | 20 | 17 | 14 | 3 | 0 | 34.41 | 33.18 |
+| Total | 200 | 158 | 151 | 12 | 5 | 106.47 | 102.17 |
+
+Run the entire panel on Gungnir first (8,192 context) then Loom
+(`vision-mtp-32k`). All 400 requests returned HTTP 200 and stopped
+naturally. Prompt counts agreed pairwise (87,513 per engine).
+Gungnir generated 8,282 tokens and Loom 8,850. Summed client
+wall time including prefill was 4.2% higher for Gungnir. This
+single ordered run used non-streaming responses and unequal output
+lengths. It measures time to a complete response, separate from
+fixed-work decode speed.
+
+Automatic results alone were 141/180 vs 137/180 (9 wins, 5 losses,
+upper bound 4.05 points). Both failed some items despite correct
+underlying values: e.g. bold digits on 68 and 166, capitalized
+answers on 82 and 84. Both also gave incorrect values on 66 and 86.
+Keep exact grading. The [blinded rubric](phase41-writing.txt)
+was recorded before decoding sides. Loom was on the left at IDs
+181, 184, 185, 188–190, 195, 198 and 200. Writing differences
+were 182, 188 and 197, all over the word limit for Loom.
+
+### Thinking trial
+
+The original server decoded with special tokens removed, dropping
+the boundary between reasoning and the final answer. Gungnir failed
+all 18 automatic items with that combined field; Loom passed 13.
+Both passed 15/18 on these same items with thinking off. All 20
+requests per server stopped naturally (9,824 input tokens each;
+4,678 vs 3,277 generated; 38.04 vs 26.50 seconds). Exclude the two
+mixed-field writing pairs from review. Preserve these measurements
+separately from a corrected server run. Do not edit the answers.
+
 ## Fixed work (GUNG-568, GUNG-559, GUNG-560)
 
 Repeat [Phase 39](phase39.md) in Gungnir, Loom, Loom, Gungnir
