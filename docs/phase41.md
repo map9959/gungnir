@@ -68,6 +68,47 @@ tokens with zero prompt top-k KL and maximum absolute error.
 [Phase 37](phase37.md) reports byte for byte (438 KL exceedances,
 22 different winners). The independent gate is still open.
 
+## Fixed work (GUNG-568, GUNG-559, GUNG-560)
+
+Repeat [Phase 39](phase39.md) in Gungnir, Loom, Loom, Gungnir
+order. Warm each fresh server and issue the same 50 prompts in
+order. Gungnir used 4,096 context and automatic DFlash2. Loom used
+`vision-mtp-32k` with a 29,184 MiB budget. All 200 requests
+generated 512 tokens without a cache hit or retry. Prompt counts
+agreed throughout; lengths alone cannot establish token identity.
+Divide 511 commitments per sample by summed HTTP decode seconds.
+The last two columns pool both legs of each engine.
+
+| tok/s | G1 | L1 | L2 | G2 | Gungnir | Loom |
+|---|---:|---:|---:|---:|---:|---:|
+| Code | 121.68 | 132.65 | 134.96 | 126.32 | 123.96 | 133.80 |
+| Reasoning | 139.19 | 146.14 | 147.81 | 142.24 | 140.70 | 146.97 |
+| Fiction | 84.77 | 86.66 | 88.58 | 86.58 | 85.67 | 87.61 |
+| Non-Latin prose | 75.33 | 69.38 | 70.68 | 76.87 | 76.09 | 70.03 |
+| Records | 153.84 | 163.84 | 165.56 | 154.56 | 154.20 | 164.70 |
+| Explanation | 104.56 | 103.41 | 105.27 | 106.10 | 105.33 | 104.33 |
+| Tables | 179.65 | 203.12 | 204.24 | 183.51 | 181.56 | 203.68 |
+| European languages | 76.40 | 73.11 | 74.74 | 78.08 | 77.23 | 73.91 |
+| Translation | 100.48 | 98.70 | 100.50 | 102.97 | 101.71 | 99.59 |
+| Planning | 97.87 | 95.78 | 97.54 | 99.94 | 98.89 | 96.65 |
+| All | 104.86 | 104.95 | 106.80 | 107.10 | 105.97 | 105.87 |
+
+Gungnir was faster on 27 of 50 prompts. The overall difference
+(+0.09%) changed sign between paired runs. Code (−7.35%), tables
+(−10.86%) and records (−6.37%) trailed in both. Gungnir allocated
+24.87 GiB. Loom's device-wide sampled VRAM plus GTT peaked at
+28.82 GiB; this includes other allocations.
+
+| Gungnir totals | Accepted / drafted | Cycles | Draft s | Verify s |
+|---|---:|---:|---:|---:|
+| Code | 3,470 / 5,222 | 1,640 | 5.61 | 35.47 |
+| Records | 3,868 / 4,856 | 1,242 | 4.28 | 28.75 |
+| Tables | 4,166 / 5,038 | 944 | 4.14 | 23.88 |
+
+Even eliminating half of draft time would save only 2.07 seconds
+on tables. Matching Loom requires saving about 3.06 seconds across
+these ten requests. Keep verification cost in the comparison.
+
 ## Reproduction
 
 From the repository root on Linux with GCC, jq and bubblewrap:
