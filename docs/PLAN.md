@@ -44,7 +44,23 @@ docs/
 
 ---
 
-## 3. Execution Phases
+## 3. Current Qwen4 tasks
+
+Track work individually under GUNG-557. The [last comparison](phase43.md)
+uses the original model, FP16 KV and automatic drafting on the same device.
+
+| Task | Baseline | Goal |
+|---|---|---|
+| [GUNG-571: first text](qwen4-latency.md) | 35.91 vs 32.77 s across 138 identical answers | Match or beat Loom in both streaming pairs |
+| [GUNG-559: coding](qwen4-proposals.md) | 129.51 vs 135.71 tok/s | Repeatable parity on fixed work |
+| [GUNG-560: tables](qwen4-proposals.md) | 188.95 vs 204.94 tok/s | Repeatable parity on fixed work |
+| GUNG-562: four streams | 220.33 tok/s | At least 230 tok/s mean on changing essays |
+
+Also check 112 tok/s on the original 50 prompts and complete answer
+latency on the frozen 200. Preserve the [paired quality gate](phase41.md#natural-answers-gung-563).
+The [independent FP32 check](phase40.md) remains open under GUNG-558.
+
+## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)
 - [x] Archive pre-rewrite state locally before resetting to the standalone C++/HIP v2 tree.
