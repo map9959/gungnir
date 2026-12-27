@@ -181,6 +181,35 @@ first prefill and reduce that disparity. The server allocated 23.91
 GiB; 604 device samples including warmup averaged 86.27 W and
 peaked at 25.26 GiB VRAM plus GTT.
 
+### Bursts and disconnects
+
+Use one eight-slot server with four predictors, depth three, 1,024
+context and 24.27 GiB allocated. Run four simultaneous science
+lesson bursts per client count at 192 output tokens. HTTP rates
+include prefill. This workload differs from the C4 target above.
+
+| Clients | Median HTTP tok/s | Median overlap tok/s | First text p50 / p95 ms |
+|---:|---:|---:|---:|
+| 1 | 96.08 | 100.14 | 81 / 81 |
+| 2 | 137.58 | 147.71 | 130 / 183 |
+| 4 | 217.48 | 236.46 | 235 / 237 |
+| 8 | 229.90 | 238.66 | 278 / 321 |
+
+Two rounds of ten turns per client at eight clients completed 160
+requests at 218.52 and 219.97 HTTP tok/s. Five deliberate
+disconnects all had a replacement publishing during the anchor.
+The server logged no batch errors.
+
+## Checkpoint profiling (GUNG-565)
+
+Profile a single cold 4,096-token prefill with one output and no
+warmup using `rocprofv3` and `FETCH_SIZE`. The 40 packed dense
+8,192 × 2,048 projections alone fetched 12.25 GB in 131.21 ms.
+The 38 routed HC launches fetched 6.43 GB in 100.24 ms and 24
+Q4_K BF16 gate/up launches fetched 6.51 GB in 96.87 ms. These
+are instrumented totals. Checkpoint reuse skips all three groups
+for the restored rows.
+
 ## Reproduction
 
 From the repository root on Linux with GCC, jq and bubblewrap:
