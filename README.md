@@ -15,8 +15,11 @@ for Strix Halo bandwidth math and empirical findings.
 The [Phase 41 comparison](docs/phase41.md) found **158/200 vs
 151/200** passes on greedy natural answers with thinking off. The
 one-sided upper bound on Gungnir's quality deficit was 2.60 percentage
-points, within the five-point margin on this panel. Summed response
-time was 106.47 vs 102.17 seconds in that run.
+points, within the five-point margin on this panel. Two [Phase 43
+repeats](docs/phase43.md#complete-answers) reproduced the graded answers.
+Complete responses took **104.57 vs 101.69 seconds** per panel on
+average, including prompt processing. Loom finished first on 164/200
+prompts by mean time.
 
 With [Phase 43 adaptive drafting](docs/phase43.md#fresh-comparison-with-loom-030),
 Gungnir decoded **109.29 vs 107.33 tok/s** on the 50-prompt fixed-work

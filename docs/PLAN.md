@@ -333,8 +333,9 @@ four independent assisted drafts can commit under the 16-row cap.
 
 ### Phase 43 — [Verification and proposal traffic](phase43.md)
 
-Profile sustained eight-row verification, estimate the cost of
-dropping tail rows and test adaptive DFlash2 vocabulary coverage.
+Keep adaptive DFlash2 vocabulary coverage and 16-row expert streaming.
+Repeat fixed-work decode and natural-answer comparisons with Loom.
+Investigate cold retrieval prefill below the long-prompt threshold.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

@@ -178,6 +178,42 @@ each pass averaged 24.63 vs 23.02 ms. Tables trail by 7.80% on
 requires saving another 1.12 ms per code pass and 2.24 ms per table
 pass. Both additional groups also trail. Keep both tickets open.
 
+### Complete answers
+
+Repeat the [Phase 41 quality panel](phase41.md#natural-answers-gung-563)
+in Gungnir, Loom, Loom, Gungnir order with thinking disabled. Each
+fresh server answered all 200 requests over non-streaming HTTP.
+Gungnir used 8,192 context and automatic drafting. All 800 responses
+returned HTTP 200 and reproduced their respective Phase 41 content,
+stop reason, prompt length and completion length. The original grades
+therefore still apply: 158/200 vs 151/200, with a one-sided 95% upper
+deficit bound of 2.60 percentage points. This repeats the same items
+and supplies no additional independent quality samples.
+
+Summed client seconds were 104.614, 101.722, 101.667 and 104.536.
+Including prefill and each answer's own output length (8,282 vs
+8,850 tokens per panel), **Gungnir took 2.83% longer**. Averaging
+the two runs for each prompt, Gungnir finished first on 36/200.
+It finished first in both pairs on 33, Loom on 162.
+
+| Workload | Prompts | Mean summed seconds G / L | Faster on G |
+|---|---:|---:|---:|
+| Code | 30 | 16.28 / 15.98 | 7 |
+| Repair | 20 | 12.15 / 13.48 | 3 |
+| Math | 25 | 4.84 / 5.79 | 8 |
+| Logic | 20 | 2.58 / 2.19 | 1 |
+| Structured | 25 | 3.91 / 3.55 | 0 |
+| Multilingual | 25 | 2.75 / 2.73 | 6 |
+| Retrieval | 20 | 26.57 / 23.20 | 0 |
+| Conversation | 15 | 2.15 / 1.85 | 0 |
+| Writing | 20 | 33.34 / 32.91 | 11 |
+
+Retrieval accounts for 3.37 seconds of the overall 2.88-second
+deficit. Gungnir spent 25.46 seconds on prefill for 75,708 retrieval
+input tokens and generated only 140 tokens. Even eliminating decode
+would leave Gungnir behind on retrieval. The other 180 prompts took
+78.01 vs 78.49 seconds in total, with substantial per-prompt variation.
+
 ## GUNG-562: width-16 expert locality
 
 [Phase 42](phase42.md) now reaches 16 rows regularly on concurrent
@@ -222,5 +258,6 @@ cancellations were logged. All 6,400 native output IDs matched
 the prior references. `gungnir-batch-test "$model" --four --mtp`
 reported zero maximum KL and absolute error, infinite SNR, and
 zero AR KL after seven rejected spans. The combined engine passed
-43/43 CTests and matched 300/300 oracle tokens with zero top-k KL
-and maximum absolute difference.
+43/43 CTests and matched 716/716 oracle tokens on the essay, code,
+JSON, reasoning and 16K fixtures with zero top-k KL and maximum
+absolute difference.
