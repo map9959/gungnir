@@ -80,3 +80,78 @@ Write sentinel IDs for skipped partitions so stale logits cannot
 enter the candidate merge. Preserve the per-mask Q6_K rescore,
 assisted selection, full target vocabulary and exact verification.
 Test window boundaries, stale winners and control IDs separately.
+
+### Native screen
+
+Alternate code and table prompts as in Phase 42. Depth seven, 4,096
+context, ignore EOS for 512 outputs per prompt. All 8,192 generated
+IDs per leg matched A1. The candidate passed 43/43 CTests and the
+300-token oracle with zero top-k KL and maximum absolute difference.
+
+| tok/s | A1 | B1 | B2 | A2 | Pooled change |
+|---|---:|---:|---:|---:|---:|
+| Code | 133.10 | 135.00 | 135.42 | 132.99 | +1.63% |
+| Tables | 195.77 | 199.81 | 200.31 | 195.64 | +2.23% |
+| Combined | 158.46 | 161.14 | 161.59 | 158.34 | +1.87% |
+
+Both builds took 3,778 passes across two legs. The priority queue
+request remained on DFlash2 longer in B (110 and 117 blocks vs 60
+in A), with 190 passes throughout. All other requests matched in
+passes and DFlash2 blocks. Total draft intervals fell from 15.26 to
+13.36 seconds. A CPU analysis of the earlier trace overlapped part
+of this job. Treat these timings as a screen only. Use the separate
+locked HTTP comparison for the decision.
+
+### HTTP decision
+
+**Keep the adaptive filter.** Start one fresh server per leg, context
+4,096, with request statistics and automatic drafting. Warm up on
+the usual essay, then issue all 50 [Phase 36](phase36-prompts.txt)
+requests followed by the six [Phase 39](phase39-prompts.txt) additions.
+Use the same client for both builds. Collect serialized content deltas
+in memory and save after the timed request. Each of the 224 requests
+passed the fixed-work checks (512 outputs, no cache hit, no retry).
+Every delta sequence matched A1 byte for byte. These comparisons
+do not repeat the separate natural-stop quality panel.
+
+| HTTP tok/s | A1 | B1 | B2 | A2 | Pooled A / B |
+|---|---:|---:|---:|---:|---:|
+| Original code | 127.30 | 129.48 | 129.47 | 127.42 | 127.36 / 129.47 |
+| Original tables | 184.55 | 188.93 | 188.88 | 184.40 | 184.47 / 188.90 |
+| Records | 157.78 | 159.25 | 159.91 | 157.65 | 157.72 / 159.58 |
+| Original 50 | 108.37 | 109.11 | 109.30 | 108.37 | 108.37 / 109.21 |
+| Additional code | 142.85 | 146.34 | 146.64 | 142.97 | 142.91 / 146.49 |
+| Additional tables | 217.52 | 222.28 | 222.45 | 217.61 | 217.57 / 222.37 |
+| All 56 | 112.86 | 113.77 | 113.96 | 112.87 | 112.87 / 113.86 |
+
+The candidate was faster on 45/56 prompts. The original panel gained
+0.77%, with code up 1.66% and tables up 2.40%. Original tables used
+944 total passes per build. Their draft intervals fell from 4.12 to
+3.54 seconds and verification intervals from 23.46 to 23.39 seconds.
+On code, passes rose from 1,598 to 1,602 but drafting fell from 5.88
+to 5.21 seconds. European languages fell 79.00→78.87 tok/s and
+non-Latin prose 77.773→77.765. The six faster additions change the
+mix; the 112 tok/s goal still applies to the original 50.
+
+## GUNG-562: width-16 expert locality
+
+[Phase 42](phase42.md) now reaches 16 rows regularly on concurrent
+tables. [The route census](phase21-461.md) found 19% of logical
+expert bytes repeated across split groups at 16 rows. Four-consumer
+groups from the same expert can be far apart in the grid. In the
+[Phase 30 replay](phase30.md), gate/up and down together took
+19.28 ms per 16-row pass. A 5% saving would recover 0.96 ms.
+
+Trial `743b763` applies the existing eight-row scheduling and
+streaming kernels to 16 rows. One atomic reservation per expert
+keeps up to four groups contiguous. Stream gate/up via registers
+instead of staging the activations in LDS, and use 32-row down
+stripes. Keep the original token/rank destinations, integer dot
+products and ordered FP32 reductions. Leave other widths alone.
+Extend GPU tests through 16 consumers and check that the final
+partial group follows its full groups.
+
+Repeat the Phase 42 comparison with the automatic scheduler on
+both sides. Separate timestamped essays from fixed prompts. Use
+the [four-prompt client](continuous-batching.md#loom-p4-and-c4-decode-workloads)
+to reproduce the latter without modifying the benchmark source.
