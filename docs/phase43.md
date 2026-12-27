@@ -361,3 +361,37 @@ the two-run means; the last columns show the change in elapsed time.
 | 6,144 | 1,889 / 1,812 | −4.05% | −4.42% |
 | 7,935 | 2,518 / 2,351 | −6.64% | −6.95% |
 | 7,936 | 2,333 / 2,335 | +0.08% | −0.12% |
+
+### Where identical answers take longer
+
+On the integrated engine, replay the 138 text-matched prompts in
+their original order with streaming and usage enabled. Run Gungnir,
+Loom, Loom, Gungnir. Time from the HTTP call to the first nonempty
+content delta, then from that arrival through HTTP completion.
+This includes request handling, tokenization and delivery. The
+second interval includes the stop decision, even for a one-token
+answer. Require a natural stop, reassemble the content deltas and
+compare the result and both usage counts to the frozen response.
+All 552 streams passed. Loom reported zero cached tokens; Gungnir
+omitted the count and ran without prefix caching.
+
+| Input tokens | n | First text s G / L | Remaining s G / L | Total s G / L |
+|---|---:|---:|---:|---:|
+| Up to 64 | 73 | 6.00 / 5.74 | 3.56 / 3.34 | 9.55 / 9.07 |
+| 65–2,047 | 45 | 5.37 / 4.79 | 10.71 / 10.06 | 16.08 / 14.85 |
+| 2,134–2,136 | 5 | 3.49 / 3.33 | 0.26 / 0.19 | 3.75 / 3.53 |
+| 3,234–3,236 | 5 | 5.12 / 4.68 | 0.24 / 0.23 | 5.35 / 4.91 |
+| 4,334–4,336 | 5 | 7.07 / 6.40 | 0.24 / 0.25 | 7.31 / 6.64 |
+| 5,434–5,436 | 5 | 8.87 / 7.83 | 0.32 / 0.28 | 9.19 / 8.11 |
+| Total | 138 | 35.91 / 32.77 | 15.32 / 14.34 | 51.23 / 47.11 |
+
+Average the summed seconds over two runs per engine. **First text
+accounted for 76.2% of the 4.12-second difference.** Gungnir was
+faster to first text on 2/138 and to completion on 10/138. The
+median paired first-text penalty was 5.03 ms. The ten longest
+requests contributed 1.70 seconds of first-text delay. On retrieval
+alone Gungnir reported 24.49 seconds in prefill vs 24.54 seconds
+to first text. Profile the 4,096-row chunk and its remainder
+separately before changing either schedule. The earlier
+[rechunking test](phase41.md#checkpoint-profiling-gung-565) found
+that short tails can change logits.
