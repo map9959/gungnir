@@ -477,3 +477,28 @@ and 64.04 seconds on B. The extra graph did not establish a saving.
 These are Gungnir-only trials. Use the earlier matched comparison
 for Loom parity. The 112 overall, 135 code and 205 table goals
 remain open.
+
+## Integrated qualification (GUNG-569)
+
+Build the integration tree at `156241c` from a clean archive using
+the baseline toolchain. The integrated engine passed all 43 CTests,
+300/300 oracle tokens with zero top-k KL and maximum error, both
+`gungnir-prefix-check` modes, `gungnir-prefix-cost --check` with
+the model, and the four-slot MTP scheduler test. The native boundary
+test matched all 248,320 finite logits at each of the six lengths
+and all 32 output IDs in each of 90 timed requests through 16K.
+
+The first one-repetition HTTP run reused a synthetic key across
+sizes, correctly hitting 4,096 rows on the intended cold 16K save.
+`189e73a` makes the key unique by size and repetition. The earlier
+three-repetition test already changed keys at each transition.
+Rebuild the client and repeat the gates: 43/43, 300/300 with zero
+KL and maximum error, all 30 streamed retry requests and all eight
+ordinary/streamed thinking pairs passed. The 16K second hit took
+8.03 ms to first text versus 4,980 ms on the closing bypass.
+
+The quality, throughput and bounded soak figures above were measured
+on the baseline. No changes to unkeyed thinking-off inference or
+batch scheduling were promoted. The integrated checks cover the
+changed paths; the complete quality panel and soak were not rerun
+on the integration tree.
