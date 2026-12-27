@@ -1510,6 +1510,29 @@ struct Qwen4Engine::Impl {
                 install_screen(block_screen, true);
             }
         }
+        // At 8192 and beyond generation uses MTP. Keep one more full
+        // chunk boundary without displacing the first or either screen.
+        if (checkpoint.logits && prefill_ub == 4096 && cfg.capacity > 8192) {
+            const int    rows  = std::min(16384, (cfg.capacity - 1) / 4096 * 4096);
+            const size_t bytes = transfer_prefix(rows, false, &extended) + size_t(vocab) * sizeof(float);
+            size_t       available, total;
+            hip_check(hipMemGetInfo(&available, &total), "extended checkpoint memory");
+            if ((!cfg.memory_cap_bytes ||
+                 (bytes <= cfg.memory_cap_bytes && allocated_bytes <= cfg.memory_cap_bytes - bytes)) &&
+                bytes <= available && available - bytes >= cfg.memory_reserve_bytes) {
+                auto status = hipMalloc(&extended.data, bytes);
+                if (status == hipErrorOutOfMemory) {
+                    (void) hipGetLastError();
+                    extended.data = nullptr;
+                } else {
+                    hip_check(status, "extended checkpoint");
+                    owned.push_back({ extended.data, bytes });
+                    allocated_bytes += bytes;
+                    memory.histories += bytes;
+                    extended.logits = reinterpret_cast<float *>(extended.data + bytes) - vocab;
+                }
+            }
+        }
         const char * adaptive = std::getenv("GUNGNIR_ADAPTIVE_DRAFT");
         if (adaptive && !std::strcmp(adaptive, "1") && cfg.parallel == 1 && cfg.mtp_min_prob == 0 &&
             cfg.dflash2_path.empty() && mtp_q4_head.data && cfg.draft_vocab_limit == 65536 && vocab == 248320) {
@@ -4343,7 +4366,7 @@ struct Qwen4Engine::Impl {
         return std::min(remaining, prefill_ub);
     }
 
-    struct {
+    struct Checkpoint {
         uint8_t *            data = nullptr;
         std::string          session;
         std::vector<int32_t> ids;
@@ -4352,11 +4375,12 @@ struct Qwen4Engine::Impl {
         float *              logits   = nullptr;
         bool                 complete = false;
         int32_t              seed     = -1;
-    } checkpoint;
+    } checkpoint, extended;
 
-    // The same walk sizes, saves and restores the first non-final chunk.
+    // The same walk sizes, saves and restores a prefill boundary.
     // Reset has cleared deferred decode rings. MTP trails the trunk by one.
-    size_t transfer_prefix(int rows, bool restore) {
+    size_t transfer_prefix(int rows, bool restore, Checkpoint * target = nullptr) {
+        auto & checkpoint = target ? *target : this->checkpoint;
         auto & seq   = slots[0];
         size_t bytes = 0;
         auto   copy  = [&](auto * ptr, size_t count) {
@@ -4400,7 +4424,7 @@ struct Qwen4Engine::Impl {
         if (restore) {
             seq.mtp_pos = rows - 1;
         }
-        if (draft.bank && (!checkpoint.data || checkpoint.warmed)) {
+        if (draft.bank && !target && (!checkpoint.data || checkpoint.warmed)) {
             copy(draft.ring, 5 * 2048 * 512);
         }
         return bytes;
@@ -4429,43 +4453,53 @@ struct Qwen4Engine::Impl {
         const bool hit                = eligible && session == checkpoint.session && (!warm || checkpoint.warmed) &&
                          (!complete || checkpoint.complete) && checkpoint.ids.size() == size_t(first) &&
                          std::equal(checkpoint.ids.begin(), checkpoint.ids.end(), prompt.begin());
-        // Publish only after the stream completes. A failed save cannot be reused.
+        const int  boundary = eligible && extended.data && n >= 8192 ? std::min(n / 4096 * 4096, 16384) : 0;
+        const int  saved    = int(extended.ids.size());
+        const bool long_hit = hit && saved >= 8192 && saved <= boundary && (saved < n || extended.complete) &&
+                              std::equal(extended.ids.begin(), extended.ids.end(), prompt.begin());
+        const int reused = long_hit ? saved : hit ? first : 0;
+        // Both snapshots share one session. Publish only after synchronization.
         if (eligible) {
             checkpoint.session.clear();
+            if (!long_hit) {
+                extended.ids.clear();
+            }
         }
         if (hit) {
-            transfer_prefix(first, true);
+            transfer_prefix(reused, true, long_hit ? &extended : nullptr);
         }
         if (cached) {
-            *cached = hit ? first : 0;
+            *cached = reused;
         }
-        if (hit && complete) {
-            hip_check(hipMemcpyAsync(d_logits, checkpoint.logits, size_t(vocab) * sizeof(float),
-                                     hipMemcpyDeviceToDevice, stream),
+        if (reused == n) {
+            auto & snapshot = long_hit ? extended : checkpoint;
+            hip_check(hipMemcpyAsync(d_logits, snapshot.logits, size_t(vocab) * sizeof(float), hipMemcpyDeviceToDevice,
+                                     stream),
                       "restore prompt logits");
             hip_check(hipStreamSynchronize(stream), "restore prompt");
             if (last_row_out) {
                 *last_row_out = 0;
             }
             checkpoint.session = session;
-            return checkpoint.seed;
+            return snapshot.seed;
         }
-        for (int off = hit ? first : 0; off < n;) {
+        for (int off = reused; off < n;) {
             const int cnt = chunk_rows(n - off);
             prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
             if (fill_draft && off + cnt > n - 2048) {
                 warm_draft(off, cnt);
             }
-            if (eligible && off == 0) {
-                checkpoint.warmed = warm;
-                checkpoint.complete = complete;
-                if (complete) {
-                    hip_check(hipMemcpyAsync(checkpoint.logits, d_logits, size_t(vocab) * sizeof(float),
+            if (eligible && (off == 0 || off + cnt == boundary)) {
+                auto & snapshot   = off ? extended : checkpoint;
+                snapshot.warmed   = !off && warm;
+                snapshot.complete = off + cnt == n;
+                if (snapshot.complete) {
+                    hip_check(hipMemcpyAsync(snapshot.logits, d_logits, size_t(vocab) * sizeof(float),
                                              hipMemcpyDeviceToDevice, stream),
                               "save prompt logits");
                 }
-                checkpoint.ids.assign(prompt.begin(), prompt.begin() + first);
-                transfer_prefix(first, false);
+                snapshot.ids.assign(prompt.begin(), prompt.begin() + off + cnt);
+                transfer_prefix(off + cnt, false, off ? &extended : nullptr);
             }
             last_cnt = cnt;
             off += cnt;
@@ -4481,6 +4515,9 @@ struct Qwen4Engine::Impl {
         if (eligible) {
             if (complete) {
                 checkpoint.seed = first_tok;
+            }
+            if (boundary == n) {
+                extended.seed = first_tok;
             }
             checkpoint.session = session;
         }

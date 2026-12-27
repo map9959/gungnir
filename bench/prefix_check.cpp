@@ -104,8 +104,28 @@ int main(int argc, char ** argv) try {
     }
     auto r = e.generate_m4(ids, 32, argc == 3 ? 7 : 3, true, {}, "long");
     std::cout << "long cached=" << r.cached_tokens << '\n';
-    if ((r.cached_tokens != 4096 && !(argc == 2 && r.cached_tokens == 8192)) || r.tokens != long_ref) {
+    if ((r.cached_tokens != 4096 && r.cached_tokens != 8192) || r.tokens != long_ref) {
         throw std::runtime_error("long restore mismatch");
+    }
+    if (argc == 3 && r.cached_tokens == 8192) {
+        ids.resize(8192);
+        // A non-final boundary has no distribution. Recompute the last chunk.
+        auto exact = run("", 0);
+        if (run("long", 4096) != exact || run("long", 8192) != exact ||
+            e.eval_last_logits(ids) != e.eval_last_logits(ids, "long")) {
+            throw std::runtime_error("long retry mismatch");
+        }
+        ids.push_back(all[8192]);
+        if (run("long", 8192) != run("", 0)) {
+            throw std::runtime_error("long append mismatch");
+        }
+        ids[6000] = (ids[6000] + 1) % e.vocab_size();
+        if (run("long", 4096) != run("", 0)) {
+            throw std::runtime_error("long edit mismatch");
+        }
+        run("long", 8192, true);
+        run("long", 0);
+        run("new", 0);
     }
     std::cout << "prefix replay passed\n";
     return 0;

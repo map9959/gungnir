@@ -42,6 +42,7 @@ struct Options {
     bool        single = false;
     bool        prefix = false;
     bool        batch_prefix = false;
+    bool        retries      = false;
 };
 
 std::string escape(std::string_view text) {
@@ -92,6 +93,7 @@ struct Request {
         prompt += topics[topic];
         prompt += " with five examples and a quiz.";
         return R"({"model":"qwen","temperature":0,"max_tokens":)" + std::to_string(tokens) +
+               (session.empty() ? "" : ",\"cache_session\":\"" + escape(session) + "\"") +
                R"(,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":")" +
                prompt + R"("}]})";
     }
@@ -731,7 +733,8 @@ bool loom_benchmark(const Options & opts) {
                 decode_seconds += seconds(s.end, s.arrivals.front());
                 rates.push_back(s.decode_rate());
                 std::cout << "sample=" << i << " prompt=" << s.prompt << " completion=" << s.tokens
-                          << " decode_tps=" << s.decode_rate() << std::endl;
+                          << " decode_tps=" << s.decode_rate()
+                          << " first_ms=" << 1000 * seconds(s.arrivals.front(), s.start) << std::endl;
                 continue;
             }
             if (auto rate =
@@ -819,7 +822,46 @@ bool prefix_benchmark(const Options & opts) {
     return true;
 }
 
+bool retries(const Options & opts) {
+    Stream warm;
+    run(opts, Request{ 0, 32 }, warm, [] { return Clock::now(); });
+    if (!warm.valid(32) || warm.prompt <= 0 || warm.prompt >= 512) {
+        return false;
+    }
+    for (int target : { 512, 1024, 2048, 4096, 8192, 16384 }) {
+        Request req{ 0, 32, (target - warm.prompt) / 7 };
+        req.padding = (target - warm.prompt) % 7;
+        for (int rep = 0; rep < opts.reps; ++rep) {
+            std::string       reference;
+            const std::string key = std::to_string(rep);
+            for (int leg : { 0, 1, 2, 3, 4 }) {
+                req.session = leg == 0 || leg == 4 ? "" : std::string(32 - key.size(), '0') + key;
+                Stream      s;
+                std::string deltas;
+                s.deltas = &deltas;
+                run(opts, req, s, [] { return Clock::now(); });
+                if (!leg) {
+                    reference = deltas;
+                }
+                if (!s.valid(req.tokens) || s.prompt != target || deltas != reference ||
+                    std::max(0, s.cached) != ((leg == 2 || leg == 3) ? target : 0)) {
+                    std::cerr << "retry mismatch target=" << target << " prompt=" << s.prompt << " cached=" << s.cached
+                              << " leg=" << leg << '\n';
+                    return false;
+                }
+                std::cout << "prompt=" << target << " rep=" << rep << " leg=" << leg << " cached=" << s.cached
+                          << " first_ms=" << 1000 * seconds(s.arrivals.front(), s.start)
+                          << " total_ms=" << 1000 * seconds(s.end, s.start) << std::endl;
+            }
+        }
+    }
+    return true;
+}
+
 bool benchmark(const Options & opts) {
+    if (opts.retries) {
+        return retries(opts);
+    }
     if (opts.prefix) {
         return prefix_benchmark(opts);
     }
@@ -872,7 +914,7 @@ int main(int argc, char ** argv) {
                   "[--disconnect] "
                   "[--require-overlap] [--tool-tokens N] [--stall-ms N]]\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --single\n"
-                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --prefix|--batch-prefix\n"
+                  "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --prefix|--batch-prefix|--retries\n"
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom "
                   "short|diverse|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
@@ -891,9 +933,10 @@ int main(int argc, char ** argv) {
             return 0;
         } else if (arg == "--single") {
             opts.single = true;
-        } else if (arg == "--prefix" || arg == "--batch-prefix") {
+        } else if (arg == "--prefix" || arg == "--batch-prefix" || arg == "--retries") {
             opts.prefix = true;
             opts.batch_prefix = arg == "--batch-prefix";
+            opts.retries      = arg == "--retries";
         } else if (arg == "--prompt-file" && i + 1 < argc) {
             opts.prompt_file = argv[++i];
         } else if (arg == "--output-tokens" && i + 1 < argc) {

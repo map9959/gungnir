@@ -80,7 +80,7 @@ int main(int argc, char ** argv) try {
                     if (i == 0) {
                         baseline = result.tokens;
                     }
-                    int expected = (i == 2 || i == 3) ? std::min(n, 4096) : 0;
+                    int expected = (i == 2 || i == 3) ? n : 0;
                     if (result.cached_tokens != expected || result.tokens != baseline || baseline.size() != 32 ||
                         first <= 0) {
                         throw std::runtime_error("replay mismatch at " + std::to_string(n));
