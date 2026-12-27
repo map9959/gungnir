@@ -1457,6 +1457,9 @@ struct Qwen4Engine::Impl {
             const auto before = allocated_bytes;
             checkpoint.data =
                 alloc<uint8_t>(transfer_prefix(cfg.parallel == 1 ? prefill_ub : std::min(4096, cfg.capacity), false));
+            if (cfg.parallel == 1 && draft.bank) {
+                checkpoint.logits = alloc<float>(vocab);
+            }
             memory.histories += allocated_bytes - before;
         }
         // Install the exact greedy screen only after all required allocations.
@@ -4346,6 +4349,9 @@ struct Qwen4Engine::Impl {
         std::vector<int32_t> ids;
         int                  pooled[41]{};
         bool                 warmed = false;
+        float *              logits   = nullptr;
+        bool                 complete = false;
+        int32_t              seed     = -1;
     } checkpoint;
 
     // The same walk sizes, saves and restores the first non-final chunk.
@@ -4414,10 +4420,14 @@ struct Qwen4Engine::Impl {
         slots[0].token_history = prompt;
         int last_cnt           = 0;
         const int  first              = chunk_rows(n);
-        const bool eligible = cfg.parallel == 1 && checkpoint.data && fill_mtp && !session.empty() && first < n;
+        // A short prompt is one indivisible cold prefill. Reuse its final
+        // distribution only for an exact retry, never for an edited suffix.
+        const bool complete           = checkpoint.logits && first == n && n >= 256;
+        const bool eligible =
+            cfg.parallel == 1 && checkpoint.data && fill_mtp && !session.empty() && (first < n || complete);
         const bool warm               = fill_draft && first > n - 2048;
         const bool hit                = eligible && session == checkpoint.session && (!warm || checkpoint.warmed) &&
-                         checkpoint.ids.size() == size_t(first) &&
+                         (!complete || checkpoint.complete) && checkpoint.ids.size() == size_t(first) &&
                          std::equal(checkpoint.ids.begin(), checkpoint.ids.end(), prompt.begin());
         // Publish only after the stream completes. A failed save cannot be reused.
         if (eligible) {
@@ -4429,6 +4439,17 @@ struct Qwen4Engine::Impl {
         if (cached) {
             *cached = hit ? first : 0;
         }
+        if (hit && complete) {
+            hip_check(hipMemcpyAsync(d_logits, checkpoint.logits, size_t(vocab) * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream),
+                      "restore prompt logits");
+            hip_check(hipStreamSynchronize(stream), "restore prompt");
+            if (last_row_out) {
+                *last_row_out = 0;
+            }
+            checkpoint.session = session;
+            return checkpoint.seed;
+        }
         for (int off = hit ? first : 0; off < n;) {
             const int cnt = chunk_rows(n - off);
             prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
@@ -4437,6 +4458,12 @@ struct Qwen4Engine::Impl {
             }
             if (eligible && off == 0) {
                 checkpoint.warmed = warm;
+                checkpoint.complete = complete;
+                if (complete) {
+                    hip_check(hipMemcpyAsync(checkpoint.logits, d_logits, size_t(vocab) * sizeof(float),
+                                             hipMemcpyDeviceToDevice, stream),
+                              "save prompt logits");
+                }
                 checkpoint.ids.assign(prompt.begin(), prompt.begin() + first);
                 transfer_prefix(first, false);
             }
@@ -4452,6 +4479,9 @@ struct Qwen4Engine::Impl {
                   "first tok d2h");
         hip_check(hipStreamSynchronize(stream), "prefill sync");
         if (eligible) {
+            if (complete) {
+                checkpoint.seed = first_tok;
+            }
             checkpoint.session = session;
         }
         return first_tok;
@@ -5287,6 +5317,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                     break;
                 }
                 if (on_token && !on_token(next_tok)) {
+                    cancelled = true;
                     break;
                 }
             }

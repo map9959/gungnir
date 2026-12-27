@@ -38,10 +38,34 @@ int main(int argc, char ** argv) try {
         }
         return r.tokens;
     };
+    if (argc == 3) {
+        for (int n : { 256, 512, 1024, 2048, 4095, 4096 }) {
+            ids.assign(all.begin(), all.begin() + n);
+            const auto cold      = e.eval_last_logits(ids);
+            const auto reference = run("", 0);
+            if (run("retry", 0) != reference || e.eval_last_logits(ids, "retry") != cold ||
+                run("retry", n) != reference) {
+                throw std::runtime_error("exact retry mismatch");
+            }
+            ids.back()        = (ids.back() + 1) % e.vocab_size();
+            const auto edited = run("", 0);
+            if (run("retry", 0) != edited || run("retry", n) != edited || run("other", 0) != edited) {
+                throw std::runtime_error("edited short prompt mismatch");
+            }
+        }
+        // Two outputs leave no room for proposals: the second callback
+        // is necessarily the verified bonus token.
+        int  calls = 0;
+        auto r     = e.generate_m4(ids, 2, 7, true, [&](int32_t) { return ++calls < 2; }, "other");
+        if (calls != 2 || r.cached_tokens != 4096) {
+            throw std::runtime_error("bonus cancellation");
+        }
+        run("other", 0);
+    }
     ids.assign(all.begin(), all.begin() + 4096);
     run("A", 0);
     ids.push_back(all[4096]);
-    run("A", 0);
+    run("A", argc == 3 ? 4096 : 0);
     for (int n : { 4097, 4100, 4101, 4683, 6200 }) {
         ids.assign(all.begin(), all.begin() + n);
         const auto cold     = e.eval_last_logits(ids);
