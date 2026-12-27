@@ -332,7 +332,7 @@ __global__ __launch_bounds__(256) void hc_grouped_norm_quant_kernel(const float 
 }
 
 // Group four consecutive K steps per token for expanded HC projections.
-inline constexpr int kHCExpandRows = 40 * 96;
+inline constexpr int kHCExpandRows = prefill_fast::kPackedQ8Rows;
 
 template <int Width = 32> __host__ __device__ constexpr int hc_packed_index(int t, int c, int tokens) {
     return ((c / Width) * tokens + t) * Width + c % Width;

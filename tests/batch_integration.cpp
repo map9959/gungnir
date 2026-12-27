@@ -779,7 +779,7 @@ int main(int argc, char ** argv) try {
                      "Usage: %s MODEL.gguf [--cooperative] [--kv-q8] [--repack none|rq8|mq4-dense|mq4] [--four|--wide] "
                      "[--mtp] [--long] [--scheduler] [--check-reserve] [--check-dispatch] "
                      "[--prefill-bounds|--prefill-fallback|--prefill-tails]\n"
-                     "  --prefill-bounds --long: two 1920-row spans at the 3840-row packing threshold\n",
+                     "  --prefill-bounds --long: paired spans at 2048 and 3840 total rows\n",
                      argv[0]);
         return argc < 2 ? 2 : 0;
     }
@@ -849,12 +849,18 @@ int main(int argc, char ** argv) try {
         cfg.prefill_chunk      = fallback ? 160 : 64;
         cfg.prefill_block_rows = 512;
         if (bounds && extended) {
-            // Compare serial chunks below the packed threshold with two
-            // simultaneous spans exactly at it, including continuation.
+            // Compare serial chunks with simultaneous spans, including
+            // continuation. Exercise packing with the smallest eligible arena.
             cfg.capacity           = 4096;
             cfg.parallel           = 2;
-            cfg.prefill_chunk      = 1920;
-            cfg.prefill_block_rows = 4096;
+            for (int chunk : { 1024, 1920 }) {
+                cfg.prefill_chunk      = chunk;
+                cfg.prefill_block_rows = chunk == 1024 ? 2048 : 4096;
+                cfg.speculative_slots  = cfg.parallel;
+                Engine engine(cfg);
+                prefill_bounds(engine, false);
+            }
+            return 0;
         }
         if (fallback) {
             for (int block : { 64, 128 }) {

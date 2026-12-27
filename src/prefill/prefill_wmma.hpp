@@ -797,6 +797,8 @@ __global__ __launch_bounds__(128) void dense_packed_64x64(const PackedK8 * w,
     }
 }
 
+inline constexpr int kPackedQ8Rows = 2048;
+
 // Requires N divisible by 128 and K divisible by 32. Scratch sizes in BF16
 // elements: N*K for the weights and tokens*K for the packed input.
 inline void project_packed_q8(Matrix           w,
@@ -807,7 +809,7 @@ inline void project_packed_q8(Matrix           w,
                               hipStream_t      stream) {
     pack_q8_weight_tiles<<<w.rows * w.cols / 4096, 256, 0, stream>>>(w, weight_tiles, Matrix{});
     const dim3 grid(w.rows / 128, (tokens + 127) / 128);
-    if ((tokens >= 3840 && tokens <= 4096) || (tokens >= 7936 && tokens <= 8192)) {
+    if ((tokens >= kPackedQ8Rows && tokens <= 4096) || (tokens >= 7936 && tokens <= 8192)) {
         const auto * weights = reinterpret_cast<const PackedK8 *>(weight_tiles);
         const auto * x       = reinterpret_cast<const PackedK8 *>(packed_x);
         if (w.cols == 2048 && w.rows == 8192) {

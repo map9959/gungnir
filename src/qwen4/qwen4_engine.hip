@@ -396,10 +396,12 @@ __global__ __launch_bounds__(256) void split_qkv_z_prefill_kernel(const float * 
     }
 }
 
-// At 30 or more token tiles, amortize weight conversion across the grid.
+// At 16 or more token tiles, amortize weight conversion across the grid.
 // The unused merged projection has 24576 BF16 words per token, enough for
 // packed X and one 8192 x 2048 weight matrix. Z reuses both buffers.
-constexpr int kPackProjectionRows = 3840;
+constexpr int kPackProjectionRows = prefill_fast::kPackedQ8Rows;
+// The GDN output projection reuses Z for a 4096 x 2048 BF16 matrix.
+static_assert(kPackProjectionRows * 4096 * sizeof(float) >= 4096 * kDim * sizeof(uint16_t));
 
 void project_wide_q8(Matrix           w,
                      const uint16_t * x,
@@ -2936,7 +2938,7 @@ struct Qwen4Engine::Impl {
         float * shared = defer ? d_ffn_block : d_block_out;
         // Routed down has finished reading d_ea_bf16. Its 4096 elements per token
         // cover packed X and both expanded weights for any batch >= 1024.
-        if (n_tokens >= 3840 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
+        if (n_tokens >= kPackProjectionRows && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
             prefill_fast::shared_packed_q8(lw.sh_gate, lw.sh_up, d_mixed_bf16, d_ea_bf16, d_sa_bf16, n_tokens, stream);
         } else if (n_tokens > 64 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
             gated_prefill<8, false><<<dim3(8, (n_tokens + 127) / 128), 256, 0, stream>>>(
@@ -2948,7 +2950,7 @@ struct Qwen4Engine::Impl {
             prefill_fast::silu_mul_to_bf16_kernel<<<(sa_cnt4 + 255) / 256, 256, 0, stream>>>(d_sg, d_su, d_sa_bf16,
                                                                                              sa_cnt4);
         }
-        if (n_tokens >= 3840 && lw.sh_down.type == 8) {
+        if (n_tokens >= kPackProjectionRows && lw.sh_down.type == 8) {
             prefill_fast::shared_down_packed_q8(lw.sh_down, d_sa_bf16, d_ea_bf16, shared, d_sh_router, n_tokens, stream);
         } else if (n_tokens > 64 && lw.sh_down.type == 8) {
             prefill_fast::dense_bf16_wmma_128x128<8, 3><<<dim3(kDim / 128, (n_tokens + 127) / 128), 256, 0, stream>>>(
@@ -4362,7 +4364,7 @@ struct Qwen4Engine::Impl {
     int chunk_rows(int remaining) const {
         // Keep partial second chunks on their original dispatch, including
         // tiny decode tails and short GDN recurrences.
-        if (prefill_ub > 4096 && remaining < 4096 + kPackProjectionRows) {
+        if (prefill_ub > 4096 && remaining < 7936) {
             return std::min(remaining, 4096);
         }
         return std::min(remaining, prefill_ub);

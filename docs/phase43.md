@@ -261,3 +261,29 @@ zero AR KL after seven rejected spans. The combined engine passed
 43/43 CTests and matched 716/716 oracle tokens on the essay, code,
 JSON, reasoning and 16K fixtures with zero top-k KL and maximum
 absolute difference.
+
+## GUNG-570: cold retrieval prefill
+
+At 3,235 rows, a trace of one synthetic prefill and one output
+shows 142 ms in 40 wide Q8 input projections, 105 ms in 80 HC
+combines and 110 ms in HC up/down. The long path amortizes weight
+conversion over the entire grid and fuses the routed residual
+update. Test these kernels at 2,048–3,839 rows. A 15% reduction
+in those three groups alone would save about 54 ms per 3,235-row
+request. Preserve the two-chunk merge threshold and routed tile
+size. Check exact logits and continuations across both boundaries.
+
+Baseline `5ee2c31`, `gungnir-bench --model "$model" --dflash2 "$draft"
+--ctx 8192 --prompt-tokens 3235 --max-tokens 1 --reps 1 --warmup 0`.
+The kernel trace and separate `FETCH_SIZE` run matched all 6,732
+dispatch IDs, names and grids. Raw fetch counts for the groups above
+were 21.11 GB, 5.36 GB and 7.78 GB respectively. The standalone
+routed expert combine accounted for another 32 ms and 2.65 GB.
+Exclude MTP head preparation at initialization from prefill costs.
+
+The trial uses the existing packed dense, HC and shared expert
+projections with fused routed HC updates. Keep the 160-row routed
+tiles at 3,840 and the larger chunk merge at 7,936. At the new lower
+bound, the 4,096 floats per token in the consumed GDN Z buffer
+provide 32 MiB for the 16 MiB expanded output matrix. No persistent
+weight copy is needed.

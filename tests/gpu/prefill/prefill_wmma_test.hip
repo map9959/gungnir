@@ -557,6 +557,9 @@ int main() {
             test_regstream<false>(type, 257, true);
         }
 
+        test_long_projection(8192, 2048, 2048);
+        test_long_projection(4096, 2048, 2135);
+        test_long_projection(2048, 4096, 3235);
         test_long_projection(8192, 2048, 4096);
         test_long_projection(4096, 2048, 3840);
         test_long_projection(2048, 4096, 4047);
