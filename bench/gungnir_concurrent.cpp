@@ -311,6 +311,7 @@ void distribution(std::ostream & out, const char * name, Samples & v) {
 
 struct Stats {
     Samples            throughput, first, latency, gaps;
+    Samples            individual, fairness;
     Samples            steady, windows, window_tokens;
     std::map<int, int> prompts;
     int                joins = 0, replacements = 0, cancellations = 0;
@@ -324,6 +325,14 @@ struct Stats {
         distribution(out, "ttft", first);
         distribution(out, "latency", latency);
         distribution(out, "gap", gaps);
+        if (!individual.empty()) {
+            out << " stream_tps[median,min,max]=" << median(individual) << ','
+                << *std::min_element(individual.begin(), individual.end()) << ','
+                << *std::max_element(individual.begin(), individual.end());
+        }
+        if (!fairness.empty()) {
+            out << " jain_min=" << *std::min_element(fairness.begin(), fairness.end());
+        }
         if (!opts.agents && opts.turns == 1) {
             out << " steady_runs=" << steady.size() << '/' << opts.reps;
             if (steady.empty()) {
@@ -397,6 +406,7 @@ bool batch(const Options & opts, int rep, int n, Stats & stats) {
     }
     workers.clear();  // Join before inspecting results.
     int  total = 0;
+    double sum_rate = 0, sum_squares = 0;
     Time end   = start;
     for (size_t i = 0; i < requests.size(); ++i) {
         auto & s = streams[i];
@@ -419,6 +429,10 @@ bool batch(const Options & opts, int rep, int n, Stats & stats) {
         ++stats.prompts[s.prompt];
         stats.first.push_back(seconds(s.arrivals.front(), s.start));
         stats.latency.push_back(seconds(s.end, s.start));
+        const double rate = s.decode_rate();
+        stats.individual.push_back(rate);
+        sum_rate += rate;
+        sum_squares += rate * rate;
         for (size_t j = 1; j < s.arrivals.size(); ++j) {
             stats.gaps.push_back(seconds(s.arrivals[j], s.arrivals[j - 1]));
         }
@@ -431,6 +445,9 @@ bool batch(const Options & opts, int rep, int n, Stats & stats) {
         stats.joins += streams[2].arrivals.front() < streams[0].arrivals.back();
         stats.replacements += streams[3].arrivals.front() < streams[0].arrivals.back();
     } else if (rep && opts.turns == 1) {
+        if (sum_squares > 0) {
+            stats.fairness.push_back(sum_rate * sum_rate / (streams.size() * sum_squares));
+        }
         if (auto window = concurrent::overlap(streams)) {
             stats.steady.push_back(window->tokens / window->seconds);
             stats.windows.push_back(window->seconds);
