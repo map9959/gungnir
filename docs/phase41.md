@@ -178,6 +178,31 @@ Even eliminating half of draft time would save only 2.07 seconds
 on tables. Matching Loom requires saving about 3.06 seconds across
 these ten requests. Keep verification cost in the comparison.
 
+### First content
+
+The 512-token client logged only decode rate. Repeat the same
+50-prompt ABBA with `--output-tokens 64` and the instrumented client.
+Discard an initial partial sequence where Loom's startup guard
+refused admission while the previous server's memory was visible.
+Wait for release before each fresh server. All 200 measured requests
+passed length, cache and stream checks and agreed on prompt counts.
+
+| First nonempty text (ms) | Gungnir | Loom |
+|---|---:|---:|
+| Mean | 93.16 | 85.59 |
+| Median | 89.81 | 83.35 |
+| p95 | 109.10 | 94.46 |
+| Code mean | 87.93 | 82.56 |
+| Records mean | 100.25 | 90.92 |
+| Tables mean | 102.58 | 91.30 |
+
+Loom delivered first text sooner on average in all ten categories.
+Gungnir decoded the remaining 63 tokens at 105.62 vs 104.18 tok/s
+pooled, giving almost identical mean total times (about 690 ms).
+On tables the shorter budget widened the decode deficit to 23.13%
+(128.43 vs 167.07 tok/s). Keep these results separate from both
+the 512-token comparison and natural answers.
+
 ## Four concurrent streams (GUNG-562)
 
 Run five changing-prompt C4 windows on each of two fresh Gungnir
