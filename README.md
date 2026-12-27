@@ -273,6 +273,10 @@ Qwen4's effort turn and assistant prefix. Thinking stays off by default.
 Set `reasoning_effort` to `off`, `low`, `high` or `xhigh` at the top level
 or under `chat_template_kwargs`. `enable_thinking: true` selects `high`
 when no effort is specified. Conflicting settings return HTTP 400.
+With thinking enabled, read `message.reasoning_content` separately
+from the answer in `message.content`. Streamed responses use the same
+fields under `delta`. A length stop before the closing thinking token
+can leave the answer empty. The completion budget includes both parts.
 Use `preserve_thinking: false` to clear assistant reasoning before the
 last user turn. The server accepts text messages; special-token strings
 in Qwen4 message bodies are encoded literally.

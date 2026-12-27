@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -591,6 +592,8 @@ class Generator {
 class TokenStream {
     int                      fd;
     Tokenizer::StreamDecoder decoder;
+    std::optional<Tokenizer::StreamDecoder> reasoning;
+    int32_t                                 close_id;
     bool                     started = false;
     std::string              prefix;
 
@@ -604,26 +607,39 @@ class TokenStream {
                         "Connection: close\r\n\r\n");
     }
 
-    bool delta(const std::string & text) {
-        return text.empty() || (start() && send_all(fd, prefix + "{\"content\":\"" + json_escape(text) +
-                                                            "\"},\"finish_reason\":null}]}\n\n"));
+    bool delta(const std::string & text, bool thinking) {
+        return text.empty() ||
+               (start() && send_all(fd, prefix + (thinking ? "{\"reasoning_content\":\"" : "{\"content\":\"") +
+                                            json_escape(text) + "\"},\"finish_reason\":null}]}\n\n"));
     }
 
     bool write_token(int32_t token) {
         std::unique_lock lock(tokenizer_mu);
-        const auto       text = decoder.push(token);
+        const bool       thinking = reasoning.has_value();
+        std::string      text;
+        if (thinking && token == close_id) {
+            text = reasoning->flush();
+            reasoning.reset();
+        } else {
+            text = (thinking ? *reasoning : decoder).push(token);
+        }
         lock.unlock();
-        return delta(text);
+        return delta(text, thinking);
     }
 
   public:
-    TokenStream(int client, const Tokenizer & tok, const std::string & id, const char * model) :
+    TokenStream(int client, const Tokenizer & tok, const std::string & id, const char * model, int32_t close) :
         fd(client),
         decoder(tok, true),
+        close_id(close),
         prefix("data: {\"id\":\"" + id +
                "\",\"object\":\"chat.completion.chunk\","
                "\"model\":\"" +
-               model + "\",\"choices\":[{\"index\":0,\"delta\":") {}
+               model + "\",\"choices\":[{\"index\":0,\"delta\":") {
+        if (close_id >= 0) {
+            reasoning.emplace(tok, true);
+        }
+    }
 
     void run(Generator & scheduler, const std::vector<int32_t> & prompt, int limit, const std::string & session) {
         bool writable = true;
@@ -639,10 +655,10 @@ class TokenStream {
                 return;
             }
             std::unique_lock lock(tokenizer_mu);
-            const auto       tail = decoder.flush();
+            const auto       tail = (reasoning ? *reasoning : decoder).flush();
             lock.unlock();
             // Delay the HTTP status until admission, including zero-delta completions.
-            if (delta(tail) && start()) {
+            if (delta(tail, reasoning.has_value()) && start()) {
                 send_all(fd, prefix + "{},\"finish_reason\":\"" + (result.stopped_eog ? "stop" : "length") + "\"}]," +
                                  usage(result) + "}\n\ndata: [DONE]\n\n");
             }
@@ -687,12 +703,22 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
         throw std::invalid_argument("max_tokens must be nonnegative and smaller than capacity");
     }
     std::vector<int32_t> prompt;
+    int32_t              close_id = -1;
     {
         std::lock_guard lock(tokenizer_mu);
         if (disconnected(fd)) {
             return;
         }
         prompt = tokenizer.encode_chat(req.messages, req.options);
+        // Split at the control ID before skipping special tokens. Literal
+        // delimiter text encoded as ordinary pieces must stay in its field.
+        if (tokenizer.uses_qwen4_chat() && req.options.thinking.value_or(req.options.effort.value_or("off") != "off")) {
+            const auto ids = tokenizer.encode("</think>");
+            if (ids.size() != 1) {
+                throw std::invalid_argument("missing Qwen4 thinking delimiter");
+            }
+            close_id = ids.front();
+        }
     }
     if (prompt.size() > static_cast<size_t>(cfg.capacity - req.max_tokens)) {
         throw std::invalid_argument("prompt + max_tokens exceeds capacity");
@@ -702,7 +728,7 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
     try {
         if (req.stream) {
             std::unique_lock lock(tokenizer_mu);
-            TokenStream      stream(fd, tokenizer, id, model);
+            TokenStream      stream(fd, tokenizer, id, model, close_id);
             lock.unlock();
             stream.run(scheduler, prompt, req.max_tokens, req.cache_session);
             return;
@@ -713,7 +739,18 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
             return;
         }
         std::unique_lock lock(tokenizer_mu);
-        const auto       text = tokenizer.decode(result.tokens, true);
+        std::string      text, extra;
+        if (close_id >= 0) {
+            const auto & ids       = result.tokens;
+            const auto   end       = std::find(ids.begin(), ids.end(), close_id);
+            auto         reasoning = end == ids.begin() ? std::string{} : tokenizer.decode({ ids.begin(), end }, true);
+            extra                  = "\"reasoning_content\":\"" + json_escape(reasoning) + "\",";
+            if (end != ids.end() && end + 1 != ids.end()) {
+                text = tokenizer.decode({ end + 1, ids.end() }, true);
+            }
+        } else {
+            text = tokenizer.decode(result.tokens, true);
+        }
         lock.unlock();
         send_json(fd, 200, "OK",
                   "{\"id\":\"" + id +
@@ -721,9 +758,9 @@ void serve(int fd, Generator & scheduler, const Tokenizer & tokenizer, const Eng
                       "\"model\":\"" +
                       model +
                       "\",\"choices\":[{\"index\":0,"
-                      "\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                      json_escape(text) + "\"},\"finish_reason\":\"" + (result.stopped_eog ? "stop" : "length") +
-                      "\"}]," + usage(result) + "}");
+                      "\"message\":{\"role\":\"assistant\"," +
+                      extra + "\"content\":\"" + json_escape(text) + "\"},\"finish_reason\":\"" +
+                      (result.stopped_eog ? "stop" : "length") + "\"}]," + usage(result) + "}");
     } catch (const BatchQueueFull &) {
         send_all(fd, busy_response);
     } catch (const std::exception & e) {
