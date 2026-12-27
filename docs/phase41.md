@@ -233,6 +233,22 @@ Q4_K BF16 gate/up launches fetched 6.51 GB in 96.87 ms. These
 are instrumented totals. Checkpoint reuse skips all three groups
 for the restored rows.
 
+The short checkpoint (`57dd919`) passed 43/43 tests and 300/300
+oracle tokens with zero top-k KL and max error. Both plain MTP and
+DFlash2 passed `gungnir-prefix-check`. For DFlash2, save the final
+dense logits and first token as well as the recurrent state, KV,
+draft ring and IDs. An identical request can reuse a complete
+256–4,096-token prefill. Changing the last ID of a shorter prompt
+requires recomputation. A full 4,096-token snapshot can also serve
+as the first chunk of a longer request. A cancelled bonus token
+now invalidates the session just like a cancelled proposal.
+
+At 512, 1,024, 2,048 and 4,096 tokens the native check saw
+213 / 382 / 728 / 1,247 ms without a key versus 1.33 / 1.42 /
+1.66 / 2.18 ms restored. These are individual prefill measurements,
+excluding HTTP. All dense rows and 32 continuation IDs matched;
+edits, isolation, cancellation, tiny tails and 8,200 tokens passed.
+
 ## Reproduction
 
 From the repository root on Linux with GCC, jq and bubblewrap:
