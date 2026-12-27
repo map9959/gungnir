@@ -20,6 +20,16 @@ int main(int argc, char ** argv) {
     }
     std::istringstream panel(" first \r\n日本語\nlast");
     check(read_prompts(panel) == std::vector<std::string>({ " first ", "日本語", "last" }));
+    std::istringstream four("a\nb\nc\nd\n");
+    check(read_prompts(four, 4) == std::vector<std::string>({ "a", "b", "c", "d" }));
+    for (auto text : { "a\nb\nc", "a\nb\nc\nd\ne" }) {
+        std::istringstream bad(text);
+        try {
+            read_prompts(bad, 4);
+            return 1;
+        } catch (const std::runtime_error &) {
+        }
+    }
     for (auto text : { "", "first\n\nlast" }) {
         std::istringstream bad(text);
         try {

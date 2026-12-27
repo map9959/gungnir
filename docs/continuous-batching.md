@@ -228,6 +228,13 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
   Shorter completions contribute their actual tokens to the inclusive overlap
   estimate above. A failed pass or empty overlap is skipped; zero valid
   timed passes returns failure.
+- `--loom c4 DIR --prompt-file FILE` runs a separate `c4_fixed` comparison.
+  Supply exactly four nonempty lines. Each stream gets its original line
+  without a timestamp and must report 400 generated tokens, no cache hit
+  and a length stop. A failed window fails the run. To reproduce the
+  first [Phase 42](phase42.md) table group, use
+  `sed -n '7p;17p;27p;37p' docs/phase36-prompts.txt > tables.txt` and
+  pass `--prompt-file tables.txt --warmups 0` after warming the server.
 - Both modes count a nonempty reasoning or content delta once. They request
   usage and, outside fixed-work runs, fall back to event counts only when absent (`usage=0` or `*`
   in C4); `-1` means an unreported prompt or cache count. Event fallback

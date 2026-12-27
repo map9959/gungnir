@@ -525,22 +525,30 @@ template <class Fetch> std::optional<double> decode(const std::string & text, in
     return {};
 }
 
-double c4_pass(const Options & opts, const std::string & essay) {
+double c4_pass(const Options & opts, const std::string & essay, const std::vector<std::string> & fixed) {
     std::vector<Stream>       streams(4);
     std::vector<std::jthread> workers;
     for (int i = 0; i < 4; ++i) {
         workers.emplace_back([&, i] {
-            auto now = std::chrono::system_clock::now().time_since_epoch();
-            char stamp[40];
-            auto result = std::to_chars(stamp, stamp + sizeof(stamp), std::chrono::duration<double>(now).count(),
-                                        std::chars_format::fixed);
-            auto text   = "[" + std::string(stamp, result.ptr) + " " + std::to_string(i) + "] " + essay;
+            std::string text;
+            if (fixed.empty()) {
+                auto now = std::chrono::system_clock::now().time_since_epoch();
+                char stamp[40];
+                auto result = std::to_chars(stamp, stamp + sizeof(stamp), std::chrono::duration<double>(now).count(),
+                                            std::chars_format::fixed);
+                text        = "[" + std::string(stamp, result.ptr) + " " + std::to_string(i) + "] " + essay;
+            } else {
+                text = fixed[i];
+            }
             run(opts, { 0, 400, 0, false, text }, streams[i], [] { return Clock::now(); });
         });
     }
     workers.clear();
     for (auto & s : streams) {
         s.finish_loom(400);
+        if (!fixed.empty() && !s.valid_fixed_decode(400)) {
+            throw std::runtime_error("invalid fixed c4 stream");
+        }
     }
     auto window = concurrent::overlap(streams);
     if (!window) {
@@ -638,7 +646,7 @@ int prefill_size(std::string_view row) {
     return 0;
 }
 
-std::vector<std::string> read_prompts(std::istream & input) {
+std::vector<std::string> read_prompts(std::istream & input, size_t expected = 0) {
     std::vector<std::string> prompts;
     for (std::string line; std::getline(input, line);) {
         if (!line.empty() && line.back() == '\r') {
@@ -651,6 +659,9 @@ std::vector<std::string> read_prompts(std::istream & input) {
     }
     if (input.bad() || !input.eof() || prompts.empty()) {
         throw std::runtime_error("expected a readable, nonempty prompt file");
+    }
+    if (expected && prompts.size() != expected) {
+        throw std::runtime_error("expected exactly " + std::to_string(expected) + " prompts");
     }
     return prompts;
 }
@@ -676,12 +687,17 @@ bool loom_benchmark(const Options & opts) {
         return true;
     }
     PromptSet p(opts.data);
+    std::vector<std::string> prompts;
+    if (!opts.prompt_file.empty()) {
+        std::ifstream file(opts.prompt_file);
+        prompts = read_prompts(file, opts.loom == "c4" ? 4 : 0);
+    }
     if (opts.loom == "c4") {
         fetch(opts, p.greeting, 8);
         double prev = 0;
         for (int i = 1; i <= opts.warmups; ++i) {
             std::cout << "warmup=" << i << ' ';
-            double rate = c4_pass(opts, p.concurrent_essay);
+            double rate = c4_pass(opts, p.concurrent_essay, prompts);
             if (i >= 3 && std::abs(rate - prev) <= .10 * std::max(rate, prev)) {
                 break;
             }
@@ -691,24 +707,23 @@ bool loom_benchmark(const Options & opts) {
         for (int rep = 1; rep <= opts.reps; ++rep) {
             try {
                 std::cout << "rep=" << rep;
-                rates.push_back(c4_pass(opts, p.concurrent_essay));
+                rates.push_back(c4_pass(opts, p.concurrent_essay, prompts));
             } catch (const std::runtime_error & e) {
+                if (!prompts.empty()) {
+                    throw;
+                }
                 std::cerr << " skipped: " << e.what() << '\n';
             }
         }
         if (rates.empty()) {
             return false;
         }
-        std::cout << opts.label << " c4_steady=" << median(rates) << " valid=" << rates.size() << '/' << opts.reps
-                  << '\n';
+        std::cout << opts.label << (prompts.empty() ? " c4_steady=" : " c4_fixed=") << median(rates)
+                  << " valid=" << rates.size() << '/' << opts.reps << '\n';
         return true;
     }
-    std::vector<std::string> prompts;
-    if (opts.prompt_file.empty()) {
+    if (prompts.empty()) {
         prompts = p.render(opts.loom, opts.data);
-    } else {
-        std::ifstream file(opts.prompt_file);
-        prompts = read_prompts(file);
     }
     int  limit    = opts.output_tokens     ? opts.output_tokens :
                     opts.loom == "diverse" ? 512 :
@@ -920,7 +935,7 @@ int main(int argc, char ** argv) {
                   "       gungnir-concurrent [LABEL [REPS]] [--url FULL_ENDPOINT] --loom "
                   "short|diverse|2k|32k|32k-doc|c4|pf{1,2,8,16,32}k "
                   "DIR [--warmups "
-                  "N] [--prompt-file FILE (diverse only)]\n"
+                  "N] [--prompt-file FILE (diverse or four lines for c4)]\n"
                   "--output-tokens N sets a fixed length (2..8192) for bursts or strict --loom diverse panels.\n"
                   "--turns repeats each client's request without a barrier. --tool-tokens approximates tool context.\n"
                   "Default: local 1, http://127.0.0.1:18476/v1/chat/completions. --raw writes legacy rows to stdout.\n"
@@ -1009,7 +1024,8 @@ int main(int argc, char ** argv) {
     if ((opts.prefix && (opts.single || opts.agents || opts.raw || opts.clients || opts.turns != 1 ||
                          !opts.loom.empty() || opts.output_tokens)) ||
         (opts.output_tokens && (opts.single || opts.agents || (!opts.loom.empty() && opts.loom != "diverse"))) ||
-        (!opts.prompt_file.empty() && opts.loom != "diverse") || (opts.single && !opts.loom.empty()) ||
+        (!opts.prompt_file.empty() && opts.loom != "diverse" && opts.loom != "c4") ||
+        (opts.single && !opts.loom.empty()) ||
         ((opts.single || !opts.loom.empty()) && (opts.agents || opts.raw || opts.clients || opts.turns != 1)) ||
         (opts.warmups != 6 && opts.loom != "c4") || (opts.agents && (opts.raw || opts.turns != 1 || opts.clients))) {
         return usage();
