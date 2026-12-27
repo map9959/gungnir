@@ -395,3 +395,34 @@ to first text. Profile the 4,096-row chunk and its remainder
 separately before changing either schedule. The earlier
 [rechunking test](phase41.md#checkpoint-profiling-gung-565) found
 that short tails can change logits.
+
+### Final natural-answer comparison
+
+Repeat the full 200-prompt non-streaming comparison with the packed
+prefill change. Exclude two incomplete runs: Loom closed the warmup
+connection after reporting ready, before any timed Loom request.
+The completed Gungnir legs in those runs took 102.969 and 103.472
+seconds. Restart in Loom, Gungnir, Gungnir, Loom order and allow
+15 instead of five seconds from Loom readiness to its warmup.
+Retain the same preset, 29,184 MiB budget and prompts. Peak sampled
+device-wide VRAM plus GTT during the two Loom legs was 29.33 GiB.
+
+| Summed HTTP seconds | L1 | G1 | G2 | L2 | Mean G / L |
+|---|---:|---:|---:|---:|---:|
+| All 200 | 102.521 | 104.798 | 102.979 | 102.851 | 103.89 / 102.69 |
+| Retrieval | 23.182 | 25.597 | 25.577 | 23.248 | 25.59 / 23.22 |
+
+All 800 answers again matched their graded Phase 41 content, finish
+reason and token counts. The scores remain 158/200 vs 151/200.
+Gungnir took **1.17% longer** overall. It finished first on 37/200
+by mean time, 34 in both pairs; Loom won both pairs on 160. The
+second pair was only 0.128 seconds apart over the entire panel.
+Use the separate retrieval ABBA above to isolate the prefill change.
+
+The same 138 prompts had identical answers across engines. Their
+non-streaming totals were 51.26 vs 47.23 seconds (+8.54%). The 53
+with different lengths took 50.02 vs 52.99 seconds, favoring the
+shorter Gungnir responses. The other nine took 2.61 vs 2.47 seconds.
+The 50-prompt fixed-work decode advantage does not establish faster
+complete answers. Code, tables and steady four-stream essays also
+remain below their respective throughput goals.
