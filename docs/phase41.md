@@ -119,6 +119,24 @@ requests per server stopped naturally (9,824 input tokens each;
 mixed-field writing pairs from review. Preserve these measurements
 separately from a corrected server run. Do not edit the answers.
 
+`00ce15c` separates Qwen4 output at the closing token ID before
+decoding. Rerun all 20 Gungnir requests and compare to the original
+Loom responses. All stopped naturally in 37.55 seconds total.
+For every item, joining `reasoning_content` and `content` exactly
+reproduced the original Gungnir text, and token counts matched.
+`bash scripts/check_thinking.sh "$ENDPOINT"` passed eight paired
+ordinary and streaming checks including one-token caps.
+
+| Same 20 prompts | Gungnir | Loom | Gungnir wins / losses |
+|---|---:|---:|---:|
+| Thinking off | 16 | 16 | 1 / 1 |
+| Thinking on, corrected | 16 | 15 | 2 / 1 |
+
+Both passed both corrected [writing pairs](phase41-thinking-writing.txt)
+(Loom left on 185, right on 195). The corrected upper deficit bound
+is 23.64 points. This small diagnostic cannot establish parity with
+thinking enabled. Keep thinking off by default.
+
 ## Fixed work (GUNG-568, GUNG-559, GUNG-560)
 
 Repeat [Phase 39](phase39.md) in Gungnir, Loom, Loom, Gungnir
