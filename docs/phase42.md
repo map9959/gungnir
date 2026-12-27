@@ -92,6 +92,36 @@ and HTTP decode time by total passes separately. The resulting ms
 per pass includes proposal, verification, commit and delivery.
 Different widths and continuations can change both columns.
 
+Exclude the first incomplete sequence: Loom closed the connection
+on the startup check. Repeat the entire sequence with the same
+29,184 MiB Loom budget. All 84 measured requests passed the length
+and accounting checks. Prompt token counts matched across all legs.
+Pool the two runs per engine by elapsed time. G = Gungnir, L = Loom.
+
+| Work | G1 / G2 tok/s | L1 / L2 tok/s | Pooled G / L | Passes G / L | Commits/pass G / L | ms/pass G / L |
+|---|---:|---:|---:|---:|---:|---:|
+| Code | 132.94 / 133.04 | 139.79 / 140.32 | 132.99 / 140.05 | 2388 / 2462 | 3.424 / 3.321 | 25.74 / 23.71 |
+| Tables | 195.42 / 195.75 | 214.43 / 214.53 | 195.59 / 214.48 | 1388 / 1368 | 5.890 / 5.977 | 30.12 / 27.87 |
+| Records | 157.45 / 157.82 | 166.15 / 166.31 | 157.63 / 166.23 | 1224 / 1196 | 4.175 / 4.273 | 26.48 / 25.70 |
+
+| Work | Accepted / proposed G | Accepted / proposed L | G draft / verify seconds |
+|---|---:|---:|---:|
+| Code | 5788 / 8658 | 5714 / 8082 | 9.20 / 52.03 |
+| Tables | 6788 / 7918 | 6808 / 7858 | 6.09 / 35.55 |
+| Records | 3886 / 4914 | 3914 / 5674 | 4.58 / 27.72 |
+
+The five original pairs alone pooled 127.66 vs 135.86 tok/s
+on code and 184.41 vs 205.47 on tables. The three extra pairs
+pooled 142.94 vs 147.65 and 217.56 vs 231.39 respectively. Keep
+these separate from the general 50-prompt comparison.
+
+Gungnir already needed fewer passes on code. For tables, matching
+Loom's pass count at current cost would save only 0.60 seconds
+of the 3.68-second gap. At unchanged yield, parity requires
+reducing each pass by about 1.30 ms on code and 2.65 ms on tables.
+The stage totals favor investigating verification. Loom's counters
+do not isolate the source of the time difference.
+
 ## GUNG-562: price four independent assisted drafts
 
 Test the [four-stream proposal budget](optimization-history.md#what-would-justify-concurrent-dflash2)
