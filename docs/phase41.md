@@ -200,6 +200,29 @@ requests at 218.52 and 219.97 HTTP tok/s. Five deliberate
 disconnects all had a replacement publishing during the anchor.
 The server logged no batch errors.
 
+### Fairness and bounded soak (GUNG-569)
+
+Repeat five bursts per client count with the instrumented client.
+For each burst compute Jain's index `(sum r)² / (n × sum r²)` on
+individual decode rates, excluding first-text latency.
+
+| Clients | Individual tok/s range | Minimum index |
+|---:|---:|---:|
+| 1 | 98.22–99.63 | 1.000000 |
+| 2 | 70.54–74.49 | 0.999288 |
+| 4 | 55.76–60.96 | 0.999031 |
+| 8 | 28.73–29.89 | 0.999931 |
+
+Keep that baseline server alive for the [Phase 36 soak](phase36.md#bounded-soak).
+All 2,048 short streams passed; four rounds measured 132.77–132.91
+HTTP tok/s with p95 first text 276 ms. Eight deliberate disconnects
+had overlapping replacements. All four oversized requests returned
+400, and all health checks passed. The log had 2,179 generations
+including bursts and warmups, eight cancellations and zero errors.
+RSS was 611,088 / 612,328 / 612,432 / 596,564 KiB. VRAM grew
+0.55 MiB between the first and last snapshots; GTT held steady.
+This covers repeated short completions, not sustained long prompts.
+
 ## Checkpoint profiling (GUNG-565)
 
 Profile a single cold 4,096-token prefill with one output and no
