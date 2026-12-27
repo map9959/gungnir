@@ -214,6 +214,16 @@ input tokens and generated only 140 tokens. Even eliminating decode
 would leave Gungnir behind on retrieval. The other 180 prompts took
 78.01 vs 78.49 seconds in total, with substantial per-prompt variation.
 
+For a diagnostic that holds answer length and content constant, select
+the 138 prompts where the two engines returned identical text. These
+include all 20 retrieval prompts. The two engines generated 2,872 tokens
+each on this subset. Gungnir took 52.22 seconds vs Loom's 47.04. On the
+53 prompts with different output lengths, Gungnir generated 568 fewer
+tokens and took 49.75 vs 52.20 seconds. The remaining nine had equal
+length but different text. The text-matched subset is selected after
+generation and favors short answers; keep the full panel as the primary
+comparison.
+
 ## GUNG-562: width-16 expert locality
 
 [Phase 42](phase42.md) now reaches 16 rows regularly on concurrent
@@ -287,3 +297,67 @@ tiles at 3,840 and the larger chunk merge at 7,936. At the new lower
 bound, the 4,096 floats per token in the consumed GDN Z buffer
 provide 32 MiB for the 16 MiB expanded output matrix. No persistent
 weight copy is needed.
+
+### Boundary checks
+
+Trial `1e49f3d` passed 43/43 CTests including exact, finite projection
+comparisons at 2,048, 2,135 and 3,235 rows. The five oracle checks
+matched 716/716 greedy IDs with zero top-k KL and maximum absolute
+difference. Run `gungnir-batch-test "$model" --prefill-bounds --long`
+both with and without `--mtp`. Serial vs paired prefill and subsequent
+generation agreed at 2 × 1,024 rows in a 2,048-row arena and 2 ×
+1,920 rows in a 4,096-row arena. A four-stream fixed table smoke run
+completed 400/400 tokens per stream.
+
+For a cross-build check, use the `Shelf` fixture from
+[`prefix_boundaries.cpp`](../bench/prefix_boundaries.cpp) with
+12,288 context, prefix caching off and a 65,536-row draft prefix.
+Take the first 2,047, 2,048, 2,049, 2,135, 2,560, 3,072, 3,235,
+3,839, 3,840, 6,144, 7,935 and 7,936 tokens. Save the control's entire
+`eval_last_logits` row and 16 greedy IDs from `generate_m4` ignoring
+EOS for each length. Check against MTP depth three and separately
+DFlash2 depth seven. All 24 rows matched exactly and were finite;
+all 384 continuation IDs matched. The last three lengths exercise
+partial second chunks and the merge boundary.
+
+### Paired timings
+
+**Keep packed prefill from 2,048 rows.** Run A1/B1/B2/A2 under the
+benchmark lock. Each fresh server received the 20 retrieval prompts
+in order, without a session key. All 80 requests reproduced the
+original answer, stop reason and usage. Every leg took 35 decode
+cycles and reported 24.97 GiB allocated at startup.
+
+| Summed HTTP seconds | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| 2,134–2,136 tokens | 4.050 | 3.709 | 3.717 | 4.055 |
+| 3,234–3,236 | 5.891 | 5.288 | 5.293 | 5.905 |
+| 4,334–4,336 | 7.179 | 7.185 | 7.182 | 7.196 |
+| 5,434–5,436 | 9.127 | 9.128 | 9.130 | 9.147 |
+| All 20 | 26.247 | 25.310 | 25.321 | 26.303 |
+
+The ten affected requests won both pairs, 9.951→9.004 seconds
+combined (−9.52%). The longer prompts retain the same 4,096-row
+first chunk and short remainder. Across all 20, client time fell
+3.65% (26.275→25.316 seconds) and internal prefill fell from 25.175
+to 24.212 seconds. Compare within this experiment: starting with
+retrieval changes the preceding workload relative to the full panel.
+
+Repeat the native boundary checks in the same build order. Time only
+`eval_last_logits`, including a cold prefill on each call. These are
+the two-run means; the last columns show the change in elapsed time.
+
+| Tokens | DFlash2 ms A / B | DFlash2 | Plain MTP |
+|---:|---:|---:|---:|
+| 2,047 | 669 / 669 | +0.14% | +0.07% |
+| 2,048 | 662 / 584 | −11.84% | −12.37% |
+| 2,049 | 668 / 593 | −11.11% | −11.16% |
+| 2,135 | 712 / 639 | −10.33% | −10.58% |
+| 2,560 | 865 / 756 | −12.64% | −12.86% |
+| 3,072 | 1,014 / 887 | −12.57% | −12.99% |
+| 3,235 | 1,072 / 952 | −11.23% | −11.87% |
+| 3,839 | 1,283 / 1,115 | −13.11% | −13.29% |
+| 3,840 | 1,099 / 1,099 | −0.03% | −0.05% |
+| 6,144 | 1,889 / 1,812 | −4.05% | −4.42% |
+| 7,935 | 2,518 / 2,351 | −6.64% | −6.95% |
+| 7,936 | 2,333 / 2,335 | +0.08% | −0.12% |

@@ -335,7 +335,7 @@ four independent assisted drafts can commit under the 16-row cap.
 
 Keep adaptive DFlash2 vocabulary coverage and 16-row expert streaming.
 Repeat fixed-work decode and natural-answer comparisons with Loom.
-Investigate cold retrieval prefill below the long-prompt threshold.
+Use packed Q8 projections and fused HC updates from 2,048 prefill rows.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
