@@ -219,6 +219,15 @@ steady throughput moved 221.15→222.59 tok/s but changed sign
 between pairs. Mean first text moved 220.40→220.98 ms; the first
 request still ran separately. Reject the unconditional wait.
 
+In `6b8b1cb`, wait up to 6 ms only when the previous burst reached
+at least four live slots. All 20 windows and the same scheduler
+checks passed. Mean first text improved 218.72→165.23 ms and the
+range narrowed from 90–263 to 163–167 ms. The earliest stream
+paid about 73 ms more. Steady throughput fell 223.03→221.88 tok/s,
+losing both pairs. Keep immediate admission. If the priority
+changes to worst-case first text, retest this tradeoff on mixed
+arrivals before considering it for production.
+
 ### Bursts and disconnects
 
 Use one eight-slot server with four predictors, depth three, 1,024
