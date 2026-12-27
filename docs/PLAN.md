@@ -320,6 +320,12 @@ and answer quality. Record measured shortfalls alongside improvements.
 Measure how activation rounding before GDN and HC projections affects
 forced distributions and free generation on the same FP32 fixtures.
 
+### Phase 41 — [Quality and serving comparison](phase41.md)
+
+Pair natural answers and fixed-work throughput on the same hardware.
+Measure speculative verification, short single-slot checkpoints, and
+concurrent serving separately before qualifying changes together.
+
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 
 - **Memory:** Unified LPDDR5X-8000 (~256 GB/s theoretical, ~210–230 GB/s sustained); respect the `32 GiB` cap / `2 GiB` reserve policy unless explicitly configured otherwise.

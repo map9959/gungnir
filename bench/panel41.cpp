@@ -691,9 +691,13 @@ string field() {
     return trim(s);
 }
 
-void grade(const vector<Item> & p) {
+void grade(const vector<Item> & p, bool subset) {
     int i = 0;
     for (const auto & q : p) {
+        ++i;
+        if (subset && i % 10 != 5) {
+            continue;
+        }
         string reason = field(), text = field();
         if (reason != "stop" && reason != "length") {
             throw runtime_error("bad finish reason");
@@ -701,10 +705,40 @@ void grade(const vector<Item> & p) {
         bool manual = q.domain == "writing";
         bool ok =
             !manual && reason == "stop" && !text.empty() && (q.solution.empty() ? text : execute(text)) == q.answer;
-        cout << ++i << " " << q.domain << " " << reason << " " << (manual ? -1 : int(ok)) << "\n";
+        cout << i << " " << q.domain << " " << reason << " " << (manual ? -1 : int(ok)) << "\n";
     }
     if (cin.peek() != EOF) {
         throw runtime_error("extra input");
+    }
+}
+
+// Feed pairs of writing answers in prompt order. Redirect stderr to a
+// private key file before providing stdout to a reviewer.
+void blind(const vector<Item> & p, bool subset) {
+    random_device entropy;
+    for (int i = 181; i <= 200; ++i) {
+        if (subset && i % 10 != 5) {
+            continue;
+        }
+        string     a = field(), b = field();
+        const bool swap_sides = uniform_int_distribution<int>(0, 1)(entropy);
+        if (swap_sides) {
+            swap(a, b);
+        }
+        cerr << i << ' ' << swap_sides << '\n';
+        cout << i << ": " << p[i - 1].prompt << '\n';
+        for (const auto * answer : { &a, &b }) {
+            istringstream words(*answer);
+            string        word;
+            int           count = 0;
+            while (words >> word) {
+                ++count;
+            }
+            cout << (answer == &a ? "Left" : "Right") << " (" << count << " words): " << *answer << "\n\n";
+        }
+    }
+    if (cin.peek() != EOF) {
+        throw runtime_error("extra writing input");
     }
 }
 
@@ -727,13 +761,16 @@ double upper(int k, int n, double alpha) {
     return hi;
 }
 
-void paired(const vector<Item> & p) {
+void paired(const vector<Item> & p, bool subset) {
     struct Tally {
         int n = 0, a = 0, b = 0, w = 0, l = 0;
     };
 
     map<string, Tally> totals;
     for (int i = 1; i <= 200; i++) {
+        if (subset && i % 10 != 5) {
+            continue;
+        }
         int    j, k, a, b;
         string d, e, r, s;
         if (!(cin >> j >> d >> r >> a >> k >> e >> s >> b) || i != j || i != k || d != e || d != p[i - 1].domain ||
@@ -759,7 +796,7 @@ void paired(const vector<Item> & p) {
     if (cin >> extra) {
         throw runtime_error("extra score");
     }
-    if (totals.at("overall").n != 180 && totals.at("overall").n != 200) {
+    if (totals.at("overall").n != (subset ? 18 : 180) && totals.at("overall").n != (subset ? 20 : 200)) {
         throw runtime_error("incomplete writing review");
     }
     for (auto & [d, t] : totals) {
@@ -776,22 +813,26 @@ int main(int argc, char ** argv) try {
     string mode = argc == 2 ? argv[1] : "";
     if (mode == "--emit" || mode == "--thinking") {
         emit(p, mode == "--thinking");
-    } else if (mode == "--grade") {
-        grade(p);
-    } else if (mode == "--paired") {
-        paired(p);
+    } else if (mode == "--grade" || mode == "--grade-subset") {
+        grade(p, mode == "--grade-subset");
+    } else if (mode == "--paired" || mode == "--paired-subset") {
+        paired(p, mode == "--paired-subset");
+    } else if (mode == "--blind" || mode == "--blind-subset") {
+        blind(p, mode == "--blind-subset");
     } else if (mode == "--self-test") {
         for (const auto & q : p) {
             if (!q.solution.empty() && execute(q.solution) != q.answer) {
                 throw runtime_error(q.prompt);
             }
         }
-        if (!execute("not C++").empty() || abs(upper(0, 180, .025) - (1 - pow(.025, 1. / 180))) > 1e-10) {
+        if (!execute("not C++").empty() || abs(upper(0, 180, .025) - (1 - pow(.025, 1. / 180))) > 1e-10 ||
+            upper(200, 200, .025) != 1 || abs(upper(199, 200, .025) - pow(.975, 1. / 200)) > 1e-10) {
             throw runtime_error("self-test");
         }
         cout << "200 cases; 50 sandboxed references passed\n";
     } else {
-        throw runtime_error("use --emit, --thinking, --grade, --paired or --self-test");
+        throw runtime_error(
+            "use --emit, --thinking, --grade[-subset], --blind[-subset], --paired[-subset] or --self-test");
     }
     return 0;
 } catch (const exception & e) {

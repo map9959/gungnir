@@ -56,6 +56,18 @@ prompts and subjective grading limit generalization even on a pass.
 If inconclusive, use a fresh independent panel, without regrading
 or repeatedly adding examples until a pass.
 
+## Baseline (GUNG-567)
+
+Build a clean archive of `3c89c98` in Release mode with ROCm Clang
+22.0.0 and Ninja. Both servers resolve to the same two target files
+(24,719,106,144 and 11,520,258,240 bytes) and 420,178,784-byte
+DFlash2 file. Compare file identity after following symbolic links.
+The baseline passed 43/43 CTests and 300/300 frozen DFlash2 essay
+tokens with zero prompt top-k KL and maximum absolute error.
+`check-cached` reports on story, source and ledger matched the
+[Phase 37](phase37.md) reports byte for byte (438 KL exceedances,
+22 different winners). The independent gate is still open.
+
 ## Reproduction
 
 From the repository root on Linux with GCC, jq and bubblewrap:
@@ -69,19 +81,20 @@ panel=/tmp/opencode/panel41
 ```
 
 Save each endpoint's replies as `1.json` through `200.json` in
-separate directories. Run for each `$dir`:
+separate directories. The thinking subset is numbered 1–20 in request
+order. Run with new output directories:
 
 ```sh
-set -o pipefail
-for i in {1..200}; do
-  jq -ej '.choices[0] | .finish_reason, "\u0000", .message.content, "\u0000"' "$dir/$i.json" || exit 1
-done | "$panel" --grade >"$dir/scores"
-paste "$first/scores" "$second/scores" | "$panel" --paired
+bash scripts/compare_quality.sh "$panel" "$first" "$second" results
+bash scripts/compare_quality.sh "$panel" "$first_on" "$second_on" thinking-results subset
 ```
 
-The four columns are ID, domain, finish reason and pass bit. Before
-review, writing has score −1 and is excluded. Fill in all writing
-bits after review and repeat `--paired` with Gungnir first.
+`first` and `second` in each output directory contain ID, domain,
+finish reason and pass bit. Before review, writing has score −1 and
+is excluded. Show the reviewer only `review`. After review use
+`key` (ID, 1 if swapped) to fill in the writing bits. Pipe `paste
+results/first results/second` through `"$panel" --paired` with
+Gungnir first. Use `--paired-subset` on the thinking subset.
 
 ## Verification cost (GUNG-564)
 
