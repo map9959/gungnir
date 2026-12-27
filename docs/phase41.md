@@ -249,6 +249,20 @@ At 512, 1,024, 2,048 and 4,096 tokens the native check saw
 excluding HTTP. All dense rows and 32 continuation IDs matched;
 edits, isolation, cancellation, tiny tails and 8,200 tokens passed.
 
+`gungnir-prefix-boundaries MODEL DRAFT split` compares 256- and
+512-row caps with the unmodified 4,096-row prefill on ten lengths.
+Both smaller caps changed logits at 513 (max absolute error 2.85601)
+and 576 (0.757122), even though 512, 640, 982, 1,024, 1,536, 2,048,
+3,072 and 4,096 matched. The failing tails have one or 64 rows;
+the engine changes dispatch for short remainders. Reject blanket
+rechunking. Exact retries do not solve arbitrary short-prefix edits.
+
+With only the first checkpoint, repeat three five-leg native tests
+per length, checking 32 IDs each time. Mean first-token time at
+8,192 was 2,456 ms bypassed and 1,266 ms restored (48.4% saving);
+at 16,384 it was 5,093 and 3,914 ms (23.2%). Both missed their
+targets, motivating a second snapshot at a later full chunk.
+
 ## Reproduction
 
 From the repository root on Linux with GCC, jq and bubblewrap:
