@@ -112,3 +112,52 @@ in the 400-token reference for a complete pass. Repeat and report
 the second run. This measures MTP, including proposal and commit.
 The independent DFlash2 runs estimate yield only. They do not
 measure concurrent DFlash2.
+
+The first diagnostic incorrectly required a draft on every pass.
+Exclude that run. A final one-token pass has depth zero. The
+corrected check counted at most one such pass per request and
+required all other passes to use DFlash2. Both builds passed
+the frozen token comparison during qualification of this phase;
+the diagnostic's 43 CTests and oracle ran with its override off.
+All compared MTP IDs matched the independent references.
+
+For four continuously occupied slots, sum `399 / passes` across
+the four independent requests. Divide by 0.230 to get the cycle
+budget at 230 tok/s. This assumes the same mean acceptance in
+each stream throughout the overlap.
+
+| Work | Independent passes | Expected commits | Budget ms | MTP 8 ms / tok/s | MTP 16 ms / tok/s |
+|---|---|---:|---:|---:|---:|
+| Tables | 106, 102, 109, 126 | 14.50 | 63.06 | 32.64 / 236.57 | 50.81 / 274.76 |
+| Code | 137, 154, 156, 140 | 10.91 | 47.44 | 32.05 / 220.38 | 49.45 / 210.87 |
+| Essays | 194, 174, 171, 199 | 8.69 | 37.77 | 29.40 / 226.54 | 44.95 / 194.22 |
+
+For essays the estimated budget leaves only 1.26 ms above the
+historical 36.52 ms target device sum. Even one assisted draft
+averaged about 4.2 ms in these solo runs. Code would need to
+beat the complete width-16 MTP cycle by 2.01 ms. Tables have
+headroom, but the existing MTP engine already exceeded 270 tok/s
+at that width. Test MTP scheduling first. No shared DFlash2 state
+was added.
+
+### Automatic width for predictable streams
+
+At eight rows, first-proposal acceptance was 93.0% for tables,
+76.6% for code and 66.5% for essays. At 16 rows the respective
+commit counts were 13.96, 10.43 and 8.73 per pass. A blanket
+increase would repeat the [essay regression](phase12-schedule.md).
+
+Trial `1897143` records the last 32 first-proposal outcomes per
+request, initially all misses. Require at least 116 hits out of
+128 across four ready streams before offering three proposals per
+stream. Recheck every pass. Keep the one-proposal cap otherwise.
+Require depth three, no probability cutoff, 12 snapshots, 16 rows,
+and room for four tokens on each stream. Never inspect prompt text.
+
+Use the Phase 41 four-stream HTTP setup in ABBA order with five
+timed changing essay windows per leg after warmup. Then run two
+windows per group without further warmups: the original tables and
+code above, followed by separate groups using lines 47 and 41
+respectively plus the alternating table and code prompts from
+[Phase 39](phase39-prompts.txt). Use the exact structured prompts
+without timestamps. Each window requires four 400-token streams.
