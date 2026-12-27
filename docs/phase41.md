@@ -263,6 +263,41 @@ per length, checking 32 IDs each time. Mean first-token time at
 at 16,384 it was 5,093 and 3,914 ms (23.2%). Both missed their
 targets, motivating a second snapshot at a later full chunk.
 
+### Streamed retries through 16K
+
+At 8,192 tokens and above the DFlash2 configuration switches to
+MTP. After installing the verification screens, allocate a second
+snapshot if the cap and reserve allow it. Save the last complete
+4,096-row boundary up to 16,384. Both snapshots share a session;
+an edit after the first chunk can fall back to it. A non-final
+boundary lacks final logits, so shrinking to that exact length
+requires replay from an earlier boundary. If allocation fails the
+original first checkpoint still works.
+
+`a386251` passed 43/43 CTests, 300/300 oracle tokens with zero
+top-k KL and max error, and both prefix checks including a long
+append, edit, cancellation and session change. Serve DFlash2 with
+`--ctx 16896 --prefix-cache` (25.81 GiB allocated). Run
+`gungnir-concurrent retries 3 --retries`, then `gungnir-concurrent
+edit 3 --prefix`. The retry fixture uses synthetic public session
+keys on an isolated server. Each repetition measures bypass, save
+under a fresh key, two hits, bypass. Require matching serialized
+content for each 32-token response. Means to first nonempty text:
+
+| Input | Bypass ms | Save ms | Retry ms | Reduction | Goal |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 221.38 | 221.24 | 2.88 | 98.70% | 30% |
+| 1,024 | 386.62 | 389.44 | 3.45 | 99.11% | 50% |
+| 2,048 | 732.65 | 744.12 | 3.88 | 99.47% | 60% |
+| 4,096 | 1,246.82 | 1,249.30 | 4.41 | 99.65% | 65% |
+| 8,192 | 2,435.63 | 2,437.47 | 5.62 | 99.77% | 70% |
+| 16,384 | 4,985.66 | 4,989.00 | 7.97 | 99.84% | 75% |
+
+The largest mean save penalty was 1.57%. All six targets pass on
+identical retries only. For the separate 5,138-token changing
+suffix, reusing 4,096 reduced first text from 1,706 to 439 ms
+after priming. Short changing prompts still need a full prefill.
+
 ## Reproduction
 
 From the repository root on Linux with GCC, jq and bubblewrap:

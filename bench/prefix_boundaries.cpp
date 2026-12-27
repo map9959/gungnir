@@ -61,6 +61,12 @@ int main(int argc, char ** argv) try {
             if (n != 512 && n != 1024 && n != 2048 && n != 4096 && n != 8192 && n != 16384) {
                 continue;
             }
+            const auto cold = e.eval_last_logits(ids);
+            if (cold.size() != size_t(e.vocab_size()) ||
+                !std::all_of(cold.begin(), cold.end(), [](float x) { return std::isfinite(x); }) ||
+                e.eval_last_logits(ids, "check") != cold || e.eval_last_logits(ids, "check") != cold) {
+                throw std::runtime_error("dense replay mismatch at " + std::to_string(n));
+            }
             for (int rep = 0; rep <= 2; rep++) {
                 ids.back()               = all[n - 1 - rep];
                 const auto           key = std::to_string(n) + "-" + std::to_string(rep);
