@@ -82,3 +82,34 @@ paste "$first/scores" "$second/scores" | "$panel" --paired
 The four columns are ID, domain, finish reason and pass bit. Before
 review, writing has score −1 and is excluded. Fill in all writing
 bits after review and repeat `--paired` with Gungnir first.
+
+## Verification cost (GUNG-564)
+
+`gungnir-verification-cost ROWS VOTES IDS` replays the archived
+[Phase 28](phase28.md) teacher histories with the assisted selector
+and [Phase 31 cost table](phase31-544.md). Estimate commits as one
+plus the sum of joint probabilities through each allowed depth
+(1, 2, 3 or 7), then maximize commits per millisecond. For the
+calibrated variant estimate conditional hit rates in ten equal-width
+confidence bins per mask, shrinking toward the original probability
+with 20 pseudo-observations. Fit on the first six prompts only.
+Advance each policy independently. The model excludes MTP fallback
+and uses historical costs, so these are estimates, not live timings.
+
+| Estimated gain vs native width policy | First six | Last four |
+|---|---:|---:|
+| Raw | −2.13% | −1.33% |
+| Calibrated | −0.47% | −0.36% |
+
+Held-out passes fell from 650 to 608 or 636 respectively. Both
+models spent more on wide passes than they saved. Retain the policy.
+
+### Draft graph hypothesis
+
+Phase 39's table profile recorded 48 DFlash2 calls, 960 convolution
+launches and 240 draft attention launches. Table drafting took about
+2.06 seconds over 472 passes without profiling. Capture the fixed
+proposal body once and upload the current position with the mask IDs.
+This should reduce host launch work without changing any proposal
+arithmetic. Keep the optional MTP vote and selection outside capture.
+Check token IDs and cold cost as well as sustained throughput.

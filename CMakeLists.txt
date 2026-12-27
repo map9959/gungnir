@@ -155,6 +155,8 @@ target_compile_options(gungnir-prefix-cost PRIVATE ${GUNGNIR_FLAGS})
 add_executable(gungnir-quality EXCLUDE_FROM_ALL bench/quality.cpp)
 target_compile_features(gungnir-quality PRIVATE cxx_std_20)
 add_executable(gungnir-panel41 EXCLUDE_FROM_ALL bench/panel41.cpp)
+add_executable(gungnir-verification-cost EXCLUDE_FROM_ALL bench/verification_cost.cpp)
+target_include_directories(gungnir-verification-cost PRIVATE src/qwen4)
 
 add_executable(gungnir-prefix-check EXCLUDE_FROM_ALL bench/prefix_check.cpp)
 target_link_libraries(gungnir-prefix-check PRIVATE gungnir_engine)
