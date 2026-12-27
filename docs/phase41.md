@@ -109,6 +109,27 @@ Even eliminating half of draft time would save only 2.07 seconds
 on tables. Matching Loom requires saving about 3.06 seconds across
 these ten requests. Keep verification cost in the comparison.
 
+## Four concurrent streams (GUNG-562)
+
+Run five changing-prompt C4 windows on each of two fresh Gungnir
+servers after the adaptive warmup. Use 1,024 context per slot, four
+predictors, depth three and 65,536 draft rows. All 40 streams
+delivered 400/400 events. The last 20 requests per server accepted
+6,232 of 9,826 proposals combined, with zero errors or cancellations.
+
+| Server | Window 1 | 2 | 3 | 4 | 5 |
+|---|---:|---:|---:|---:|---:|
+| G1 | 225.06 | 221.37 | 217.07 | 221.93 | 220.75 |
+| G2 | 215.98 | 221.42 | 219.50 | 219.81 | 222.95 |
+
+Mean steady throughput was 220.58 tok/s (sample SD 2.67), below
+230. Individual streams ranged from 52.26 to 56.67 tok/s. One
+stream in each window received first text in 91–93 ms, the other
+three in 258–264 ms. Test whether a bounded idle wait can share the
+first prefill and reduce that disparity. The server allocated 23.91
+GiB; 604 device samples including warmup averaged 86.27 W and
+peaked at 25.26 GiB VRAM plus GTT.
+
 ## Reproduction
 
 From the repository root on Linux with GCC, jq and bubblewrap:
