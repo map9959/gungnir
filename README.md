@@ -311,7 +311,10 @@ multi-sequence prefill pass (while keeping long prompts chunked at
 defaults to `min(4, parallel)`, running solo MTP at 1 client, shared batched
 multi-slot speculative verification at 2–4 clients, and 16-row autoregressive
 decode at higher concurrency. `--max-batch-rows` limits work per round (default
-16). `--batch-cooperative` selects the experimental Qwen 3.6 cooperative
+16). With four active Qwen4 predictors, depth three and enough capacity,
+the scheduler [automatically widens verification](docs/phase42.md#automatic-width-for-predictable-streams)
+from one to three proposals per stream when at least 116 of the last
+128 first proposals were accepted. `--batch-cooperative` selects the experimental Qwen 3.6 cooperative
 megakernel in place of HIP Graph dispatch. Tool execution stays with the caller;
 submit the updated transcript as a new request when a tool returns.
 

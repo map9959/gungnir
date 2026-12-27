@@ -191,3 +191,35 @@ code above, followed by separate groups using lines 47 and 41
 respectively plus the alternating table and code prompts from
 [Phase 39](phase39-prompts.txt). Use the exact structured prompts
 without timestamps. Each window requires four 400-token streams.
+
+| Work | Windows per build | Baseline mean (range) tok/s | Adaptive mean (range) tok/s | Mean first text ms, A / B |
+|---|---:|---:|---:|---:|
+| Essays | 10 | 219.88 (215.40–227.19) | 218.61 (215.92–221.07) | 219.81 / 220.44 |
+| Tables | 4 | 235.50 (235.38–235.71) | 263.83 (259.39–265.76) | 305.16 / 303.10 |
+| Code | 4 | 219.42 (219.14–219.67) | 219.89 (219.70–220.10) | 220.90 / 219.36 |
+| Additional tables | 4 | 242.12 (241.00–242.81) | 287.94 (285.89–290.96) | 302.61 / 304.85 |
+| Additional code | 4 | 236.88 (236.07–237.64) | 238.32 (237.03–239.89) | 224.03 / 223.48 |
+
+All 208 timed streams completed 400 tokens. Essay and table streams
+had 400 content events each. Code had 388–400 events with the same
+counts per prompt in every leg. The [overlap metric](../bench/concurrent_window.hpp)
+prorates tokens by the fraction of events inside the common window.
+Essay per-stream rates spanned 52.81–57.80 and 52.40–57.83 tok/s.
+Both builds reported 23.91 GiB allocated at startup with 12 snapshot
+rows. Neither baseline leg reached 16 rows. In each candidate leg,
+all table and additional code requests did, and no essays or original
+code requests did. No scheduler errors or cancellations were logged.
+
+Table gains were 12.0% and 18.9%. The essay means differed by
+−0.58% with overlapping ranges. Keep the standard essay gate at
+230 tok/s; the separate table results do not satisfy GUNG-562.
+
+Retain the automatic policy in `0964476`. The candidate passed
+43/43 CTests, 300/300 oracle tokens with zero top-k KL and maximum
+absolute error, and `gungnir-batch-test "$model" --four --mtp
+--scheduler` (stalled reader, cancellation and slot reuse). In a
+separate native check, submit each of the four structured groups
+to `BatchScheduler` concurrently within the group, 400 tokens per
+request. All 6,400 token IDs matched the unchanged scheduler.
+Both table groups and the additional code group reached 16 rows.
+The solo engine and its speculation settings remain unchanged.
