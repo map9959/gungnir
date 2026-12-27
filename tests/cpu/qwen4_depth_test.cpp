@@ -13,6 +13,19 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    using gungnir::qwen4::draft_warm_start;
+    for (int rows : { 1, 15, 16, 17, 2047, 2048, 2049, 2064, 3235, 4096, 5436, 8191 }) {
+        for (int following : { 0, 1, 15, 16, 1340, 2047, 2048, 4096 }) {
+            for (bool checkpoint : { false, true }) {
+                const int start = draft_warm_start(rows, following, checkpoint);
+                const int live  = std::min(rows, checkpoint ? 2048 : std::max(0, 2048 - following));
+                if (start < 0 || start > rows - live || (start != rows && start % 16) || rows - start - live >= 16 ||
+                    (!live && start != rows)) {
+                    throw std::runtime_error("DFlash2 prefill window");
+                }
+            }
+        }
+    }
     for (int flags = 0; flags < 8; ++flags) {
         const gungnir::DFlash2Defaults cli{ bool(flags & 1), bool(flags & 2), bool(flags & 4) };
         std::string                    mode  = "m3";

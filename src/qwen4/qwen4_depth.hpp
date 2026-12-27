@@ -7,6 +7,16 @@
 
 namespace gungnir::qwen4 {
 
+// Draft KV is a circular window. Skip only whole encoder groups so
+// retained rows keep their original projection shapes and positions.
+inline constexpr int draft_warm_start(int rows, int following, bool checkpoint) {
+    if (!checkpoint && following >= 2048) {
+        return rows;
+    }
+    const int needed = checkpoint ? 2048 : 2048 - following;
+    return std::max(0, rows - needed) / 16 * 16;
+}
+
 // Request-local DFlash2 budget calibrated on gfx1151. Weight every
 // committed token equally, even when block lengths vary.
 class BlockBudget {

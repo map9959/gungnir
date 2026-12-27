@@ -61,6 +61,24 @@ int main(int argc, char ** argv) try {
             throw std::runtime_error("bonus cancellation");
         }
         run("other", 0);
+
+        // Only one group of the first chunk survives a 2,047-row
+        // suffix. A later, shorter suffix needs the whole saved window.
+        ids.assign(all.begin(), all.begin() + 6143);
+        run("shrink", 0);
+        ids.resize(4097);
+        // Stop after one verification pass, before timing-based fallback.
+        // A broken draft ring may still reproduce all verified tokens.
+        auto probe = [&](const std::string & session) {
+            return e.generate_m4(ids, 9, 7, true, [n = 0](int32_t) mutable { return ++n < 2; }, session);
+        };
+        const auto fresh = probe("");
+        const auto hit   = probe("shrink");
+        if (fresh.cached_tokens != 0 || hit.cached_tokens != 4096 || fresh.spec_cycles != 1 || hit.spec_cycles != 1 ||
+            !fresh.spec_drafted || hit.spec_drafted != fresh.spec_drafted || hit.spec_accepted != fresh.spec_accepted ||
+            hit.tokens != fresh.tokens) {
+            throw std::runtime_error("shortened suffix draft mismatch");
+        }
     }
     ids.assign(all.begin(), all.begin() + 4096);
     run("A", 0);

@@ -1795,9 +1795,9 @@ struct Qwen4Engine::Impl {
         project_dense(draft.matrix(name), draft.quant, draft.scale, out, rows);
     }
 
-    void warm_draft(int pos, int count) {
+    void warm_draft(int pos, int count, int start = 0) {
         auto & d = draft;
-        for (int off = 0; off < count; off += 16) {
+        for (int off = start; off < count; off += 16) {
             const int n = std::min(count - off, 16);
             draft_quant(d.features + off * 10240, n, 10240);
             draft_linear("fc.weight", d.x, n);
@@ -4490,8 +4490,12 @@ struct Qwen4Engine::Impl {
         for (int off = reused; off < n;) {
             const int cnt = chunk_rows(n - off);
             prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
-            if (fill_draft && off + cnt > n - 2048) {
-                warm_draft(off, cnt);
+            if (fill_draft) {
+                const bool save_ring = eligible && off == 0 && warm;
+                const int start = draft_warm_start(cnt, n - off - cnt, save_ring);
+                if (start < cnt) {
+                    warm_draft(off, cnt, start);
+                }
             }
             if (eligible && (off == 0 || off + cnt == boundary)) {
                 auto & snapshot   = off ? extended : checkpoint;
