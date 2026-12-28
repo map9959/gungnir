@@ -889,6 +889,35 @@ lost 3 ms on average. Only three prompts improved in both pairs.
 Check the full 56-request HTTP panel because the +0.12% native
 result covers few sustained fallback requests.
 
+### Initial HTTP comparison of recent IDs
+
+Against `0738177`, all 224 requests matched the frozen content
+deltas with 512 outputs, no cache hits and no retries. Each leg
+had 3,489 inputs and 28,672 outputs. The two pairs saved 55 and
+53 passes on the original 50. Sixteen prompts took fewer passes
+twice, one took more twice. The C++ interval tree repeated the
+native 195→192 change; the priority queue used 189 passes and
+494→492 proposals in both pairs. All eight tables had unchanged
+pass and proposal counts.
+
+| Verification passes | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Original code | 800 | 797 | 797 | 800 |
+| Original tables | 472 | 472 | 472 | 472 |
+| European and Korean prose plus language pairs | 2,544 | 2,504 | 2,509 | 2,548 |
+| Original 50 | 10,027 | 9,972 | 9,977 | 10,030 |
+| All 56 | 10,643 | 10,588 | 10,593 | 10,646 |
+
+The two language groups accounted for 79 of the 108 saved passes,
+including ten per leg on the English/Japanese guide. The separate
+non-Latin prose group had 1,381 passes in every leg.
+
+**Exclude timing.** A1 read 44.00 MB during prefill and 708.03 MB
+during decode. The other legs read nothing during prefill and
+11.82, 1.88 and 0.37 MB during decode. No major faults. Repeat
+all four legs after one full warmup panel per build and record
+the switch positions to isolate changes after handoff.
+
 ## Skip unused predictor fills at a verified stop
 
 In the matched prefix of the [ring trace](#measured-cost-of-ring-overflow),
