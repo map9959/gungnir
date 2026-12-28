@@ -50,18 +50,18 @@ Track work individually under GUNG-557. Compare on the same device with
 the original model, FP16 KV and automatic drafting. The [first-text
 comparison at `2819403`](qwen4-latency.md#first-text-confirmation-in-original-order)
 includes encoder batching, prompt screening and early callback delivery.
-Code and tables use the [matched `0325986` run](qwen4-comparison.md#fixed-work);
+Code and tables use the [matched `187e2b8` run](qwen4-comparison.md#combined-draft-network-changes-187e2b8);
 four streams use the [changing essay comparison with span reservation](qwen4-concurrency.md#reserve-only-the-current-span-in-the-gdn-ring).
 
 | Task | Baseline | Goal |
 |---|---|---|
 | [GUNG-571: first text](qwen4-latency.md) | 32.534 vs 32.727 s across 138 identical answers | Complete: faster in all four pairs across both orders |
-| [GUNG-559: coding](qwen4-proposals.md) | 127.54 vs 134.63 tok/s | Repeatable parity on fixed work |
-| [GUNG-560: tables](qwen4-proposals.md) | 188.23 vs 203.46 tok/s | Repeatable parity on fixed work |
+| [GUNG-559: coding](qwen4-proposals.md) | 130.14 vs 134.46 tok/s | Repeatable parity on fixed work |
+| [GUNG-560: tables](qwen4-proposals.md) | 191.51 vs 203.53 tok/s | Repeatable parity on fixed work |
 | [GUNG-562: four streams](qwen4-concurrency.md) | 220.78 tok/s (216.01–226.59) | At least 230 tok/s mean on changing essays |
 
 Streaming completion on those same 138 requests took 47.90 vs
-47.11 s. The original 50 reached 107.41 vs 106.32 tok/s; the goal is 112.
+47.11 s. The original 50 reached 108.48 vs 106.31 tok/s; the goal is 112.
 [Complete answers at `73fea66`](qwen4-comparison.md#cold-chunk-merge-and-natural-stops-73fea66)
 took 100.81 vs 101.67 s on the frozen 200 and 48.84 vs 46.92 s on the 138
 identical answers. Preserve the [paired quality gate](phase41.md#natural-answers-gung-563).

@@ -153,3 +153,54 @@ a major decode fault.
 | Retrieval | 20 | 24.33 / 23.18 | 0 |
 | Conversation | 15 | 2.06 / 1.88 | 1 |
 | Writing | 20 | 33.27 / 32.98 | 11 |
+
+## Combined draft network changes (`187e2b8`)
+
+Repeat the [fixed-work comparison](#fixed-work) after early callback
+delivery and [both draft optimizations](qwen4-proposals.md#combined-draft-network-comparison).
+This build predates sparse MTP deferral and PLE overlap. It passed
+43/43 CTests, both prefix replays and six paired prefill bounds.
+All 716 oracle tokens matched with zero top-k KL and maximum error.
+All 73 finite logit rows and 1,168 continuation IDs matched.
+
+All 224 measured requests passed. Prompt lengths matched, and each
+response had 512 tokens with 511 passes plus accepted proposals.
+Gungnir reproduced its frozen continuations in both legs. Each leg
+used 3,489 input and 28,672 output tokens. Gungnir reported 24.88 GiB
+allocated at startup. Peak sampled VRAM plus GTT during Loom was
+28.82 GiB. Gungnir recorded no major decode faults, with 799 and
+112 MB of decode storage reads. These included 5.59 MB on code and
+7.88 MB on tables across both legs.
+
+| Work | G1 tok/s | L1 | L2 | G2 | Pooled G / L | Passes G / L | Proposals G / L | ms/pass G / L |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Original 50 | 107.94 | 105.75 | 106.89 | 109.04 | 108.48 / 106.31 | 20,123 / 21,410 | 51,415 / 51,134 | 23.41 / 22.45 |
+| Original code | 130.48 | 134.02 | 134.90 | 129.81 | 130.14 / 134.46 | 1,602 / 1,636 | 5,316 / 4,796 | 24.51 / 23.23 |
+| Original tables | 191.93 | 203.08 | 203.97 | 191.09 | 191.51 / 203.53 | 944 / 914 | 5,040 / 4,958 | 28.27 / 27.47 |
+| Structured records | 160.40 | 163.99 | 165.41 | 160.87 | 160.64 / 164.70 | 1,222 / 1,196 | 4,946 / 5,674 | 26.03 / 25.94 |
+| Additional code | 148.16 | 148.00 | 148.27 | 147.46 | 147.81 / 148.14 | 788 / 826 | 3,356 / 3,286 | 26.32 / 25.06 |
+| Additional tables | 226.63 | 230.22 | 230.09 | 227.60 | 227.11 / 230.16 | 444 / 454 | 2,880 / 2,900 | 30.41 / 29.34 |
+| Additional six | 179.18 | 180.18 | 180.33 | 178.97 | 179.07 / 180.26 | 1,232 / 1,280 | 6,236 / 6,186 | 27.79 / 26.58 |
+| All 56 | 112.74 | 110.64 | 111.76 | 113.80 | 113.27 / 111.20 | 21,355 / 22,690 | 57,651 / 57,320 | 23.66 / 22.68 |
+
+Gungnir led by **2.04% on the original 50**, winning 28 prompts
+in both pairs. Excluding five non-Latin prose prompts gives 113.45
+vs 112.71 tok/s. The full original set needs another 0.74 ms/pass
+at this yield to reach 112 tok/s.
+
+Code trailed by 3.21% and tables by 5.90%, winning one and zero
+of five prompts twice. The additional code and tables trailed by
+0.22% and 1.32%. Apply the [same decomposition](#where-the-fixed-work-gaps-come-from)
+to the original groups. Draft and verify times come from Gungnir
+server counters; gap estimates use client decode times.
+
+| Group | Draft / verify ms per pass | Count effect, ms | Cost effect, ms | Gap, ms | Saving needed per pass, ms |
+|---|---:|---:|---:|---:|---:|
+| Code | 2.95 / 21.46 | −394 | +1,024 | +630 | 0.79 |
+| Tables | 3.18 / 24.96 | +406 | +381 | +787 | 1.67 |
+
+The interval tree still took 195 vs 153 passes (+751 ms overall).
+Fibonacci and dates accounted for 16 extra table passes and 443 ms
+combined. The two Gungnir runs took the same number of passes on
+each code and table prompt. The priority queue used 495 vs 493
+proposals in 190 passes.
