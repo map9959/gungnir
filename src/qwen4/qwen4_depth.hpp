@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -118,6 +119,26 @@ template <class IsStop> int before_stop(const int32_t * proposals, int depth, Is
 }
 
 enum class DraftBudget { Off, Pair, Sequential };
+
+// Add only distinct IDs missing from the compact prefix and control tail.
+// Keep the graph width fixed across chains, including an empty history.
+using RecentDraft = std::array<int32_t, 64>;
+
+inline RecentDraft recent_draft(const std::vector<int32_t> & history, int32_t anchor) {
+    RecentDraft ids;
+    ids.fill(-1);
+    auto end = ids.begin();
+    auto add = [&](int32_t id) {
+        if (id >= 65536 && id < 248044 && std::find(ids.begin(), end, id) == end) {
+            *end++ = id;
+        }
+    };
+    add(anchor);
+    for (int i = 0; end != ids.end() && i < std::min(512, int(history.size())); ++i) {
+        add(history[history.size() - 1 - i]);
+    }
+    return ids;
+}
 
 inline DraftBudget draft_budget(const char * option, int prompt_tokens) {
     if (option) {
