@@ -1194,3 +1194,63 @@ retention thresholds on the eight development requests only:
 **Keep the 0.4 threshold.** No alternative improved estimated
 time on development. Only the control ran on the reserved set.
 These estimates do not replace a paired hardware measurement.
+
+### Charge for the third predictor step separately
+
+On the eight development requests, 598 of the 857 third steps
+started with joint probability below 0.9 for the first two
+proposals. Only 294 reached verification and 70 were accepted.
+Of the other 259, 216 reached verification and 121 were accepted.
+Test raising the thresholds to **compute** another proposal while
+keeping the 0.4 floor for verification. Use the same captures and
+timing model as above. The optimized and sanitized replays agreed.
+
+| Development: launch second / third | Passes | Computed | Verified | Estimated ms saved |
+|---|---:|---:|---:|---:|
+| 0.4 / 0.4 | 1,472 | 3,581 | 2,836 | 0 |
+| 0.4 / 0.7 | 1,489 | 3,224 | 2,709 | 222 |
+| 0.4 / 0.9 | 1,505 | 3,049 | 2,596 | 292 |
+| 0.6 / 0.4 | 1,495 | 3,278 | 2,734 | 28 |
+| 0.6 / 0.7 | 1,509 | 2,994 | 2,628 | 205 |
+| 0.6 / 0.9 | 1,525 | 2,823 | 2,520 | 264 |
+
+Compare only 0.4 / 0.9 with the control on the 14 reserved
+requests. Estimated fallback time fell from 54,053 to 53,611 ms
+(0.57% of full request time saved), improving ten, worsening
+three and leaving one unchanged. Computing 881 fewer proposals
+and verifying 425 fewer cost 60 extra passes. The interval tree
+lost 21 ms. The captures predate recent-ID recovery. Check live
+dense fallback with that change in both arms before deciding.
+
+## Full vocabulary for sequential MTP after frequent exclusions
+
+At `0738177`, the five non-Latin prose requests spent 5.21 s in
+drafting over 1,381 passes. In the [forced handoff](#measured-cost-of-switching-predictors-after-48-blocks),
+66 of the first 89 committed IDs on the Moon question were outside
+the compact vocabulary. Try switching to sequential MTP after 48
+blocks if at least half of commits were excluded. Use the existing
+three-bit target filter for proposal ranking and confidence only.
+Its 206.60 MB scan costs at least 0.94 ms per step at 220 GB/s,
+about 0.59 ms more than the compact head. This avoids the extra
+200.5 MiB of [Q4_0 expansion](phase23-497.md).
+
+Against `729399f`, 43 CTests and 300 oracle tokens passed with zero
+top-k KL and maximum error. All four native legs reproduced 4,096
+IDs and the eight saved texts. The six affected requests switched
+at exactly 48 blocks in both candidate legs. The Rust parser and
+radio dialogue controls held at 140 and 271 verification passes.
+
+| Verification passes | Control | Full vocabulary |
+|---|---:|---:|
+| Moon (Chinese) | 257 | 265 |
+| Snow (Japanese) | 292 | 315 |
+| Paper (Arabic) | 319 | 309 |
+| Printing (Chinese) | 272 | 282 |
+| Hanok (Korean) | 316 | 321 |
+| Housing (Hindi) | 241 | 252 |
+| Total | 1,697 | 1,744 |
+
+**Exclude timing.** B1 incurred 61,600 input blocks (31.54 MB)
+on these requests. The other legs incurred none, with zero major
+faults throughout. Repeat the entire comparison after one warmup
+per build. The extra passes could outweigh the cheaper drafting.
