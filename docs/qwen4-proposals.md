@@ -1630,8 +1630,35 @@ The combined candidate `30d5b7a` retains `9575a1a`'s compact-only
 recent-ID upload and third-step confidence rule. Optimized and
 sanitized CPU tests agreed on the saved histories and 50,000
 randomized histories, including reopening a range on a verified hit.
-Check the isolated HTTP comparison and combined GPU behavior before
-adoption.
+Check combined GPU behavior before adoption.
+
+### Warmed HTTP comparison of inactive MTP ranges
+
+Warm `6a1f48e` (A) and `9d1551b` (B) on all 56 prompts before
+A/B/B/A. Each of the 112 warmup and 224 timed responses reproduced
+the frozen output. All timed requests had zero major faults. Only
+request 6 in B1 read from storage (53,248 bytes during decode).
+
+| HTTP decode | Full fallback tok/s | Skip inactive range tok/s | Saved ms per pair |
+|---|---:|---:|---:|
+| Four eligible | 84.469 | 86.534 | 582 / 573 |
+| All six handoffs | 80.522 | 81.788 | 594 / 586 |
+| Other 46 original prompts | 114.892 | 114.948 | 93 / 105 |
+| Original 50 | 111.674 | 112.005 | 675 / 678 |
+| All 56 | 116.446 | 116.768 | 671 / 682 |
+
+All four eligible prompts improved twice. They accounted for 85%
+of the time saved on the original 50. Each leg switched at the same
+output positions on the six handoffs. Moon and Housing saved one pass
+each, as in native generation. Mean draft time on the four fell 543 ms.
+Excluding request 6 leaves a 0.31% improvement on the other 49.
+
+The two timed B legs reached **112.0057 and 112.0048 tok/s** on the
+original 50. Summing `511 / decode_tps` per prompt puts them just
+11.6 and 9.8 ms under the 228.125 s budget. The untimed first panel
+on B reached 111.894 tok/s. This is a warmed, isolated comparison
+between Gungnir builds. Confirm the integrated build against Loom
+before claiming repeatable performance at 112.
 
 ## Skip an inactive vocabulary range in DFlash2
 
@@ -1693,9 +1720,24 @@ eligible requests saved 336 and 287 ms. The remaining 45 saved
 
 All five eligible requests also switched to full-vocabulary MTP
 after 48 blocks in the [separate handoff trial](#warmed-http-comparison-of-full-vocabulary-fallback).
-That leaves fewer DFlash2 proposals to accelerate. Keep the gap
-isolated and reassess its remaining benefit after deciding the
-handoff policy.
+That leaves fewer DFlash2 proposals to accelerate.
+
+Using the six native ID histories and the handoff positions from
+[the warmed HTTP comparison](#warmed-http-comparison-of-inactive-mtp-ranges),
+bound the extra payload that DFlash2 could skip before handoff.
+Start at one visible ID and allow each of 48 blocks to advance by
+any length from one to eight. At each reachable position keep the
+largest cumulative number of extra IDs skipped, respecting the
+ordinary prefix filter. Require the observed final position, including
+the bonus. Optimized and sanitized replays agreed.
+
+Even choosing the best boundaries independently on each request
+removes at most 6.09 GB of logical reads, worth about 27.7 ms at
+220 GB/s across the whole panel (0.012% of 228.125 s). On Hanok
+seven of eight eligible starts have an omitted ID among the next
+seven outputs. Keep the extra DFlash2 filter out of the combined
+build. This estimate covers payload only; changed proposal scores
+could also affect the number of passes.
 
 ## Read BF16 index keys directly on short fills
 
