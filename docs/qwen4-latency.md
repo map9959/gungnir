@@ -551,8 +551,40 @@ The shortest prompts saved 216 ms to first text, covering the
 71 ms deficit elsewhere. Retrieval was within 1.3 ms in aggregate
 but took 727 ms longer to finish. Overall completion was 942 ms
 slower (+2.01%). This comparison covers only the identical answers.
-Repeat in the original G/L/L/G order to check the small first-text
-lead before closing GUNG-571.
+
+### First-text confirmation in original order
+
+Repeat `2819403` in G/L/L/G order with the same readiness delay.
+All 552 streams matched the frozen text, natural stop and usage.
+Input, output, pass and proposal counts matched the reverse run
+per request. Peak sampled Loom VRAM plus GTT was 29.33 GiB.
+
+| Summed HTTP seconds | Gungnir 1 | Loom 1 | Loom 2 | Gungnir 2 |
+|---|---:|---:|---:|---:|
+| First text | 32.5394 | 32.8026 | 32.7755 | 32.5566 |
+| Complete | 47.8330 | 47.3612 | 47.2167 | 48.0338 |
+
+| Input tokens | n | First text G / L, s | G wins by mean / twice | Complete G / L, s | G wins by mean / twice |
+|---|---:|---:|---:|---:|---:|
+| Up to 64 | 73 | 5.491 / 5.759 | 73 / 73 | 8.617 / 9.152 | 63 / 61 |
+| 65–128 | 43 | 4.580 / 4.569 | 22 / 12 | 14.686 / 14.243 | 10 / 8 |
+| 129–2,047 | 2 | 0.272 / 0.245 | 0 / 0 | 0.752 / 0.719 | 0 / 0 |
+| Retrieval | 20 | 22.205 / 22.217 | 13 / 11 | 23.878 / 23.176 | 2 / 1 |
+| All | 138 | 32.548 / 32.789 | 108 / 96 | 47.933 / 47.289 | 75 / 70 |
+
+Gungnir saved 263 and 219 ms to first text (0.74% by mean).
+Neither leg had major faults. Gungnir 1 recorded zero storage
+reads; Gungnir 2 read 1.37 MB during prefill and 2.78 MB during
+decode. On the 23 requests with no Gungnir reads in either leg,
+first text also improved in both pairs (13.028 vs 13.107 s and
+13.021 vs 13.134 s).
+
+**GUNG-571 complete.** Across both orders, first text averaged
+32.534 vs 32.727 s per panel (−0.59%). Gungnir led on 102 of 138
+prompts by mean and on 87 in every pair. Completion averaged
+47.901 vs 47.108 s (+1.68%). The four pairs repeat the same 138
+answers; the [200-answer comparison](qwen4-comparison.md) measures
+natural responses separately.
 
 ## Internal GDN state layout
 
