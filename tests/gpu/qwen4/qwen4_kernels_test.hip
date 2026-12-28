@@ -2940,6 +2940,9 @@ void test_gated_prefill() {
     check_hip(hipMemset(got, 0xff, rows * 512 * 2), "poison shared");
     prefill_fast::shared_packed_q8(gate, up, x, scratch, got, rows, nullptr);
     compare(512);
+    check_hip(hipMemset(got, 0xff, rows * 512 * 2), "poison shared reuse");
+    prefill_fast::shared_packed_q8(gate, up, nullptr, scratch, got, rows, nullptr);
+    compare(512);
     Matrix             shared_down{ w, 8, 512, kDim, 1, 0 };
     constexpr int      outputs = rows * kDim;
     float *            router  = tmp + 2 * outputs;

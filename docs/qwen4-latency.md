@@ -611,3 +611,36 @@ Mean prefill fell 54.6 ms (−0.25%) and completion fell 49.7 ms
 (−0.21%). Completion improved on 16 requests by mean and 15 in
 both pairs. The gain is small but requires only reusing the tap
 condition at dispatch.
+
+## Reuse packed activations for the router and shared expert
+
+The 4,096-row trace spent 29.94 ms (481 raw MB) on 40 BF16 router
+projections and another 6.39 ms (336 raw MB) transposing the same
+inputs for shared gate/up after the routed experts. Pack the input
+once, immediately after HC, in its consumed normalization buffer.
+Use consecutive K32 reads for both router operands, preserving
+the K16 accumulation order. The shared expert can reuse that copy
+after routed down. A 25% router improvement would save 7.5 ms
+per request before charging the small weight transpose.
+
+**Keep reuse from 1,024 rows.** The 8,192 BF16 elements per row
+in the normalized HC buffer cover the packed input plus either
+the 256 router rows or the 1,024 expanded gate/up rows. Routed
+outputs start beyond that buffer. The shared expert overwrites
+only the dead router weights. No increase in workspace.
+
+The router matched the reference at 1,024, 1,025, 4,047 and 6,144
+rows and the shared gate/up output matched both with and without
+input reuse. 43/43 CTests, both prefix replays and six paired bounds
+passed. The 716 frozen IDs matched with zero top-k KL and maximum
+error. All 73 finite logit rows and 1,168 continuation IDs matched.
+
+| Retrieval, 20 requests | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Client HTTP completion, s | 23.631 | 23.410 | 23.388 | 23.643 |
+| Server prefill, s | 21.928 | 21.710 | 21.687 | 21.946 |
+
+Against `2819403`, mean prefill fell 1.09% and completion fell
+1.01%. Both improved on all 20 requests in both pairs. All 80
+responses reproduced frozen content, stops and usage; per leg,
+35 passes, 113 proposals, 101 accepted and no major decode faults.

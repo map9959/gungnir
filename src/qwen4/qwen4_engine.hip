@@ -2962,7 +2962,16 @@ struct Qwen4Engine::Impl {
         }
         run_hc_mix_prefill(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, defer ? d_ffn_inject : d_inject,
                            n_tokens, nullptr, true);
-        dispatch_dense_bf16(lw.router, d_mixed_bf16, d_router, nullptr, n_tokens, 0, stream);
+        // The packed arena places expert outputs beyond d_xn_bf16 and
+        // keeps the router, activations and deferred residual before it.
+        const bool reuse = n_tokens >= kPackProjectionRows && lw.router.type == GGML_TYPE_BF16 &&
+                           lw.router.rows == 256 && lw.router.cols == kDim && lw.sh_gate.type == 8 &&
+                           lw.sh_up.type == 8;
+        if (reuse) {
+            prefill_fast::packed_router(lw.router, d_mixed_bf16, d_xn_bf16, d_router, n_tokens, stream);
+        } else {
+            dispatch_dense_bf16(lw.router, d_mixed_bf16, d_router, nullptr, n_tokens, 0, stream);
+        }
         prefill_fast::route_topk_batch_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
         if (lw.shared_router.type == GGML_TYPE_BF16) {
             prefill_fast::shared_router_dot_bf16_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(
@@ -2993,7 +3002,8 @@ struct Qwen4Engine::Impl {
         // Routed down has finished reading d_ea_bf16. Its 4096 elements per token
         // cover packed X and both expanded weights for any batch >= 1024.
         if (n_tokens >= kPackProjectionRows && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
-            prefill_fast::shared_packed_q8(lw.sh_gate, lw.sh_up, d_mixed_bf16, d_ea_bf16, d_sa_bf16, n_tokens, stream);
+            prefill_fast::shared_packed_q8(lw.sh_gate, lw.sh_up, reuse ? nullptr : d_mixed_bf16,
+                                           reuse ? d_xn_bf16 : d_ea_bf16, d_sa_bf16, n_tokens, stream);
         } else if (n_tokens > 64 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
             gated_prefill<8, false><<<dim3(8, (n_tokens + 127) / 128), 256, 0, stream>>>(
                 lw.sh_gate, lw.sh_up, d_mixed_bf16, nullptr, d_sa_bf16, n_tokens);
