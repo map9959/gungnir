@@ -80,6 +80,38 @@ intervals were 3.14 / 21.80 ms on code and 3.48 / 25.15 ms on tables.
 Parity at current yield needs 1.32 and 2.15 ms less per pass,
 respectively. Both tasks remain open.
 
+### Where the fixed-work gaps come from
+
+For each prompt, pool the two runs of each engine. Let `p` be its
+mean number of passes per run and `c` its pooled milliseconds per
+pass. The time difference equals the pass-count difference times
+the average of the two costs, plus the cost difference times the
+average of the two counts. This splits the interaction equally.
+Positive values below mean Gungnir took longer. Costs include
+drafting and HTTP delivery. The two engines may generate different
+text and verify different numbers of rows on a pass.
+
+| Original prompt (`0325986`) | Passes G / L | Count effect, ms | Cost effect, ms | Total gap, ms |
+|---|---:|---:|---:|---:|
+| Rust CSV parser | 140 / 204 | −1,556 | +829 | −727 |
+| Python priority queue | 189 / 200 | −249 | +441 | +192 |
+| C++ interval tree | 195 / 153 | +984 | −163 | +820 |
+| Go merge | 151 / 145 | +151 | +215 | +365 |
+| TypeScript forest | 125 / 116 | +241 | +164 | +404 |
+| **Code** | **800 / 818** | **−430** | **+1,484** | **+1,055** |
+| Unit conversion | 88 / 90 | −57 | +209 | +152 |
+| Squares and cubes | 77 / 78 | −30 | +119 | +89 |
+| Amortization | 88 / 86 | +56 | +140 | +196 |
+| Fibonacci | 120 / 113 | +187 | +170 | +357 |
+| Dates | 99 / 90 | +254 | −32 | +222 |
+| **Tables** | **472 / 457** | **+410** | **+606** | **+1,016** |
+
+Sum the unrounded contributions per prompt. The parser alone
+accounts for more passes saved than the net advantage on code.
+On tables, Fibonacci and dates account for 16 extra passes between
+them. The [predictor handoff test](qwen4-proposals.md#measured-cost-of-switching-predictors-after-48-blocks)
+shows why a lower pass count can still leave elapsed time unchanged.
+
 ## Cold chunk merge and natural stops (`73fea66`)
 
 Repeat the [complete-answer comparison](#complete-answers) with
