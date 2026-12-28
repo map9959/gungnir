@@ -723,6 +723,21 @@ Against `2819403`, mean prefill fell 1.09% and completion fell
 responses reproduced frozen content, stops and usage; per leg,
 35 passes, 113 proposals, 101 accepted and no major decode faults.
 
+### Combined streaming comparison at `b69babb`
+
+**Exclude the first L/G/G/L attempt.** The last Loom server
+reported ready with admission open and no compilation errors.
+After the 15-second readiness delay its warmup returned an empty
+HTTP reply (`curl` 52). The server log contained only the ready
+event. Sampled VRAM plus GTT peaked at 28.57 GiB in that leg.
+The cause is unknown.
+
+The first three legs reproduced all 414 frozen responses, natural
+stops and usage. Both Gungnir legs matched the `2819403` per-request
+counts (512 passes, 2,678 proposals and 2,257 acceptances per leg).
+Preserve those checks and discard the timings. Repeat the full
+sequence with the same preset, memory budget and warmup.
+
 ## Dense attention value transpose
 
 The 5,436-row trace spent 44.71 ms across ten dense attention
