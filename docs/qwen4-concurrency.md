@@ -680,3 +680,34 @@ dense scores would require extra work. At a fixed 230 cycles the
 same rule added three commits on printing press and none on
 lighthouse. Continuing each slot separately to position 399 saved
 one slot call per essay (955→954 and 983→982). Skip live timing.
+
+## Convolve paired spans inside the GDN recurrence
+
+The 36-cycle profile recorded 1,080 multi-span convolutions averaging
+5.88 µs and 0.394 raw MB, followed by 1,080 recurrences at 50.55 µs
+and 4.577 raw MB. When every span has two rows, `76878ea` stages
+both rows from the raw projection and convolution history inside
+the recurrence. The two value heads sharing a key each compute Q
+and K, but only one writes K. Commit reads K and the verified
+deltas. This removes 30 launches per cycle. Saving half the
+convolution time would remove 0.088 ms per cycle.
+
+The isolated candidate against `ee52fac` passed 43 CTests, the
+300-token oracle with zero top-k KL and maximum error, 47 exact
+sweep rows, both prefix replays, six multi-prefill bounds and the
+scheduler checks. The operator test switches from heterogeneous
+widths to pairs, poisons the capture buffer before the fused call,
+varies accepted counts and then resumes ordinary decoding. All 12
+native repetitions matched the 1,315 committed IDs and 784 counts.
+
+| Native ms/cycle | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Warm repetition 1 | 29.4100 | 29.3195 | 29.3392 | 29.4527 |
+| Warm repetition 2 | 29.4101 | 29.3262 | 29.3342 | 29.4051 |
+
+Warm medians fell from 29.4101 to 29.3302 ms/cycle (−0.27%). The
+paired means saved 87 and 92 µs. Only the first, excluded repetition
+of A1 read from storage (62.06 MB, 30.2406 ms/cycle). No major
+faults occurred. Repeat in reverse order after a full 196-cycle
+warmup per build. Require zero timed reads and major faults, both
+paired gains, then confirmation on changing essay streams.
