@@ -355,6 +355,32 @@ of an additive recurrence. It considers at most 32 fields per row.
 The C++17 implementation reproduced these counts under ASan and UBSan
 and passed 50,000 randomized boundary cases.
 
+### Stricter forecast on live proposals
+
+Compare with `729399f`. Offer a full seven-token block only on
+the automatic DFlash2 path. If the forecast fails, use the neural
+draft. Keep target verification and stop handling unchanged.
+The candidate passed 43 CTests, both prefix replays, six paired
+bounds, 716 oracle tokens with zero top-k KL and maximum error,
+73 finite exact logit rows and 1,168 continuation IDs. Scheduler
+cancellation, reuse and width-eight token and count checks passed.
+Each native leg matched all 8,192 reference IDs.
+
+| Native tok/s | A1 | B1 | B2 | A2 | Pooled change | Faster twice |
+|---|---:|---:|---:|---:|---:|---:|
+| Original tables | 193.242 | 194.173 | 194.104 | 193.187 | +0.48% | 4/5 |
+| Additional tables | 228.280 | 231.811 | 231.738 | 228.304 | +1.53% | 3/3 |
+| All tables | 205.044 | 206.762 | 206.692 | 205.012 | +0.83% | 7/8 |
+| All code | 137.715 | 137.704 | 137.691 | 137.633 | +0.02% | 2/8 |
+
+The original tables held at 472 passes. Conversion lost 3.95 ms
+then saved 0.56 ms; amortization saved 0.67 and 0.27 ms. Squares
+and cubes saved 53.33 and 53.16 ms, accounting for 85% of the
+original table gain. The other four together improved 0.09%.
+The sensor CSV needed 67 passes instead of 66 but cut drafting
+by 120 ms and finished 78 and 81 ms sooner. Check all 56 prompts
+over HTTP after warming both builds before adopting the rule.
+
 ## Reserve GDN ring space before wide verification
 
 The [sensor trace](phase43.md#profile-a-sustained-wide-request) had
