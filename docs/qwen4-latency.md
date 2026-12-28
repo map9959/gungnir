@@ -229,6 +229,16 @@ tokens with zero top-k KL and maximum error. The 26 short and
 as did all 832 continuation IDs. The four-stream smoke check used
 fixed tables; it does not measure the changing essay goal.
 
+Check memory fallback on `f692274` with a 12,288-token context,
+FP16 KV, DFlash2, no prefix cache and the usual 2 GiB reserve.
+At the default 32 GiB cap the engine allocated 25.425 GiB. Lowering
+the cap to 28 GiB gave exactly the same allocation as explicitly
+limiting prefill to 4,096 rows: 26,919,577,600 bytes (25.071 GiB),
+362.79 MiB less than the default. At 4,224, 4,225, 4,336, 5,436,
+6,144 and 6,145 input tokens, all three configurations matched the
+saved references on every finite logit row and all 16 continuation
+IDs per request (18 rows and 288 IDs total).
+
 ## Medium prompts: narrow HC and router grids
 
 At 97 tokens the baseline trace showed 11.75 ms for 78 HC down
