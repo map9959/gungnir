@@ -1984,6 +1984,32 @@ no full-panel warmup or storage counters. Use the second pair
 (+0.81% original tables, +1.58% all tables) as a sensitivity check
 and require a warmed HTTP comparison before adoption.
 
+### Warmed HTTP results for grouped integers and rounded decimals
+
+Warm `dff1844` and `25cbb57` on all 56 prompts, then compare in
+A/B/B/A order. All 112 warmup and 224 timed replies matched the
+frozen outputs. No timed request recorded storage reads or major
+faults. Both builds include six-bit drafting and strict forecasting.
+
+| HTTP decode | A tok/s | B tok/s | Saved ms per pair |
+|---|---:|---:|---:|
+| Conversion | 205.833 | 216.050 | 118 / 117 |
+| Powers | 228.106 | 251.030 | 204 / 205 |
+| Five original tables | 197.083 | 198.956 | 119 / 125 |
+| Eight tables | 209.343 | 212.920 | 323 / 333 |
+| Eight code | 140.813 | 140.899 | 15 / 20 |
+| Original 50 | 112.356 | 112.451 | 193 / 189 |
+
+Conversion and powers account for all nine passes saved on the eight
+tables (693→684). The other six together gained 0.04%. Only conversion
+is in the original 50. The 46 original requests with unchanged block
+and advance counts also improved 0.046%, mostly in verification.
+Attribute the clearest gains to the two affected prompts.
+
+Each timed B leg cleared 112 tok/s (112.424 and 112.477), as did
+both A legs. This checks the incremental change on a warmed server.
+The full combination still needs a matched comparison against Loom.
+
 ### Native results for forecasts across a newline
 
 `3916e73` passed the same correctness checks as `25cbb57`, including
