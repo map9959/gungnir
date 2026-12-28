@@ -221,3 +221,10 @@ room for the larger arena plus 3 GiB for other allocations and the
 normal reserve. Keep the original schedule with prefix caching,
 multiple slots, Q8 KV, a lower prefill limit or insufficient memory.
 Preserve the 7,936-row merge threshold for plain MTP.
+
+After integration, `f692274` passed 43/43 CTests, prefix replay,
+paired prefill bounds with and without MTP, and all 716 oracle
+tokens with zero top-k KL and maximum error. The 26 short and
+26 packed-boundary rows were finite and matched the references,
+as did all 832 continuation IDs. The four-stream smoke check used
+fixed tables; it does not measure the changing essay goal.
