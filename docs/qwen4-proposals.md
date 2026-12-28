@@ -619,6 +619,18 @@ held with warm files; these runs cannot quantify cold storage cost.
 At integration, check graph eligibility before indexing the new
 prefix array. Sparse verification keeps its existing graph.
 
+### Integration through `0738177`
+
+Run the full checks on `b69babb` (all three retrieval changes)
+and again on `0738177` (also overlaps PLE reads). Both builds
+passed 43/43 CTests, both prefix replays and all six two-slot
+prefill bounds. On each build 716 oracle tokens matched with zero
+top-k KL and maximum error. All 73 logit rows were finite and exact,
+and all 1,168 continuation IDs matched. Cold and eager requests at
+2,051, 2,052, 2,053 and 4,096 rows each switched after three blocks
+and reproduced the same 64 IDs, cycle counts and proposal counts.
+Both fixed four-stream HTTP smoke tests passed.
+
 ## Verify five proposals on the eight-row graph
 
 The [matched trace](#measured-cost-of-ring-overflow) put routed
