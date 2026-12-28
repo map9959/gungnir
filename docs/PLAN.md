@@ -50,21 +50,21 @@ Track work individually under GUNG-557. Compare on the same device with
 the original model, FP16 KV and automatic drafting. The [first-text
 comparison at `2819403`](qwen4-latency.md#first-text-confirmation-in-original-order)
 includes encoder batching, prompt screening and early callback delivery.
-Code and tables use the [matched `0738177` run](qwen4-comparison.md#dense-verification-overlap-0738177);
+Code, tables and the original 50 use the [matched `ee52fac` run](qwen4-comparison.md#reverse-order-fixed-work-at-ee52fac);
 four streams use the [integrated changing essay comparison](qwen4-concurrency.md#integrated-span-reservation-bef330f).
 
 | Task | Baseline | Goal |
 |---|---|---|
 | [GUNG-571: first text](qwen4-latency.md) | 32.534 vs 32.727 s across 138 identical answers | Complete: faster in all four pairs across both orders |
-| [GUNG-559: coding](qwen4-proposals.md) | 130.27 vs 134.14 tok/s | Repeatable parity on fixed work |
-| [GUNG-560: tables](qwen4-proposals.md) | 192.23 vs 202.77 tok/s | Repeatable parity on fixed work |
+| [GUNG-557: original 50](qwen4-comparison.md#reverse-order-fixed-work-at-ee52fac) | 111.36 vs 106.05 tok/s | At least 112 tok/s |
+| [GUNG-559: coding](qwen4-proposals.md) | 133.940 vs 133.948 tok/s; one pair each | Repeatable parity on fixed work |
+| [GUNG-560: tables](qwen4-proposals.md) | 193.40 vs 203.24 tok/s | Repeatable parity on fixed work |
 | [GUNG-562: four streams](qwen4-concurrency.md) | 221.15 tok/s (216.91–225.56) | At least 230 tok/s mean on changing essays |
 
 [Streaming at `bef330f`](qwen4-latency.md#reverse-order-streaming-at-bef330f)
 finished those 138 identical answers in 47.175 vs 47.420 s (−0.52%),
 ahead in all four pairs across both orders. The interval after
-first text still took 14.807 vs 14.539 s. The original 50 reached
-109.66 vs 106.03 tok/s; the goal is 112.
+first text still took 14.807 vs 14.539 s.
 [Non-streaming answers at `bef330f`](qwen4-comparison.md#non-streaming-completion-in-both-orders)
 took 98.104 vs 102.141 s on the frozen 200 with 568 fewer output tokens
 and 47.106 vs 47.306 s on the 138 identical answers (−0.42%).

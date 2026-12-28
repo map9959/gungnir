@@ -471,3 +471,61 @@ allocation of 29,504,909,312 bytes against the 30,601,641,984-byte
 elastic pool limit. The peak sampled VRAM plus GTT here was
 28.68 GiB. The samples do not establish which allocation failed.
 Keep the budget and warmup unchanged for a fresh four-leg comparison.
+
+## Reverse-order fixed work at `ee52fac`
+
+The integrated build through shared packed FFN inputs passed 43 CTests,
+both prefix replays, six multi-prefill bounds, oracle and continuation
+checks, and scheduler cancellation and reuse. Three 196-cycle repetitions
+matched all 1,315 commits and 784 counts. This comparison predates the
+third-step confidence change. Both Loom warmups succeeded with the same
+29,184 MiB budget. Run in L/G/G/L order after the unrelated trace
+analysis stopped.
+
+All 224 responses had 512 output tokens, with 3,489 prompt tokens and
+28,616 timed decode tokens per leg. Gungnir matched every frozen content
+delta. Both engines independently reproduced their own visible text,
+passes, proposals and acceptances per request. Gungnir took 10,578
+passes per leg with 28,897 proposals and 18,038 accepted.
+
+| Decode tok/s | L1 | G1 | G2 | L2 | Pooled G / L | G faster both times |
+|---|---:|---:|---:|---:|---:|---:|
+| Original code | 132.796 | 133.868 | 134.012 | 135.120 | 133.940 / 133.948 | 2/5 |
+| Original tables | 202.945 | 193.316 | 193.480 | 203.528 | 193.398 / 203.236 | 0/5 |
+| Original 50 | 105.005 | 111.227 | 111.487 | 107.114 | 111.357 / 106.049 | 33/50 |
+| Additional code | 147.096 | 149.178 | 149.697 | 148.432 | 149.437 / 147.761 | 1/3 |
+| Additional tables | 229.606 | 228.505 | 228.470 | 229.925 | 228.488 / 229.765 | 1/3 |
+| All 56 | 109.884 | 115.997 | 116.266 | 111.989 | 116.131 / 110.926 | 35/56 |
+
+**The original 50 improved 5.00% over Loom but missed 112 tok/s
+in both pairs.** With 9,962 passes per run, reaching 112 requires
+saving another 0.132 ms per pass on average. The extra six requests
+remain outside that goal.
+
+Coding finished 154 ms ahead in the first pair and 156 ms behind in
+the second. The [per-prompt decomposition](#where-the-fixed-work-gaps-come-from)
+attributes 853 ms saved to fewer passes (781 vs 818) and 854 ms lost
+to higher costs. The priority queue used 173 passes in both Gungnir
+legs, also seen in the earlier `15f2974` capture. Its 195 ms advantage
+offset a 196 ms deficit on the other four. The Rust parser saved 888 ms
+and the interval tree lost 622 ms. Pooling all eight code prompts gives
+139.359 vs 138.814 tok/s, again with opposing pair results. Repeatable
+coding parity remains open.
+
+Tables took 640 ms longer per panel, 404 ms from extra passes
+(472 vs 457) and 236 ms from higher costs. Fibonacci and dates cost
+247 and 138 ms more respectively. The eight tables pooled at 205.217
+vs 212.434 tok/s. Matching the original five at unchanged yield needs
+1.355 ms less per pass.
+
+Across engines, the same [six visible continuations](#same-token-count-different-text)
+matched in both pairs as in the earlier capture. None of the eight code
+answers matched. The four matching tables pooled at 226.748 vs 229.014
+tok/s. Different greedy histories limit conclusions about kernel speed
+from the other comparisons.
+
+Gungnir allocated 24.88 GiB at startup, with no major faults and
+7.95 / 0.05 MB of timed decode reads. Loom peaked at 28.82 GiB sampled
+VRAM plus GTT. Its process read 1,066 / 228 MB across the two client
+runs, including client warmup. Those totals cannot be attributed to
+individual requests. Check the next integrated build in the other order.
