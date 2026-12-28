@@ -1313,17 +1313,20 @@ struct Qwen4Engine::Impl {
             hip_check(hipStreamSynchronize(stream), "qwen4 repack sync");
         }
 
-        // Merge pairs of full-size single-stream chunks only with room for
-        // the larger arena plus PLE, draft head, screen and decode scratch.
+        // Allow a larger single-stream arena only with room for PLE,
+        // draft head, screens and decode scratch. DFlash2 also needs its
+        // weights and feature bank, and keeps 4K checkpoint boundaries.
         // The ordinary per-allocation cap and reserve checks still apply.
-        constexpr int large = prefill_fast::MaxBlockRows;
-        if (cfg.parallel == 1 && cfg.capacity >= large && cfg.prefill_block_rows >= large && cfg.dflash2_path.empty() &&
-            !cfg.kv_q8) {
+        const bool with_draft = !cfg.dflash2_path.empty();
+        const int  large      = with_draft ? kDraftPrefillRows : prefill_fast::MaxBlockRows;
+        if (cfg.parallel == 1 && cfg.capacity >= large && cfg.prefill_block_rows >= large &&
+            (!with_draft || !cfg.prefix_cache) && !cfg.kv_q8) {
             size_t available, total;
             hip_check(hipMemGetInfo(&available, &total), "Qwen4 long prefill memory");
-            const size_t need = bind_workspace(large, true) + (size_t(1) << 30);
+            const size_t need = bind_workspace(large, true) + (size_t(with_draft ? 3 : 1) << 30);
             if ((!cfg.memory_cap_bytes ||
-                 (need <= cfg.memory_cap_bytes && allocated_bytes <= cfg.memory_cap_bytes - need)) &&
+                 (need <= cfg.memory_cap_bytes && allocated_bytes <= cfg.memory_cap_bytes - need &&
+                  (!with_draft || cfg.memory_cap_bytes - need - allocated_bytes >= cfg.memory_reserve_bytes))) &&
                 need <= available && available - need >= cfg.memory_reserve_bytes) {
                 prefill_ub = large;
             }
@@ -4381,13 +4384,8 @@ struct Qwen4Engine::Impl {
         return rows;
     }
 
-    int chunk_rows(int remaining) const {
-        // Keep partial second chunks on their original dispatch, including
-        // tiny decode tails and short GDN recurrences.
-        if (prefill_ub > 4096 && remaining < 7936) {
-            return std::min(remaining, 4096);
-        }
-        return std::min(remaining, prefill_ub);
+    int chunk_rows(int remaining, bool whole_prompt = false) const {
+        return prefill_chunk_rows(remaining, prefill_ub, draft.bank != nullptr, whole_prompt && !checkpoint.data);
     }
 
     struct Checkpoint {
@@ -4467,7 +4465,7 @@ struct Qwen4Engine::Impl {
         }
         slots[0].token_history = prompt;
         int last_cnt           = 0;
-        const int  first              = chunk_rows(n);
+        const int  first              = chunk_rows(n, /*whole_prompt=*/true);
         // A short prompt is one indivisible cold prefill. Reuse its final
         // distribution only for an exact retry, never for an edited suffix.
         const bool complete           = checkpoint.logits && first == n && n >= 256;
@@ -4508,7 +4506,7 @@ struct Qwen4Engine::Impl {
             return snapshot.seed;
         }
         for (int off = reused; off < n;) {
-            const int cnt = chunk_rows(n - off);
+            const int cnt = off ? chunk_rows(n - off) : first;
             prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
             if (fill_draft) {
                 const bool save_ring = eligible && off == 0 && warm;

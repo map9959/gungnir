@@ -13,6 +13,16 @@ static void expect(const DraftDepth & policy, int depth) {
 }
 
 int main() {
+    using gungnir::qwen4::prefill_chunk_rows;
+    for (int n : { 1, 4095, 4096, 4097, 4224, 4225, 4336, 5436, 6144, 6145, 7935, 7936, 8192, 16384 }) {
+        const int base = std::min(4096, n);
+        if (prefill_chunk_rows(n, 6144, true, true) != (n >= 4225 && n <= 6144 ? n : base) ||
+            prefill_chunk_rows(n, 6144, true, false) != base || prefill_chunk_rows(n, 4096, true, true) != base ||
+            prefill_chunk_rows(n, 1024, true, true) != std::min(n, 1024) ||
+            prefill_chunk_rows(n, 8192, false, true) != (n >= 7936 ? std::min(n, 8192) : base)) {
+            throw std::runtime_error("prefill merge boundary");
+        }
+    }
     using gungnir::qwen4::draft_warm_start;
     for (int rows : { 1, 15, 16, 17, 2047, 2048, 2049, 2064, 3235, 4096, 5436, 8191 }) {
         for (int following : { 0, 1, 15, 16, 1340, 2047, 2048, 4096 }) {

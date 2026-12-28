@@ -7,6 +7,24 @@
 
 namespace gungnir::qwen4 {
 
+inline constexpr int kDraftPrefillRows = 6144;
+
+// Preserve tiny decode tails and short GDN scans. Only merge DFlash2
+// chunks for a complete cold prompt; shifting a later chunk would also
+// move attention and draft ring boundaries.
+inline constexpr int prefill_chunk_rows(int remaining, int limit, bool draft, bool cold_prompt) {
+    if (limit <= 4096) {
+        return std::min(remaining, limit);
+    }
+    if (draft) {
+        if (cold_prompt && remaining > 4096 + 128 && remaining <= std::min(limit, kDraftPrefillRows)) {
+            return remaining;
+        }
+        return std::min(remaining, 4096);
+    }
+    return std::min(remaining, remaining < 7936 ? 4096 : limit);
+}
+
 // Draft KV is a circular window. Skip only whole encoder groups so
 // retained rows keep their original projection shapes and positions.
 inline constexpr int draft_warm_start(int rows, int following, bool checkpoint) {
