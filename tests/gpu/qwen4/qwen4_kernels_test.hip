@@ -2782,6 +2782,7 @@ void test_gated_prefill() {
         }
     }
     check_hip(hipMemcpy(w, weights.data(), weights.size(), hipMemcpyHostToDevice), "restore Q8 weights");
+    check_narrow(q8, std::integral_constant<int, 2048>{});
     check_narrow(q8, std::integral_constant<int, 4096>{});
     check_narrow(q8, std::integral_constant<int, 8192>{});
     Matrix hc{ w, 8, kHCLowRank, kHCDim, 1, 0 };
