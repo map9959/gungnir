@@ -359,3 +359,62 @@ overall. Its throughput fell in both pairs (135.171→133.865 and
 filter. The three additional tables gained only 0.06%. Across all
 16 requests the candidate saved 94 ms drafting but took 104 ms
 longer to decode. Keep the 1.5 tail threshold.
+
+## DFlash2 historical keys
+
+The [sensor trace](phase43.md#profile-a-sustained-wide-request)
+has 330 draft attention calls at 32 VGPRs, 8,256 bytes LDS and zero
+scratch. Mean time rises from 23.66 µs over the first 50 calls to
+96.22 µs over the last 30. Raw fetch rises from 0.103 to 0.337 MB.
+Five layers average 0.293 ms per pass. After [grouping value reads](phase27-532.md),
+try scoring four independent historical positions per wave iteration.
+Keep each dot and the value sum in their original FP32 order. A
+third off attention would save about 0.10 ms per pass.
+
+The trial on `73fea66` passed 43/43 CTests and the 300-token
+oracle with zero top-k KL and maximum error. At positions 13, 24,
+25, 32, 511, 2,040, 2,053 and 4,107, grouped attention matched the
+original kernel exactly. Minimum SNR against the CPU reference
+was 123.67 dB, maximum error 1.89 × 10⁻⁶.
+
+Repeat the [16-request native screen](phase43.md#native-screen)
+against `f692274`. The intervening natural-stop change is inactive
+when ignoring EOS. All 8,192 IDs matched the reference per leg.
+
+| Native | A1 | B1 | B2 | A2 | Pooled change |
+|---|---:|---:|---:|---:|---:|
+| Code tok/s | 134.19 | 136.39 | 136.27 | 135.76 | +1.01% |
+| Tables tok/s | 199.00 | 203.49 | 203.35 | 202.15 | +1.43% |
+| All 16 tok/s | 160.29 | 163.32 | 163.19 | 162.43 | +1.18% |
+| Draft ms | 6,324 | 6,086 | 6,090 | 6,323 | −3.72% |
+
+Fifteen requests improved in both pairs. The priority queue used
+189 passes on A1 and 190 otherwise. All legs used 851 depth-seven
+blocks, with 1,658–1,660 total DFlash2 blocks. Mean draft time
+fell 235 ms per panel (about 142 µs per DFlash2 block), while
+total decode time fell 589 ms. The first control was 672 ms slower
+than the last despite similar draft times. Check the HTTP result
+separately before attributing any additional saving.
+
+**Keep `000c114`.** Repeat over HTTP against `73fea66` in ABBA
+order, fresh servers, context 4,096, automatic DFlash2 and 512
+outputs. All 64 requests matched the earlier Gungnir fixed-work
+responses and prompt lengths. Every leg used 1,889 passes, with
+8,297 proposals except for one extra on B2's priority queue.
+No major decode faults. Pool the 511 tokens after first text
+per request over client decode time.
+
+| HTTP tok/s | A1 | B1 | B2 | A2 | Pooled A / B | B faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| Original code | 130.415 | 130.316 | 130.676 | 129.829 | 130.122 / 130.496 | 2/5 |
+| Additional code | 147.537 | 148.389 | 148.332 | 147.451 | 147.494 / 148.361 | 3/3 |
+| Original tables | 190.839 | 191.471 | 191.772 | 190.393 | 190.616 / 191.621 | 4/5 |
+| Additional tables | 225.785 | 226.953 | 226.828 | 225.635 | 225.710 / 226.891 | 3/3 |
+| All | 162.999 | 163.403 | 163.623 | 162.577 | 162.788 / 163.513 | 12/16 |
+
+Throughput rose 0.45% overall, 0.39% on all code and 0.53% on
+all tables. Drafting saved 229 ms per panel while verification
+took 7 ms longer. The first original-code pair lost 0.08%;
+on the seven code requests with unchanged counts, both pairs
+improved (+0.48% pooled). This comparison measures the change
+within Gungnir. Parity with Loom still needs a matched run.

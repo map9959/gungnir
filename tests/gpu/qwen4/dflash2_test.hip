@@ -45,6 +45,12 @@ void test_attention(int pos) {
     ring.upload();
     attention<<<128, 256>>>(q.ptr, k.ptr, v.ptr, ring.ptr, out.ptr, pos);
     out.read();
+    Buffer<float> scalar(8 * 2048);
+    attention<false><<<128, 256>>>(q.ptr, k.ptr, v.ptr, ring.ptr, scalar.ptr, pos);
+    scalar.read();
+    if (scalar.host != out.host) {
+        throw std::runtime_error("grouped attention mismatch at " + std::to_string(pos));
+    }
     double energy = 0, error = 0, max_error = 0;
     for (int h = 0; h < 128; ++h) {
         const int end = pos + h / 16 + 1, kv = h % 16 / 8 * 128;
@@ -218,8 +224,13 @@ void test_selector() {
 
 int main() try {
     test_attention(13);
+    test_attention(24);
+    test_attention(25);
+    test_attention(32);
     test_attention(511);
+    test_attention(2040);
     test_attention(2053);
+    test_attention(4107);
     test_selector();
     return 0;
 } catch (const std::exception & e) {

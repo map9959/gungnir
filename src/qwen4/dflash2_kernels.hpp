@@ -96,6 +96,7 @@ __global__ void store(const float * k, const float * v, __half * ring, int pos) 
 
 // Draft KV lives only for this proposal. Committed target features are the
 // sole writers of the persistent ring, including after partial acceptance.
+template <bool GroupKeys = true>
 __global__ void attention(const float *  q,
                           const float *  k,
                           const float *  v,
@@ -106,7 +107,31 @@ __global__ void attention(const float *  q,
     const int        h = blockIdx.x, row = h / 16, kv = (h % 16) / 8 * 128, t = threadIdx.x, lane = t % 32;
     const int        end = pos + row + 1, start = max(0, end - 2048);
     float            mx = -INFINITY;
-    for (int p = start + t / 32; p < end; p += 8) {
+    int              p  = start + t / 32;
+    if constexpr (GroupKeys) {
+        // Each wave owns every eighth position. Issue four independent
+        // FP16 key reads per channel before reducing any of the dots.
+        for (; p + 24 < pos; p += 32) {
+            float dots[4]{};
+#pragma unroll
+            for (int d = lane; d < 128; d += 32) {
+                const float query = q[h * 128 + d];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    dots[i] += __half2float(ring[((p + 8 * i) % 2048) * 512 + kv + d]) * query;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float dot = reduce(dots[i]) * 0.08838834765f;
+                if (!lane) {
+                    scores[p + 8 * i - start] = dot;
+                }
+                mx = fmaxf(mx, dot);
+            }
+        }
+    }
+    for (; p < end; p += 8) {
         float dot = 0;
         for (int d = lane; d < 128; d += 32) {
             const float key = p < pos ? __half2float(ring[(p % 2048) * 512 + kv + d]) : k[(p - pos) * 256 + kv + d];
@@ -129,7 +154,7 @@ __global__ void attention(const float *  q,
         float acc = 0;
         // Fetch independent historical values together, keeping the
         // original serial FP32 accumulation and the local FP32 tail.
-        int   p   = start;
+        p         = start;
         for (; p + 16 <= pos; p += 16) {
             float values[16];
 #pragma unroll
