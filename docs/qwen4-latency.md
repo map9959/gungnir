@@ -1185,6 +1185,22 @@ longer to finish. Across all 138, first text fell from 32.697 to
 `gdn_wave.hpp`, gfx1151 instruction encodings matched the timed
 scan and all four `2819403` decode recurrence specializations.
 
+### Integrated short scan (`2095fea`)
+
+The merged build includes the short expert decoder and padded
+attention transpose. All 43 CTests, both prefix replays and six
+paired prefill bounds passed. All 716 oracle tokens matched with
+zero top-k KL and maximum error. The 47 medium and packed-boundary
+comparisons reported zero error and matching continuation IDs.
+
+Eager and cold generation switched to MTP after three DFlash2
+passes at each of the four [prompt boundaries](#defer-mtp-prompt-projections-beyond-the-dense-attention-window).
+Both reproduced 25/60, 26/56, 26/53 and 19/49 passes/proposals
+at 2,051, 2,052, 2,053 and 4,096 rows respectively. The scheduler
+passed stalled-reader, cancellation and reuse checks. Three
+196-cycle width-eight runs matched the span control on all IDs
+and 784 per-slot counts per run, with 1,315 commits each.
+
 ## Matched streaming at `bef330f`
 
 Repeat the [G/L/L/G comparison](#first-text-confirmation-in-original-order)
