@@ -740,7 +740,29 @@ on IDs, pass and proposal counts, acceptances and per-depth counts.
 At each configuration the builds matched on allocation, output IDs,
 DFlash2 passes, total passes and proposals. At 4,225 and 6,144 rows,
 cancelling after 1, 3 or 25 callbacks reproduced the eager prefix
-in all 36 cases. Check retrieval completion before adopting the change.
+in all 36 cases.
+
+The trial passed 43 CTests, both prefix replays and all six paired
+prefill bounds. The 716 oracle tokens matched with zero top-k KL
+and maximum error. All 73 finite logit rows and 1,168 continuation
+IDs matched. For retrieval, warm up on the 20 requests once, then
+compare against `f35a302` at 8,192 context in ABBA order.
+
+| Retrieval, 20 requests | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Client completion, s | 22.942 | 22.976 | 22.920 | 22.934 |
+| Server prefill, s | 21.676 | 21.729 | 21.672 | 21.666 |
+| Server time after prefill, ms | 1,221 | 1,200 | 1,202 | 1,221 |
+
+All 80 timed replies matched frozen content, stops and usage.
+Every leg took 35 passes and accepted 101 of 113 proposals.
+No timed storage reads or major faults. The server interval
+after prefill improved on 18 of 20 requests twice, saving 20.6
+and 19.3 ms in total. Prefill took 52.3 and 5.9 ms longer.
+Client completion rose 34.1 ms then fell 13.7 ms (+0.04% pooled);
+11 of 20 requests finished faster twice. **Keep the existing
+copy.** The measured saving after prefill did not translate to
+a repeatable reduction in completion time.
 
 ## Keep packed HC output on layers without draft taps
 
