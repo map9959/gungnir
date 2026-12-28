@@ -1379,7 +1379,7 @@ __device__ __forceinline__ U32x8 decode_qk16_bf16(uint4 hdr, uint4 high, const u
     const uint32_t hi[4] = { high.x, high.y, high.z, high.w };
     const int      nsh   = part * 4;
     const auto     pack  = [](float a, float b) __attribute__((always_inline)) {
-        if constexpr (BM != 160) {
+        if constexpr (!GateUp && BM != 160) {
             return pack_bf16x2_rne(a, b);
         }
         uint32_t ua = __float_as_uint(a), ub = __float_as_uint(b);
@@ -1395,7 +1395,7 @@ __device__ __forceinline__ U32x8 decode_qk16_bf16(uint4 hdr, uint4 high, const u
         if constexpr (Type == 13) {
             q |= ((hi[i] >> g) & 0x01010101u) << 4;
         }
-        if constexpr (BM == 160 && GateUp) {
+        if constexpr (GateUp) {
             // Keep one masked word for four v_cvt_f32_ubyte instructions.
             asm("" : "+v"(q));
         }
