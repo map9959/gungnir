@@ -143,12 +143,22 @@ class DraftCoverage {
 inline constexpr int kBlockPrefix = 98304;
 inline constexpr int kBlockTail   = 247808;
 
-inline bool covered_block(const std::vector<int32_t> & output) {
+inline int proposal_prefix(const std::vector<int32_t> & output) {
     if (output.size() < 16) {
-        return false;
+        return 0;
     }
     const auto first = output.end() - std::min<size_t>(output.size(), 32);
-    return std::none_of(first, output.end(), [](int id) { return id >= kBlockPrefix && id < kBlockTail; });
+    if (std::any_of(first, output.end(), [](int id) { return id >= kBlockPrefix && id < kBlockTail; })) {
+        return 0;
+    }
+    // Require a longer run before using the smallest filter. One
+    // out-of-range output immediately restores the wider search.
+    constexpr int small = 16384;
+    if (output.size() >= 64 &&
+        std::none_of(output.end() - 64, output.end(), [](int id) { return id >= small && id < kBlockTail; })) {
+        return small;
+    }
+    return kBlockPrefix;
 }
 
 // Match a generated suffix (including the pending anchor) against the prompt.
