@@ -291,6 +291,33 @@ excludes failed forecasts, predictor cache updates and any change
 in verification count. **Defer the rule** until an advancing replay
 shows a broader benefit.
 
+### Allow variable-length fields and one line break
+
+Repeat on the same 16 saved continuations. Group consecutive
+non-digits into a single field so a weekday or a formatted cell
+can vary in length. Use up to 17 completed lines in the last 768
+output IDs. Allow periodic repeats with periods up to eight, a
+numeric field copied from another field in the preceding row after
+three matches, and a two-term additive recurrence after four
+matches. Retain the finite differences rule. A forecast can cross
+one newline; require seven proposals before offering any.
+
+| Work | Offers | Seven hits | Fewer than four hits | Disjoint full hits | First available: offers / imperfect |
+|---|---:|---:|---:|---:|---:|
+| Original tables | 443 | 391 | 26 | 76 | 84 / 8 |
+| Additional tables | 426 | 390 | 20 | 61 | 66 / 5 |
+| Code | 0 | 0 | 0 | 0 | 0 / 0 |
+
+The five original tables contributed 14, 37, 7, 7 and 11
+non-overlapping successes, up from 5, 34, 2, 0 and 2. This count
+assumes hindsight. At the [measured 3.18 ms draft interval](qwen4-comparison.md#combined-draft-network-changes-187e2b8)
+the 76 successes would save about 242 ms if the whole interval
+were avoidable at unchanged verification cost. The observed gap
+was 787 ms per panel. The last column takes the first available
+forecast, advances by the accepted prefix plus one and moves one
+token when no forecast is available. A live neural draft can step
+over those starts. Check actual pass counts before using the rule.
+
 ## Reserve GDN ring space before wide verification
 
 The [sensor trace](phase43.md#profile-a-sustained-wide-request) had
