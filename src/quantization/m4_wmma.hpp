@@ -385,7 +385,7 @@ __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
 // Keep the four T1 sublane dots separate through scaling and accumulation.
 // Each lane holds every other token, so dispatch requires tokens <= 2*Live.
 // Stage planes together to amortize barriers without combining their dots.
-template <int Type, DenseSet Set = DenseSet::Single, int Live = 8, int Stage = 1, int Groups = 0>
+template <int Type, DenseSet Set = DenseSet::Single, int Live = 8, int Stage = 1, int Groups = 0, bool Encoder = false>
 __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
                                                         const int8_t * x,
                                                         const float *  dx,
@@ -398,7 +398,14 @@ __global__ __launch_bounds__(256) void wmma_wide_kernel(Matrix         w,
     static_assert(Type == 8 || Type == 100 || Type == 101);
     const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
     const int col = lane % 16, plane = lane / 16;
-    int       row = int(blockIdx.x) * 16 + col;
+    int       row = int(Encoder ? blockIdx.y : blockIdx.x) * 16 + col;
+    if constexpr (Encoder) {
+        static_assert(Set == DenseSet::Single && Groups > 0 && Live == 8);
+        const int first = blockIdx.x * 16;
+        x += first * Groups * 32;
+        dx += first * Groups;
+        y += first * w.rows;
+    }
     select_dense<Set>(row, w, y, ba, aux, v, out_v);
     constexpr bool fixed = Groups != 0;
     if constexpr (fixed) {

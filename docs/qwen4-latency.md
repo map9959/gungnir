@@ -330,3 +330,41 @@ requests, HTTP time fell 15.287→15.117 s (−1.11%) and engine
 prefill fell 14.704→14.535 s. Each of the ten improved on both
 measures in both pairs. The five longest prompts saved 20.9 ms
 each on average.
+
+## Batch complete groups in the draft encoder
+
+The 5,436-row trace above used 24.52 ms and 1.01 raw GB for
+3,400 KV projections, versus 21.48 ms and 3.86 raw GB for 340
+input projections. After skipping overwritten rows, 128 complete
+groups remain. Each KV projection launches only 16 blocks. Batch up
+to eight groups in the same grid, placing adjacent groups on the
+same weights and retaining the eight-wave reduction. Halving KV
+time alone would save about 4.6 ms per retrieval request. Compare
+the final partial group through the original dispatch.
+
+**Keep the batched encoder.** Verify both Q8_0 projection shapes
+at every multiple of 16 from 32 through 128 against independent
+16-row calls, including guards around the outputs. Keep partial
+tails and decode updates on their original path. The additional
+scratch is 3.20 MiB per drafter, within the existing 24 MiB
+allowance for scratch, logits and ring.
+
+The trial passed 43/43 CTests, prefix replay, paired prefill
+bounds with and without MTP and all 716 frozen tokens with zero
+top-k KL and maximum error. All 52 short and packed-boundary
+logit rows were finite and matched, as did 832 continuation IDs.
+
+Repeat the 20 cold retrieval prompts against `f692274` at 8,192
+context. All 80 HTTP responses matched the frozen content, stop
+and usage. Each leg used 75,708 input tokens, 140 output tokens
+and 35 verification passes. Proposal and pass counts agreed per
+request. Neither prefill nor decode recorded major faults.
+
+| Summed seconds | A1 | B1 | B2 | A2 | Mean A / B |
+|---|---:|---:|---:|---:|---:|
+| HTTP | 24.121 | 23.898 | 23.908 | 24.167 | 24.144 / 23.903 |
+| Engine prefill | 23.032 | 22.792 | 22.801 | 23.071 | 23.052 / 22.797 |
+
+Each prompt improved in both pairs on both measures. HTTP time
+fell 1.00%, saving 12.1 ms per request. This test predates the
+extended packed Q8 reader and measures the encoder in isolation.
