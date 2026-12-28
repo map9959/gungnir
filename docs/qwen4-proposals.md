@@ -593,3 +593,40 @@ zero major decode faults and zero storage bytes read. The benefit
 held with warm files; these runs cannot quantify cold storage cost.
 At integration, check graph eligibility before indexing the new
 prefix array. Sparse verification keeps its existing graph.
+
+## Verify five proposals on the eight-row graph
+
+The [matched trace](#measured-cost-of-ring-overflow) put routed
+gate/up and down at 14.23 ms per eight-row pass. Try six live expert
+rows while keeping the full eight-row dense computation. When all
+seven masks are available for assisted dense verification and the
+ordinary policy selects three, offer five if the joint probabilities
+through masks four and five sum to more than 4.1/6. This prices each
+extra hit at 6 ms and each omitted expert row at 1.4 ms, leaving
+32.545 − 2.8 − 25.645 = 4.1 ms above the three-proposal cost.
+The [teacher replay](phase41.md#verification-cost) without fallback
+estimated gains of 0.45% on the first six histories and 2.00% on
+the last four.
+
+Compare against `187e2b8` before the solo PLE split. Use a separate
+graph for padded passes, omit the two suffix rows from the expert
+groups and truncate history to the committed prefix. The candidate
+passed 43/43 CTests including six-row routing and 300 oracle tokens
+with zero top-k KL and maximum error. All 8,192 IDs per leg matched
+in the [native screen](phase43.md#native-screen).
+
+| Native tok/s | A1 | B1 | B2 | A2 | Pooled change |
+|---|---:|---:|---:|---:|---:|
+| Original code | 130.70 | 130.18 | 130.55 | 130.55 | −0.20% |
+| Original tables | 192.49 | 193.18 | 194.15 | 192.49 | +0.61% |
+| Additional code | 149.34 | 147.34 | 149.39 | 149.41 | −0.68% |
+| Additional tables | 228.15 | 227.67 | 227.92 | 228.48 | −0.23% |
+| All 16 | 164.16 | 163.55 | 164.44 | 164.13 | −0.09% |
+
+**Reject the extra depth.** Passes fell from 1,889 to 1,863 per
+leg. Each candidate leg used 129 five-proposal passes and accepted
+359 of those proposals. Their verification averaged 27.29 and
+25.06 ms, versus 20.86 ms with three proposals. Drafting saved
+67 ms per panel but verification took 112 ms longer on average.
+Across all eight coding prompts both pairs lost; only four of the
+16 individual requests improved twice. Skip HTTP qualification.
