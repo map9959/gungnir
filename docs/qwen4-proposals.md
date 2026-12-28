@@ -1199,6 +1199,23 @@ original 50 saved 946 and 893 ms, including a mean 866 ms in
 verification. This compares two Gungnir builds. Check the
 combined changes separately against Loom.
 
+### Frozen answers with recent-ID recovery
+
+At `15f2974`, all 200 natural responses matched the frozen Gungnir
+text, stop and usage (87,513 prompt and 8,282 output tokens). The
+[integrated checks](qwen4-comparison.md#fixed-work-warmup-failure-at-15f2974)
+used the same build. At 8,192 context, startup allocation was
+25.33 GiB. There were no major faults or prefill reads and 380,928
+bytes of decode reads across ten requests.
+
+Compared with the archived `187e2b8` counts, passes fell from
+2,456 to 2,453, proposals from 8,089 to 8,086 and acceptances rose
+from 5,699 to 5,702. Request 47 saved two passes and 188 saved
+one. Request 191 made two more proposals at unchanged pass count.
+All three were outside the 138 identical answers, which reproduced
+the per-request counts exactly (512 passes, 2,678 proposals, 2,257
+accepted). This single run checks correctness only.
+
 ## Skip unused predictor fills at a verified stop
 
 In the matched prefix of the [ring trace](#measured-cost-of-ring-overflow),
