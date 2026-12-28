@@ -324,3 +324,38 @@ IDs per leg matched.
 requests, draft intervals (including deferred commits) fell by
 202 ms across two legs, but throughput fell 0.07%. Moving work
 from commit into verification did not save elapsed time.
+
+## Value the target bonus when choosing verification depth
+
+Each accepted proposal advances the target bonus by one position.
+Test giving it more value if the next token looks hard to predict.
+For mask `i`, multiply the joint probability through `i` by
+`6 + 3(0.7 − p[i+1])` ms, using 6 ms for the final mask. Sum
+through each available depth (1, 2, 3 or 7) and subtract the
+[historical cost](phase31-544.md). Choose the largest net saving.
+
+In [assisted replay](phase41.md#verification-cost), excluding MTP
+fallback, estimated throughput improved 0.18% on the first six
+histories and 1.47% on the last four. All four improved, using
+621 passes instead of 650, including 174 wide instead of 128.
+
+Compare against `2819403` on the [16 native prompts](phase43.md#native-screen).
+The trial passed 43/43 CTests and the 300-token oracle with zero
+top-k KL and maximum error. All 8,192 IDs matched in each leg.
+Pass counts below are per leg; rates pool both legs per build.
+
+| Work | Passes A / B | Eight-row passes A / B | tok/s A / B | B faster in both pairs |
+|---|---:|---:|---:|---:|
+| Original code | 801 / 787 | 186 / 227 | 129.398 / 128.599 | 1/5 |
+| Additional code | 394 / 389 | 167 / 186 | 147.363 / 145.523 | 0/3 |
+| Original tables | 472 / 460 | 300 / 319 | 189.629 / 191.713 | 3/5 |
+| Additional tables | 222 / 222 | 198 / 197 | 225.806 / 225.940 | 2/3 |
+| All | 1,889 / 1,858 | 851 / 929 | 162.188 / 161.855 | 6/16 |
+
+**Reject the rule.** Coding added 60 wide passes to save 19 passes
+overall. Its throughput fell in both pairs (135.171→133.865 and
+136.027→135.067 tok/s). Tables saved about 151 ms per leg, including
+55 ms on Fibonacci, which never reached the smaller vocabulary
+filter. The three additional tables gained only 0.06%. Across all
+16 requests the candidate saved 94 ms drafting but took 104 ms
+longer to decode. Keep the 1.5 tail threshold.
