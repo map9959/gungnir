@@ -203,7 +203,8 @@ requests used 4,235→3,647 proposals and saved 1.204 s on average
 per panel, with 1.182 s less in verification. Avoid attributing
 the remaining 0.291 s on unchanged requests to trimming. The 138
 answers shared with Loom took 50.319→49.418 s. Both arms here used
-Gungnir; a fresh matched run is needed for the cross-engine result.
+Gungnir. See the [separate Loom comparison](qwen4-comparison.md#cold-chunk-merge-and-natural-stops-73fea66)
+for the integrated result.
 
 ## Compact Q6_K rescoring after vocabulary filtering
 

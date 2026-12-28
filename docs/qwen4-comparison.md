@@ -79,3 +79,45 @@ and none of five tables in both pairs. Mean Gungnir draft / verify
 intervals were 3.14 / 21.80 ms on code and 3.48 / 25.15 ms on tables.
 Parity at current yield needs 1.32 and 2.15 ms less per pass,
 respectively. Both tasks remain open.
+
+## Cold chunk merge and natural stops (`73fea66`)
+
+Repeat the [complete-answer comparison](#complete-answers) with
+the [cold merge](qwen4-latency.md) and [shorter stop verification](qwen4-proposals.md#stop-proposals-on-natural-answers).
+This build predates the medium router and HC grids, longer packed
+reader, batched encoder, prompt screen and early streaming callback.
+It passed 43/43 CTests, prefix replay, both prefill bounds checks,
+716 frozen tokens with zero top-k KL and maximum error, and the
+52 logit rows and 832 continuation IDs.
+
+All 800 HTTP requests returned 200 and reproduced the respective
+frozen content, natural stop and usage. Input and output totals
+were unchanged. The same quality grades apply. Peak sampled VRAM
+plus GTT during Loom was 29.15 GiB.
+
+| Summed client seconds | n | L1 | G1 | G2 | L2 | Mean G / L | G faster by mean / in both pairs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Full panel | 200 | 101.878 | 101.503 | 100.109 | 101.459 | 100.806 / 101.669 | 101 / 96 |
+| Identical answers | 138 | 46.941 | 48.837 | 48.835 | 46.904 | 48.836 / 46.923 | 65 / 63 |
+| Different answers | 62 | 54.937 | 52.666 | 51.274 | 54.555 | 51.970 / 54.746 | 36 / 33 |
+| Retrieval (within identical) | 20 | 23.178 | 24.327 | 24.342 | 23.176 | 24.335 / 23.177 | 0 / 0 |
+
+Gungnir finished the panel **0.85% sooner** and took **4.08% longer**
+on identical answers. Loom won 97 prompts in both pairs, including all
+20 retrieval prompts. Each Gungnir leg took 2,456 passes with 8,089
+proposals. Prefill took 39.62 s in each. Verification fell from
+53.20 to 51.84 s, accounting for most of the 1.39 s difference.
+Decode storage reads fell from 129 MB to zero. Neither leg recorded
+a major decode fault.
+
+| Category | n | Mean summed seconds G / L | G faster by mean |
+|---|---:|---:|---:|
+| Code | 30 | 16.22 / 15.94 | 6 |
+| Repair | 20 | 11.93 / 13.47 | 4 |
+| Math | 25 | 4.59 / 5.79 | 23 |
+| Logic | 20 | 2.33 / 2.18 | 18 |
+| Structured | 25 | 3.66 / 3.54 | 13 |
+| Multilingual | 25 | 2.43 / 2.72 | 25 |
+| Retrieval | 20 | 24.33 / 23.18 | 0 |
+| Conversation | 15 | 2.06 / 1.88 | 1 |
+| Writing | 20 | 33.27 / 32.98 | 11 |

@@ -60,8 +60,8 @@ four streams use the [changing essay comparison](phase43.md#gung-562-width-16-ex
 | [GUNG-562: four streams](qwen4-concurrency.md) | 220.33 tok/s | At least 230 tok/s mean on changing essays |
 
 The original 50 reached 107.41 vs 106.32 tok/s; the goal is 112.
-[Complete answers](qwen4-comparison.md#complete-answers) took 102.52
-vs 103.02 s on the frozen 200, but 50.31 vs 47.38 s on the 138
+[Complete answers at `73fea66`](qwen4-comparison.md#cold-chunk-merge-and-natural-stops-73fea66)
+took 100.81 vs 101.67 s on the frozen 200 and 48.84 vs 46.92 s on the 138
 identical answers. Preserve the [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
