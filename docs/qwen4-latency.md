@@ -785,3 +785,33 @@ scratch loads and stores went from two to 20 with XOR and back
 to eight with padding. At 2,048 rows padding saved 0.181 ms per
 call against XOR. Measure retrieval over HTTP against each trial's
 own control before selecting a layout.
+
+## Contiguous stores for routed down projections
+
+At 4,096 rows the 16 Q5_K and 24 Q6_K down projections took
+40.15 and 66.43 ms (1.39 and 4.12 raw GB of fetches). The
+[earlier scatter](phase24-500.md#operator-screens) exchanged
+results between half-waves. Instead, within each group of 16,
+map weight column `2i + h` to output channel `8h + i`. Each
+lane then owns eight consecutive BF16 results. Keep the global
+scatter, K order and rounding unchanged. For both formats,
+disassembly replaced 80 halfword LDS stores with ten vector
+stores at 160 rows, and 64 with eight at 128. No scratch.
+
+The trial passed 43/43 CTests, both prefix replays and all six
+paired prefill bounds. All 716 oracle tokens matched with zero
+top-k KL and maximum error. All 73 finite logit rows and 1,168
+continuation IDs matched. Against `0738177`, short prefill time
+changed by +0.007% at 5–64 rows, −0.052% at 65–128 and −0.065%
+at 129–512. Only 7/33, 5/15 and 9/30 repetitions respectively
+were faster in both pairs.
+
+**Exclude the first retrieval timings.** All 80 responses matched
+content, stop and usage. Each leg used 75,708 inputs, 140 outputs,
+35 passes and 113 proposals with 101 accepted. No major faults.
+A1 read 18.40 MB in prefill and 1.09 MB in decode, the other legs
+zero. The first request alone accounted for 50.0 ms of the first
+pair's 101.1 ms prefill difference. The second pair saved 6.9 ms
+in prefill and 10.0 ms in completion over all 20 requests, with
+11 faster on each metric. Repeat all four legs after warming the
+entire retrieval set.
