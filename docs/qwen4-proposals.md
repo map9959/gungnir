@@ -234,3 +234,44 @@ blocks. B1 used one more DFlash2 block on the priority queue request.
 on average, about 31 µs per DFlash2 block. End-to-end differences
 reversed between pairs on both workloads. Pooled throughput changed
 by −0.11% on code and +0.04% on tables (−0.05% combined).
+
+## Overlap solo verification with PLE reads
+
+In the sensor trace, 58/65 eight-row passes published missing PLE
+rows. Embedding through the first layer took 619 µs per pass over
+18 dispatches. In the [matched control](qwen4-comparison.md#fixed-work)
+decode storage reads on the original code prompts fell from 107.2
+to 16.3 MB between legs and verification from 22.00 to 21.59 ms/pass.
+Tables read 14.3 and 11.7 MB, with 25.21 and 25.09 ms/pass. The
+timing differences do not isolate storage cost.
+
+Extend the [four-stream graph split](phase23-489.md) to dense
+single-slot speculative verification, keeping the graph choice
+independent of cache hits. Submit layer zero before fetching misses
+and publish before layer one. Test whether this saves 0.3 ms on a
+pass with reads, and check overhead separately on warm requests.
+
+**Keep the split.** Against `2819403`, the candidate passed 43/43
+CTests and all 300 frozen IDs with zero top-k KL and maximum error.
+Each [native leg](phase43.md#native-screen) matched all 8,192 IDs.
+Native throughput was 158.886, 163.436, 163.490 and 162.344 tok/s.
+The first control was slower than the second and used two fewer
+passes. Use the separate HTTP run for the estimate.
+
+| HTTP decode tok/s | A1 | B1 | B2 | A2 | Pooled A / B |
+|---|---:|---:|---:|---:|---:|
+| Original code | 129.615 | 130.742 | 130.714 | 129.468 | 129.542 / 130.728 |
+| Original tables | 190.262 | 191.432 | 191.265 | 189.880 | 190.071 / 191.348 |
+| Additional code | 147.375 | 148.053 | 147.942 | 145.921 | 146.644 / 147.998 |
+| Additional tables | 225.533 | 226.213 | 226.084 | 224.515 | 225.023 / 226.148 |
+| All | 162.415 | 163.454 | 163.364 | 161.823 | 162.118 / 163.409 |
+
+All 64 responses matched across legs. All 16 prompts improved
+in both pairs (+0.80% pooled). Each leg took 1,889 passes. Only
+the priority queue changed proposal count (495 to 496). The other
+15 improved 0.74% pooled. Verification saved 393 ms per panel
+(0.208 ms/pass) and drafting took 4 ms longer. All four legs had
+zero major decode faults and zero storage bytes read. The benefit
+held with warm files; these runs cannot quantify cold storage cost.
+At integration, check graph eligibility before indexing the new
+prefix array. Sparse verification keeps its existing graph.
