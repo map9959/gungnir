@@ -52,6 +52,15 @@ int main(int argc, char ** argv) try {
             throw std::runtime_error("prompt winner mismatch at " + std::to_string(n));
         }
     }
+    // Cold callback generation may expose a seed before the last cache
+    // updates finish. Cancellation must still drain all pending work.
+    for (int n : { 4, 5, 97, 2049, 4100, 4101 }) {
+        ids.assign(all.begin(), all.begin() + n);
+        const auto reference = e.generate_m4(ids, 32, argc == 3 ? 7 : 3, true);
+        if (run("", 0, true).front() != reference.tokens.at(0) || run("", 0) != reference.tokens) {
+            throw std::runtime_error("cold callback mismatch at " + std::to_string(n));
+        }
+    }
     if (argc == 3) {
         for (int n : { 256, 512, 1024, 2048, 4095, 4096 }) {
             ids.assign(all.begin(), all.begin() + n);

@@ -921,6 +921,8 @@ struct Qwen4Engine::Impl {
     hipStream_t    index_stream = nullptr;
     hipEvent_t     index_ready  = nullptr;
     hipEvent_t     index_done   = nullptr;
+    hipEvent_t     seed_ready   = nullptr;
+    int32_t *      host_seed    = nullptr;
     TileGraph      tile_graphs[32]{};
     TileGraph      draft_graphs[32]{};
     unsigned       last_dense_mask        = 0;
@@ -1087,6 +1089,10 @@ struct Qwen4Engine::Impl {
         hip_check(hipStreamCreateWithFlags(&index_stream, hipStreamNonBlocking), "index stream");
         hip_check(hipEventCreateWithFlags(&index_ready, hipEventDisableTiming), "index input");
         hip_check(hipEventCreateWithFlags(&index_done, hipEventDisableTiming), "index output");
+        if (cfg.enable_mtp && cfg.parallel == 1) {
+            hip_check(hipEventCreateWithFlags(&seed_ready, hipEventDisableTiming), "seed event");
+            hip_check(hipHostMalloc(&host_seed, sizeof(int32_t)), "seed readback");
+        }
         rms_eps             = static_cast<float>(gguf.kv_double("qwen4exp.attention.layer_norm_rms_epsilon", 1.0e-6));
         freq_base           = static_cast<float>(gguf.kv_double("qwen4exp.rope.freq_base", 10000000.0));
         vocab               = int(gguf.tensor("token_embd.weight").dims[1]);
@@ -2026,6 +2032,12 @@ struct Qwen4Engine::Impl {
         if (index_ready) {
             (void) hipEventDestroy(index_ready);
         }
+        if (seed_ready) {
+            (void) hipEventDestroy(seed_ready);
+        }
+        if (host_seed) {
+            (void) hipHostFree(host_seed);
+        }
         if (index_done) {
             (void) hipEventDestroy(index_done);
         }
@@ -2877,7 +2889,8 @@ struct Qwen4Engine::Impl {
                            bool          combine,
                            int           n_tokens,
                            bool          keep_mixed = true,
-                           float *       snapshot   = nullptr) {
+                           float *       snapshot   = nullptr,
+                           float *       norm_input = nullptr) {
         const bool replay_norm = combine && w_up.type == 8 && n_tokens <= 4;
         if (replay_norm) {
             hc_decode_norm_kernel<true><<<dim3(kHC, n_tokens), 512, 0, stream>>>(
@@ -2886,8 +2899,8 @@ struct Qwen4Engine::Impl {
             hc_decode_norm_kernel<true, false><<<dim3(kHC, n_tokens), 512, 0, stream>>>(
                 d_res_hc, d_block_out, d_inject, w_norm, d_xn, d_xn_q8, d_xn_d, rms_eps, snapshot);
         } else {
-            hc_decode_norm_kernel<false><<<dim3(kHC, n_tokens), 512, 0, stream>>>(d_res_hc, nullptr, nullptr, w_norm,
-                                                                                  d_xn, d_xn_q8, d_xn_d, rms_eps);
+            hc_decode_norm_kernel<false><<<dim3(kHC, n_tokens), 512, 0, stream>>>(
+                norm_input ? norm_input : d_res_hc, nullptr, nullptr, w_norm, d_xn, d_xn_q8, d_xn_d, rms_eps);
         }
         if (n_tokens == 4 && w_down.type == 13 && w_up.type == 13 &&
             (w_norm == mtp_layer.hc_attn_norm || w_norm == mtp_layer.hc_ffn_norm || w_norm == mtp_hc_head_norm)) {
@@ -3333,9 +3346,10 @@ struct Qwen4Engine::Impl {
                        int             base_pos,
                        int             n_tokens,
                        bool            want_logits,
-                       int             slot      = 0,
-                       bool            fill_mtp  = false,
-                       bool            seed_only = false) {
+                       int             slot         = 0,
+                       bool            fill_mtp     = false,
+                       bool            seed_only    = false,
+                       bool            publish_seed = false) {
         auto & states = slots[slot].states;
         if (use_decode_prefill(base_pos, n_tokens)) {
             decode_batch(tokens, base_pos, n_tokens, want_logits, true, slot);
@@ -3418,18 +3432,22 @@ struct Qwen4Engine::Impl {
             hip_check(hipMemcpyAsync(d_trunk_last, d_res_hc + size_t(n_tokens - 1) * kHCDim, kHCDim * sizeof(float),
                                      hipMemcpyDeviceToDevice, stream),
                       "save trunk last");
-        }
-        if (fill_mtp) {
-            prefill_mtp_kv(slots[slot], d_res_hc, base_pos, n_tokens);
-        }
-        if (want_logits) {
-            hip_check(hipMemcpyAsync(d_res_hc, d_trunk_last, kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
-                      "copy last res");
+            // Read the saved final row directly: the predictor below still
+            // needs the first row of the unmodified trunk residuals.
             m4::Control ctrl{};
             ctrl.tokens = 1;
             hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl=1");
-            run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, 1);
+            run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, 1, true, nullptr,
+                              d_trunk_last);
             target_head(1, seed_only);
+            if (publish_seed) {
+                hip_check(hipMemcpyAsync(host_seed, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost, stream),
+                          "seed d2h");
+                hip_check(hipEventRecord(seed_ready, stream), "record seed");
+            }
+        }
+        if (fill_mtp) {
+            prefill_mtp_kv(slots[slot], d_res_hc, base_pos, n_tokens);
         }
     }
 
@@ -4473,12 +4491,13 @@ struct Qwen4Engine::Impl {
     }
 
     int32_t run_prefill_all(const std::vector<int32_t> & prompt,
-                            bool                         fill_mtp     = false,
-                            int *                        last_row_out = nullptr,
-                            bool                         fill_draft   = false,
-                            const std::string &          session      = {},
-                            int *                        cached       = nullptr,
-                            bool                         greedy       = false) {
+                            bool                         fill_mtp        = false,
+                            int *                        last_row_out    = nullptr,
+                            bool                         fill_draft      = false,
+                            const std::string &          session         = {},
+                            int *                        cached          = nullptr,
+                            bool                         greedy          = false,
+                            bool *                       published_early = nullptr) {
         reset();
         const int n = int(prompt.size());
         if (n <= 0 || n >= cfg.capacity) {
@@ -4529,9 +4548,11 @@ struct Qwen4Engine::Impl {
         // The compact screen preserves the winner but reuses the logits
         // buffer. Exports, checkpoints and contextual proposals need it.
         const bool seed_only = greedy && n >= 16 && !eligible && !d_draft_ids && screen.three_bit;
+        bool       early     = false;
         for (int off = reused; off < n;) {
             const int cnt = off ? chunk_rows(n - off) : first;
-            prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp, seed_only);
+            early = published_early && host_seed && !eligible && off + cnt == n && !use_decode_prefill(off, cnt);
+            prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp, seed_only, early);
             if (fill_draft) {
                 const bool save_ring = eligible && off == 0 && warm;
                 const int  start     = draft_warm_start(cnt, n - off - cnt, save_ring);
@@ -4557,6 +4578,13 @@ struct Qwen4Engine::Impl {
         const int row = use_decode_prefill(n - last_cnt, last_cnt) ? (last_cnt - 1) : 0;
         if (last_row_out) {
             *last_row_out = row;
+        }
+        if (early) {
+            // Both caches are queued before the first proposal on this
+            // stream. Generation drains it even on cancellation or EOG.
+            hip_check(hipEventSynchronize(seed_ready), "wait for seed");
+            *published_early = true;
+            return *host_seed;
         }
         int32_t first_tok = 0;
         hip_check(hipMemcpyAsync(&first_tok, d_argmax + row, sizeof(int32_t), hipMemcpyDeviceToHost, stream),
@@ -5239,8 +5267,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     }
     const auto t0        = Clock::now();
     int        logit_row = 0;
+    bool       early     = false;
     int32_t    token     = impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row, use_block, session,
-                                                  &res.cached_tokens, true);
+                                                  &res.cached_tokens, /*greedy=*/true, on_token ? &early : nullptr);
     const auto t_first   = Clock::now();
     res.prefill_ms       = elapsed_ms(t0, t_first);
     res.ttft_ms          = res.prefill_ms;
@@ -5289,8 +5318,11 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row, budget);
             }
             const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
-            const bool warm   = (depth > 0 ? (sparse ? impl_->spec_qsa_graph_exec : impl_->spec_graph_exec) :
-                                             (sparse ? impl_->qsa_graph_exec : impl_->graph_exec))[depth] != nullptr;
+            // The first interval can include pending predictor setup.
+            // Use the cold estimate instead of charging it to proposal work.
+            const bool warm   = !(early && !res.spec_cycles) &&
+                              (depth > 0 ? (sparse ? impl_->spec_qsa_graph_exec : impl_->spec_graph_exec) :
+                                           (sparse ? impl_->qsa_graph_exec : impl_->graph_exec))[depth] != nullptr;
             const bool trace  = impl_->cfg.spec_stats && depth >= 0 && depth < 8;
 
             // 2. Verify all `rows` tokens in one trunk pass (deferred GDN/PLE capture, zero 63 MB snapshots).
