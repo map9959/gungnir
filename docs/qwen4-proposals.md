@@ -1958,6 +1958,28 @@ no full-panel warmup or storage counters. Use the second pair
 (+0.81% original tables, +1.58% all tables) as a sensitivity check
 and require a warmed HTTP comparison before adoption.
 
+### Native results for forecasts across a newline
+
+`3916e73` passed the same correctness checks as `25cbb57`, including
+all 104 prefill seeds and width-eight parity. Warm each build on all
+16 requests, then compare `25cbb57` (A) against `3916e73` (B) in
+A/B/B/A order. All six legs matched 8,192 reference IDs each. Each
+build repeated its pass, block and depth-seven counts per request.
+
+| Native decode | Passes A / B | Pooled tok/s A / B | Saved ms per pair |
+|---|---:|---:|---:|
+| Conversion | 84 / 82 | 216.68 / 225.80 | 98 / 93 |
+| Powers | 70 / 70 | 251.37 / 253.55 | 16 / 18 |
+| Five original tables | 467 / 465 | 199.19 / 200.68 | 104 / 87 |
+| Eight tables | 684 / 682 | 213.20 / 214.47 | 120 / 107 |
+| Eight code | 1,176 / 1,176 | 140.91 / 140.96 | 31 / −11 |
+
+Conversion saved 51/52 ms of drafting and two passes. Powers saved
+21 ms of drafting twice without changing its pass count. The other
+six tables together saved 6 ms then lost 4 ms. The native driver
+does not report storage counters. Check the two affected requests
+and the whole panel in warmed HTTP before integrating.
+
 ### Verify longer forecasts in a single pass
 
 On the [16 captured histories](#results-on-all-16-fixed-histories),
