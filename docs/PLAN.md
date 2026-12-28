@@ -111,7 +111,8 @@ The isolated [dense-capacity trial](qwen4-concurrency.md#four-stream-http-at-den
 the configured context cannot reach 2,052 tokens. Essay throughput
 rose from 219.82 to 221.17 tok/s, ahead in both pairs. Additional
 tables lost 0.42%. All 12 checkpoint cases passed in each build.
-Check `7b47acc` against `ee52fac` in reverse order before adoption.
+The [reverse check](qwen4-concurrency.md#reverse-order-check-of-dense-only-capacities)
+at `7b47acc` against `ee52fac` lost 0.48% on essays. Leave it out.
 
 `4c665ee` extends the [BF16 gate/up decoder](qwen4-latency.md#reuse-the-long-gateup-decoder-on-short-expert-tiles)
 to short expert tiles. In a warmed comparison against `2819403`,
@@ -153,6 +154,12 @@ improved the original 50 from 111.10 to 111.56 tok/s. Coding lost
 0.06% and tables were flat. All 224 timed responses matched, as did
 the standalone, paired, explicit-floor and sparse controls. Check
 the integrated build against Loom before counting this toward 112.
+
+`f15bd14` adds [six-bit DFlash2 FFNs](qwen4-proposals.md#six-bit-weights-for-the-dflash2-feed-forward-layers).
+Only draft precision changes. At `93561b5` all 200 frozen answers,
+stops and token counts matched. Warming both builds on the 138 shared
+answers before timing gave 0.14% faster streamed completion than
+`ee52fac`. The fixed-work results above exclude the third-step change.
 
 ## Historical phases
 

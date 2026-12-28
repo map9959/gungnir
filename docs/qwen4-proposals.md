@@ -1983,3 +1983,19 @@ leave room for another token. Use 8,192 for this test on both builds
 and retain 4,096 without caching for the timed comparison. The
 recorded proposals predict full hits, misses and cancellation at
 each of the three depths. Confirm these on the GPU before timing.
+
+At 8,192 context both builds passed cold and warm starts, cancellation
+and subsequent reuse. `f9d49a4` exercised six, four and four widened
+finishes at depths four, five and six respectively in uncancelled
+requests. Two missed at each depth. The control never widened.
+
+Compare `ee52fac` and `f9d49a4` in native A/B/B/A order without
+prefix caching. All 8,192 IDs per leg matched. The original tables
+took 472→469 passes, saving 48 and 35 ms (193.649→194.258 tok/s).
+Squares and cubes, amortization and Fibonacci each saved one pass.
+All eight tables improved 205.508→205.906 tok/s, saving 43 and
+33 ms. The other five tables together lost 2 and 6 ms. The first
+control switched predictors early on the priority queue, taking
+189 passes versus 173 in the last control. Even excluding that
+prompt, coding saved 240 ms then lost 14 ms. Use a full warmup
+before testing both pairs over HTTP.
