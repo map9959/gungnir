@@ -4119,7 +4119,8 @@ struct Qwen4Engine::Impl {
                           "budget probabilities");
                 hip_check(hipStreamSynchronize(stream), "budget sync");
                 const int keep = verification_prefix(probs, end, floor);
-                if (keep < end || end == depth || (end == 1 && !(probs[0] >= floor))) {
+                const bool skip_third = extend && !is_sparse && end == 2 && !launch_third(probs[0], probs[1]);
+                if (keep < end || end == depth || (end == 1 && !(probs[0] >= floor)) || skip_third) {
                     if (is_sparse) {
                         // Catch-up can overwrite the first discarded key with a
                         // verified hidden state. Re-pool its block on next use.
