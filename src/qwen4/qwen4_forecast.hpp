@@ -406,6 +406,13 @@ inline bool propose(const std::vector<int32_t> & output, int32_t * out) {
     return plain(output, out) || formatted(output, out);
 }
 
+// One verification row is the anchor, whose target prediction also
+// supplies the bonus on a full hit. Only the original seven proposals
+// may cross into sparse attention. Remaining rows include the anchor.
+inline constexpr int proposal_limit(int capture_depth, int remaining, int mtp_rows, int dense_rows) {
+    return std::min({ capture_depth, remaining - 1, mtp_rows - 1, std::max(7, dense_rows - 1) });
+}
+
 // Shift the seven-token forecast by four positions at a time. Keep the
 // speculative suffix private until the target verifies the entire block.
 inline int propose_block(const std::vector<int32_t> & output, int32_t * out, int limit) {

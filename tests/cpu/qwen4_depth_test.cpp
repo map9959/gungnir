@@ -100,6 +100,25 @@ static void check_forecasts() {
     if (propose_block(encode(decimals), partial, 15) != 7 || propose_block(encode(squares + "|13|18"), partial, 15)) {
         throw std::runtime_error("wide forecast ignored uncertain continuation");
     }
+    const auto history = encode(squares);
+    for (int capture : { 7, 11, 15 }) {
+        for (int rem : { 7, 8, 11, 12, 15, 16, 512 }) {
+            for (int mtp : { 7, 8, 11, 12, 15, 16, 4096 }) {
+                for (int pos : { 0, 2035, 2036, 2039, 2040, 2048, 2051, 2052, 4095 }) {
+                    const int limit    = proposal_limit(capture, rem, mtp, 2051 - pos);
+                    int       expected = 0;
+                    for (int rows : { 8, 12, 16 }) {
+                        if (rows <= rem && rows <= mtp && rows <= capture + 1 && (rows == 8 || pos + rows < 2052)) {
+                            expected = rows - 1;
+                        }
+                    }
+                    if (propose_block(history, partial, limit) != expected) {
+                        throw std::runtime_error("forecast crossed a cache or sparse boundary");
+                    }
+                }
+            }
+        }
+    }
     check(squares + "|13|16", "9|\n|14|");
     check(squares + "|13|18", "");
     check(squares + "|13|!", "");

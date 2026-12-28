@@ -3386,8 +3386,8 @@ struct Qwen4Engine::Impl {
         seq.mtp_pos = base_pos + n_tokens - 1;
     }
 
-    // After warm_draft, only the first eight feature rows are live in
-    // decode. Save the prompt outside those rows until MTP is needed.
+    // Only sparse prompts defer MTP. Sparse verification never widens
+    // beyond eight rows, leaving the rest of the feature buffer free.
     float * save_mtp_prompt(int n) {
         constexpr size_t skip = 8 * 10240;
         assert(skip + size_t(n) * kHCDim <= size_t(prefill_ub) * 10240);
@@ -3725,7 +3725,7 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    // Decode up to eight sequential tokens or up to sixteen independent AR rows.
+    // Decode one verification span or a packed tile of up to sixteen rows.
     void decode_batch(const int32_t *    tokens,
                       int                base_pos,
                       int                n_tokens,
@@ -5427,11 +5427,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             if (use_block && req_depth > 0) {
                 depth = 0;
                 if (trim_block && req_depth == 7) {
-                    // Only widen inside dense attention. Leave space for
-                    // both the anchor and the target's bonus prediction.
-                    const int limit = std::min({ impl_->max_snaps, rem - 1, impl_->cfg.capacity - seq.mtp_pos - 1,
-                                                 kQSATopK + kQSARatio - pos - 2 });
-                    depth           = forecast::propose_block(res.tokens, batch + 1, std::max(7, limit));
+                    const int limit = forecast::proposal_limit(impl_->max_snaps, rem, impl_->cfg.capacity - seq.mtp_pos,
+                                                               kQSATopK + kQSARatio - 1 - pos);
+                    depth           = forecast::propose_block(res.tokens, batch + 1, limit);
                 }
                 if (!depth) {
                     depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens));
