@@ -3418,11 +3418,12 @@ struct Qwen4Engine::Impl {
             const bool already_normed = (i > 0 && !lw.has_ple);
             // Emit K32 tiles only when every mixed-input reader accepts
             // them. Draft feature taps and attention need row-major X.
-            const bool packed_mix     = !lw.is_attn && !draft.bank && already_normed && pack_qkv(lw, n_tokens) &&
+            const bool tap            = draft.bank && i >= 20 && i <= 36 && i % 4 == 0;
+            const bool packed_mix     = !lw.is_attn && !tap && already_normed && pack_qkv(lw, n_tokens) &&
                                     pack_ba(lw.beta_alpha) && pack_hc(lw.hc_attn_down_inject, lw.hc_attn_up, n_tokens);
             run_hc_mix_prefill(lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, d_inject, n_tokens, nullptr,
                                already_normed, packed_mix);
-            if (draft.bank && i >= 20 && i <= 36 && i % 4 == 0) {
+            if (tap) {
                 df2::tap<<<n_tokens * 8, 256, 0, stream>>>(d_mixed_bf16, draft.features, (i - 20) / 4);
             }
             if (!lw.is_attn) {
