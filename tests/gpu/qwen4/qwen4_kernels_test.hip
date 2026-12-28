@@ -2734,6 +2734,26 @@ void test_gated_prefill() {
             }
         }
     };
+    auto check_narrow = [&](auto k) {
+        constexpr int K = decltype(k)::value;
+        Matrix        projection{ w, 8, K, kHCDownRows };
+        for (int t : { 1, 16, 17, 53, 64 }) {
+            const int n = t * kHCDownRows;
+            check_hip(hipMemset(tmp, 0xff, 2 * n * sizeof(float)), "poison projections");
+            prefill_fast::dense_bf16_wmma_64x64<8, 0>
+                <<<dim3((kHCDownRows + 63) / 64, 1), 128>>>(projection, x, tmp, nullptr, t);
+            narrow_q8<K><<<dim3((kHCDownRows + 15) / 16, (t + 15) / 16), 32>>>(projection, x, tmp + n, t);
+            std::vector<float> both(2 * n);
+            check_hip(hipMemcpy(both.data(), tmp, both.size() * sizeof(float), hipMemcpyDeviceToHost), "narrow Q8");
+            for (int i = 0; i < n; ++i) {
+                if (!std::isfinite(both[i]) || both[i] != both[i + n]) {
+                    throw std::runtime_error("narrow Q8 prefill mismatch");
+                }
+            }
+        }
+    };
+    check_narrow(std::integral_constant<int, 4096>{});
+    check_narrow(std::integral_constant<int, 8192>{});
     Matrix hc{ w, 8, kHCLowRank, kHCDim, 1, 0 };
     for (int t : { 48, 53, 64 }) {
         check_hip(hipMemset(ref, 0, rows * kDim * 2), "clear reference");

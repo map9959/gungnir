@@ -92,7 +92,18 @@ void launch_dense_bf16_impl(Matrix           w,
                             hipStream_t      stream) {
     if constexpr (Ep == 0) {
         if (tokens <= 64 && w.rows <= 2048) {
-            narrow_prefill<Type><<<dim3((w.rows + 15) / 16, (tokens + 15) / 16), 32, 0, stream>>>(w, x_bf16, y, tokens);
+            const dim3 grid((w.rows + 15) / 16, (tokens + 15) / 16);
+            if constexpr (Type == 8) {
+                if (w.cols == 8192) {
+                    narrow_q8<8192><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
+                    return;
+                }
+                if (w.cols == 4096) {
+                    narrow_q8<4096><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
+                    return;
+                }
+            }
+            narrow_prefill<Type><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
             return;
         }
     }

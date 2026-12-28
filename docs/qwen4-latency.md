@@ -125,3 +125,29 @@ CTests and the 300-token oracle with zero top-k KL and maximum error.
 Mean warm prefill across the 23 affected lengths rose from 96.00 to
 97.20 ms (+1.25%). All 23 means regressed, including 78.65 to 79.34 ms
 at 53 and 140.80 to 143.45 ms at 240.
+
+## Short Q8 projections
+
+In the same 53-row trace, 80 HC down projections (260 × 8,192) took
+8.59 ms and 40 block outputs (2,048 × 4,096) took 4.65 ms. Each
+wave synchronized twice and staged weights through LDS per K32.
+Exchange the two decoded Q8 halves directly between lanes 16 apart
+and unroll four steps. Retain the original K16 order, BF16 rounding
+and FP32 accumulator. A 30% saving here would recover about 4 ms.
+
+The isolated build based on `3501671` passed 43/43 CTests and the
+300-token oracle with zero top-k KL and maximum error. Repeat the
+same shelf-record comparison against `ec14d85`. All 26 full logit
+rows were finite and identical, as were all 416 continuation IDs.
+All 33 warm samples across the 11 affected lengths improved in both
+pairs. Mean prefill fell from 69.39 to 65.98 ms (−4.91%).
+
+| Prompt rows | Baseline ms | Register exchange ms |
+|---|---:|---:|
+| 5 | 45.56 | 42.87 |
+| 16 | 57.65 | 54.78 |
+| 17 | 58.61 | 56.12 |
+| 32 | 68.25 | 65.21 |
+| 53 | 78.78 | 74.87 |
+| 64 | 83.14 | 78.44 |
+| 65 (unchanged) | 92.63 | 92.55 |

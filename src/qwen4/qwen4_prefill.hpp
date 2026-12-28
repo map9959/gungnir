@@ -4,6 +4,40 @@
 
 namespace gungnir::qwen4 {
 
+// Long K, few output tiles: pipeline independent Q8 reads and exchange
+// each 16-element half with its peer instead of staging through LDS.
+template <int K> __global__ void narrow_q8(Matrix w, const uint16_t * x, float * y, int tokens) {
+    using namespace prefill_fast;
+    static_assert(K % 32 == 0);
+    const int    lane    = threadIdx.x;
+    const int    col     = blockIdx.x * 16 + (lane & 15);
+    const int    row     = blockIdx.y * 16;
+    const int    t       = row + (lane & 15);
+    const auto * weights = static_cast<const unsigned char *>(w.data) + size_t(min(col, w.rows - 1)) * (K / 32) * 34;
+    F8           acc{};
+#pragma unroll 4
+    for (int k = 0; k < K; k += 32) {
+        const auto own = load_decode_q8_16_bf16(weights, k / 32, lane >> 4);
+        U32x8      lo, hi;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const auto other = __shfl_xor(own.v[i], 16);
+            lo.v[i]          = lane < 16 ? own.v[i] : other;
+            hi.v[i]          = lane < 16 ? other : own.v[i];
+        }
+        const auto * values = reinterpret_cast<const B16 *>(x + size_t(t < tokens ? t : 0) * K + k);
+        acc                 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(values[0], __builtin_bit_cast(B16, lo), acc);
+        acc                 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(values[1], __builtin_bit_cast(B16, hi), acc);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int m = row + 2 * i + (lane >> 4);
+        if (m < tokens && col < w.rows) {
+            y[size_t(m) * w.rows + col] = acc[i];
+        }
+    }
+}
+
 // One block owns a token. Reuse the FP32 sum across all four HC streams,
 // keeping the same two float4 fragments per lane as hc_combine_norm_quant.
 // For a deferred pair the first call only emits normalized X. The second
