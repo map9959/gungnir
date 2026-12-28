@@ -102,6 +102,13 @@ vs 221.15 tok/s with opposite results in the two pairs. All 208
 timed streams completed. At unchanged yield, essays need another
 3.85% reduction in time per cycle.
 
+The isolated [dense-capacity trial](qwen4-concurrency.md#four-stream-http-at-dense-capacities)
+(`d341fe6` against `bef330f`) skips sparse-attention indexing when
+the configured context cannot reach 2,052 tokens. Essay throughput
+rose from 219.82 to 221.17 tok/s, ahead in both pairs. Additional
+tables lost 0.42%. All 12 checkpoint cases passed in each build.
+Check `7b47acc` against `ee52fac` in reverse order before adoption.
+
 `4c665ee` extends the [BF16 gate/up decoder](qwen4-latency.md#reuse-the-long-gateup-decoder-on-short-expert-tiles)
 to short expert tiles. In a warmed comparison against `2819403`,
 the 128 affected requests improved 0.53% to first text and 0.45%

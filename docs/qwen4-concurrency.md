@@ -546,8 +546,61 @@ or storage read.
 | Warm repetition 2 | 29.5276 | 29.4159 | 29.3790 | 29.5315 |
 
 Warm median latency fell 29.5272→29.3781 ms/cycle (−0.50%).
-The two paired means saved 131 and 134 µs. Check changing essay
-windows and short-context checkpoint restores before integration.
+The two paired means saved 131 and 134 µs.
+
+### Short-context checkpoint restores
+
+Compare `bef330f` with `d341fe6` using two slots, two predictors,
+FP16 KV and 256-token prefill chunks. Save the last full non-final
+chunk. Overwrite the slot with unrelated work, reject another
+session and an edited prefix, then restore the original. Append
+1, 4, 5 or 239 tokens, verify widths 4, 2, 3 and 4 and request
+the next full logit row. At 2,304 capacity this includes prompts
+of 2,049, 2,052, 2,053 and 2,287 tokens.
+
+| Capacity | Restored tokens | GPU allocation saved, bytes |
+|---|---:|---:|
+| 512 | 256 | 5,406,208 |
+| 2,048 | 1,792 | 21,626,368 |
+| 2,304 | 2,048 | 0 |
+
+All 12 cases in each build matched uncached seeds, commit counts,
+output IDs and finite logits exactly. The two builds also matched
+each other's seeds, counts and IDs. Only the two dense capacities
+saved memory, including checkpoint storage.
+
+### Four-stream HTTP at dense capacities
+
+Repeat the [four-stream comparison](#integrated-span-reservation-bef330f)
+at 1,024 context with `bef330f` as A and `d341fe6` as B. All
+208 timed streams completed 400 tokens without cancellation or
+error. Each essay delivered 400 events; fixed event counts matched
+across legs. Greedy parity, swapped histories and mixed MTP passed
+with seven rejected spans and zero maximum AR KL. Report arithmetic
+means of the common-window rates.
+
+| Mean overlap tok/s | Windows per build | A1 | B1 | B2 | A2 | A / B | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Changing essays | 10 | 219.26 | 220.55 | 221.79 | 220.37 | 219.82 / 221.17 | +0.62% |
+| Tables | 4 | 281.27 | 282.94 | 282.86 | 279.86 | 280.56 / 282.90 | +0.83% |
+| Code | 4 | 219.81 | 220.15 | 220.28 | 219.64 | 219.73 / 220.22 | +0.22% |
+| Additional tables | 4 | 309.30 | 307.10 | 307.31 | 307.72 | 308.51 / 307.21 | −0.42% |
+| Additional code | 4 | 243.14 | 246.35 | 241.07 | 242.05 | 242.59 / 243.71 | +0.46% |
+
+Essays improved 0.59% and 0.64% in the two pairs. Ranges overlapped
+at 216.64–222.50 and 218.22–224.83 tok/s. Mean first text took
+214.37 and 213.95 ms. Over the 40 essay streams per build, A accepted
+6,204 of 9,844 proposals and B accepted 6,244 of 9,836. Summed
+server decode time per step fell from 29.869 to 29.816 ms. This
+includes admissions and tails outside the common interval. The
+changing prompts also differed in yield.
+
+Additional tables lost both pairs. Every stream reached width
+16. B needed 1,964 steps versus 1,953, with 4,420 versus 4,431
+acceptances. Time per step fell from 43.135 to 43.018 ms. Repeat
+with the latest prefill and decode changes in reverse order. At
+unchanged essay yield the 230 tok/s goal still requires 3.84% less
+time per cycle.
 
 ## Reusing predictions after an MTP miss
 
