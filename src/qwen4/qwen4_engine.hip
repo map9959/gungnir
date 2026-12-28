@@ -5405,9 +5405,16 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 }
             }
             if (use_block) {
-                impl_->warm_draft(pos, accepted + 1);
-                impl_->prefill_mtp_kv(seq, impl_->d_trunk_last, pos, accepted + 1, 0,
-                                      pending ? Impl::MtpFill::SuffixOnly : Impl::MtpFill::Normal);
+                // Only a later proposal needs these caches. Check the
+                // verified prefix and bonus, never the rejected suffix.
+                const bool last =
+                    accepted + 1 == rem || (!ignore_eos && std::any_of(verified, verified + accepted + 1,
+                                                                       [&](int id) { return impl_->tok.is_eog(id); }));
+                if (!last) {
+                    impl_->warm_draft(pos, accepted + 1);
+                    impl_->prefill_mtp_kv(seq, impl_->d_trunk_last, pos, accepted + 1, 0,
+                                          pending ? Impl::MtpFill::SuffixOnly : Impl::MtpFill::Normal);
+                }
             } else if (copied) {
                 impl_->fill_copied_prefix(seq, batch, accepted + 1);
             } else if (accepted == depth && depth > 0) {
