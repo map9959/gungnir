@@ -1218,7 +1218,7 @@ Startup used 25.33 GiB. Peak sampled Loom VRAM plus GTT was 29.33 GiB.
 
 Gungnir finished the 138 identical answers sooner in both pairs,
 by **86 and 274 ms**. Mean time fell 1.52% to first text and 0.38%
-to completion. The margin warrants confirmation in reverse order.
+to completion.
 
 | Input tokens | n | First text G / L, s | G wins by mean / twice | Complete G / L, s | G wins by mean / twice |
 |---|---:|---:|---:|---:|---:|
@@ -1240,6 +1240,52 @@ the first request. No major decode faults. As a sensitivity check,
 exclude requests with any Gungnir major fault or over 1 MB read
 across its two legs. For the remaining 134 answers, completion still
 favored Gungnir in each pair (43.631 vs 43.783, 43.587 vs 43.888 s).
+
+### Reverse-order streaming at `bef330f`
+
+Both Loom warmups succeeded in L/G/G/L order. All 552 streams
+matched the frozen content, natural stop and usage, with 83,408
+input and 2,872 output tokens per leg. Sampled Loom VRAM plus
+GTT peaked at 29.33 GiB. The reverse run's per-request storage
+and proposal checks are still pending.
+
+| Summed HTTP seconds | Loom 1 | Gungnir 1 | Gungnir 2 | Loom 2 |
+|---|---:|---:|---:|---:|
+| First text | 32.8396 | 32.3553 | 32.3687 | 32.9365 |
+| Complete | 47.3394 | 47.1377 | 47.1311 | 47.5496 |
+
+Gungnir finished sooner by 202 and 419 ms, winning on 91 of 138
+requests by mean and 85 in both pairs. First text arrived sooner
+on 100 requests by mean and 94 in both pairs.
+
+**Gungnir won all four pairs across both orders** on the same 138
+streamed answers. Averaging the four panel totals per engine,
+first text took 32.368 vs 32.881 s (−1.56%) and completion took
+47.175 vs 47.420 s (−0.52%). The 513 ms first-text advantage
+covered a 268 ms deficit from first text to completion (14.807
+vs 14.539 s). This measures repeatability on one panel.
+
+| Input tokens | n | Mean completion across both orders, G / L (s) | G − L (ms) |
+|---|---:|---:|---:|
+| Up to 64 | 73 | 8.609 / 9.148 | −540 |
+| 65–512 | 45 | 15.351 / 14.994 | +356 |
+| Retrieval | 20 | 23.216 / 23.277 | −62 |
+
+The original G/L/L/G traces identify where the middle group lost
+time. Split the [frozen prompts](phase41.md) by task and subtract
+each request's first-text timestamp from its completion timestamp:
+
+| Task | n | Outputs | G passes | Mean interval G / L (s) | G − L by pair (ms) |
+|---|---:|---:|---:|---:|---:|
+| C++ generation | 21 | 1,729 | 257 | 7.653 / 7.388 | +276 / +253 |
+| C++ repair | 12 | 503 | 83 | 2.521 / 2.451 | +71 / +71 |
+| Conversation | 12 | 54 | 12 | 0.315 / 0.345 | −23 / −36 |
+
+The 33 C++ answers accounted for 340 passes, with 1,872 accepted
+proposals out of 2,210. Gungnir spent 1.193 s drafting and 8.915 s
+verifying. Closing the 335 ms interval gap at unchanged yield would
+require saving about 0.99 ms per pass. These naturally stopped
+answers are separate from the fixed 512-token coding workload.
 
 ### Interrupted natural panel
 

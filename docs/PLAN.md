@@ -60,10 +60,10 @@ four streams use the [integrated changing essay comparison](qwen4-concurrency.md
 | [GUNG-560: tables](qwen4-proposals.md) | 192.23 vs 202.77 tok/s | Repeatable parity on fixed work |
 | [GUNG-562: four streams](qwen4-concurrency.md) | 221.15 tok/s (216.91–225.56) | At least 230 tok/s mean on changing essays |
 
-[Streaming at `bef330f`](qwen4-latency.md#matched-streaming-at-bef330f)
-finished those 138 identical answers in 47.215 vs 47.395 s, ahead
-in both G/L/L/G pairs. Confirm in reverse order. The interval after
-first text still took 14.842 vs 14.522 s. The original 50 reached
+[Streaming at `bef330f`](qwen4-latency.md#reverse-order-streaming-at-bef330f)
+finished those 138 identical answers in 47.175 vs 47.420 s (−0.52%),
+ahead in all four pairs across both orders. The interval after
+first text still took 14.807 vs 14.539 s. The original 50 reached
 109.66 vs 106.03 tok/s; the goal is 112.
 [Non-streaming answers at `187e2b8`](qwen4-comparison.md#complete-answers-at-187e2b8)
 took 99.53 vs 102.53 s on the frozen 200 and 47.95 vs 47.34 s on
@@ -86,9 +86,8 @@ separately on 20 retrieval requests in ABBA order:
 | [Reuse packed router inputs](qwen4-latency.md#reuse-packed-activations-for-the-router-and-shared-expert) | −1.01% | 20/20 |
 
 All 240 responses reproduced the frozen content, stop and token counts.
-Deferred MTP setup affects completion after the first callback. Measure
-the combined build directly for both timing endpoints before updating
-the matched comparison.
+Deferred MTP setup affects completion after the first callback. The
+matched streaming comparison above includes all three changes.
 
 `0738177` adds [overlap of layer zero and PLE reads](qwen4-proposals.md#overlap-solo-verification-with-ple-reads)
 for dense solo verification. Against `2819403`, all 16 fixed code
