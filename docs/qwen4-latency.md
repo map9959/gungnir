@@ -221,3 +221,50 @@ room for the larger arena plus 3 GiB for other allocations and the
 normal reserve. Keep the original schedule with prefix caching,
 multiple slots, Q8 KV, a lower prefill limit or insufficient memory.
 Preserve the 7,936-row merge threshold for plain MTP.
+
+## Publish the first verified ID while preparing speculation
+
+In the 5,436-token trace, the first chunk's 14 MTP cache kernels
+took 22.17 ms with 1.477 raw GB of fetches. The retained draft
+window also needs about 17 ms of Q8 projections. Neither affects
+the target's first greedy ID. For streaming generation, copy that
+ID to pinned memory before filling the last chunk's MTP and draft
+caches. Keep both fills in the same stream ahead of every proposal.
+Check first text and completion separately: this moves work into
+the interval after first text and saves no projection traffic.
+At 4,096 rows, the expected first-text saving is about 40 ms.
+
+**Keep early callback delivery.** Compare against `f692274` before
+batching the draft encoder or screening the prompt winner. Read the
+last trunk row from its saved copy so the first row stays intact
+for MTP. Use the cold estimate for the first budget observation:
+the first draft interval can include unfinished setup. Keep exact
+checkpoint creation and restoration synchronous. The final stream
+wait covers cancellation, early stops and single-token responses.
+
+The trial passed 43/43 CTests, prefix replay, paired bounds with
+and without MTP, and 716 oracle tokens with zero top-k KL and max
+error. All 52 short and packed-boundary logit rows were finite and
+matched, along with 832 continuation IDs. Compare cancellation at
+the first callback and a subsequent 32-token generation with the
+synchronous reference at 4, 5, 97, 2,049, 4,100 and 4,101 inputs.
+
+All 552 streams matched content, natural stop and usage (83,408
+input and 2,872 output tokens per leg). Proposal and pass counts
+agreed per request, totaling 3,135 proposals and 512 passes per leg.
+No major decode faults. Times are summed HTTP seconds.
+
+| Input tokens | n | First text A1 | B1 | B2 | A2 | B faster in both pairs | Mean completion A / B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Through 64 | 73 | 5.654 | 5.554 | 5.573 | 5.664 | 64 | 9.218 / 9.181 |
+| 65–128 | 43 | 5.095 | 4.993 | 4.994 | 5.104 | 42 | 15.314 / 15.296 |
+| 129–2,047 | 2 | 0.279 | 0.274 | 0.274 | 0.280 | 2 | 0.768 / 0.767 |
+| Retrieval | 20 | 23.317 | 22.369 | 22.380 | 23.331 | 20 | 24.379 / 24.390 |
+| All | 138 | 34.345 | 33.190 | 33.221 | 34.380 | 128 | 49.678 / 49.633 |
+
+First text improved on all 138 by mean, saving 1.157 s (−3.37%).
+The draft interval grew from 1.908 to 3.041 s. Full completion
+changed by only −0.09%, improving in both pairs on 59 requests.
+Retrieval saved 0.949 s to first text but took 0.011 s longer
+to finish. Measure the combined result directly: faster predictor
+setup reduces the amount of work moved past the callback.
