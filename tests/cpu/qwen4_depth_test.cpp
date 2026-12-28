@@ -174,6 +174,11 @@ int main() {
     if (verification_prefix(p, 3, 0.4f) != 2) {
         throw std::runtime_error("long-context budget boundary");
     }
+    using gungnir::qwen4::launch_third;
+    if (launch_third(p[0], p[1]) || !launch_third(0.9f, 1.f) || launch_third(0.94f, 0.95f) ||
+        !launch_third(0.95f, 0.95f) || launch_third(1.f, std::numeric_limits<float>::quiet_NaN())) {
+        throw std::runtime_error("third predictor launch threshold");
+    }
     DraftDepth budget(3);
     for (int i = 0; i < 8; ++i) {
         budget.observe_width(1, 0, 20);
