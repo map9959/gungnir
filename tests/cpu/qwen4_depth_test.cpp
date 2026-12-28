@@ -12,7 +12,37 @@ static void expect(const DraftDepth & policy, int depth) {
     }
 }
 
+static void test_mtp_gap() {
+    using gungnir::qwen4::MtpGap;
+    for (int id : { 98304, 147455, 147456, 245759 }) {
+        std::vector<int32_t> output(31, id);
+        output.insert(output.end(), { 98303, 245760, 248044, 248319 });
+        if (MtpGap::select(output).end) {
+            throw std::runtime_error("early MTP gap");
+        }
+        output.push_back(id);
+        const int first = id < 147456 ? 147456 : 98304;
+        const int last  = id < 147456 ? 245760 : 147456;
+        for (int hit : { first, last - 1 }) {
+            auto gap = MtpGap::select(output);
+            gap.observe(first - 1);
+            gap.observe(last);
+            if (gap.begin != first || gap.end != last) {
+                throw std::runtime_error("wrong MTP gap");
+            }
+            output.push_back(hit);
+            gap.observe(hit);
+            gap.observe(id);
+            if (gap.begin || gap.end || MtpGap::select(output).end) {
+                throw std::runtime_error("missed MTP restoration");
+            }
+            output.pop_back();
+        }
+    }
+}
+
 int main() {
+    test_mtp_gap();
     using gungnir::qwen4::prefill_chunk_rows;
     for (int n : { 1, 4095, 4096, 4097, 4224, 4225, 4336, 5436, 6144, 6145, 7935, 7936, 8192, 16384 }) {
         const int base = std::min(4096, n);

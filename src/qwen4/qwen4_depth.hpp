@@ -123,6 +123,35 @@ template <class IsStop> int before_stop(const int32_t * proposals, int depth, Is
 
 enum class DraftBudget { Off, Pair, Sequential };
 
+// Select at the first full-vocabulary MTP step using only verified
+// output. Reopen a skipped band permanently on its first occurrence.
+struct MtpGap {
+    int begin = 0;
+    int end   = 0;
+
+    static MtpGap select(const std::vector<int32_t> & output) {
+        constexpr int first = 98304, split = 147456, last = 245760;
+        int           mid = 0, high = 0;
+        for (int id : output) {
+            mid += id >= first && id < split;
+            high += id >= split && id < last;
+        }
+        if (mid >= 32 && !high) {
+            return { split, last };
+        }
+        if (high >= 32 && !mid) {
+            return { first, split };
+        }
+        return {};
+    }
+
+    void observe(int id) {
+        if (id >= begin && id < end) {
+            *this = {};
+        }
+    }
+};
+
 inline DraftBudget draft_budget(const char * option, int prompt_tokens) {
     if (option) {
         if (option[0] == '2' && !option[1]) {
