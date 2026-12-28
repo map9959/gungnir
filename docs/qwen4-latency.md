@@ -151,3 +151,37 @@ pairs. Mean prefill fell from 69.39 to 65.98 ms (−4.91%).
 | 53 | 78.78 | 74.87 |
 | 64 | 83.14 | 78.44 |
 | 65 (unchanged) | 92.63 | 92.55 |
+
+## Matched streaming comparison
+
+`ed4ef8c` combines the three prefill improvements above. It passed
+43/43 CTests, the prefix replay, paired prefill with and without MTP
+and 716/716 frozen tokens with zero top-k KL and maximum error.
+The 26 short and 26 packed-boundary logit rows were finite and
+matched their controls, as did all 832 continuation IDs.
+
+Repeat the [streaming comparison](phase43.md#where-identical-answers-take-longer)
+on the same gfx1151 with ROCm Clang 22 Release. Keep the original
+model, 8,192 context, no prefix caching, thinking off, greedy
+decoding and the same Loom 0.3.0 preset and 29,184 MiB budget.
+All 552 streams reproduced the frozen content, natural stop and
+usage, with 2,872 completion tokens per leg. Times below are summed
+seconds from the HTTP call, averaged over the two runs per engine.
+
+| Input tokens | n | First text G / L | Complete G / L | G first-text wins by mean / in both pairs |
+|---|---:|---:|---:|---:|
+| Up to 64 | 73 | 5.769 / 5.742 | 9.410 / 9.113 | 20 / 9 |
+| 65–2,047 | 45 | 5.441 / 4.779 | 16.311 / 14.901 | 0 / 0 |
+| 2,134–2,136 | 5 | 3.487 / 3.325 | 3.748 / 3.522 | 0 / 0 |
+| 3,234–3,236 | 5 | 5.048 / 4.661 | 5.287 / 4.882 | 0 / 0 |
+| 4,334–4,336 | 5 | 6.875 / 6.394 | 7.115 / 6.642 | 0 / 0 |
+| 5,434–5,436 | 5 | 8.510 / 7.827 | 8.833 / 8.120 | 0 / 0 |
+| Total | 138 | 35.131 / 32.729 | 50.705 / 47.180 | 20 / 9 |
+
+First text took 35.228, 32.731, 32.727 and 35.034 seconds in
+G/L/L/G order. Both pairs missed parity. Compared with the previous
+panel, Gungnir saved 0.776 s to first text; use the individual
+ABBA trials above to attribute changes. Retrieval accounts for
+1.713 s of the remaining 2.402 s first-text deficit. Gungnir
+finished first on 14 prompts by mean time. This subset excludes
+the 62 prompts with different answers.
