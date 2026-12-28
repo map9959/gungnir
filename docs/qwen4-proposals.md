@@ -773,6 +773,36 @@ fixed panel on the integrated engine before adopting the rule:
 faster drafting and verification can also delay the control's
 time-based switch.
 
+### First full-panel trial of the extra budget
+
+Test the same rule on `bef330f` against `0738177` in solo HTTP.
+The intervening change affects multi-slot GDN reservations. The
+candidate passed 43/43 CTests and 300 frozen tokens with zero
+top-k KL and maximum error. All 224 measured replies matched the
+saved Gungnir content and used 512 tokens each. Passes plus
+accepted proposals equaled 511 on every request.
+
+**Exclude the timing from qualification.** In A/B/B/A order
+decode read 203.45, 6.79, 0.76 and 0 MB from storage. Only A1
+read during prefill (17.66 MB). There were no major faults.
+The 46 prompts with unchanged pass and proposal counts accounted
+for 280 ms of the first pair's 457 ms saving but lost 39 ms
+in the second pair. The server did not log switch positions.
+
+| Work | Passes A1 / B1 / B2 / A2 | Client decode ms saved in pair 1 / 2 |
+|---|---:|---:|
+| Priority queue | 189 / 173 / 173 / 189 | 244 / 246 |
+| Interval tree | 195 / 196 / 196 / 195 | −51 / −44 |
+| Games YAML | 172 / 172 / 172 / 172 | 8 / −3 |
+| All 56 | 10,646 / 10,599 / 10,602 / 10,646 | 457 / 168 |
+
+Among the ten prompts with changed counts, the nine other than
+priority queue together lost 67 and 39 ms. The remaining four
+original code prompts lost 48 and 47 ms. All eight tables kept
+the same pass and proposal counts. Repeat against `bef330f`
+after warming both builds, recording DFlash2 blocks, commits
+and verified proposals beyond the third.
+
 ## Recover recent IDs during sequential MTP fallback
 
 After the [forced handoff](#measured-cost-of-switching-predictors-after-48-blocks),
