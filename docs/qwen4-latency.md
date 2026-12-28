@@ -996,6 +996,35 @@ by −0.02% to first text and −0.04% to completion. The comparison
 isolates `cac46ef`; it predates the short expert decoder and GDN
 scan changes on the integration branch.
 
+## GDN beta and alpha on medium prompts
+
+At 97 rows the 30 Q8 projections from 2,048 inputs to 64 beta
+and alpha channels took 1.216 ms (8.06 raw MB). Each launch has
+two 128-thread blocks. Even at 240 rows, four blocks take 39 µs
+per layer. Try the existing narrow Q8 kernel for 65–512 rows to
+spread this work across four waves per 16 tokens, preserving the
+split and arithmetic. Halving the projection time would save
+0.61 ms at 97 rows. Keep the short and packed dispatches unchanged.
+
+The trial on `bef330f` passed all 43 CTests, both prefix replays
+and six paired prefill bounds. All 716 oracle tokens matched with
+zero top-k KL and maximum error. All 73 finite logit rows and
+1,168 continuation IDs matched.
+
+Compare against `0738177` in a single slot. The intervening GDN
+ring change affects only multi-slot verification. Measure three
+warm prefills per length:
+
+| Rows | A1 ms | B1 ms | B2 ms | A2 ms | Change | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| 5–64 (control) | 63.983 | 63.749 | 63.797 | 63.782 | −0.17% | 15/33 |
+| 65–128 | 91.339 | 90.618 | 90.443 | 91.121 | −0.77% | 15/15 |
+| 129–512 | 148.682 | 147.905 | 147.835 | 148.195 | −0.38% | 23/30 |
+
+Mean prefill improved in both pairs at each of the 15 affected
+lengths. Check streaming time against `bef330f` after an untimed
+panel, separating 65–512 inputs from unchanged lengths.
+
 ## Reuse the long gate/up decoder on short expert tiles
 
 At 53 rows the 24 Q4_K and 16 Q5_K routed gate/up projections
