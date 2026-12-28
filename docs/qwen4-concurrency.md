@@ -548,3 +548,38 @@ or storage read.
 Warm median latency fell 29.5272→29.3781 ms/cycle (−0.50%).
 The two paired means saved 131 and 134 µs. Check changing essay
 windows and short-context checkpoint restores before integration.
+
+## Reusing predictions after an MTP miss
+
+The [earlier lighthouse replay](phase24-506.md#replay-with-changing-cycle-starts)
+considered the target prediction made on a rejected draft row.
+Check a second possibility on the [two fixed essay histories](#rescore-compact-mtp-candidates-at-width-eight):
+the original draft might have been one token early. Both IDs are
+already available without another predictor round. Keep them private
+to the same slot and use them only on the next step after a miss.
+
+The ordinary replay matched all 1,840 commit counts over the first
+230 cycles per essay. Of 470 and 595 rejected drafts followed by
+another position, the draft itself predicted the next ID 20 and
+22 times. Only **three and two** would recover an ordinary MTP miss.
+Always taking the rejected ID would displace 287 and 325 hits.
+
+Give the replay perfect foresight when choosing between these IDs
+and the current proposal. Advance each slot independently until
+one reaches position 399. Separately, minimize the passes needed
+to reach 399 in every slot by walking backward, allowing a one-
+or two-token advance when any allowed ID is right. This second
+calculation even allows a previous miss on an unvisited row.
+
+| Available predictions | Printing press commits / cycles | Lighthouse commits / cycles | Minimum total slot calls, press / lighthouse |
+|---|---:|---:|---:|
+| Current | 1,569 / 234 | 1,579 / 243 | 955 / 983 |
+| Also previous rejected draft | 1,571 / 234 | 1,581 / 243 | 953 / 981 |
+| Also previous rejected row's target prediction | 1,572 / 232 | 1,567 / 239 | 941 / 968 |
+| All three | 1,574 / 232 | 1,568 / 239 | 939 / 966 |
+
+With both alternatives and free perfect selection, advancing yield
+rose only 1.18% and 0.97%. Even the optimistic slot count fell
+less than 1.8% on either essay. Optimized and sanitized C++ agreed.
+Keep ordinary MTP. These fixed histories do not measure changing
+HTTP throughput.
