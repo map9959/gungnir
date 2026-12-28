@@ -439,6 +439,12 @@ on the seven code requests with unchanged counts, both pairs
 improved (+0.48% pooled). This comparison measures the change
 within Gungnir. Parity with Loom still needs a matched run.
 
+The integrated build `f6b5b01` passed 43/43 CTests, prefix replay
+with and without DFlash2, and six two-slot prefill bounds checks.
+All 716 frozen tokens matched with zero top-k KL and maximum error.
+All 73 full logit rows (26 short and 47 boundary cases) were finite
+and matched the reference, as did all 1,168 continuation IDs.
+
 ## Eight-row Q8 projections in the draft network
 
 In the [sensor trace](phase43.md#profile-a-sustained-wide-request),
