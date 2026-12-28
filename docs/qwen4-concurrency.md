@@ -491,3 +491,29 @@ and major faults.
 **Reject the prefetch.** The paired means cost an additional
 8.7 and 6.6 µs per cycle. Warm median latency was effectively
 unchanged at 29.5306 vs 29.5318 ms. Skip HTTP qualification.
+
+## Schedule heavily shared experts first
+
+The routed projections took 10.95 ms per cycle in the 36-cycle
+width-eight profile. Gate/up used 224 VGPRs for Q4_K and 112 for
+Q5_K. Blocks serving four consumers do more integer dots and
+reductions than singletons at the same register allocation. Try
+running those blocks first to reduce the wait for the last blocks
+in each grid. Reserve groups by consumer count (4+, 3, 2, 1),
+keeping split experts adjacent and preserving each token's ranks.
+
+Against `2095fea`, all 43 CTests passed, including checks for split
+experts and 64 singletons. All 300 oracle tokens matched with zero
+top-k KL and maximum error. All 12 fixed 196-cycle runs reproduced
+the reference IDs, 784 per-slot counts and 1,315 commits. Exclude
+the first repetition per process. The eight warm repetitions had
+zero storage reads and major faults.
+
+| Native ms/cycle | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Warm repetition 1 | 29.5434 | 29.6356 | 29.6370 | 29.5542 |
+| Warm repetition 2 | 29.5067 | 29.6319 | 29.6385 | 29.5114 |
+
+**Reject the reordering.** Mean cycle time increased by 109 and
+105 µs in the two pairs. Warm median latency rose from 29.5274
+to 29.6363 ms (+0.37%). Skip HTTP qualification.
