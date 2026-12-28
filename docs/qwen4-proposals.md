@@ -1886,6 +1886,54 @@ line. Optimized and sanitized C++ agreed. These estimates still
 use Q8 captures and exclude automatic handoff. Check live against
 `25cbb57` with six-bit drafting before adoption.
 
+### Native results for grouped integers and rounded decimals
+
+Against `dff1844`, `25cbb57` passed 43 CTests, the 300-token oracle
+with zero top-k KL and maximum error, 47 exact sweep rows, both
+prefix replays, six prefill bounds, scheduler checks and three
+width-eight repetitions. All four legs matched 8,192 reference IDs.
+
+| Native decode | Passes A / B | Pooled tok/s A / B | Saved ms per pair |
+|---|---:|---:|---:|
+| Conversion | 87 / 84 | 206.03 / 216.68 | 131 / 113 |
+| Powers | 76 / 70 | 228.24 / 251.38 | 210 / 202 |
+| Five original tables | 470 / 467 | 196.89 / 199.13 | 188 / 104 |
+| Eight tables | 693 / 684 | 209.24 / 213.15 | 413 / 303 |
+| Eight code | 1,176 / 1,176 | 140.29 / 140.89 | 258 / −11 |
+
+Only conversion and powers improved twice among the eight tables.
+They saved 38/38 and 91/91 ms in drafting. The first control ran
+slower even on the unchanged coding requests. The native driver had
+no full-panel warmup or storage counters. Use the second pair
+(+0.81% original tables, +1.58% all tables) as a sensitivity check
+and require a warmed HTTP comparison before adoption.
+
+### Verify longer forecasts in a single pass
+
+On the [16 captured histories](#results-on-all-16-fixed-histories),
+`3916e73` forecasts 139 blocks. Each still spends a median 27.79 ms
+in eight-row table verification. Try sharing a traversal of the
+target weights over 12 or 16 consecutive rows, using existing wide
+projections. Extend a complete forecast by four tokens only when a
+second forecast from the shifted prefix agrees on all three overlapping
+tokens. Repeat once for 16 rows. Never consult unverified model output
+when forming this prefix. Verify every proposed ID with the target.
+
+| Allowed widths beyond eight | Original table passes | All table passes | Estimated saving, original / all |
+|---|---:|---:|---:|
+| 12 | 467→449 | 684→638 | 251 / 589 ms |
+| 16 | 467→455 | 684→635 | 163 / 666 ms |
+| 12 and 16 | 467→446 | 684→623 | 315 / 859 ms |
+
+Optimized and sanitized replays agreed. With both widths, the
+original five tables used 17 twelve-row and nine sixteen-row passes,
+all full hits. Across all eight, one of 69 extended forecasts missed.
+Code was unchanged. The estimates assume 36 and 42 ms respectively
+for the wider passes; adding 4 ms to each leaves 211 and 583 ms
+of savings. Timing must include graph creation, commit, rollback
+and cache updates. Restrict the trial to dense positions with room
+for the full pass and check partial acceptance, stops and slot reuse.
+
 ### Short final blocks after numeric forecasting
 
 Reuse an existing dense eight-row graph for four to six proposals
