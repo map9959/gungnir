@@ -87,6 +87,19 @@ static void check_forecasts() {
         squares += "|" + std::to_string(i) + "|" + std::to_string(i * i) + "|\n";
     }
     check(squares, "|13|169");
+    const auto next = encode("|13|169|\n|14|196|\n");
+    for (int limit = 0; limit <= 16; ++limit) {
+        int32_t   ids[17]{};
+        const int depth    = propose_block(encode(squares), ids + 1, limit);
+        const int expected = limit < 7 ? 0 : limit < 11 ? 7 : limit < 15 ? 11 : 15;
+        if (depth != expected || ids[0] || ids[depth + 1] || !std::equal(ids + 1, ids + depth + 1, next.begin())) {
+            throw std::runtime_error("wide forecast length or content");
+        }
+    }
+    int32_t partial[15]{};
+    if (propose_block(encode(decimals), partial, 15) != 7 || propose_block(encode(squares + "|13|18"), partial, 15)) {
+        throw std::runtime_error("wide forecast ignored uncertain continuation");
+    }
     check(squares + "|13|16", "9|\n|14|");
     check(squares + "|13|18", "");
     check(squares + "|13|!", "");
@@ -150,6 +163,14 @@ int main() {
         }
     }
     using gungnir::qwen4::BlockBudget;
+    for (int depth : { 11, 15 }) {
+        BlockBudget wide;
+        for (int i = 0; i < 4; ++i) {
+            if (wide.fallback(depth, depth, 250, false)) {
+                throw std::runtime_error("wide forecast cold cost");
+            }
+        }
+    }
     BlockBudget established;
     for (int i = 0; i < 8; ++i) {
         if (established.fallback(7, 3, 32, true)) {

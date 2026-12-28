@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -403,6 +404,32 @@ inline bool formatted(const std::vector<int32_t> & output, int32_t * out) {
 
 inline bool propose(const std::vector<int32_t> & output, int32_t * out) {
     return plain(output, out) || formatted(output, out);
+}
+
+// Shift the seven-token forecast by four positions at a time. Keep the
+// speculative suffix private until the target verifies the entire block.
+inline int propose_block(const std::vector<int32_t> & output, int32_t * out, int limit) {
+    if (limit < 7 || !propose(output, out)) {
+        return 0;
+    }
+    if (limit < 11) {
+        return 7;
+    }
+    // Both predictors inspect at most 768 preceding tokens.
+    std::vector<int32_t> prefix;
+    prefix.reserve(768 + 8);
+    prefix.insert(prefix.end(), output.end() - std::min<std::size_t>(768, output.size()), output.end());
+    int depth = 7;
+    while (depth + 4 <= std::min(limit, 15)) {
+        prefix.insert(prefix.end(), out + depth - 7, out + depth - 3);
+        int32_t next[7];
+        if (!propose(prefix, next) || !std::equal(next, next + 3, out + depth - 3)) {
+            break;
+        }
+        std::copy_n(next + 3, 4, out + depth);
+        depth += 4;
+    }
+    return depth;
 }
 
 }  // namespace gungnir::qwen4::forecast

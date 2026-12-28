@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -928,11 +929,11 @@ struct Qwen4Engine::Impl {
     uint64_t       graph_clock            = 0;
     uint64_t       draft_graph_clock      = 0;
     int            max_snaps              = 3;
-    hipGraphExec_t graph_exec[8]          = {};
-    hipGraphExec_t qsa_graph_exec[8]      = {};
-    hipGraphExec_t spec_graph_exec[8]     = {};
-    hipGraphExec_t spec_prefix[8]         = {};
-    hipGraphExec_t spec_qsa_graph_exec[8] = {};
+    hipGraphExec_t graph_exec[kMaxARRows]          = {};
+    hipGraphExec_t qsa_graph_exec[kMaxARRows]      = {};
+    hipGraphExec_t spec_graph_exec[kMaxARRows]     = {};
+    hipGraphExec_t spec_prefix[kMaxARRows]         = {};
+    hipGraphExec_t spec_qsa_graph_exec[kMaxARRows] = {};
 
     // Captures bind history addresses. Canonical slot order makes a bit mask
     // sufficient for AR. Disjoint keys identify sequential verification spans.
@@ -1353,8 +1354,10 @@ struct Qwen4Engine::Impl {
         const size_t ub         = static_cast<size_t>(prefill_ub);
         // Verification packs several rows per predictor, even with only two clients.
         const int    predictors = has_mtp_block ? std::min(cfg.parallel, cfg.speculative_slots) : 0;
-        const size_t dec        = std::max(cfg.dflash2_path.empty() ? 4 : 8,
-                                    std::min(std::max(cfg.parallel, 4 * predictors), cfg.max_batch_rows));
+        const bool   forecast =
+            with_draft && cfg.parallel == 1 && !cfg.kv_q8 && cfg.mtp_min_prob == 0 && cfg.draft_vocab_limit == 65536;
+        const int    block_rows = forecast ? std::max(8, cfg.max_batch_rows / 4 * 4) : with_draft ? 8 : 4;
+        const size_t dec = std::max(block_rows, std::min(std::max(cfg.parallel, 4 * predictors), cfg.max_batch_rows));
         d_tokens   = alloc<int32_t>(ub);
         d_xn       = alloc<float>(dec * kHCDim);
         d_xn_q8    = alloc<int8_t>(dec * kHCDim);
@@ -1755,7 +1758,7 @@ struct Qwen4Engine::Impl {
         const size_t dec_bytes = bind_workspace(dec, false);
         max_snaps              = predictors ? std::max(3, std::min(3 * predictors, 3 * cfg.max_batch_rows / 4)) : 0;
         if (!cfg.dflash2_path.empty()) {
-            max_snaps = 7;
+            max_snaps = int(dec) - 1;
         }
         // Deferred GDN/PLE capture slices replace the old 63-755 MB FP32 snapshot pool:
         // ~10 MB at dec=4, ~40 MB at dec=16, fitting inside the prefill arena high-water mark.
@@ -1989,7 +1992,7 @@ struct Qwen4Engine::Impl {
                 (void) hipGraphExecDestroy(g.exec);
             }
         }
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < kMaxARRows; ++i) {
             if (graph_exec[i]) {
                 (void) hipGraphExecDestroy(graph_exec[i]);
                 graph_exec[i] = nullptr;
@@ -3668,6 +3671,14 @@ struct Qwen4Engine::Impl {
                     qwen4_gdn_recur_sigmoid_quant_kernel<<<dim3(32, n_tokens), 512, 0, stream>>>(
                         conv_buf, qkv_buf, ba_buf, lw.dt_bias, lw.decay_a, lw.ssm_norm, gdn, nullptr, d_out4k_q8,
                         d_out4k_d, 1, true, rms_eps);
+                } else if (n_tokens > 8) {
+                    // A single forecast can span the whole tile. The committed
+                    // prefix still uses the ordinary ring overflow path.
+                    qwen4_gdn_conv_norm_kernel<16><<<64, 128, 0, stream>>>(qkv_buf, lw.conv_w, states[i].conv_hist,
+                                                                           nullptr, conv_buf, n_tokens, false, rms_eps);
+                    qwen4_gdn_recur_sigmoid_quant_kernel<16><<<32, 512, 0, stream>>>(
+                        conv_buf, qkv_buf, ba_buf, lw.dt_bias, lw.decay_a, lw.ssm_norm, states[i].gdn_state, nullptr,
+                        d_out4k_q8, d_out4k_d, n_tokens, false, rms_eps, states[i].ring);
                 } else if (n_tokens > 4) {
                     const bool upd = commit_state && !deferred_gdn;
                     qwen4_gdn_conv_norm_kernel<8><<<64, 128, 0, stream>>>(qkv_buf, lw.conv_w, states[i].conv_hist,
@@ -3727,9 +3738,11 @@ struct Qwen4Engine::Impl {
         m4::Control ctrl{};
         ctrl.tokens = (n_tokens - 1) % 4 + 1;
         hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl h2d");
-        int positions[8];
+        int positions[kMaxARRows];
         if (!tile) {
-            if (n_tokens > 4 && (!draft.bank || n_tokens > 8)) {
+            const bool wide = (n_tokens == 12 || n_tokens == 16) && deferred_gdn && !commit_state && slot == 0 &&
+                              base_pos + n_tokens < kQSATopK + kQSARatio;
+            if (n_tokens > int(decode_rows) || (n_tokens > 4 && (!draft.bank || (n_tokens > 8 && !wide)))) {
                 throw std::invalid_argument("invalid verification width");
             }
             for (int r = 0; r < n_tokens; ++r) {
@@ -3745,7 +3758,7 @@ struct Qwen4Engine::Impl {
         // The split must stay fixed for the lifetime of each graph.
         const bool is_sparse = !tile && (base_pos + n_tokens > kQSATopK + kQSARatio - 1);
         const bool graphable = want_logits && (commit_state || deferred_gdn) && n_tokens >= 1 &&
-                               n_tokens <= (tile ? kMaxARRows : 8) && (!tile || cached);
+                               n_tokens <= kMaxARRows && (!tile || cached);
         hipGraphExec_t * prefix = nullptr;
         if (graphable && deferred_gdn && ple_gpu_cache && !layers[0].has_ple && layers[1].has_ple) {
             if (tile && cached) {
@@ -5407,12 +5420,20 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 std::min({ target_d, std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
             const auto start       = Clock::now();
             const bool block_cycle = use_block;
-            int32_t    batch[8]    = { token };
+            int32_t    batch[kMaxARRows] = { token };
             int        depth       = req_depth;
             const bool copied = !block_cycle && impl_->cfg.mtp_min_prob == 0 && impl_->cfg.draft_vocab_limit == 65536 &&
                                 prompt_draft(seq.token_history, res.prompt_tokens, token, req_depth, batch + 1);
             if (use_block && req_depth > 0) {
-                if (!(trim_block && req_depth == 7 && forecast::propose(res.tokens, batch + 1))) {
+                depth = 0;
+                if (trim_block && req_depth == 7) {
+                    // Only widen inside dense attention. Leave space for
+                    // both the anchor and the target's bonus prediction.
+                    const int limit = std::min({ impl_->max_snaps, rem - 1, impl_->cfg.capacity - seq.mtp_pos - 1,
+                                                 kQSATopK + kQSARatio - pos - 2 });
+                    depth           = forecast::propose_block(res.tokens, batch + 1, std::max(7, limit));
+                }
+                if (!depth) {
                     depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens));
                 }
                 if (trim_block && !ignore_eos) {
@@ -5429,7 +5450,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const bool warm   = !backfill && !(early && !res.spec_cycles) &&
                               (depth > 0 ? (sparse ? impl_->spec_qsa_graph_exec : impl_->spec_graph_exec) :
                                            (sparse ? impl_->qsa_graph_exec : impl_->graph_exec))[depth] != nullptr;
-            const bool trace  = impl_->cfg.spec_stats && depth >= 0 && depth < 8;
+            static_assert(std::size(res.by_depth) == kMaxARRows);
+            const bool trace = impl_->cfg.spec_stats;
 
             // 2. Verify all `rows` tokens in one trunk pass (deferred GDN/PLE capture, zero 63 MB snapshots).
             const auto   verify_start = trace ? Clock::now() : Clock::time_point{};
@@ -5440,7 +5462,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 seq.token_history.push_back(batch[r]);
             }
             impl_->decode_batch(batch, pos, rows, true, !deferred, 0, nullptr, nullptr, deferred);
-            int verified[8];
+            int verified[kMaxARRows];
             impl_->read_tokens(verified, rows);
             const auto commit_start = trace ? Clock::now() : Clock::time_point{};
 

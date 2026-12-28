@@ -4768,7 +4768,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommi
                                                                         const float * __restrict__ all_dt_bias,
                                                                         const float * __restrict__ all_decay_a,
                                                                         const float * __restrict__ cap_ple_normed) {
-    __shared__ float sg_tok[8];
+    __shared__ float sg_tok[kMaxARRows];
     const int        part        = int(blockIdx.x);   // 0..3
     const int        by          = int(blockIdx.y);
     const int        tid         = int(threadIdx.x);  // 0..255
