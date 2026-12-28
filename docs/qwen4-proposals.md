@@ -501,6 +501,31 @@ panel and verification saved 6 ms. Pooled throughput improved
 The two draft changes used separate controls. Measure the combined
 effect directly before drawing a comparison with Loom.
 
+### Combined draft network comparison
+
+Compare the two changes together (same source and tests as `187e2b8`)
+against `2819403` in the [native screen](phase43.md#native-screen).
+The combined build passed 43/43 CTests, both prefix replay modes,
+six paired prefill bounds checks and all 716 frozen tokens with
+zero top-k KL and maximum error. All 73 finite logit rows and 1,168
+continuation IDs matched. Each timed leg reproduced 8,192 saved IDs.
+
+| Native tok/s | A1 | B1 | B2 | A2 | Pooled A / B |
+|---|---:|---:|---:|---:|---:|
+| Original code | 129.76 | 130.70 | 130.81 | 129.64 | 129.70 / 130.75 |
+| Original tables | 190.41 | 192.48 | 192.67 | 190.47 | 190.44 / 192.57 |
+| Additional code | 147.52 | 149.41 | 149.41 | 147.49 | 147.51 / 149.41 |
+| Additional tables | 225.86 | 228.49 | 228.38 | 225.78 | 225.82 / 228.44 |
+| All 16 | 162.58 | 164.20 | 164.29 | 162.53 | 162.56 / 164.24 |
+
+Pooled throughput rose **1.04%**. Fifteen of 16 prompts improved
+twice; the interval tree changed direction. Each leg used 1,889
+passes including 851 depth-seven passes. The priority queue stayed
+on DFlash2 for 117 instead of 111 passes. Excluding that request
+gives a 1.09% gain. Mean draft time fell 6.323 → 5.829 seconds
+per panel. Both sides used Gungnir; the matched HTTP comparison
+with Loom measures a different workload.
+
 ## Measured cost of switching predictors after 48 blocks
 
 The [historical walks](phase31-544.md) estimated the cost of MTP
