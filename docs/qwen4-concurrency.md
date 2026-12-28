@@ -782,3 +782,34 @@ be attributed to faster recurrence.
 by pair and the mean stayed below 230 tok/s. All four fixed groups
 improved in both pairs, so retain the branch for a future combined
 test if the surrounding kernels change.
+
+## Transfer a proposal row to a sibling without another MTP round
+
+The [earlier row transfer](phase23-494.md) paid for a second
+predictor traversal. In the 36-cycle trace the first round occupied
+971.5 µs in 29 dispatches per cycle, including 351.2 µs for the
+compact head and 249.6 µs for routed gate/up and down. All 41,764
+dispatches matched the counter run. Instead of computing another
+round, try moving a weak proposal's row to another slot's second
+choice at the same position. Keep all four anchors and eight total
+rows. Assume free, independent branch state for this estimate.
+
+On the [captured top eight chunk winners](#rerank-mtp-proposals-with-the-previous-target-scores),
+apply softmax to the eight MTP scores per slot. Move one row when
+the recipient's second probability exceeds the donor's first by
+more than a margin. Choose the largest difference, allow one or two
+disjoint transfers and advance to new cycle starts. Test temperatures
+0.5, 1 and 1.5 and margins 0, 0.05 and 0.1 on printing press. Only
+test the best advancing yield on lighthouse. Optimization and ASan/UBSan
+agreed, including all 1,840 control counts.
+
+| Essay | Transfers | Hits recovered / displaced | Control commits / cycles | Trial commits / cycles |
+|---|---:|---:|---:|---:|
+| Printing press | 9 | 2 / 2 | 1,569 / 234 | 1,564 / 233 |
+| Lighthouse | 5 | 1 / 1 | 1,579 / 243 | 1,579 / 243 |
+
+**Reject sibling transfers.** Temperature 1.5 and margin 0.1
+increased yield by 0.11% on printing press and left lighthouse
+unchanged even before charging for selection, separate causal
+attention and recurrent state. No second disjoint transfer fired
+on any printing press replay.

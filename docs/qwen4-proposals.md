@@ -1934,6 +1934,22 @@ of savings. Timing must include graph creation, commit, rollback
 and cache updates. Restrict the trial to dense positions with room
 for the full pass and check partial acceptance, stops and slot reuse.
 
+`aa585c1` implements both widths for dense single-request verification.
+Only the target and its state capture widen. The neural drafter still
+proposes at most seven IDs. The per-depth statistics grew to 16 entries
+and prefix counters to 15, so rebuild all consumers of `GenerationResult`
+with the corresponding header. The deferred sparse prompt backup still
+starts after eight feature rows: it is live only past the dense boundary.
+
+Compare the bounded history implementation with repeated full-history
+forecasts at every position of the 16 captures using seven different
+limits. Add three comparisons per randomized series over 50,000 series
+with varying leading history, rounding, partial fields and corruption.
+All 207,344 decisions and proposed IDs agreed under optimization and
+ASan/UBSan, including 162 conflicting overlaps and 23,241 cases where
+the next forecast declined. Check both output guards and the original
+history on every call. These checks cover proposal construction only.
+
 ### Short final blocks after numeric forecasting
 
 Reuse an existing dense eight-row graph for four to six proposals
