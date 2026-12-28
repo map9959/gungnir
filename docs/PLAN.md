@@ -48,18 +48,21 @@ docs/
 
 Track work individually under GUNG-557. Compare on the same device with
 the original model, FP16 KV and automatic drafting. The first-text
-measurement includes the [three prefill changes](qwen4-latency.md#matched-streaming-comparison);
-the other rows use the [previous comparison](phase43.md).
+measurement includes the [three prefill changes](qwen4-latency.md#matched-streaming-comparison).
+Code and tables use the [matched `0325986` run](qwen4-comparison.md#fixed-work);
+four streams use the [changing essay comparison](phase43.md#gung-562-width-16-expert-locality).
 
 | Task | Baseline | Goal |
 |---|---|---|
 | [GUNG-571: first text](qwen4-latency.md) | 35.13 vs 32.73 s across 138 identical answers | Match or beat Loom in both streaming pairs |
-| [GUNG-559: coding](qwen4-proposals.md) | 129.51 vs 135.71 tok/s | Repeatable parity on fixed work |
-| [GUNG-560: tables](qwen4-proposals.md) | 188.95 vs 204.94 tok/s | Repeatable parity on fixed work |
+| [GUNG-559: coding](qwen4-proposals.md) | 127.54 vs 134.63 tok/s | Repeatable parity on fixed work |
+| [GUNG-560: tables](qwen4-proposals.md) | 188.23 vs 203.46 tok/s | Repeatable parity on fixed work |
 | [GUNG-562: four streams](qwen4-concurrency.md) | 220.33 tok/s | At least 230 tok/s mean on changing essays |
 
-Also check 112 tok/s on the original 50 prompts and complete answer
-latency on the frozen 200. Preserve the [paired quality gate](phase41.md#natural-answers-gung-563).
+The original 50 reached 107.41 vs 106.32 tok/s; the goal is 112.
+[Complete answers](qwen4-comparison.md#complete-answers) took 102.52
+vs 103.02 s on the frozen 200, but 50.31 vs 47.38 s on the 138
+identical answers. Preserve the [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
 ## Historical phases
