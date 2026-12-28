@@ -130,6 +130,11 @@ Against `0738177`, the original 50 improved from 110.57 to 111.01
 tok/s, saving 52 verification passes per leg. Coding improved
 0.37% and tables were flat. All 224 timed replies matched.
 
+`ee52fac` shares [packed HC inputs across FFN projections](qwen4-latency.md#one-packed-input-for-all-ffn-projections)
+from 1,024 rows on compatible layers. Against `2095fea`, warmed
+retrieval completion fell 0.39% with 14 of 20 prompts faster in
+both pairs. All 80 timed replies matched.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)

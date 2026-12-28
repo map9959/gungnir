@@ -1387,3 +1387,58 @@ and usage. Each leg used 87,513 prompt tokens; Gungnir generated
 at 2,456 passes, 8,089 proposals and 5,699 accepted. The [fresh
 G/L/L/G run](qwen4-comparison.md#complete-answers-at-bef330f)
 completed all four legs with the same warmup and memory budget.
+
+## One packed input for all FFN projections
+
+At 4,096 rows, Q4_K and Q5_K routed gate/up took 95.84 and
+67.63 ms with 6.53 and 5.78 raw GB fetched. The router already
+packs the same inputs in 32-channel tiles for the shared expert.
+Check whether scattered token reads with this stride are fast
+enough to dispense with the row-major copy.
+
+Operator probe on `bef330f`: spread eight assignments per token
+over 256 experts. Compare with the reference at 128 and 160 rows
+per tile. The prefill WMMA test and all ten BF16 comparisons
+passed. Time 32 calls per leg after warmup, excluding packing.
+The last column estimates the saving over 24 Q4_K and 16 Q5_K
+calls on these synthetic routes.
+
+| Tokens | Tile | Q4_K change | Q5_K change | Estimated ms saved |
+|---|---:|---:|---:|---:|
+| 1,025 | 128 | −3.75% | −7.61% | 4.13 |
+| 2,135 | 128 | −0.84% | −0.52% | 0.88 |
+| 3,839 | 128 | −1.24% | −1.63% | 2.50 |
+| 4,096 | 160 | −0.29% | −1.38% | 1.29 |
+| 5,436 | 160 | +0.74% | −3.81% | 2.96 |
+
+Only Q4_K at 5,436 rows changed direction between pairs. The
+second Q5_K pair at that length saved 482 µs versus 29 µs in
+the first. Writing packed HC output directly removes 40 packing
+launches and 1.34 GB of reads plus writes at 4,096 rows, about
+6.1 ms at 220 GB/s before cache effects.
+
+**Keep the direct stores (`b4f8f5e`, integrated at `ee52fac`).**
+From 1,024 rows, use them with packed HC, BF16 routers, matching
+Q4_K or Q5_K routed gate/up and Q8_0 shared gate/up. Keep the
+mixed input live in its existing buffer. Reuse the consumed HC
+normalization buffer for the packed router weights and then the
+expanded shared weights. Other combinations retain their old layout.
+
+The candidate passed 43 CTests, both prefix replays, six prefill
+bounds, scheduler checks and four-slot token and count comparisons.
+All 716 oracle tokens matched with zero top-k KL and maximum error.
+The 73 finite logit rows and 1,168 continuation IDs matched.
+After one warmup panel, compare against `2095fea` at 8,192 context.
+
+| Retrieval, 20 requests | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Client completion, s | 22.813 | 22.681 | 22.732 | 22.777 |
+| Server prefill, s | 21.543 | 21.414 | 21.461 | 21.506 |
+
+All 80 timed replies reproduced the frozen text, stop and usage.
+Each leg took 35 passes and accepted 101 of 113 proposals, with
+zero timed storage reads or major faults. Prefill fell 0.40%;
+completion fell 0.39% (132 and 45 ms saved). Completion improved
+on 17 of 20 requests by mean and 14 in both pairs. The five
+longest prompts saved 67 and 38 ms. At roughly 3,235 rows the
+pairs disagreed, saving 14 ms then losing 13 ms.
