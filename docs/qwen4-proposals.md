@@ -772,3 +772,52 @@ request accounts for the net gain of 167 ms. Check the entire
 fixed panel on the integrated engine before adopting the rule:
 faster drafting and verification can also delay the control's
 time-based switch.
+
+## Recover recent IDs during sequential MTP fallback
+
+After the [forced handoff](#measured-cost-of-switching-predictors-after-48-blocks),
+17 of the interval tree's last 392 IDs were outside the compact
+vocabulary. Eleven had occurred earlier in the output. The priority
+queue had four such repeats. The [earlier shadow comparison](phase22-482.md#same-input-shadow-proposals)
+recovered 12 hits from history without displacing any. In the
+[matched trace](#measured-cost-of-ring-overflow), 366 compact MTP
+heads averaged 375 µs and a 16-row Q6_K gather averaged 4.2 µs.
+
+Collect up to 64 distinct excluded IDs from the anchor and the last
+512 committed prompt or output tokens. Append their Q6_K scores to
+the Q4_0 online softmax, with zero mass for padding. The 65,812
+compact rows use 515 partial maxima. Use entries 515–578 of the
+three reduction buffers, each allocated for at least eight rows
+of partials with DFlash2. Upload IDs before the first step on the
+generation stream. Each sequential step synchronizes before the
+next decision. The upload finishes before its host array expires
+and before verification can reuse the buffers.
+
+Only sequential fallback with at least two requested proposals uses
+this extension. Adaptive DFlash2 requires a zero explicit probability
+floor and a 65,536-ID prefix. Dense and sparse step graphs have
+separate slots, depth one uses a fixed chain and paired budgeting
+requires DFlash2 to be disabled.
+
+Against `0738177`, the trial passed 43/43 CTests including history,
+padding, probability and gathered-score checks. Both prefix modes
+and all six paired prefill bounds passed. All 716 frozen tokens
+matched with zero top-k KL and maximum error, along with 73 finite
+logit rows and 1,168 continuation IDs. All four native legs matched
+8,192 saved IDs each.
+
+| Native tok/s | A1 | B1 | B2 | A2 | Pooled A / B |
+|---|---:|---:|---:|---:|---:|
+| Original code | 131.253 | 131.657 | 131.710 | 131.281 | 131.267 / 131.683 |
+| Additional code | 149.552 | 149.455 | 149.485 | 149.454 | 149.503 / 149.470 |
+| Original tables | 193.270 | 193.129 | 193.114 | 192.991 | 193.130 / 193.122 |
+| Additional tables | 228.283 | 228.225 | 228.261 | 228.037 | 228.160 / 228.243 |
+| All 16 | 164.666 | 164.804 | 164.837 | 164.570 | 164.618 / 164.821 |
+
+The interval tree switched after 48 DFlash2 blocks in every leg.
+Its total passes fell from 195 to 192 in both pairs, saving 36 and
+63 ms. The priority queue saved 15 ms on average with unchanged
+paired pass counts (189 and 190). The other 14 requests together
+lost 3 ms on average. Only three prompts improved in both pairs.
+Check the full 56-request HTTP panel because the +0.12% native
+result covers few sustained fallback requests.
