@@ -655,3 +655,49 @@ leg. Each candidate leg used 129 five-proposal passes and accepted
 67 ms per panel but verification took 112 ms longer on average.
 Across all eight coding prompts both pairs lost; only four of the
 16 individual requests improved twice. Skip HTTP qualification.
+
+## Do other masks help rank the current candidate?
+
+Test whether a candidate that appears at several positions in the
+same draft block is less likely to belong at the current position.
+For each mask take the softmax of its 16 unary logits. For each
+candidate subtract a multiple of its summed probabilities at other
+masks, treating absence as zero. Apply this after the usual selector
+and first-position MTP vote. Recompute each following position from
+the selected predecessor.
+
+Use the [advancing replay](#cpu-replay). Compare all other masks,
+both neighbors, only the next or only the previous. Try coefficients
+±0.25, ±0.5 and ±1, including or excluding the first position, with
+either the original or adjusted peak confidence for depth selection.
+Charge no additional selection time.
+
+Of 96 variants, 18 saved time on the six development requests.
+None of those recovered more prefix hits than it displaced at its
+visited anchors. The best discount saved 0.04%. The fastest variant
+instead added the next mask's probability after the first position
+and kept original confidence. It saved one pass (1,243 → 1,242,
++0.12% modeled throughput) with three hits recovered and six lost.
+On the four held-out requests it recovered one and lost eight,
+increasing passes from 650 to 652 (−0.25%). Keep the selector.
+
+## Potential saving from tighter target bounds
+
+In the four-slot width-eight trace the filter averaged 1.115 ms
+per cycle, but the two exact Q6_K calls together took only 0.032 ms.
+Across the [aligned Rust and conversion-table trace](#measured-cost-of-ring-overflow),
+the exact narrow survivor gathers took 12.88 ms across 181 passes.
+The wide and draft gathers shared a kernel, so their combined
+9.58 ms over 225 passes is an upper bound on wide gather savings
+averaged over all passes.
+
+Estimate the effect of channel weighting on the residual bound.
+Normalize each [stored Q8 query](phase25-522.md#replay) to unit norm.
+Take the channel RMS across 56 narrow queries as weights `w`.
+Assuming equal residual energy per channel, the new bound divided
+by the old is `sqrt(mean(w) * sum(x² / w))`. On 384 separate wide
+queries this averaged 0.937 (0.815–1.018). Sharing weights over
+groups of 32 raised the mean to 0.996. These are estimates of
+bound size, not measured survivor counts. Even eliminating both
+exact calls would save less than 3% of the four-stream time gap.
+Defer until the filter itself can read fewer bytes.
