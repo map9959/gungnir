@@ -313,3 +313,49 @@ The Rust parser saved 849 ms at 140 vs 204. Fibonacci and dates
 accounted for 16 extra passes and 405 ms together. All ten prompts
 repeated their respective pass counts in both engines. The priority
 queue was the only one to change Gungnir's proposal count (494→496).
+
+## Complete answers at `bef330f`
+
+Repeat the [interrupted natural panel](qwen4-latency.md#interrupted-natural-panel)
+in G/L/L/G order. Both Loom warmups succeeded. All 800 non-streaming
+requests returned HTTP 200 and reproduced each engine's frozen text,
+natural stop and usage. Each leg used 87,513 input tokens. The
+[quality grades](phase41.md#natural-answers-gung-563) still apply.
+Loom's peak sampled VRAM plus GTT was 29.33 GiB.
+
+| Summed client seconds | n | G1 | L1 | L2 | G2 | Mean G / L | G faster by mean / in both pairs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Full panel | 200 | 98.707 | 103.119 | 102.125 | 98.015 | 98.361 / 102.622 | 133 / 125 |
+| Identical answers | 138 | 47.114 | 47.396 | 47.432 | 47.111 | 47.112 / 47.414 | 93 / 86 |
+| Different answers | 62 | 51.594 | 55.723 | 54.694 | 50.904 | 51.249 / 55.208 | 40 / 39 |
+| Retrieval (within identical) | 20 | 23.236 | 23.328 | 23.313 | 23.236 | 23.236 / 23.321 | 13 / 13 |
+
+Gungnir finished the full panel **4.15% sooner** with 8,282 vs
+8,850 output tokens. The 62 different answers accounted for 3.959
+of the 4.261 seconds saved. On identical answers, both engines used
+83,408 inputs and 2,872 outputs. Gungnir finished **0.64% sooner**,
+saving 283 and 321 ms in the two pairs.
+
+| Domain | Identical / total | Output tokens G / L | Mean seconds G / L | G faster by mean |
+|---|---:|---:|---:|---:|
+| C++ generation | 21 / 30 | 2,763 / 2,886 | 15.793 / 16.191 | 9 |
+| C++ repair | 12 / 20 | 1,455 / 1,676 | 11.654 / 13.576 | 5 |
+| Mathematics | 11 / 25 | 434 / 669 | 4.528 / 5.845 | 24 |
+| Logic | 14 / 20 | 90 / 48 | 2.301 / 2.202 | 19 |
+| Structured data | 23 / 25 | 278 / 268 | 3.587 / 3.580 | 16 |
+| Multilingual | 25 / 25 | 78 / 78 | 2.393 / 2.753 | 25 |
+| Retrieval | 20 / 20 | 140 / 140 | 23.236 / 23.321 | 13 |
+| Conversation | 12 / 15 | 67 / 65 | 1.920 / 1.897 | 10 |
+| Writing | 0 / 20 | 2,977 / 3,020 | 32.949 / 33.258 | 12 |
+
+The 25 multilingual answers saved 359 ms. The other 113 identical
+answers together cost about 57 ms more. C++ used 344 fewer output
+tokens and won only 14 of 50 requests by mean. Keep the fixed-work
+coding target separate.
+
+Both Gungnir legs used 2,456 passes and 8,089 proposals, with no
+major decode faults. Decode reads differed (293.26 vs 23.27 MB)
+and verification took 52.587 vs 51.988 s. These are unfiltered
+results for one order. The per-request storage check and reverse
+order remain open. The [two-order streaming comparison](qwen4-latency.md#reverse-order-streaming-at-bef330f)
+measures a separate endpoint.

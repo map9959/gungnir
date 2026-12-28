@@ -1296,5 +1296,6 @@ peak sampled VRAM plus GTT was 28.68 GiB. The cause remains unknown.
 All 600 completed responses matched their own frozen answers, stops
 and usage. Each leg used 87,513 prompt tokens; Gungnir generated
 8,282 tokens and Loom 8,850. Both Gungnir legs matched per request
-at 2,456 passes, 8,089 proposals and 5,699 accepted. Repeat all
-four legs in G/L/L/G order with the same warmup and memory budget.
+at 2,456 passes, 8,089 proposals and 5,699 accepted. The [fresh
+G/L/L/G run](qwen4-comparison.md#complete-answers-at-bef330f)
+completed all four legs with the same warmup and memory budget.

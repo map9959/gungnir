@@ -65,10 +65,11 @@ finished those 138 identical answers in 47.175 vs 47.420 s (−0.52%),
 ahead in all four pairs across both orders. The interval after
 first text still took 14.807 vs 14.539 s. The original 50 reached
 109.66 vs 106.03 tok/s; the goal is 112.
-[Non-streaming answers at `187e2b8`](qwen4-comparison.md#complete-answers-at-187e2b8)
-took 99.53 vs 102.53 s on the frozen 200 and 47.95 vs 47.34 s on
-the 138 identical answers. The 20 retrieval prompts accounted for
-the entire deficit before the changes below. Preserve the
+[Non-streaming answers at `bef330f`](qwen4-comparison.md#complete-answers-at-bef330f)
+took 98.361 vs 102.622 s on the frozen 200 with 568 fewer output tokens
+and 47.112 vs 47.414 s on the 138 identical answers. Both G/L/L/G
+pairs favored Gungnir. Check storage effects and reverse order
+before generalizing the 0.64% identical-answer lead. Preserve the
 [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
