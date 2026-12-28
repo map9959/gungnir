@@ -807,6 +807,30 @@ per request. All 20 improved by mean and 19 in both pairs. At
 and 19.7 ms less in the second. Each group of five at about
 2,135, 3,235, 4,335 and 5,435 inputs improved in both pairs.
 
+### Retrieval with padding
+
+**Keep the padded FP16 transpose (`4b7df7d`).** Against `187e2b8`
+it passed the same 43 CTests, both prefix replays, six paired
+prefill bounds, 716 oracle tokens with zero top-k KL and maximum
+error, 73 finite logit rows and 1,168 continuation IDs.
+
+| Retrieval, 20 requests | A1 s | B1 s | B2 s | A2 s | Change |
+|---|---:|---:|---:|---:|---:|
+| Server prefill | 22.133 | 21.923 | 21.960 | 22.094 | −0.78% |
+| HTTP completion | 23.801 | 23.584 | 23.626 | 23.757 | −0.73% |
+
+All 80 replies matched the frozen content, stops and usage. Each
+leg reproduced the same per-request counts as the XOR trial, with
+zero storage reads and major faults. Completion fell by 216.9 and
+131.6 ms, averaging 8.71 ms saved per request. All 20 improved by
+mean and 18 in both pairs. The second pair lost 3.6 and 1.9 ms on
+two requests. All four length groups improved in both pairs.
+
+The two HTTP trials used different controls. Choose padding based
+on the direct operator comparison, fewer scratch instructions and
+consistent HTTP gains against its own control. The extra 576 bytes
+leave room for two blocks in 64 KiB of LDS.
+
 ## Contiguous stores for routed down projections
 
 At 4,096 rows the 16 Q5_K and 24 Q6_K down projections took

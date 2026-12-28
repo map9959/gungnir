@@ -101,6 +101,10 @@ to completion. All 552 timed responses matched. This comparison
 isolates the decoder change; measure the combined build against Loom
 separately.
 
+`4b7df7d` adds [padded FP16 value transposes](qwen4-latency.md#retrieval-with-padding)
+for dense attention. Retrieval completion fell 0.73% against `187e2b8`,
+with 18 of 20 requests faster in both pairs and all 80 replies matching.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)
