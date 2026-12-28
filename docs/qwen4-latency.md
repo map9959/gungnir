@@ -738,6 +738,19 @@ counts (512 passes, 2,678 proposals and 2,257 acceptances per leg).
 Preserve those checks and discard the timings. Repeat the full
 sequence with the same preset, memory budget and warmup.
 
+**Exclude the repeat as well.** All 414 measured responses again
+passed validation. The two Gungnir legs reproduced the counts above
+per request, with zero major faults or storage reads. The last Loom
+warmup again returned `curl` 52, with zero bytes in the answer file
+and only the ready event in the server log. Its peak sampled VRAM
+plus GTT was 28.68 GiB. Across both attempts and the interrupted
+natural panels at `187e2b8` and `bef330f`, the last sample came
+6.66–6.69 seconds after the first sample above 2 GB of VRAM.
+Sampling every 200 ms cannot rule out a shorter spike. Successful
+warmups also took around this long to load the weights. Keep this
+build's isolated retrieval results separate from the later matched
+streaming comparison.
+
 ## Dense attention value transpose
 
 The 5,436-row trace spent 44.71 ms across ten dense attention
