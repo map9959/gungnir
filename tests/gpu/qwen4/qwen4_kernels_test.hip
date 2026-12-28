@@ -3616,13 +3616,20 @@ void test_deferred_gdn_commit() {
     // Part B: Multi-slot heterogeneous spans (4 slots, widths {2,4,3,1}, multi-cycle + AR GDNHistories transition).
     init_slots(9000);
     const int widths[S]   = { 2, 4, 3, 1 };
-    const int acc_c[3][S] = {
+    const int acc_c[][S]  = {
         { 1, 2, 3, 1 },
         { 2, 4, 1, 1 },
-        { 1, 3, 2, 1 }
+        { 1, 3, 2, 1 },
+        { 2, 1, 2, 1 },
+        { 2, 4, 3, 1 },
+        { 1, 3, 1, 1 },
+        { 2, 2, 3, 1 },
+        { 2, 4, 3, 1 },
+        { 2, 1, 2, 1 }
     };
     const int tot_rows = 10;
-    for (int cyc = 0; cyc < 3; ++cyc) {
+    int       pending[S]{};
+    for (int cyc = 0; cyc < int(std::size(acc_c)); ++cyc) {
         fill_inputs(tot_rows, 50000 + cyc * 10000);
         int off = 0;
         for (int s = 0; s < S; ++s) {
@@ -3713,6 +3720,19 @@ void test_deferred_gdn_commit() {
         }
         qwen4_gdn_commit_fused_kernel<<<dim3(4, S * L + S), 256>>>(cp, d_cap_qkv, d_cap_conv, d_cap_ba, d_dt, d_da,
                                                                    d_cap_ple);
+        for (int s = 0; s < S; ++s) {
+            if (pending[s] + widths[s] > kGdnRingCap) {
+                pending[s] = 0;
+            }
+            pending[s] += acc_c[cyc][s];
+            int counts[L * 32];
+            check_hip(hipMemcpy(counts, def_s[s].rcnt, sizeof(counts), hipMemcpyDeviceToHost), "span counts");
+            for (int count : counts) {
+                if (count != pending[s]) {
+                    throw std::runtime_error("GDN span ring count mismatch at cycle " + std::to_string(cyc));
+                }
+            }
+        }
     }
 
     // Transition all 4 slots into independent AR (GDNHistories) without explicit flush!

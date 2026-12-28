@@ -118,3 +118,56 @@ Warm repetitions had no major faults or storage reads.
 **Reject the extra packing.** Warm median latency rose from
 29.538 to 29.549 ms/cycle (+0.04%). Neither pair improved on
 average, so skip the changing-prompt HTTP comparison.
+
+## Reserve only the current span in the GDN ring
+
+The 1,080 multi-span recurrence dispatches in the width-eight trace
+averaged 50.55 µs and 4.577 raw MB each (56 VGPRs, 16,512 bytes LDS).
+Replaying the 196-cycle commitment counts from A1 predicts 237
+state writes at five pending rows. With two rows per slot, reserving
+only those two entries in the eight-row ring predicts 174 writes
+but 3,522 instead of 2,756 replayed rows. The saved 20.22 MB per
+cycle could recover about 0.09 ms at 220 GB/s before extra replay.
+Keep solo overflow handling unchanged. Test mixed widths and the
+transition to ordinary decoding against the snapshot reference.
+
+The trial on `73fea66` passed 43/43 CTests, the 300-token oracle
+with zero top-k KL and maximum error, and the scheduler checks for
+cancellation, stalled readers and reuse. Nine cycles of heterogeneous
+spans checked every deferred count before a transition to AR. The
+native comparison used `f692274` as control; the intervening stop
+trimming applies only to DFlash2. Both arms committed 1,315 tokens
+per 196 cycles with identical IDs and per-slot counts.
+
+| Leg | Warm ms/cycle, reps 1 / 2 | Warm tok/s, reps 1 / 2 |
+|---|---:|---:|
+| A1 | 29.557 / 29.555 | 226.99 / 227.01 |
+| B1 | 29.442 / 29.470 | 227.88 / 227.66 |
+| B2 | 29.441 / 29.438 | 227.88 / 227.91 |
+| A2 | 29.560 / 29.534 | 226.97 / 227.17 |
+
+Warm median latency fell 29.556→29.442 ms (−0.39%). Compare over
+HTTP against `73fea66` using the [changing essay and fixed groups](phase42.md#automatic-width-for-predictable-streams).
+Exclude an incomplete run: a scratch client aborted when opening
+a missing prompt file. Restart all four legs using the repository
+client and four checked `--prompt-file` groups. Each server used
+23.91 GiB with four predictors and 16 verification rows.
+
+| Mean overlap tok/s | Windows per build | A1 | B1 | B2 | A2 | A / B |
+|---|---:|---:|---:|---:|---:|---:|
+| Changing essays | 10 | 219.08 | 221.07 | 220.49 | 220.14 | 219.61 / 220.78 |
+| Tables | 4 | 283.20 | 282.59 | 279.75 | 281.53 | 282.37 / 281.17 |
+| Code | 4 | 219.32 | 220.23 | 220.40 | 217.87 | 218.60 / 220.31 |
+| Additional tables | 4 | 308.75 | 306.78 | 307.49 | 307.37 | 308.06 / 307.13 |
+| Additional code | 4 | 240.43 | 241.75 | 244.14 | 245.66 | 243.04 / 242.95 |
+
+Use the arithmetic mean of timed windows, separate from the client's
+per-leg median. All 208 timed streams finished 400 tokens without
+errors or cancellations. The fixed groups repeated the same content
+event counts per prompt. Essay windows had 400 events per stream;
+mean first text took 213.26 / 214.38 ms.
+
+**Keep the span reservation.** Both essay pairs improved (+0.53%
+overall), consistent with the fixed native timing. The two table
+groups lost 0.43% and 0.30%. Essay ranges overlap (217.24–222.16
+vs 216.01–226.59 tok/s); even the fastest window missed 230.

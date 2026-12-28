@@ -4467,7 +4467,7 @@ __device__ __forceinline__ float gdn_wave_sum(float x) {
 
 // Kernel 2: 0-spill float4-coalesced cooperative GDN Recurrence + RMSNorm + SIGMOID(z) gate + Q8_1 quantize!
 // One block per value head. The narrow solo grid doubles waves per head to expose more independent columns.
-// Supports deferred ring folding in registers + lazy base-state flush when rc >= kGdnLazyFlushMin (5),
+// Supports deferred ring folding in registers + lazy base-state flush,
 // eliminating 63-755 MB/pass FP32 snapshots and 524 us rollback copies with 0-ULP exact parity.
 template <int Width = 4, int Threads = 512, typename History>
 __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmoid_quant_kernel(
@@ -4591,7 +4591,7 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmo
         s[ci] = sp_base[size_t(c0 + ci) * 32 + lane];
     }
 
-    // Phase 1.5: Fold any committed deferred ring entries in registers; lazily flush committed base state if rc >= 5.
+    // Phase 1.5: Fold committed deferred ring entries in registers.
     if (rc > 0) {
 #pragma unroll 1
         for (int r = 0; r < rc; ++r) {
@@ -4611,7 +4611,10 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void qwen4_gdn_recur_sigmo
                 s[ci].w           = fmaf(delta, kv.w, s[ci].w);
             }
         }
-        if (!update_state && rc >= kGdnLazyFlushMin) {
+        // A multi-slot span can commit at most its own width. Reserve
+        // space for that many entries, even if the next span is wider.
+        const bool flush = multi_span ? rc + n_tokens > kGdnRingCap : rc >= kGdnLazyFlushMin;
+        if (!update_state && flush) {
 #pragma unroll
             for (int ci = 0; ci < Columns; ++ci) {
                 sp_base[size_t(c0 + ci) * 32 + lane] = s[ci];
