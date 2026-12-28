@@ -1321,6 +1321,11 @@ first text took 32.368 vs 32.881 s (−1.56%) and completion took
 covered a 268 ms deficit from first text to completion (14.807
 vs 14.539 s). This measures repeatability on one panel.
 
+| Endpoint | G faster by four-run mean | G faster in every pair | L faster in every pair |
+|---|---:|---:|---:|
+| First text | 100/138 | 92/138 | 21/138 |
+| Completion | 88/138 | 82/138 | 37/138 |
+
 | Input tokens | n | Mean completion across both orders, G / L (s) | G − L (ms) |
 |---|---:|---:|---:|
 | Up to 64 | 73 | 8.609 / 9.148 | −540 |
@@ -1344,6 +1349,9 @@ require saving about 0.99 ms per pass. These naturally stopped
 answers are separate from the fixed 512-token coding workload.
 The reverse order confirmed this gap: the same 33 answers took
 10.153 vs 9.830 s after first text, losing 418 and 227 ms.
+Including first text, the four-run mean for identical C++ answers
+was 13.821 vs 13.445 s. Gungnir finished six of 33 sooner by mean,
+five in every pair.
 
 ### Interrupted natural panel
 
