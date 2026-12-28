@@ -205,6 +205,22 @@ combined. The two Gungnir runs took the same number of passes on
 each code and table prompt. The priority queue used 495 vs 493
 proposals in 190 passes.
 
+### Interrupted natural-answer run at `187e2b8`
+
+**Exclude the timings.** In L/G/G/L order, the first three legs
+returned 600 HTTP 200 responses matching frozen content, natural
+stops and usage. Each used 87,513 input tokens. Loom generated
+8,850 output tokens and Gungnir generated 8,282 per leg. The two
+Gungnir legs repeated all per-request counts: 2,456 passes, 8,089
+proposals and 5,699 acceptances each. No major faults.
+
+The last Loom warmup returned an empty reply (`curl` 52) before
+any measured request. Registration was ready, admission open
+and compilation reported zero errors. Peak sampled VRAM plus GTT
+was 28.68 GiB in this leg, below the 32 billion byte cutoff.
+The only server log entry reported readiness. The cause remains
+unknown. Repeat all four legs with the same settings.
+
 ## Dense verification overlap (`0738177`)
 
 Repeat the [fixed-work comparison](#fixed-work) in G/L/L/G order
