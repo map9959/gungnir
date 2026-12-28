@@ -353,9 +353,13 @@ answers together cost about 57 ms more. C++ used 344 fewer output
 tokens and won only 14 of 50 requests by mean. Keep the fixed-work
 coding target separate.
 
-Both Gungnir legs used 2,456 passes and 8,089 proposals, with no
-major decode faults. Decode reads differed (293.26 vs 23.27 MB)
-and verification took 52.587 vs 51.988 s. These are unfiltered
-results for one order. The per-request storage check and reverse
-order remain open. The [two-order streaming comparison](qwen4-latency.md#reverse-order-streaming-at-bef330f)
+Both Gungnir legs matched `187e2b8` per request, with 2,456 passes,
+8,089 proposals and 5,699 accepted. Neither recorded major faults.
+Decode reads differed (293.26 vs 23.27 MB) and verification took
+52.587 vs 51.988 s. Excluding requests with over 1 MB of combined
+prefill and decode reads in either Gungnir leg retained 159 answers.
+Gungnir finished these in 50.616 vs 51.715 s (−2.12%), ahead in
+both pairs. All 138 identical answers remained, with 5.02 and
+0.32 MB read in total. Confirm in reverse order.
+The [two-order streaming comparison](qwen4-latency.md#reverse-order-streaming-at-bef330f)
 measures a separate endpoint.

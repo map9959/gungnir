@@ -432,8 +432,17 @@ saved 4.0 ms in one pair and lost 8.4 ms in the other. With
 prefill waits for the seed event recorded before the prompt
 encoder. Subtracting prefill gives a saving of 2.66 ms per request
 on average, including decode and HTTP overhead. This difference
-does not isolate kernel time. Keep the trial separate pending
-per-request storage, proposal and timing checks.
+does not isolate kernel time.
+
+Against `2095fea`, the candidate passed 43 CTests, both prefix
+replays, six prefill bounds, 716 oracle tokens with zero top-k KL
+and maximum error, 73 exact finite logit rows and 1,168 output IDs.
+All 80 timed replies matched frozen content, stops and usage. Each
+leg used 75,708 inputs, 140 outputs, 113 proposals and 101 accepted.
+Per-request counts agreed, with zero timed reads or major faults.
+Draft time fell by 54.28 and 54.08 ms. All 20 requests improved
+twice on draft and decode time; 15 improved twice on completion.
+Check the full streaming panel for effects on shorter prompts.
 
 ## Prompt-final greedy selection
 
@@ -1093,8 +1102,20 @@ warm prefills per length:
 | 129–512 | 148.682 | 147.905 | 147.835 | 148.195 | −0.38% | 23/30 |
 
 Mean prefill improved in both pairs at each of the 15 affected
-lengths. Check streaming time against `bef330f` after an untimed
-panel, separating 65–512 inputs from unchanged lengths.
+lengths. Compare streaming against `bef330f` after an untimed
+panel. All 552 timed streams matched content, stops, usage and
+per-request counts. No storage reads or major faults.
+
+| Summed seconds, 45 affected prompts | A1 | B1 | B2 | A2 | Change | Faster twice |
+|---|---:|---:|---:|---:|---:|---:|
+| Prefill | 4.763 | 4.744 | 4.744 | 4.771 | −0.48% | 34 |
+| First text | 4.867 | 4.853 | 4.848 | 4.874 | −0.40% | 29 |
+| Completion | 15.315 | 15.320 | 15.331 | 15.341 | −0.02% | 22 |
+
+**Keep the existing dispatch.** Affected completion cost 5.30 ms
+more in the first pair and saved 9.96 ms in the second. Across all
+138 answers completion took 47.142 vs 47.151 s, slower in both
+pairs. The small first-text gain did not carry through to completion.
 
 ## Reuse the long gate/up decoder on short expert tiles
 
@@ -1280,8 +1301,9 @@ favored Gungnir in each pair (43.631 vs 43.783, 43.587 vs 43.888 s).
 Both Loom warmups succeeded in L/G/G/L order. All 552 streams
 matched the frozen content, natural stop and usage, with 83,408
 input and 2,872 output tokens per leg. Sampled Loom VRAM plus
-GTT peaked at 29.33 GiB. The reverse run's per-request storage
-and proposal checks are still pending.
+GTT peaked at 29.33 GiB. Both Gungnir legs matched the original
+order per request (512 passes, 2,678 proposals, 2,257 accepted),
+with zero storage reads and major faults in prefill and decode.
 
 | Summed HTTP seconds | Loom 1 | Gungnir 1 | Gungnir 2 | Loom 2 |
 |---|---:|---:|---:|---:|
@@ -1320,6 +1342,8 @@ proposals out of 2,210. Gungnir spent 1.193 s drafting and 8.915 s
 verifying. Closing the 335 ms interval gap at unchanged yield would
 require saving about 0.99 ms per pass. These naturally stopped
 answers are separate from the fixed 512-token coding workload.
+The reverse order confirmed this gap: the same 33 answers took
+10.153 vs 9.830 s after first text, losing 418 and 227 ms.
 
 ### Interrupted natural panel
 

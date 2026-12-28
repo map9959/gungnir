@@ -615,9 +615,10 @@ removed all mismatches across both shapes (786,432 scales and
 reference with intact guards. Against the original Q8 projections,
 SNR was 35.89 dB for gate/up and 35.99 dB for down.
 
-The corrected trial based on `bef330f` passed all 43 CTests and
-300 oracle tokens with zero top-k KL and maximum error. Run the
-[native screen](phase43.md#native-screen) with automatic handoff:
+The corrected trial against `bef330f` passed all 43 CTests and
+300 oracle tokens with zero top-k KL and maximum error. All four
+legs of the [native screen](phase43.md#native-screen) matched the
+8,192 saved output IDs with automatic handoff:
 
 | Native tok/s | A1 | B1 | B2 | A2 | Pooled change | Faster twice |
 |---|---:|---:|---:|---:|---:|---:|
@@ -633,7 +634,10 @@ in each pair, additional code needed one more, and additional
 tables were unchanged. Mean draft time fell 5.834→5.377 s even
 as DFlash2 blocks increased from 1,668 and 1,685 to 1,720. On
 the 12 prompts with unchanged block counts, throughput rose 1.25%.
-Block counts alone do not establish identical proposals.
+Block counts alone do not establish identical proposals. The
+priority queue accounted for the entire original coding pass
+reduction (190 / 173 / 173 / 189). The interval tree stayed at
+195 passes and changed direction on timing.
 
 Keep the candidate isolated pending warmed HTTP comparisons
 against the Q8 draft model. Check all frozen continuations, pass
@@ -925,10 +929,15 @@ took an extra 316 ms. Client decode saved 414 and 176 ms.
 Both pairs reproduced the counts in the table. Original code
 improved 1.01%, but the priority queue accounted for all 15 net
 passes saved per leg. All eight tables retained their pass and
-proposal counts. The original 50 gained 0.13%. Keep this rule
-isolated until checking per-request timing and its interaction
-with recent-ID recovery. Staying on DFlash2 longer reduces the
-number of positions where that recovery can help.
+proposal counts. The original 50 gained 0.13%.
+
+**Reject the extra budget.** The priority queue saved 248 and
+246 ms. The other four original code prompts together lost 43
+and 61 ms, including 42 and 47 ms on the interval tree. Across
+the original 50, only eight improved twice and 14 slowed twice.
+Excluding the one request with over 1 MB of reads still gave a
+small aggregate gain (+0.12%). The six-bit FFN trial already
+reached 173 priority queue passes without extra credit.
 
 ## Recover recent IDs during sequential MTP fallback
 
@@ -1065,6 +1074,16 @@ fell 0.27% (38.6 ms), with 40 faster twice and 56 faster by mean.
 This subset isolates the final fill; it does not measure how often
 longer answers finish before switching to MTP.
 
+### Integrated terminal fill suppression (`729399f`)
+
+All 43 CTests, both prefix replays, six paired bounds and the
+four eager/cold handoff comparisons passed. All 716 oracle tokens
+matched with zero top-k KL and maximum error, as did 73 finite
+logit rows and 1,168 continuation IDs. The scheduler passed
+stalled-reader, cancellation and reuse checks. Three 196-cycle
+width-eight runs reproduced all reference IDs and 784 per-slot
+counts per run, with 1,315 commits each.
+
 ## Replay sequential MTP after the automatic handoff
 
 Sequential MTP uses the same joint probability threshold (0.4)
@@ -1086,14 +1105,37 @@ Use one-based [panel](phase36-prompts.txt) requests 3, 8, 10, 11,
 30, 33, 38, 39, 40, 43, 48, 49 and 50 for confirmation of only
 the rule selected on development. Keep the handoff unchanged.
 
-| Capture | Requests | Total passes | DFlash2 passes | Remaining passes |
+| Capture | Requests | Total passes | DFlash2 passes | After handoff |
 |---|---:|---:|---:|---:|
 | Development | 8 | 1,977 | 505 | 1,472 |
-| Confirmation | 14 | 3,522 | 991 | 2,531 |
+| Confirmation | 14 | 3,522 | 991 | 2,530 |
 
 All 43 CTests passed and 300 oracle tokens matched with zero
-top-k KL and maximum error. The probe completed its internal
-checks across 8,101 suffix positions, including 4,003 passes
-after handoff. The separate frozen-text comparison stopped on
-a shell expansion error. Verify the saved continuations and
-reproduce production decisions before scoring alternatives.
+top-k KL and maximum error. All 22 saved continuations matched.
+Prompt 38 stayed on DFlash2 for 315 passes and finished with a
+single target-only pass. This accounts for the one remaining
+pass in the confirmation group. The probe replayed 8,101 suffix
+positions. It reproduced all 4,002 visited starts after handoff
+and 9,777 recorded probabilities. Optimized and sanitizer builds
+of the CPU replay agreed.
+
+Estimate time from the development medians for each number of
+steps computed and proposals verified. For zero through three,
+drafting took 0.0002 / 0.874 / 1.652 / 2.446 ms and verification
+took 17.242 / 17.705 / 19.380 / 21.054 ms. Compare launch and
+retention thresholds on the eight development requests only:
+
+| Launch / keep second / keep third | Passes | Computed | Verified | Estimated extra ms |
+|---|---:|---:|---:|---:|
+| 0.4 / 0.4 / 0.4 | 1,472 | 3,581 | 2,836 | 0 |
+| 0.4 / 0.3 / 0.3 | 1,459 | 3,545 | 3,061 | 139 |
+| 0.4 / 0.25 / 0.25 | 1,453 | 3,528 | 3,177 | 222 |
+| 0.4 / 0.2 / 0.2 | 1,451 | 3,526 | 3,302 | 398 |
+| 0.4 / 0.3 / 0.2 | 1,456 | 3,541 | 3,180 | 286 |
+| 0.4 / 0.2 / 0.3 | 1,454 | 3,530 | 3,183 | 251 |
+| 0.5 / 0.25 / 0.25 | 1,464 | 3,311 | 3,064 | 39 |
+| 0.6 / 0.25 / 0.25 | 1,491 | 3,071 | 2,899 | 20 |
+
+**Keep the 0.4 threshold.** No alternative improved estimated
+time on development. Only the control ran on the reserved set.
+These estimates do not replace a paired hardware measurement.
