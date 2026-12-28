@@ -583,3 +583,47 @@ rose only 1.18% and 0.97%. Even the optimistic slot count fell
 less than 1.8% on either essay. Optimized and sanitized C++ agreed.
 Keep ordinary MTP. These fixed histories do not measure changing
 HTTP throughput.
+
+## Rerank MTP proposals with the previous target scores
+
+The previous target row chose the current anchor. Test whether
+its scores also help rank the next ID. In a diagnostic build of
+`33e5569`, retain the eight highest-scoring winners from the 515
+compact MTP chunks per slot. Recompute dense Q6_K target logits
+on the [two fixed histories](#rescore-compact-mtp-candidates-at-width-eight)
+after every verification. All 6,400 rows were finite and agreed
+with the screened winners. Save only the preceding anchor row's
+scores for the next step, using zero for the first step. Never
+use the rejected row's scores on a corrected history.
+
+43 CTests passed and 300 oracle tokens matched with zero top-k
+KL and maximum error. The forced one-token walks reproduced all
+3,200 original anchors, proposals, target and bonus IDs. Ordinary
+generation matched both 230-cycle controls including 1,840 counts
+and 3,029 commits. Exclude diagnostic timing.
+
+Rank by `MTP score + α × previous target score`, breaking ties by
+smaller ID. Count substitutions over all 1,600 positions per essay,
+then advance each slot by one plus a hit until one reaches 399.
+Select on printing press and test only the highest-yield alternative
+on lighthouse. Optimized and sanitized C++ agreed.
+
+| Essay | α | Changes | Hits gained / lost | Commits / cycles | Commits per cycle |
+|---|---:|---:|---:|---:|---:|
+| Printing press | 0 | 0 | 0 / 0 | 1,569 / 234 | 6.705 |
+| | −0.05 | 27 | 2 / 12 | 1,569 / 235 | 6.677 |
+| | +0.05 | 40 | 9 / 10 | 1,557 / 232 | 6.711 |
+| | −0.10 | 65 | 10 / 25 | 1,561 / 234 | 6.671 |
+| | +0.10 | 71 | 12 / 19 | 1,541 / 230 | 6.700 |
+| | −0.20 | 128 | 17 / 50 | 1,562 / 236 | 6.619 |
+| | +0.20 | 124 | 23 / 39 | 1,525 / 229 | 6.659 |
+| Lighthouse | 0 | 0 | 0 / 0 | 1,579 / 243 | 6.498 |
+| | +0.05 | 49 | 8 / 6 | 1,574 / 242 | 6.504 |
+
+**Reject reranking.** At α = 0.05 yield rose 0.091% and 0.095%,
+allowing only 27 and 28 µs of extra work at 29.44 ms/cycle.
+The production screen retains compact survivor scores, so arbitrary
+dense scores would require extra work. At a fixed 230 cycles the
+same rule added three commits on printing press and none on
+lighthouse. Continuing each slot separately to position 399 saved
+one slot call per essay (955→954 and 983→982). Skip live timing.
