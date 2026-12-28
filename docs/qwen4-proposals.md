@@ -701,3 +701,35 @@ groups of 32 raised the mean to 0.996. These are estimates of
 bound size, not measured survivor counts. Even eliminating both
 exact calls would save less than 3% of the four-stream time gap.
 Defer until the filter itself can read fewer bytes.
+
+## Credit verified proposals beyond the MTP horizon
+
+Sequential MTP can propose only three tokens per pass. On dense
+requests eligible for the 48-block minimum, allow an extra 4 ms
+of cumulative DFlash2 time for each verified proposal beyond three
+in a block. Leave the vocabulary adjustment and short trials alone.
+In the [forced switch comparison](#measured-cost-of-switching-predictors-after-48-blocks)
+some requests with many deep hits benefited from staying on DFlash2,
+but the interval tree did not improve reliably.
+
+Native ABBA against `2819403`, 512 outputs per prompt. All 43
+CTests passed, including the budget boundary and rejected-proposal
+cases. All 300 oracle tokens matched with zero top-k KL and maximum
+error. Each timed leg reproduced all 8,192 saved IDs.
+
+| Native tok/s | A1 | B1 | B2 | A2 | Pooled change |
+|---|---:|---:|---:|---:|---:|
+| Original code | 129.60 | 130.80 | 130.81 | 129.73 | +0.88% |
+| Original tables | 190.32 | 190.28 | 190.28 | 190.45 | −0.06% |
+| Additional code | 147.57 | 147.64 | 147.58 | 147.57 | +0.03% |
+| Additional tables | 225.87 | 225.83 | 225.87 | 225.90 | −0.01% |
+| All 16 | 162.50 | 163.09 | 163.08 | 162.60 | +0.33% |
+
+Only the priority queue changed pass count: 190 → 173,
+including 111 → 172 DFlash2 passes. It saved 209 ms (+4.91%
+throughput). The interval tree still took 195 passes and lost
+32 ms; the other 14 prompts together lost 10 ms. A single
+request accounts for the net gain of 167 ms. Check the entire
+fixed panel on the integrated engine before adopting the rule:
+faster drafting and verification can also delay the control's
+time-based switch.
