@@ -4210,7 +4210,32 @@ void test_compact_mtp_q4_0_head() {
             throw std::runtime_error("extended draft remap or tie mismatch");
         }
     }
+    // Two extra rows in the gap, one sentinel and one out-of-range ID.
+    // A flat query should assign equal probability to every valid row.
+    const int32_t         extra[] = { 200, -1, 219, src_rows };
+    const gungnir::Matrix original{ d_q6k, 14, cols, src_rows };
+    check_hip(hipMemcpy(d_pi + chunks, extra, sizeof(extra), hipMemcpyHostToDevice), "extra draft ids");
+    qwen4_mtp_q4_0_head_argmax_kernel<1, true><<<chunks, 256>>>(ch, d_xq, d_xd, d_pv, d_pi, d_ps);
+    recent_draft_parts<<<1, 128>>>(original, d_xq, d_xd, d_pi + chunks, d_pv + chunks, d_ps + chunks);
+    qwen4_argmax_stage2_kernel<true><<<1, 256>>>(d_pv, d_pi, d_id, chunks + 4, d_ps, d_pr);
+    int32_t winner;
+    float   prob;
+    check_hip(hipMemcpy(&winner, d_id, sizeof(winner), hipMemcpyDeviceToHost), "extra draft winner");
+    check_hip(hipMemcpy(&prob, d_pr, sizeof(prob), hipMemcpyDeviceToHost), "extra draft probability");
+    if (winner != 0 || !(std::fabs(prob - 1.f / (total_rows + 2)) < 1.e-7f)) {
+        throw std::runtime_error("recent draft padding or probability mismatch");
+    }
     check_hip(hipMemcpy(d_xq, h_xq.data(), cols, hipMemcpyHostToDevice), "restore tie input");
+    recent_draft_parts<<<1, 128>>>(original, d_xq, d_xd, d_pi + chunks, d_pv + chunks, d_ps + chunks);
+    qwen4_q6k_gemv_kernel<1, true, false, true><<<1, 128>>>(original, d_xq, d_xd, d_pr, d_pi + chunks);
+    float scores[4], reference[4];
+    check_hip(hipMemcpy(scores, d_pv + chunks, sizeof(scores), hipMemcpyDeviceToHost), "recent scores");
+    check_hip(hipMemcpy(reference, d_pr, sizeof(reference), hipMemcpyDeviceToHost), "recent reference");
+    for (int i : { 0, 2 }) {
+        if (!std::isfinite(scores[i]) || scores[i] != reference[i]) {
+            throw std::runtime_error("recent Q6_K score mismatch");
+        }
+    }
 
     for (int n : { 1, 2, 3, 4, 6 }) {
         for (int prob_mode = 0; prob_mode < 2; ++prob_mode) {

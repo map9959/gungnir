@@ -12,7 +12,27 @@ static void expect(const DraftDepth & policy, int depth) {
     }
 }
 
+static void test_recent_draft() {
+    using gungnir::qwen4::recent_draft;
+    const auto recent = recent_draft({ 65535, 65536, 248043, 248044, 65536, 248319 }, 248043);
+    if (recent[0] != 248043 || recent[1] != 65536 || recent[2] != -1 || recent.back() != -1) {
+        throw std::runtime_error("recent draft membership");
+    }
+    std::vector<int32_t> history(513, 1);
+    history.front() = 90000;
+    if (recent_draft(history, 0)[0] != -1) {
+        throw std::runtime_error("stale draft ID");
+    }
+    for (int i = 0; i < 70; ++i) {
+        history.push_back(70000 + i);
+    }
+    if (recent_draft(history, 70070).back() != 70007) {
+        throw std::runtime_error("recent draft capacity");
+    }
+}
+
 int main() {
+    test_recent_draft();
     using gungnir::qwen4::prefill_chunk_rows;
     for (int n : { 1, 4095, 4096, 4097, 4224, 4225, 4336, 5436, 6144, 6145, 7935, 7936, 8192, 16384 }) {
         const int base = std::min(4096, n);

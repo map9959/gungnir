@@ -3985,6 +3985,16 @@ struct Qwen4Engine::Impl {
                 }
             }
         }
+        // The sequential graphs are separate from fixed chains. Their
+        // solo head uses only the first of eight rows of argmax scratch.
+        const bool  extend = adaptive_block && vocab == 248320 && budget == DraftBudget::Sequential && depth >= 2;
+        RecentDraft recent;
+        if (extend) {
+            recent = recent_draft(seq.token_history, seed_token);
+            hip_check(hipMemcpyAsync(d_amx_idx + mtp_q4_head.chunks(), recent.data(), sizeof(recent),
+                                     hipMemcpyHostToDevice, stream),
+                      "recent proposal IDs");
+        }
         auto emit_step = [&](int d, int host_pos, bool compute_prob) {
             emit_mtp_hidden(seq, d, host_pos, seq.mtp_h);
             if (draft_extension.data && head_rows_limit > mtp_q4_head.prefix_rows) {
@@ -3993,7 +4003,15 @@ struct Qwen4Engine::Impl {
                 dispatch_extended_draft(mtp_q4_head, extra, d_mixed_q8, d_mixed_d, extension_values, extension_ids,
                                         d_tokens + d + 1, stream);
             } else if (mtp_q4_head.data && !contextual && head_rows_limit == mtp_q4_head.prefix_rows) {
-                if (compute_prob) {
+                if (extend && compute_prob) {
+                    const int n = mtp_q4_head.chunks();
+                    qwen4_mtp_q4_0_head_argmax_kernel<1, true>
+                        <<<n, 256, 0, stream>>>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val, d_amx_idx, d_amx_sum);
+                    recent_draft_parts<<<recent.size() / 4, 128, 0, stream>>>(
+                        head, d_mixed_q8, d_mixed_d, d_amx_idx + n, d_amx_val + n, d_amx_sum + n);
+                    qwen4_argmax_stage2_kernel<true><<<1, 256, 0, stream>>>(
+                        d_amx_val, d_amx_idx, d_tokens + d + 1, n + recent.size(), d_amx_sum, d_draft_prob + d);
+                } else if (compute_prob) {
                     dispatch_mtp_q4_0_head_argmax<true>(mtp_q4_head, d_mixed_q8, d_mixed_d, d_amx_val, d_amx_idx,
                                                         d_amx_sum, d_tokens + d + 1, d_draft_prob + d, 1, stream);
                 } else {

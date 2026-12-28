@@ -3299,6 +3299,27 @@ __device__ __forceinline__ void q6k_score(Matrix w, int row, const int8_t * x_q8
     }
 }
 
+// Each recent token is one additional part in the compact MTP reduction.
+// Padding must contribute neither a winner nor probability mass.
+__global__ void recent_draft_parts(Matrix          w,
+                                   const int8_t *  q,
+                                   const float *   d,
+                                   const int32_t * ids,
+                                   float *         scores,
+                                   float *         sums) {
+    const int  i     = blockIdx.x * 4 + threadIdx.x / 32;
+    const int  id    = ids[i];
+    const bool valid = id >= 0 && id < w.rows;
+    float      score[1]{};
+    if (valid) {
+        q6k_score(w, id, q, d, score);
+    }
+    if (threadIdx.x % 32 == 0) {
+        scores[i] = valid ? score[0] : -INFINITY;
+        sums[i]   = valid ? 1.f : 0.f;
+    }
+}
+
 template <int T, bool Gather = false, bool Screen = false, bool CheckId = false>
 __global__ __launch_bounds__(128) void qwen4_q6k_gemv_kernel(Matrix w,
                                                              const int8_t * __restrict__ x_q8,
