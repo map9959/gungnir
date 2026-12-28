@@ -204,3 +204,33 @@ per panel, with 1.182 s less in verification. Avoid attributing
 the remaining 0.291 s on unchanged requests to trimming. The 138
 answers shared with Loom took 50.319→49.418 s. Both arms here used
 Gungnir; a fresh matched run is needed for the cross-engine result.
+
+## Compact Q6_K rescoring after vocabulary filtering
+
+The [sensor trace](phase43.md#profile-a-sustained-wide-request)
+spent 0.117 ms and 13.84 raw MB per pass on the 14,336-row gather.
+Even after narrowing the draft filter, the gather still maps inactive
+partitions to row zero. Try gathering only the active prefix and a
+final 32-row tile per mask containing the control partition. This
+leaves 5,600 rows at 98,304 IDs and 1,120 at 16,384. Restore scores
+to their original slots before the top-16 merge.
+
+The trial on `f692274` passed 43/43 CTests, including synthetic
+gather and restore checks, and 300/300 oracle tokens with zero
+top-k KL and maximum error. Repeat the [native comparison](phase43.md#native-screen)
+against `0325986`. At 4,096 context the later cold chunk merge is
+inactive. All 8,192 IDs per leg matched. Every leg took 1,195 code
+passes and 694 table passes, including 353 and 498 depth-seven
+blocks. B1 used one more DFlash2 block on the priority queue request.
+
+| Native | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Code tok/s | 135.985 | 135.652 | 135.927 | 135.900 |
+| Tables tok/s | 202.415 | 202.372 | 202.514 | 202.304 |
+| All 16 tok/s | 162.679 | 162.427 | 162.670 | 162.583 |
+| Draft ms | 6,316 | 6,267 | 6,268 | 6,322 |
+
+**Reject the compact gather.** Drafting saved 51.6 ms per panel
+on average, about 31 µs per DFlash2 block. End-to-end differences
+reversed between pairs on both workloads. Pooled throughput changed
+by −0.11% on code and +0.04% on tables (−0.05% combined).
