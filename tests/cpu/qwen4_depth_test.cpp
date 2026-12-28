@@ -96,6 +96,16 @@ int main() {
         }
     }
     using gungnir::qwen4::block_prefix;
+    for (int depth = 0; depth <= 7; ++depth) {
+        for (int stop = 0; stop <= 7; ++stop) {
+            int32_t ids[7]{};
+            std::fill(ids + stop, ids + 7, 42);
+            const int got = gungnir::qwen4::before_stop(ids, depth, [](int32_t id) { return id == 42; });
+            if (got != (stop < 4 ? std::min(stop, depth) : depth)) {
+                throw std::runtime_error("terminal proposal depth");
+            }
+        }
+    }
     float confidence[] = { 1, 1, 1, 1, 1, 1, 1 };
     for (int limit = 0; limit <= 7; ++limit) {
         if (block_prefix(confidence, limit) != (limit == 7 ? 7 : std::min(3, limit))) {
