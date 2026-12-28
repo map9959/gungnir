@@ -317,3 +317,67 @@ proposal counts on the matched histories only.
 reached 399 gave 1,545 commits in 231 cycles and 1,553 in 242 with
 joint RMS. Yield fell 0.25% and 1.24% even before accounting for
 the repeated hidden reads. Skip HTTP timing.
+
+## Cost of predictor catch-up and state commit
+
+Join the 36-cycle width-eight trace and `FETCH_SIZE` by dispatch
+ID, name and grid. All 41,764 dispatches matched. For each fused
+commit, measure from the immediately preceding MTP input preparation
+through the last KV store, then measure commit separately. Sum kernel
+durations only. The preparation uses the verified anchor's hidden
+state and the accepted proposal ID. Each hit adds two store launches.
+
+| Work | Cycles | Dispatches/cycle | Mean µs | Raw MB |
+|---|---:|---:|---:|---:|
+| Catch up two slots | 12 | 11 | 99.58 | 8.39 |
+| Catch up three slots | 9 | 13 | 118.36 | 11.34 |
+| Catch up four slots | 15 | 15 | 137.54 | 14.30 |
+| Commit GDN and PLE | 36 | 1 | 179.79 | 12.62 |
+
+The packed fill averaged 120.09 µs, including 59.79 µs in the
+embedding/hidden projection. Even eliminating both fill and commit
+would save at most 0.30 ms of device work against the roughly
+1.18 ms/cycle gap. The [earlier overlap test](phase21-470.md)
+also regressed. Keep the current stream order.
+
+Replay the 784 commit counts from the 196-cycle printing press
+control with a two-row reservation per slot. Estimate state writes
+at 30 × 2 MiB per flush. Charge 30 × 24,704 bytes per additional
+pending row read (shared K, delta and 32 decay values). This gives
+the following logical traffic, ignoring caching, repeated head reads
+and extra recurrence arithmetic:
+
+| Ring capacity | Flushes | State writes MB/cycle | Extra reads MB/cycle | Net saving at 220 GB/s |
+|---|---:|---:|---:|---:|
+| 8 | 174 | 55.85 | 0 | — |
+| 12 | 113 | 36.27 | 5.65 | 0.063 ms |
+| 16 | 84 | 26.96 | 11.42 | 0.079 ms |
+
+At 16 entries, the recurrence would replay 6,542 pending rows
+instead of 3,522 and double its ring staging in LDS. Keep eight.
+
+## Fuse width-eight HC postprocessing into the down projection
+
+In the 36-cycle trace, 2,880 native Q8 folded down calls averaged
+12.62 µs (64 VGPRs, no scratch). Each separate postprocessing
+launch averaged 1.70 µs. Write the four injection values directly,
+apply SiLU at each low-rank producer and let the last producer per
+group of 32 columns quantize the eight rows. Reuse the shared expert's
+self-resetting counters on the same stream. This removes 80 launches
+per pass (0.136 ms before synchronization costs).
+
+Against `bef330f`, the trial passed 43 CTests and 300 oracle tokens
+with zero top-k KL and maximum error. The operator test poisoned the
+outputs and checked codes, scales, injection and reset counters over
+eight successive calls. In the fixed native comparison all IDs and
+per-slot counts matched, including 1,315 commits per 196 cycles.
+No storage reads or major faults in the timed repetitions.
+
+| Native ms/cycle | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Warm repetition 1 | 29.484 | 29.424 | 29.397 | 29.538 |
+| Warm repetition 2 | 29.523 | 29.406 | 29.443 | 29.544 |
+
+Warm median latency fell from 29.531 to 29.415 ms/cycle (−0.39%).
+The paired means saved 0.089 and 0.121 ms. Check changing essays
+over HTTP before promoting the fusion.
