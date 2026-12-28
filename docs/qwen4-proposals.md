@@ -1753,3 +1753,36 @@ value. The 46,153 complete offers all agreed with the generated
 reference. Mutated separators, incomplete rows, large values and
 guarded buffers passed. These are CPU checks; qualify the candidate
 against `dff1844` before considering adoption.
+
+### Continue a formatted prediction onto the next line
+
+`25cbb57` stops when the slope bounds allow multiple rounded values,
+even if the verified output already contains the distinguishing
+digit. It also declines a block that needs part of the next line.
+Test both changes on the same 16 histories. Match the partial field
+against every value in the interval, declining intervals wider
+than four units. Require agreement through the end of the proposed
+block. Carry an unambiguous value into the local series for at most
+one more line. Keep the plain predictor first.
+
+| Additional work over `25cbb57` | Extra seven-token offers across all starts | Extra offers on advancing path | Passes | Estimated saving |
+|---|---:|---:|---:|---:|
+| Conversion | 66 | 18 | 85→83 | 103.2 ms |
+| Powers | 61 | 8 | 70→70 | 23.1 ms |
+| Other 14 requests | 0 | 0 | Unchanged | 0 |
+
+All 127 additional offers matched. The 26 opportunities on the
+advancing path include starts reached only after the change. Total
+forecasts on the eight tables rose from 114 to 139. Median costs
+estimate a 0.80% gain on the five original tables and 0.66% across
+all eight. Crossing a newline alone saved 31.7 ms. Also fitting
+proportional columns through the origin or copying a previous
+column added only 7.2 or 5.8 ms respectively. Omit both rules.
+
+`3916e73` reproduced the independent replay and 451 correct
+formatted offers after the plain predictor declined. Across
+50,000 randomized rounded series with partial output, all 28,545
+complete forecasts matched, including 8,023 crossing into another
+line. Optimized and sanitized C++ agreed. These estimates still
+use Q8 captures and exclude automatic handoff. Check live against
+`25cbb57` with six-bit drafting before adoption.
