@@ -218,3 +218,54 @@ Even at 230 GB/s that leaves 0.256 ms, compared with about 1.18 ms
 needed per cycle at unchanged essay yield. This agrees with the
 [earlier reader measurements](phase22-476.md). Defer changes
 that leave the dense payload unchanged.
+
+## Rescore compact MTP candidates at width eight
+
+The four-row Q4_0 draft head took 0.351 ms/cycle in the 36-cycle
+profile. Rescoring the 515 chunk winners per slot with the original
+Q6_K weights would read another 3.46 MB per cycle, about 16 µs at
+220 GB/s before gather and reduction overhead. Measure the effect
+on proposal accuracy first.
+
+Use a diagnostic build of `06865b9` with the [fixed timestamp
+prefixes](phase24-506.md#mixed-tail-and-width-costs). Ask for a
+300-word printing press essay or a 500-word essay on the construction
+and history of coastal lighthouses. Verify four two-row spans and
+commit only the anchor, even on a hit. At every position score all
+248,320 IDs with Q6_K on the same MTP activation. Compare the best
+of the 515 Q4_0 chunk winners, the entire compact set (65,536 IDs
+and 276 controls) and the full vocabulary, all ranked by Q6_K.
+Only Q4_0 proposals went to verification. Break ties by smaller ID.
+
+43/43 CTests and 300 oracle tokens passed with zero top-k KL and
+maximum error. Each essay had 400 positions per slot. All adjacent
+anchors and reachable bonus IDs matched. Advance each cursor by
+one plus a hit. For the first 230 cycles this reproduced **all
+1,840 per-slot counts** from ordinary generation over both essays.
+Every common greedy prefix matched, including 1,541 and 1,488
+commits respectively. For each policy stop the replay at the first
+cursor reaching 399. Count hits and substitutions over all 1,600
+positions per essay, before advancing.
+
+| Essay | Draft ranking | Hits | Recovered / displaced | Commits / cycles | Commits per cycle |
+|---|---|---:|---:|---:|---:|
+| Printing press | Q4_0 | 1,128 | — | 1,569 / 234 | 6.705 |
+| | Q6_K chunk winners | 1,128 | 13 / 13 | 1,551 / 232 | 6.685 |
+| | Q6_K compact | 1,128 | 14 / 14 | 1,553 / 232 | 6.694 |
+| | Q6_K full | 1,154 | 42 / 16 | 1,561 / 230 | 6.787 |
+| Lighthouse | Q4_0 | 1,003 | — | 1,579 / 243 | 6.498 |
+| | Q6_K chunk winners | 1,005 | 11 / 9 | 1,571 / 242 | 6.492 |
+| | Q6_K compact | 1,004 | 12 / 11 | 1,571 / 242 | 6.492 |
+| | Q6_K full | 1,043 | 51 / 11 | 1,558 / 237 | 6.574 |
+
+**Reject chunk rescoring.** Changing 48 and 58 proposals reduced
+advancing yield by 0.30% and 0.10% even before charging for the
+extra work. Full Q6_K recovered 28/53 and 39/73 targets outside
+the compact set. Only five and four of those recoveries had appeared
+earlier in the same generated stream. Replacing the compact head
+with full Q6_K adds about 1.55 ms of weight reads at 220 GB/s.
+Even granting perfect recovery of all 73 excluded lighthouse IDs
+without displacing any hits gives 1,559 commits in 235 cycles.
+That allows 28.84 ms/cycle for 230 tok/s, below the 29.44 ms
+fixed printing press measurement. These are replay estimates;
+no HTTP comparison was run.
