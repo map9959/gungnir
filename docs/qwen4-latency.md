@@ -284,3 +284,39 @@ sooner in both pairs. Verification took 13.657 s on A1 versus
 13.244, 13.266 and 13.267 s on the following legs, so attribute
 only the prefill improvement to these grids. A fresh matched run
 is needed to assess parity with Loom.
+
+## Packed projection schedule on merged requests
+
+The 4,096-row trace spent 129.28, 51.59 and 62.80 ms on the three
+specialized Q8 projections, with 12.20, 3.17 and 5.24 raw GB of
+fetches. A merged 4,225–6,144-row request packs the operands but
+falls back to the generic 256-thread reader. Test the 128-thread
+reader with 64×64 wave tiles and direct activation loads there.
+At 5,436 rows a 10% saving on those projections would recover
+about 32 ms per request, scaling the original timings by row count.
+
+**Keep the 128-thread reader.** Against `e81dcad`, test the
+three projection shapes at 4,225, 5,436 and 6,144 rows. The trial
+passed 43/43 CTests and the 300-token oracle with zero top-k KL
+and maximum error. Repeat the 21 shelf-record lengths from 4,097
+through 7,936 at 12,288 context. All 21 full logit rows were finite
+and identical to the saved references, as were 336 continuation IDs.
+
+Repeat the cold retrieval ABBA at 8,192 context. All 80 HTTP
+responses reproduced the frozen content, stop and usage. Each
+leg used 75,708 input tokens, 140 output tokens and 35 verification
+passes. Pass and proposal counts matched per request. No major
+faults during prefill or decode. Times are summed client seconds.
+
+| Input tokens | n | A1 | B1 | B2 | A2 | B faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| 2,134–3,236 (control) | 10 | 8.951 | 8.944 | 8.932 | 8.927 | 1 |
+| 4,334–4,336 | 5 | 6.803 | 6.723 | 6.722 | 6.772 | 5 |
+| 5,434–5,436 | 5 | 8.522 | 8.399 | 8.390 | 8.476 | 5 |
+| All | 20 | 24.276 | 24.066 | 24.044 | 24.176 | 11 |
+
+Mean time fell 24.226→24.055 s (−0.70%). On the ten affected
+requests, HTTP time fell 15.287→15.117 s (−1.11%) and engine
+prefill fell 14.704→14.535 s. Each of the ten improved on both
+measures in both pairs. The five longest prompts saved 20.9 ms
+each on average.
