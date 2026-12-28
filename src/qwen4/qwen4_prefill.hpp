@@ -4,6 +4,28 @@
 
 namespace gungnir::qwen4 {
 
+__global__ void narrow_router(Matrix w, const uint16_t * x, float * y, int tokens) {
+    using namespace prefill_fast;
+    const int    lane    = threadIdx.x;
+    const int    col     = blockIdx.x * 16 + (lane & 15);
+    const int    row     = blockIdx.y * 16;
+    const int    t       = min(row + (lane & 15), tokens - 1);
+    const auto * weights = static_cast<const B16 *>(w.data) + col * (kDim / 16);
+    const auto * values  = reinterpret_cast<const B16 *>(x) + t * (kDim / 16);
+    F8           acc{};
+#pragma unroll 4
+    for (int i = 0; i < kDim / 16; ++i) {
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(values[i], weights[i], acc);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int m = row + 2 * i + (lane >> 4);
+        if (m < tokens) {
+            y[m * 256 + col] = acc[i];
+        }
+    }
+}
+
 // Long K, few output tiles: pipeline independent reads and exchange
 // each 16-element half with its peer instead of staging through LDS.
 template <int Type, int K> __global__ void narrow_quant(Matrix w, const uint16_t * x, float * y, int tokens) {

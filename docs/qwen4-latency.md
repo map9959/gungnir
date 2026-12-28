@@ -151,3 +151,32 @@ pairs. Mean prefill fell from 69.39 to 65.98 ms (−4.91%).
 | 53 | 78.78 | 74.87 |
 | 64 | 83.14 | 78.44 |
 | 65 (unchanged) | 92.63 | 92.55 |
+
+## Medium prompts: narrow HC and router grids
+
+At 97 tokens the baseline trace showed 11.75 ms for 78 HC down
+projections (six blocks per launch) and 4.06 ms for 40 BF16 routers
+(two blocks per launch). Test wave-sized 16×16 tiles through 128
+rows, retaining the existing gate and sum order. Keep HC input
+row-major at these lengths and read native BF16 router fragments
+directly. Cutting these intervals in half would recover about 8 ms
+per request, against a mean first-text gap of 12.75 ms at 65–128.
+
+The kernel trace and separate `FETCH_SIZE` collection matched all
+1,418 dispatches. Raw fetch was 150.4 MB on HC down and 28.94 MB on
+the routers. Keep the reduction order of the wide WMMA reference.
+At 97 inputs, the new kernels launch 119 blocks for HC down and 112
+for the router. At 64 or fewer inputs only the router changes.
+
+Run the short shelf-record probe against `0325986`, with 8,192
+context and DFlash2 depth seven. The candidate passed 43/43 CTests
+and the 300-token frozen oracle with zero top-k KL and maximum error.
+All 26 finite logit rows and 416 continuation IDs matched the saved
+references in each leg. Compare the three warm one-token runs at
+each length. Times below are mean prefill milliseconds.
+
+| Prompt rows | A1 | B1 | B2 | A2 | Change | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| 5–64 | 64.69 | 64.26 | 64.23 | 64.81 | −0.78% | 32/33 |
+| 65, 80, 96, 127, 128 | 100.52 | 92.05 | 91.99 | 100.90 | −8.63% | 15/15 |
+| 129–512 (control) | 150.07 | 149.95 | 149.83 | 150.37 | −0.22% | 19/30 |

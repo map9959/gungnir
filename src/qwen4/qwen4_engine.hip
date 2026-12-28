@@ -50,7 +50,7 @@ void hip_check(hipError_t e, const char * what) {
 }
 
 bool pack_hc(Matrix down, Matrix up, int tokens) {
-    return tokens > 64 && down.type == 8 && down.rows == kHCDownRows && down.cols == kHCDim && up.type == 8;
+    return tokens > 128 && down.type == 8 && down.rows == kHCDownRows && down.cols == kHCDim && up.type == 8;
 }
 
 // One wave per 16x16 tile gives short, narrow projections enough blocks
@@ -91,6 +91,17 @@ void launch_dense_bf16_impl(Matrix           w,
                             bool             use_128,
                             hipStream_t      stream) {
     if constexpr (Ep == 0) {
+        if constexpr (Type == 30) {
+            if (tokens <= 128 && w.cols == kDim && w.rows == 256) {
+                narrow_router<<<dim3(16, (tokens + 15) / 16), 32, 0, stream>>>(w, x_bf16, y, tokens);
+                return;
+            }
+        }
+        if (tokens <= 128 && Type == 8 && w.rows == kHCDownRows && w.cols == kHCDim) {
+            narrow_quant<8, kHCDim>
+                <<<dim3((kHCDownRows + 15) / 16, (tokens + 15) / 16), 32, 0, stream>>>(w, x_bf16, y, tokens);
+            return;
+        }
         if (tokens <= 64 && w.rows <= 2048) {
             const dim3 grid((w.rows + 15) / 16, (tokens + 15) / 16);
             if constexpr (Type == 8 || Type == 13) {
