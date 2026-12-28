@@ -319,6 +319,32 @@ void shared_down_eight(Matrix         w,
     check();
 }
 
+void pack_mask_ffn(unsigned char * weights, int cols, void * scratch, size_t bytes, hipStream_t stream) {
+    // Pack each half through the unused draft logits. The compressed first
+    // half ends before the remaining Q8 source, so the copies can be in place.
+    constexpr int half = 2048 * 6144 / 32 / 2;
+    if ((cols != 2048 && cols != 6144) || bytes < half * 26) {
+        throw std::invalid_argument("invalid mask FFN packing");
+    }
+    for (int i = 0; i < 2; ++i) {
+        pack_mask_six<<<half * 2 / 256, 256, 0, stream>>>(weights + i * half * 34,
+                                                          static_cast<unsigned char *>(scratch), cols / 32);
+        check();
+        check(hipMemcpyAsync(weights + i * half * 26, scratch, half * 26, hipMemcpyDeviceToDevice, stream));
+    }
+}
+
+void project_mask_ffn(Matrix w, const int8_t * q, const float * scale, float * out, hipStream_t stream) {
+    if (w.cols == 2048 && w.rows == 6144) {
+        wmma_dense_eight<64, DenseSet::Single, true><<<384, 256, 0, stream>>>(w, q, scale, out);
+    } else if (w.cols == 6144 && w.rows == 2048) {
+        wmma_dense_eight<192, DenseSet::Single, true><<<128, 256, 0, stream>>>(w, q, scale, out);
+    } else {
+        throw std::invalid_argument("invalid mask FFN projection");
+    }
+    check();
+}
+
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream) {
     const bool repacked = w.type == 100 || w.type == 101;
     const bool encoder  = rows > 16 && rows <= 128 && rows % 16 == 0 && w.type == 8 &&

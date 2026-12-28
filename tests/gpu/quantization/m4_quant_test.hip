@@ -330,6 +330,89 @@ void run_wide(int type, int rows, int cols, bool encoder = false) {
     }
 }
 
+void run_mask_six(int cols, int rows) {
+    constexpr int              guard  = 32;
+    const size_t               blocks = size_t(cols) * rows / 32;
+    Buffer<unsigned char>      w(blocks * 34), scratch(blocks * 13);
+    Buffer<int8_t>             q(8 * cols);
+    Buffer<float>              d(8 * cols / 32), out(8 * rows + 2 * guard);
+    std::vector<unsigned char> data(w.n);
+    std::vector<int8_t>        input(q.n);
+    std::vector<float>         scales(d.n);
+    std::mt19937               rng(908 + cols);
+    for (auto & x : input) {
+        x = int(rng() % 255) - 127;
+    }
+    for (auto & s : scales) {
+        s = (rng() % 500 + 1) * 0.00001f;
+    }
+    for (size_t i = 0; i < blocks; ++i) {
+        const uint16_t bits = i % 71 == 0 ? 0 : (0x1800 + rng() % 0x1000) | (rng() & 0x8000);
+        std::memcpy(data.data() + 34 * i, &bits, 2);
+        for (int j = 2; j < 34; ++j) {
+            data[34 * i + j] = rng() & 255;
+        }
+    }
+    q.put(input);
+    d.put(scales);
+    w.put(data);
+    out.put(std::vector<float>(out.n, -9999.f));
+    Matrix matrix{ w.p, 8, cols, rows, 1, w.n };
+    m4::project_wide(matrix, q.p, d.p, out.p + guard, 8, nullptr);
+    const auto original = out.get();
+    m4::pack_mask_ffn(w.p, cols, scratch.p, scratch.n, nullptr);
+    const auto packed = w.get();
+    out.put(std::vector<float>(out.n, -9999.f));
+    m4::project_mask_ffn(matrix, q.p, d.p, out.p + guard, nullptr);
+    const auto got = out.get();
+
+    // Independently round the source, preserving its ordinary Q8 layout.
+    size_t bad_scales = 0, bad_codes = 0;
+    for (size_t i = 0; i < blocks; ++i) {
+        auto *       p      = data.data() + i * 34;
+        const int    groups = cols / 32;
+        const int    tile   = int(i) / (16 * groups) * groups + int(i) % groups;
+        const int    row    = int(i) / groups % 16;
+        const auto * bytes  = packed.data() + tile * 416;
+        _Float16     scale;
+        std::memcpy(&scale, p, 2);
+        scale = float(scale) * (127.f / 124.f);
+        std::memcpy(p, &scale, 2);
+        if (std::memcmp(p, bytes + 384 + row * 2, 2)) {
+            if (++bad_scales <= 3) {
+                std::fprintf(stderr, "scale block=%zu expected=%02x%02x actual=%02x%02x\n", i, p[1], p[0],
+                             bytes[385 + row * 2], bytes[384 + row * 2]);
+            }
+        }
+        for (int j = 2; j < 34; ++j) {
+            p[j]              = static_cast<unsigned char>(4 * int(std::round(int8_t(p[j]) * 31.0 / 127)));
+            const int    k    = j - 2;
+            const auto * lane = bytes + (row + k / 16 * 16) * 4 + k % 4;
+            const int    word = k / 4 % 4;
+            const int    unpacked =
+                word < 3 ? lane[128 * word] & 252 : (lane[0] & 3) * 4 + (lane[128] & 3) * 16 + (lane[256] & 3) * 64;
+            bad_codes += unpacked != p[j];
+        }
+    }
+    std::fprintf(stderr, "mask FFN mismatched scales=%zu codes=%zu\n", bad_scales, bad_codes);
+    require(!bad_scales && !bad_codes, "mask FFN compressed layout");
+    w.put(data);
+    out.put(std::vector<float>(out.n, -9999.f));
+    m4::project_wide(matrix, q.p, d.p, out.p + guard, 8, nullptr);
+    const auto expected = out.get();
+    double     signal = 0, noise = 0;
+    for (size_t i = 0; i < out.n; ++i) {
+        require(std::isfinite(got[i]) && got[i] == expected[i], "mask FFN packing or guard");
+        if (i >= guard && i < out.n - guard) {
+            signal += double(original[i]) * original[i];
+            noise += std::pow(double(original[i]) - got[i], 2);
+        }
+    }
+    const double snr = 10 * std::log10(signal / noise);
+    std::printf("mask FFN cols=%d rows=%d SNR=%.2f dB\n", cols, rows, snr);
+    require(snr > 32, "mask FFN SNR");
+}
+
 void run_quant(int type, int rows, int cols, bool expert, bool down, bool benchmark) {
     const int               bytes = type == 8 ? 34 : type == 12 ? 144 : type == 13 ? 176 : 210;
     const int               block = type == 8 ? 32 : 256, experts = expert ? 256 : 1;
@@ -818,6 +901,8 @@ int main(int argc, char ** argv) {
         for (int type : { 8, 100, 101 }) {
             if (type == 8) {
                 run_gdn();
+                run_mask_six(2048, 6144);
+                run_mask_six(6144, 2048);
                 run_wide(type, 8192, 2048);
                 for (int n : { 256, 512, 2048, 6144 }) {
                     run_wide(type, n, 2048);
