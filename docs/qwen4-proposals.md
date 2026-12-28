@@ -1588,6 +1588,43 @@ has at least 32 observations. Save 81.79 or 40.89 MB per step
 verified ID in the omitted range. Check graph reuse, stale scores
 and the effect of removing probability mass on predictor depth.
 
+### Native comparison of inactive MTP ranges
+
+`9d1551b` includes the verified bonus in the handoff history. Changing
+the omitted range invalidates the cached draft graphs. Mask skipped
+logits before computing the winner and probability. A GPU test
+starts with stale positive logits and checks both ranges, full
+scoring, the winner, probability and output guard. Target verification
+still uses the whole vocabulary.
+
+All 43 CTests, the 300-token oracle, 47 exact sweep rows, both prefix
+replays, six multi-prefill bounds, scheduler checks and three width-eight
+repetitions passed. Compare against `6a1f48e` after a full untimed leg
+per build. Each timed leg matched 4,096 IDs and eight saved texts,
+with zero major faults and zero input blocks.
+
+| Native decode | Full fallback tok/s | Skip inactive range tok/s | Saved ms per pair |
+|---|---:|---:|---:|
+| Moon | 87.12 | 90.22 | 205 / 198 |
+| Paper | 77.72 | 78.67 | 79 / 80 |
+| Printing | 82.06 | 84.62 | 190 / 186 |
+| Housing | 92.62 | 94.35 | 99 / 104 |
+| Four eligible | 84.52 | 86.56 | 573 / 569 |
+| All six handoffs | 80.55 | 81.79 | 572 / 589 |
+
+All four eligible requests improved twice (+2.42% pooled). Moon and
+Housing each saved one pass. Snow and Hanok used both ranges, and
+neither control changed pass count. Across all six handoffs, passes
+fell from 1,744 to 1,742 and proposals rose from 2,836 to 2,841.
+Draft time fell 530 ms and verification fell 48 ms on average.
+
+The combined candidate `30d5b7a` retains `9575a1a`'s compact-only
+recent-ID upload and third-step confidence rule. Optimized and
+sanitized CPU tests agreed on the saved histories and 50,000
+randomized histories, including reopening a range on a verified hit.
+Check the isolated HTTP comparison and combined GPU behavior before
+adoption.
+
 ## Skip an inactive vocabulary range in DFlash2
 
 The [adaptive prefix](#size-the-draft-filter-to-the-recent-vocabulary)
