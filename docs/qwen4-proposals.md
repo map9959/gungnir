@@ -494,3 +494,55 @@ panel and verification saved 6 ms. Pooled throughput improved
 0.53% overall and 0.55% on the 15 requests with unchanged counts.
 The two draft changes used separate controls. Measure the combined
 effect directly before drawing a comparison with Loom.
+
+## Measured cost of switching predictors after 48 blocks
+
+The [historical walks](phase31-544.md) estimated the cost of MTP
+from full requests. Instead compare the same suffix after 48
+DFlash2 passes in a diagnostic build using the `2819403` engine.
+A switches permanently to sequential MTP. B stays on DFlash2.
+Neither arm uses the usual time-based switch. Keep the override
+out of the engine.
+
+Run ABBA in a single process after a 128-token warmup. Reset
+between requests. Use the current chat template, thinking off,
+4,096 context, 512 greedy outputs ignoring EOS and a native token
+callback. Count gaps longer than 3 ms as pass boundaries. Require
+the count to match the engine's total, the first 48 passes to end
+at the same output position across legs, and the switch position
+in A to match its DFlash2 commit count. All checks passed and each
+leg reproduced the same 6,656 IDs. With the override off, the
+300-token oracle had zero top-k KL and maximum error.
+
+Subtract the interval from the first callback to the end of pass
+48 from total decode time. This charges outstanding cache updates
+and any switch cost to the suffix. “Deep” counts accepted proposals
+beyond the third in each of the first 48 passes. The first ten
+requests are a diagnostic subset of the [original 50](phase36-prompts.txt).
+
+| Request | Prefix commits | Deep | Suffix passes MTP / DFlash2 | Mean suffix ms MTP / DFlash2 |
+|---|---:|---:|---:|---:|
+| Chinese, Moon | 89 | 3 | 404 / 209 | 7,231 / 4,908 |
+| Trails JSON | 141 | 24 | 158 / 139 | 3,432 / 3,360 |
+| Priority queue | 146 | 19 | 141 / 125 | 3,094 / 2,989 |
+| Clock mystery | 96 | 0 | 229 / 229 | 4,763 / 5,051 |
+| German, hydropower | 102 | 3 | 231 / 208 | 4,871 / 4,989 |
+| Interval tree | 119 | 13 | 147 / 131 | 3,259 / 3,262 |
+| Radio operator | 78 | 0 | 223 / 212 | 4,742 / 4,860 |
+| Games YAML | 133 | 17 | 149 / 124 | 3,305 / 3,131 |
+| Go merge | 151 | 21 | 121 / 103 | 2,754 / 2,636 |
+| TypeScript tree | 191 | 50 | 105 / 77 | 2,398 / 2,107 |
+| Earlier books JSON | 137 | 29 | 149 / 136 | 3,250 / 3,387 |
+| Earlier C++ CSV | 192 | 50 | 114 / 97 | 2,532 / 2,446 |
+| Earlier book exchange | 145 | 13 | 104 / 67 | 2,483 / 1,914 |
+
+Only the interval tree changed direction between pairs. DFlash2
+lost 29.5 ms then saved 24.5 ms there. Saving 16 passes failed
+to recover the [820 ms gap](qwen4-comparison.md#fixed-work) on
+that request. The same 13 deep hits preceded a 569 ms saving on
+book exchange. On the ten current requests, 2.323 of the 2.555 s
+advantage of always staying came from Chinese, where 66 of 89
+prefix IDs were outside the compact MTP vocabulary. Automatic
+selection already raises the MTP cost estimate in this case.
+These forced comparisons do not measure a gain over automatic
+selection. Keep evaluating changes against the automatic control.
