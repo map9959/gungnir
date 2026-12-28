@@ -342,13 +342,19 @@ void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, 
             wmma_wide_kernel<8, DenseSet::Single, 8, 2, 64, true><<<grid, 256, 0, stream>>>(w, q, scale, out, rows);
         }
     } else if (w.type == 8 && rows == 8 &&
-               ((w.rows == 8192 && w.cols == 2048) || (w.rows == 2048 && (w.cols == 4096 || w.cols == 512)))) {
+               ((w.cols == 2048 &&
+                 (w.rows == 256 || w.rows == 512 || w.rows == 2048 || w.rows == 6144 || w.rows == 8192)) ||
+                (w.rows == 2048 && (w.cols == 512 || w.cols == 4096 || w.cols == 6144 || w.cols == 10240)))) {
         if (reinterpret_cast<uintptr_t>(q) % 8) {
             wmma_dense_eight<0><<<tiles, 256, 0, stream>>>(w, q, scale, out);
         } else if (w.cols == 2048) {
             wmma_dense_eight<64><<<tiles, 256, 0, stream>>>(w, q, scale, out);
         } else if (w.cols == 4096) {
             wmma_dense_eight<128><<<tiles, 256, 0, stream>>>(w, q, scale, out);
+        } else if (w.cols == 6144) {
+            wmma_dense_eight<192><<<tiles, 256, 0, stream>>>(w, q, scale, out);
+        } else if (w.cols == 10240) {
+            wmma_dense_eight<320><<<tiles, 256, 0, stream>>>(w, q, scale, out);
         } else {
             wmma_dense_eight<16><<<tiles, 256, 0, stream>>>(w, q, scale, out);
         }

@@ -819,6 +819,11 @@ int main(int argc, char ** argv) {
             if (type == 8) {
                 run_gdn();
                 run_wide(type, 8192, 2048);
+                for (int n : { 256, 512, 2048, 6144 }) {
+                    run_wide(type, n, 2048);
+                }
+                run_wide(type, 2048, 6144);
+                run_wide(type, 2048, 10240);
                 run_wide(type, 2048, 10240, true);
                 run_wide(type, 256, 2048, true);
                 run_wide(type, 2048, 4096);
