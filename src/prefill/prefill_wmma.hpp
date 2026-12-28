@@ -602,37 +602,29 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(
     }
 }
 
-// Pack the 256 BF16 router rows next to X. X stays live for shared
-// gate/up, while the routed experts still use the row-major copy.
-inline void packed_router(Matrix w, const uint16_t * x, uint16_t * scratch, float * y, int tokens, hipStream_t stream) {
-    auto * weights = scratch + tokens * 2048;
+// X is already in K32 tiles and stays live through shared gate/up.
+inline void packed_router(Matrix w, const uint16_t * x, uint16_t * weights, float * y, int tokens, hipStream_t stream) {
     pack_activation_tiles<<<256, 256, 0, stream>>>(static_cast<const uint16_t *>(w.data), weights, 256, 2048);
-    pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, scratch, tokens, 2048);
     w.data = weights;
     dense_bf16_wmma_128x128<30, 0, true, true, 128, false, true>
-        <<<dim3(2, (tokens + 127) / 128), 256, 0, stream>>>(w, scratch, y, nullptr, tokens);
+        <<<dim3(2, (tokens + 127) / 128), 256, 0, stream>>>(w, x, y, nullptr, tokens);
 }
 
-// Both Q8 matrices are [512, 2048]. Scratch holds packed input followed
-// by both expanded matrices, for (tokens + 1024) * 2048 BF16 elements.
-// Pass null for X when packed_router already populated the input.
+// Both Q8 matrices are [512, 2048]. Expand next to the packed input
+// or into separate scratch when HC wrote K32 tiles directly.
 inline void shared_packed_q8(Matrix           gate,
                              Matrix           up,
                              const uint16_t * x,
-                             uint16_t *       scratch,
+                             uint16_t *       weights,
                              uint16_t *       out,
                              int              tokens,
                              hipStream_t      stream) {
-    uint16_t * weights = scratch + tokens * 2048;
     gate.rows *= 2;
     pack_q8_weight_tiles<true><<<512, 256, 0, stream>>>(gate, weights, up);
-    if (x) {
-        pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, scratch, tokens, 2048);
-    }
     gate.data = weights;
     gate.type = 30;
     dense_bf16_wmma_128x128<30, 4, true, true, 128, false, true>
-        <<<dim3(8, (tokens + 127) / 128), 256, 0, stream>>>(gate, scratch, out, nullptr, tokens);
+        <<<dim3(8, (tokens + 127) / 128), 256, 0, stream>>>(gate, x, out, nullptr, tokens);
 }
 
 // Reuse the shared gate/up scratch for [2048, 512] shared down.
@@ -1478,12 +1470,14 @@ __device__ __forceinline__ U32x8 load_decode_q8_16_bf16(const unsigned char * __
 
 // BK=64. Each wave owns eight gate/up pairs or 16 down channels.
 // Weights stay in registers; the epilogue reuses activation LDS for scatter.
-template <int Type, bool GateUp, int BM>
+template <int Type, bool GateUp, int BM, bool PackedX = false>
 __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
                                                              Matrix w_up,
                                                              const uint16_t * __restrict__ x,
                                                              uint16_t * __restrict__ out,
-                                                             const MoERouting * routing) {
+                                                             const MoERouting * routing,
+                                                             int                tokens = 0) {
+    static_assert(!PackedX || GateUp);
     static_assert(BM == 128 || BM == 160);
     constexpr int Loads = BM / 32, Frags = BM / 16;
     const int     tile_idx = int(blockIdx.y);
@@ -1528,12 +1522,17 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
 
     const int cols       = w.cols;
     const int k64_groups = cols >> 6;
+    auto      read_x     = [&](int tok, int group) __attribute__((always_inline)) {
+        const size_t offset = PackedX ? (size_t(2 * group + chunk / 4) * tokens + tok) * 32 + local_k % 32 :
+                                                 size_t(tok) * cols + group * 64 + local_k;
+        return *reinterpret_cast<const uint4 *>(x + offset);
+    };
     uint4     qd[Loads];
 #pragma unroll
     for (int rd = 0; rd < Loads; ++rd) {
         if (rd * 32 < live) {
             const int tok = rids[rd] >> (GateUp ? 3 : 0);
-            qd[rd]        = *reinterpret_cast<const uint4 *>(x + size_t(tok) * cols + local_k);
+            qd[rd]        = read_x(tok, 0);
         } else {
             qd[rd] = make_uint4(0, 0, 0, 0);
         }
@@ -1560,12 +1559,11 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
 
     auto prefetch_x = [&](int ngrp, uint4 next_qd[Loads]) __attribute__((always_inline)) {
         if (ngrp < k64_groups) {
-            const int nk0 = ngrp * 64 + local_k;
 #pragma unroll
             for (int rd = 0; rd < Loads; ++rd) {
                 if (rd * 32 < live) {
                     const int tok = rids[rd] >> (GateUp ? 3 : 0);
-                    next_qd[rd]   = *reinterpret_cast<const uint4 *>(x + size_t(tok) * cols + nk0);
+                    next_qd[rd]   = read_x(tok, ngrp);
                 }
             }
         }
@@ -1737,6 +1735,25 @@ __global__ __launch_bounds__(256, 2) void moe_bf16_regstream(Matrix w,
                 }
             }
         }
+    }
+}
+
+template <int BM>
+inline void launch_packed_gate_up(Matrix             w,
+                                  Matrix             up,
+                                  const uint16_t *   x,
+                                  uint16_t *         out,
+                                  const MoERouting * routing,
+                                  int                tiles,
+                                  int                tokens,
+                                  hipStream_t        stream) {
+    const dim3 grid((w.rows + 63) / 64, tiles);
+    if (w.type == 12) {
+        moe_bf16_regstream<12, true, BM, true><<<grid, 256, 0, stream>>>(w, up, x, out, routing, tokens);
+    } else if (w.type == 13) {
+        moe_bf16_regstream<13, true, BM, true><<<grid, 256, 0, stream>>>(w, up, x, out, routing, tokens);
+    } else {
+        throw std::invalid_argument("unsupported packed gate/up matrix type");
     }
 }
 
@@ -2100,19 +2117,20 @@ static __global__ __launch_bounds__(256) void shared_router_dot_kernel(const flo
 static __global__ __launch_bounds__(256) void shared_router_dot_bf16_kernel(const uint16_t * __restrict__ w,
                                                                             const uint16_t * __restrict__ x_bf16,
                                                                             float * __restrict__ out,
-                                                                            int tokens) {
+                                                                            int  tokens,
+                                                                            bool packed = false) {
     const int tok  = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
     const int lane = int(threadIdx.x) & 31;
     if (tok >= tokens) {
         return;
     }
-    const uint4 * xp  = reinterpret_cast<const uint4 *>(x_bf16 + size_t(tok) * 2048);
+    const uint4 * xp  = reinterpret_cast<const uint4 *>(x_bf16);
     const uint4 * wp  = reinterpret_cast<const uint4 *>(w);
     float         acc = 0.0f;
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
         const int   idx = it * 32 + lane;
-        const uint4 xv  = xp[idx];
+        const uint4 xv  = xp[packed ? (idx / 4 * tokens + tok) * 4 + idx % 4 : tok * 256 + idx];
         const uint4 wv  = wp[idx];
         acc             = fmaf(__uint_as_float((xv.x & 0xFFFFu) << 16), __uint_as_float(wv.x << 16), acc);
         acc             = fmaf(__uint_as_float(xv.x & 0xFFFF0000u), __uint_as_float(wv.x & 0xFFFF0000u), acc);
