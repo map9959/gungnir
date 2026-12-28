@@ -51,14 +51,14 @@ the original model, FP16 KV and automatic drafting. The [first-text
 comparison at `2819403`](qwen4-latency.md#first-text-confirmation-in-original-order)
 includes encoder batching, prompt screening and early callback delivery.
 Code and tables use the [matched `0738177` run](qwen4-comparison.md#dense-verification-overlap-0738177);
-four streams use the [changing essay comparison with span reservation](qwen4-concurrency.md#reserve-only-the-current-span-in-the-gdn-ring).
+four streams use the [integrated changing essay comparison](qwen4-concurrency.md#integrated-span-reservation-bef330f).
 
 | Task | Baseline | Goal |
 |---|---|---|
 | [GUNG-571: first text](qwen4-latency.md) | 32.534 vs 32.727 s across 138 identical answers | Complete: faster in all four pairs across both orders |
 | [GUNG-559: coding](qwen4-proposals.md) | 130.27 vs 134.14 tok/s | Repeatable parity on fixed work |
 | [GUNG-560: tables](qwen4-proposals.md) | 192.23 vs 202.77 tok/s | Repeatable parity on fixed work |
-| [GUNG-562: four streams](qwen4-concurrency.md) | 220.78 tok/s (216.01–226.59) | At least 230 tok/s mean on changing essays |
+| [GUNG-562: four streams](qwen4-concurrency.md) | 221.15 tok/s (216.91–225.56) | At least 230 tok/s mean on changing essays |
 
 [Streaming at `bef330f`](qwen4-latency.md#matched-streaming-at-bef330f)
 finished those 138 identical answers in 47.215 vs 47.395 s, ahead
@@ -94,8 +94,10 @@ and table prompts improved in both HTTP pairs (+0.80% pooled).
 `bef330f` also reserves GDN ring entries by verification span on
 multi-slot requests. Essay throughput rose from 219.61 to 220.78
 tok/s in the isolated comparison. The two table groups lost 0.43%
-and 0.30%. At unchanged yield, essays need another 4.01% reduction
-in time per cycle.
+and 0.30%. Integrated against `0738177`, essays averaged 220.51
+vs 221.15 tok/s with opposite results in the two pairs. All 208
+timed streams completed. At unchanged yield, essays need another
+3.85% reduction in time per cycle.
 
 `4c665ee` extends the [BF16 gate/up decoder](qwen4-latency.md#reuse-the-long-gateup-decoder-on-short-expert-tiles)
 to short expert tiles. In a warmed comparison against `2819403`,

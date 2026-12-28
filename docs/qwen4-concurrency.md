@@ -202,8 +202,47 @@ output IDs and all 784 per-slot commit counts per repetition matched
 the isolated A1 control. Each repetition committed 1,315 tokens.
 Including the seed, the four streams had 336, 325, 329 and 329
 tokens, consistent with the individual commit counts. The single
-fixed HTTP smoke window checks serving only. Measure changing essays
-separately against `0738177` for the integrated throughput result.
+fixed HTTP smoke window checks serving only.
+
+Repeat the changing essay and fixed HTTP groups with `0738177`
+as A and `bef330f` as B. The four-slot greedy, swapped-history and
+mixed MTP checks passed, including seven rejected spans with zero
+maximum AR KL. All four servers used 23.91 GiB, four predictors and
+16 verification rows. All 208 timed streams completed 400 tokens
+without errors or cancellation. The fixed prompts and their event
+counts matched across legs. Each essay stream delivered 400 events.
+
+| Mean overlap tok/s | Windows per build | A1 | B1 | B2 | A2 | A / B |
+|---|---:|---:|---:|---:|---:|---:|
+| Changing essays | 10 | 221.61 | 220.50 | 221.79 | 219.40 | 220.51 / 221.15 |
+| Tables | 4 | 279.51 | 280.33 | 280.81 | 280.86 | 280.19 / 280.57 |
+| Code | 4 | 217.38 | 218.48 | 219.88 | 218.81 | 218.10 / 219.18 |
+| Additional tables | 4 | 305.33 | 308.50 | 306.26 | 307.40 | 306.37 / 307.38 |
+| Additional code | 4 | 240.32 | 244.28 | 242.29 | 241.79 | 241.06 / 243.28 |
+
+Essay throughput averaged 0.29% higher, down 0.50% in the first
+pair and up 1.09% in the second. Ranges overlapped at 217.04–222.95
+and 216.91–225.56 tok/s. Both code groups improved twice. Neither
+table group repeated the isolated regression in both pairs.
+
+| Essay client | Decode tok/s A / B | First text ms A / B |
+|---|---:|---:|
+| 1 | 54.81 / 55.19 | 239.93 / 257.79 |
+| 2 | 54.72 / 55.06 | 205.33 / 257.86 |
+| 3 | 54.98 / 54.92 | 171.40 / 121.04 |
+| 4 | 54.81 / 54.94 | 239.49 / 223.59 |
+
+Individual essay rates ranged from 51.80 to 56.43 tok/s in A and
+52.65 to 58.10 in B. Mean first text took 214.04 and 215.07 ms.
+Across the 40 timed essay streams per build, A accepted 6,233 of
+9,829 proposals and B accepted 6,248 of 9,796. Subtract accepted
+proposals from 15,960 post-seed tokens to count per-stream decode
+steps. Summed server decode time per step fell from 29.936 to
+29.878 ms. That includes staggered admissions and tails outside
+the common four-client interval. Changing prompts also vary in
+yield; the small mean difference does not establish a repeatable
+HTTP gain. At fixed yield, reaching 230 tok/s requires 3.85% less
+time in the common interval.
 
 ## Reduce three or four expert consumers together
 
