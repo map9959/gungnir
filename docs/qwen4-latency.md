@@ -520,6 +520,40 @@ Peak sampled VRAM plus GTT was 28.68 GiB. Restart all four legs in
 L/G/G/L order with the same 29,184 MiB budget, preset, warmup and
 138 frozen requests.
 
+### Matched first text in reverse order
+
+Run the [same streaming protocol](#matched-streaming-comparison)
+with 15 seconds between Loom reporting ready and its warmup. All
+552 streams reproduced the frozen text, natural stop and usage:
+83,408 input tokens and 2,872 output tokens per leg. Peak sampled
+Loom VRAM plus GTT was 28.98 GiB. Each Gungnir leg took 512 passes,
+2,678 proposals and 2,257 acceptances. These counts matched per
+request, with zero major decode faults and zero storage bytes read.
+
+| Summed HTTP seconds | Loom 1 | Gungnir 1 | Gungnir 2 | Loom 2 |
+|---|---:|---:|---:|---:|
+| First text | 32.6683 | 32.4941 | 32.5449 | 32.6605 |
+| Complete | 46.9187 | 47.8123 | 47.9229 | 46.9335 |
+
+**Gungnir delivered first text sooner in both pairs**, by 174 and
+116 ms across the panel (0.44% by mean). Compare the mean of the
+two summed times per engine and count individual prompt wins:
+
+| Input tokens | n | First text G / L, s | G wins by mean / twice | Complete G / L, s | G wins by mean / twice |
+|---|---:|---:|---:|---:|---:|
+| Up to 64 | 73 | 5.494 / 5.710 | 73 / 73 | 8.615 / 9.034 | 62 / 60 |
+| 65–128 | 43 | 4.571 / 4.529 | 10 / 6 | 14.657 / 14.063 | 5 / 5 |
+| 129–2,047 | 2 | 0.272 / 0.244 | 0 / 0 | 0.753 / 0.714 | 0 / 0 |
+| Retrieval | 20 | 22.182 / 22.181 | 12 / 10 | 23.842 / 23.115 | 1 / 1 |
+| All | 138 | 32.519 / 32.664 | 95 / 89 | 47.868 / 46.926 | 68 / 66 |
+
+The shortest prompts saved 216 ms to first text, covering the
+71 ms deficit elsewhere. Retrieval was within 1.3 ms in aggregate
+but took 727 ms longer to finish. Overall completion was 942 ms
+slower (+2.01%). This comparison covers only the identical answers.
+Repeat in the original G/L/L/G order to check the small first-text
+lead before closing GUNG-571.
+
 ## Internal GDN state layout
 
 The 5,436-token trace (4,096 + 1,340) recorded 330 C16 scans
