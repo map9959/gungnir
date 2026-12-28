@@ -923,7 +923,22 @@ read zero. The first prompt accounted for 95.1 ms of the first
 pair's 103.5 ms HTTP difference. The second pair saved 1.8 ms in
 prefill and 5.9 ms in completion across 20 prompts. The five
 longest prompts together took 20.8 and 3.3 ms longer in the two
-pairs. Repeat after a full warmup before deciding.
+pairs.
+
+Repeat against `187e2b8` after a full retrieval warmup. All 80
+timed replies matched the frozen content, stop and usage. Each
+request reproduced its pass, proposal and acceptance counts.
+Storage reads occurred only during warmup. No major faults.
+
+| Summed seconds | A1 | B1 | B2 | A2 | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|
+| Prefill | 22.0789 | 22.0657 | 22.0869 | 22.0593 | 6/20 |
+| HTTP completion | 23.7440 | 23.7263 | 23.7497 | 23.7237 | 4/20 |
+
+**Reject the scale-load change.** Completion saved 17.78 ms in
+the first pair and lost 26.01 ms in the second. The five longest
+requests together took 1.28 and 8.38 ms longer. The small short
+prefill gains did not carry over to retrieval.
 
 ## Short Q8 projections with 2,048 input channels
 
