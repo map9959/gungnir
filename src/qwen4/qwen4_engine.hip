@@ -2963,22 +2963,30 @@ struct Qwen4Engine::Impl {
                 d_res_hc, d_block_out, d_inject, lw.hc_ffn_norm, nullptr, nullptr, nullptr, d_xn_bf16, n_tokens,
                 rms_eps, pack_ffn);
         }
-        run_hc_mix_prefill(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, defer ? d_ffn_inject : d_inject,
-                           n_tokens, nullptr, true);
-        // The packed arena places expert outputs beyond d_xn_bf16 and
-        // keeps the router, activations and deferred residual before it.
         const bool reuse = n_tokens >= kPackProjectionRows && lw.router.type == GGML_TYPE_BF16 &&
                            lw.router.rows == 256 && lw.router.cols == kDim && lw.sh_gate.type == 8 &&
                            lw.sh_up.type == 8;
+        const bool direct = reuse && pack_ffn && lw.shared_router.type == GGML_TYPE_BF16 &&
+                            (lw.exp_gate.type == 12 || lw.exp_gate.type == 13) && lw.exp_up.type == lw.exp_gate.type;
+        run_hc_mix_prefill(lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, defer ? d_ffn_inject : d_inject,
+                           n_tokens, nullptr, true, direct);
+        // HC has finished reading Xn. The packed arena keeps expert
+        // outputs beyond Xn and preserves the mixed input throughout.
+        auto * tiles_x = direct ? d_mixed_bf16 : d_xn_bf16;
+        auto * weights = direct ? d_xn_bf16 : d_xn_bf16 + n_tokens * kDim;
         if (reuse) {
-            prefill_fast::packed_router(lw.router, d_mixed_bf16, d_xn_bf16, d_router, n_tokens, stream);
+            if (!direct) {
+                prefill_fast::pack_activation_tiles<<<n_tokens, 256, 0, stream>>>(d_mixed_bf16, tiles_x, n_tokens,
+                                                                                  kDim);
+            }
+            prefill_fast::packed_router(lw.router, tiles_x, weights, d_router, n_tokens, stream);
         } else {
             dispatch_dense_bf16(lw.router, d_mixed_bf16, d_router, nullptr, n_tokens, 0, stream);
         }
         prefill_fast::route_topk_batch_kernel<<<n_tokens, 32, 0, stream>>>(d_router, d_top_ids, d_top_w);
         if (lw.shared_router.type == GGML_TYPE_BF16) {
             prefill_fast::shared_router_dot_bf16_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(
-                static_cast<const uint16_t *>(lw.shared_router.data), d_mixed_bf16, d_sh_router, n_tokens);
+                static_cast<const uint16_t *>(lw.shared_router.data), d_mixed_bf16, d_sh_router, n_tokens, direct);
         } else {
             prefill_fast::shared_router_dot_kernel<<<(n_tokens + 7) / 8, 256, 0, stream>>>(
                 static_cast<const float *>(lw.shared_router.data), d_mixed_bf16, d_sh_router, n_tokens);
@@ -2990,8 +2998,13 @@ struct Qwen4Engine::Impl {
             // At most one partial tile per expert, and no more tiles than assignments.
             const int pairs = 8 * n_tokens;
             const int tiles = std::min(pairs, 256 + pairs / bm);
-            prefill_fast::launch_moe_regstream<true, bm>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16, d_pf_route,
-                                                         tiles, stream);
+            if (direct) {
+                prefill_fast::launch_packed_gate_up<bm>(lw.exp_gate, lw.exp_up, tiles_x, d_ea_bf16, d_pf_route, tiles,
+                                                        n_tokens, stream);
+            } else {
+                prefill_fast::launch_moe_regstream<true, bm>(lw.exp_gate, lw.exp_up, d_mixed_bf16, d_ea_bf16,
+                                                             d_pf_route, tiles, stream);
+            }
             prefill_fast::launch_moe_regstream<false, bm>(lw.exp_down, {}, d_ea_bf16, d_eo_bf16, d_pf_route, tiles,
                                                           stream);
         };
@@ -3005,8 +3018,13 @@ struct Qwen4Engine::Impl {
         // Routed down has finished reading d_ea_bf16. Its 4096 elements per token
         // cover packed X and both expanded weights for any batch >= 1024.
         if (n_tokens >= kPackProjectionRows && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
-            prefill_fast::shared_packed_q8(lw.sh_gate, lw.sh_up, reuse ? nullptr : d_mixed_bf16,
-                                           reuse ? d_xn_bf16 : d_ea_bf16, d_sa_bf16, n_tokens, stream);
+            if (!reuse) {
+                tiles_x = d_ea_bf16;
+                weights = tiles_x + n_tokens * kDim;
+                prefill_fast::pack_activation_tiles<<<n_tokens, 256, 0, stream>>>(d_mixed_bf16, tiles_x, n_tokens,
+                                                                                  kDim);
+            }
+            prefill_fast::shared_packed_q8(lw.sh_gate, lw.sh_up, tiles_x, weights, d_sa_bf16, n_tokens, stream);
         } else if (n_tokens > 64 && lw.sh_gate.type == 8 && lw.sh_up.type == 8) {
             gated_prefill<8, false><<<dim3(8, (n_tokens + 127) / 128), 256, 0, stream>>>(
                 lw.sh_gate, lw.sh_up, d_mixed_bf16, nullptr, d_sa_bf16, n_tokens);

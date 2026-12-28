@@ -69,7 +69,8 @@ template <int Rows> void test_narrow(int tokens) {
         uint16_t * scratch = nullptr;
         ck(hipMalloc(&scratch, data.size() * sizeof(uint16_t)));
         ck(hipMemset(out, 0xff, count * sizeof(float)));
-        prefill_fast::packed_router(w, x, scratch, out, tokens, nullptr);
+        prefill_fast::pack_activation_tiles<<<tokens, 256>>>(x, scratch, tokens, cols);
+        prefill_fast::packed_router(w, scratch, scratch + tokens * cols, out, tokens, nullptr);
         ck(hipGetLastError());
         ck(hipMemcpy(host.data(), out, count * sizeof(float), hipMemcpyDeviceToHost));
         for (size_t i = 0; i < count; ++i) {
@@ -487,6 +488,19 @@ template <bool GateUp, int BM = 128> void test_regstream(int type, int tokens, b
     for (size_t i = 0; i < got.size(); ++i) {
         need((got[i] & 0x7f80) != 0x7f80, "nonfinite output");
         need(got[i] == ref[i] || ((got[i] | ref[i]) & 0x7fff) == 0, "BF16 regstream mismatch");
+    }
+    if constexpr (GateUp) {
+        if (type == 12 || type == 13) {
+            auto * packed = reinterpret_cast<uint16_t *>(dx);
+            prefill_fast::pack_activation_tiles<<<tokens, 256>>>(xb, packed, tokens, cols);
+            ck(hipMemset(out, 0xff, got.size() * 2));
+            prefill_fast::launch_packed_gate_up<BM>(w, u, packed, out, route,
+                                                    std::min(tokens * 8, 256 + tokens * 8 / BM), tokens, nullptr);
+            ck(hipMemcpy(got.data(), out, got.size() * 2, hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < got.size(); ++i) {
+                need(got[i] == ref[i] || ((got[i] | ref[i]) & 0x7fff) == 0, "packed regstream mismatch");
+            }
+        }
     }
     ck(hipFree(dw));
     if constexpr (GateUp) {

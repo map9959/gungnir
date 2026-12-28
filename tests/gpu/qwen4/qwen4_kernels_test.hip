@@ -2334,6 +2334,17 @@ void test_router_bf16_fused() {
         if (std::memcmp(o0.data(), o1.data(), pf_toks * 4) != 0) {
             throw std::runtime_error("prefill shared_router_dot_bf16_kernel mismatch");
         }
+        uint16_t * packed;
+        check_hip(hipMalloc(&packed, h_xb.size() * 2), "packed shared router");
+        prefill_fast::pack_activation_tiles<<<pf_toks, 256>>>(d_xb, packed, pf_toks, kDim);
+        check_hip(hipMemset(d_o1, 0xff, pf_toks * 4), "poison packed shared router");
+        prefill_fast::shared_router_dot_bf16_kernel<<<(pf_toks + 7) / 8, 256>>>(
+            static_cast<const uint16_t *>(m_s_bf16.data), packed, d_o1, pf_toks, true);
+        check_hip(hipMemcpy(o1.data(), d_o1, pf_toks * 4, hipMemcpyDeviceToHost), "packed router d2h");
+        if (o0 != o1) {
+            throw std::runtime_error("packed shared router mismatch");
+        }
+        check_hip(hipFree(packed), "free packed shared router");
         check_hip(hipFree(d_xb), "free pf xb");
         check_hip(hipFree(d_o0), "free pf o0");
         check_hip(hipFree(d_o1), "free pf o1");
@@ -2929,7 +2940,6 @@ void test_gated_prefill() {
         }
     }
     check_hip(hipFree(expanded), "expanded HC");
-    check_hip(hipFree(xp), "packed");
     Matrix gate{ w, 8, kDim, 512, 1, 0 }, up{ w + kDim * 512 / 32 * 34, 8, kDim, 512, 1, 0 };
     prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(4, 2), 256>>>(gate, x, tmp, nullptr, rows);
     prefill_fast::dense_bf16_wmma_128x128<8, 0><<<dim3(4, 2), 256>>>(up, x, tmp + rows * 512, nullptr, rows);
@@ -2939,11 +2949,14 @@ void test_gated_prefill() {
     uint16_t * scratch;
     check_hip(hipMalloc(&scratch, (rows + 1024) * kDim * 2), "shared scratch");
     check_hip(hipMemset(got, 0xff, rows * 512 * 2), "poison shared");
-    prefill_fast::shared_packed_q8(gate, up, x, scratch, got, rows, nullptr);
+    prefill_fast::pack_activation_tiles<<<rows, 256>>>(x, scratch, rows, kDim);
+    prefill_fast::shared_packed_q8(gate, up, scratch, scratch + rows * kDim, got, rows, nullptr);
     compare(512);
     check_hip(hipMemset(got, 0xff, rows * 512 * 2), "poison shared reuse");
-    prefill_fast::shared_packed_q8(gate, up, nullptr, scratch, got, rows, nullptr);
+    prefill_fast::pack_activation_tiles<<<rows, 256>>>(x, xp, rows, kDim);
+    prefill_fast::shared_packed_q8(gate, up, xp, scratch, got, rows, nullptr);
     compare(512);
+    check_hip(hipFree(xp), "packed");
     Matrix             shared_down{ w, 8, 512, kDim, 1, 0 };
     constexpr int      outputs = rows * kDim;
     float *            router  = tmp + 2 * outputs;
