@@ -169,6 +169,12 @@ inline int verification_prefix(const float * probabilities, int depth, float flo
     return depth;
 }
 
+// A third sequential step pays for another predictor pass and head read.
+// Keep the ordinary verification floor for proposals already computed.
+inline bool launch_third(float first, float second) {
+    return first * second >= 0.9f;
+}
+
 // Count only published target IDs, including the pending anchor. Ignore
 // prompt language, unverified proposals and the always-present control tail.
 class DraftCoverage {
