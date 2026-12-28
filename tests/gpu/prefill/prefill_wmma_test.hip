@@ -65,6 +65,18 @@ template <int Rows> void test_narrow(int tokens) {
     for (size_t i = 0; i < count; i++) {
         need(std::isfinite(host[i]) && host[i] == host[count + i], "narrow BF16 projection mismatch");
     }
+    if constexpr (Rows == 256) {
+        uint16_t * scratch = nullptr;
+        ck(hipMalloc(&scratch, data.size() * sizeof(uint16_t)));
+        ck(hipMemset(out, 0xff, count * sizeof(float)));
+        prefill_fast::packed_router(w, x, scratch, out, tokens, nullptr);
+        ck(hipGetLastError());
+        ck(hipMemcpy(host.data(), out, count * sizeof(float), hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < count; ++i) {
+            need(host[i] == host[count + i], "packed router mismatch");
+        }
+        ck(hipFree(scratch));
+    }
     ck(hipFree(buf));
     ck(hipFree(out));
 }
@@ -531,7 +543,9 @@ void test_long_projection(int rows, int cols, int tokens) {
 int main() {
     try {
         test_route_tiles();
-        test_narrow<256>(4047);
+        for (int n : { 1024, 1025, 4047, 6144 }) {
+            test_narrow<256>(n);
+        }
         test_narrow<512>(1999);
         test_dense(0, 2048, 256, 137);
         test_dense(8, 2048, 512, 137);

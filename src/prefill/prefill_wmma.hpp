@@ -602,8 +602,20 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma_128x128(
     }
 }
 
+// Pack the 256 BF16 router rows next to X. X stays live for shared
+// gate/up, while the routed experts still use the row-major copy.
+inline void packed_router(Matrix w, const uint16_t * x, uint16_t * scratch, float * y, int tokens, hipStream_t stream) {
+    auto * weights = scratch + tokens * 2048;
+    pack_activation_tiles<<<256, 256, 0, stream>>>(static_cast<const uint16_t *>(w.data), weights, 256, 2048);
+    pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, scratch, tokens, 2048);
+    w.data = weights;
+    dense_bf16_wmma_128x128<30, 0, true, true, 128, false, true>
+        <<<dim3(2, (tokens + 127) / 128), 256, 0, stream>>>(w, scratch, y, nullptr, tokens);
+}
+
 // Both Q8 matrices are [512, 2048]. Scratch holds packed input followed
 // by both expanded matrices, for (tokens + 1024) * 2048 BF16 elements.
+// Pass null for X when packed_router already populated the input.
 inline void shared_packed_q8(Matrix           gate,
                              Matrix           up,
                              const uint16_t * x,
@@ -614,7 +626,9 @@ inline void shared_packed_q8(Matrix           gate,
     uint16_t * weights = scratch + tokens * 2048;
     gate.rows *= 2;
     pack_q8_weight_tiles<true><<<512, 256, 0, stream>>>(gate, weights, up);
-    pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, scratch, tokens, 2048);
+    if (x) {
+        pack_activation_tiles<<<tokens, 256, 0, stream>>>(x, scratch, tokens, 2048);
+    }
     gate.data = weights;
     gate.type = 30;
     dense_bf16_wmma_128x128<30, 4, true, true, 128, false, true>
