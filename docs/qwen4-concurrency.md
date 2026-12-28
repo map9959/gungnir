@@ -68,3 +68,26 @@ Normalize the 1,545-commit, 236-cycle control to 220.33 tok/s
 The best estimate at the measured average row cost gains under 1%.
 Keep all four proposals. Reconsider if a discarded row also avoids
 enough dense traffic or a better signal predicts more misses.
+
+## Cache policy for streamed gate/up
+
+With 618 MB of raw fetches and 6.94 ms per width-eight cycle, test
+non-temporal reads of Q4_K and Q5_K headers and paired Q4_K payload
+words. Leave activations and the Q5_K plane words cached. In the
+two adjacent gate/up kernels, gfx1151 disassembly confirmed `slc dlc`
+on 72 global loads. The candidate passed 43/43 CTests and the
+300-token oracle with zero top-k KL and maximum error.
+
+Repeat the native probe above against `0325986` with the default
+host waits in both builds. All IDs and counts matched, including
+1,315 committed tokens per 196-cycle repetition.
+
+| Leg | Warm ms/cycle, reps 1 / 2 | Warm tok/s, reps 1 / 2 |
+|---|---:|---:|
+| A1 | 29.501 / 29.547 | 227.42 / 227.07 |
+| B1 | 30.496 / 30.497 | 220.00 / 220.00 |
+| B2 | 30.509 / 30.510 | 219.91 / 219.91 |
+| A2 | 29.553 / 29.524 | 227.02 / 227.25 |
+
+**Reject the hints.** Warm median latency rose from 29.535 to
+30.503 ms/cycle. Both pairs regressed, so skip HTTP qualification.
