@@ -445,3 +445,31 @@ IDs, per-slot counts and 1,315 commits per 196 cycles.
 **Reject both variants.** The restricted version cost 0.047 ms
 in the first pair and saved 0.016 ms in the second. Warm median
 latency rose from 29.491 to 29.505 ms per cycle.
+
+## Read the normalized residual before the wide HC barrier
+
+In 36 width-eight cycles the 2,916 HC up projections took 1.152
+ms/cycle with 101.01 raw MB of fetches. At `bef330f` the four
+coalesced FP32 residual loads followed the barrier. Each wave
+consumes one row at this width. Starting those reads before the
+sigmoid could save 0.041 ms/cycle if it hid 0.5 µs per projection.
+
+Moving the loads in source left all four after the barrier in
+disassembly (213 VGPRs). With a compiler scheduling barrier and
+explicit register inputs the loads preceded the first exponential
+and the barrier (212 VGPRs, no scratch). Only time this second
+version. All 43 CTests passed and 300 oracle tokens matched with
+zero top-k KL and maximum error. All 12 fixed 196-cycle repetitions
+reproduced the reference IDs, 784 per-slot counts and 1,315 commits.
+Discard repetition zero in each process. A1 read 48.69 MB during
+that repetition. All eight warm repetitions had zero storage reads
+and major faults.
+
+| Native ms/cycle against `bef330f` | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Warm repetition 1 | 29.4723 | 29.4945 | 29.5417 | 29.5336 |
+| Warm repetition 2 | 29.5358 | 29.5310 | 29.5326 | 29.5276 |
+
+**Reject the prefetch.** The paired means cost an additional
+8.7 and 6.6 µs per cycle. Warm median latency was effectively
+unchanged at 29.5306 vs 29.5318 ms. Skip HTTP qualification.
