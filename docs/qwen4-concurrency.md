@@ -185,6 +185,26 @@ overall), consistent with the fixed native timing. The two table
 groups lost 0.43% and 0.30%. Essay ranges overlap (217.24–222.16
 vs 216.01–226.59 tok/s); even the fastest window missed 230.
 
+### Integrated span reservation (`bef330f`)
+
+Check the merged engine after the [dense verification overlap](qwen4-comparison.md#dense-verification-overlap-0738177).
+All 156 source, test, benchmark and build configuration files matched
+the commit. All 43 CTests, both prefix replays and the six paired
+prefill bounds passed. The 716 frozen tokens matched with zero top-k
+KL and maximum error. All 73 logit rows were finite and exact, and
+all 1,168 continuation IDs matched. Eager and deferred MTP handoffs
+at 2,051, 2,052, 2,053 and 4,096 prompt rows reproduced the same
+64 outputs, pass counts and proposal counts after three draft blocks.
+
+The four-slot scheduler passed stalled-reader, cancellation and
+reuse checks. In three 196-cycle repetitions at width eight, all
+output IDs and all 784 per-slot commit counts per repetition matched
+the isolated A1 control. Each repetition committed 1,315 tokens.
+Including the seed, the four streams had 336, 325, 329 and 329
+tokens, consistent with the individual commit counts. The single
+fixed HTTP smoke window checks serving only. Measure changing essays
+separately against `0738177` for the integrated throughput result.
+
 ## Reduce three or four expert consumers together
 
 The two 32-row routed down kernels took 4.01 ms per eight-row cycle
