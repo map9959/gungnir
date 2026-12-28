@@ -368,3 +368,52 @@ request. Neither prefill nor decode recorded major faults.
 Each prompt improved in both pairs on both measures. HTTP time
 fell 1.00%, saving 12.1 ms per request. This test predates the
 extended packed Q8 reader and measures the encoder in isolation.
+
+## Prompt-final greedy selection
+
+The 53- and 97-row traces each spend 1.84 ms reading the entire
+417 MB Q6_K output head for the first token. With 211 MB raw fetch
+in the 97-row trace, this is close to the bandwidth ceiling. For
+greedy generation with no need for full logits, test the exact
+three-bit screen used for verification. Saving 0.7 ms per prompt
+would save 97 ms summed over the streaming panel. Preserve dense
+exports, contextual proposals and reusable checkpoints.
+
+Against `0325986`, the initial trial passed 43/43 CTests and the
+300-token oracle, with zero top-k KL and maximum error. All 26
+exported dense rows and 416 continuation IDs matched in every leg.
+The short shelf-record probe gave these mean warm prefill times
+in milliseconds:
+
+| Input rows | A1 | B1 | B2 | A2 | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|
+| 5 | 41.33 | 41.63 | 41.65 | 41.27 | 0/3 |
+| 16–64 | 66.99 | 66.03 | 66.03 | 66.86 | 30/30 |
+| 65–128 | 100.51 | 99.47 | 99.30 | 100.24 | 15/15 |
+| 129–512 | 150.07 | 149.03 | 148.72 | 149.71 | 29/30 |
+
+Leave inputs shorter than 16 on the original dense path. Screening
+cost depends on the number of candidate rows requiring exact rescoring.
+
+**Keep the guarded screen.** `cba2c81` passed all 43 CTests,
+prefix replay, paired bounds with and without MTP and 716 frozen
+oracle tokens with zero top-k KL and maximum error. Compare the
+first callback with the dense winner at 4, 5, 15, 16, 17, 53, 97,
+255 and 256 rows. All 52 short and packed-boundary dense rows were
+finite and matched, along with 832 continuation IDs.
+
+Repeat the streaming ABBA against `0325986`. All 552 streams
+matched the frozen text, natural stop and usage. Each leg used
+83,408 input and 2,872 output tokens, with 512 passes and 3,135
+proposals. Counts matched per request. No major decode faults.
+
+| Summed HTTP seconds | A1 | B1 | B2 | A2 | B faster in both pairs |
+|---|---:|---:|---:|---:|---:|
+| First text | 34.884 | 34.800 | 34.829 | 34.975 | 103/138 |
+| Completion | 50.149 | 50.041 | 50.118 | 50.316 | 103/138 |
+
+Mean time to first text fell 34.929→34.814 s (−0.33%). The 73
+prompts through 64 tokens contributed 69.5 ms of the 115.3 ms
+saving. All 73 improved by mean and 65 improved in both pairs.
+Mean completion fell 50.232→50.080 s. This comparison changes only
+the prompt head; it keeps predictor setup before the callback.

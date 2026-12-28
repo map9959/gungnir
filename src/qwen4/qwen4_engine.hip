@@ -3333,8 +3333,9 @@ struct Qwen4Engine::Impl {
                        int             base_pos,
                        int             n_tokens,
                        bool            want_logits,
-                       int             slot     = 0,
-                       bool            fill_mtp = false) {
+                       int             slot      = 0,
+                       bool            fill_mtp  = false,
+                       bool            seed_only = false) {
         auto & states = slots[slot].states;
         if (use_decode_prefill(base_pos, n_tokens)) {
             decode_batch(tokens, base_pos, n_tokens, want_logits, true, slot);
@@ -3428,7 +3429,7 @@ struct Qwen4Engine::Impl {
             ctrl.tokens = 1;
             hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl=1");
             run_hc_mix_decode(output_hc_norm, output_hc_down, output_hc_up, false, false, 1);
-            target_head(1);
+            target_head(1, seed_only);
         }
     }
 
@@ -4476,7 +4477,8 @@ struct Qwen4Engine::Impl {
                             int *                        last_row_out = nullptr,
                             bool                         fill_draft   = false,
                             const std::string &          session      = {},
-                            int *                        cached       = nullptr) {
+                            int *                        cached       = nullptr,
+                            bool                         greedy       = false) {
         reset();
         const int n = int(prompt.size());
         if (n <= 0 || n >= cfg.capacity) {
@@ -4524,9 +4526,12 @@ struct Qwen4Engine::Impl {
             checkpoint.session = session;
             return snapshot.seed;
         }
+        // The compact screen preserves the winner but reuses the logits
+        // buffer. Exports, checkpoints and contextual proposals need it.
+        const bool seed_only = greedy && n >= 16 && !eligible && !d_draft_ids && screen.three_bit;
         for (int off = reused; off < n;) {
             const int cnt = off ? chunk_rows(n - off) : first;
-            prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp);
+            prefill_chunk(prompt.data() + off, off, cnt, (off + cnt == n), 0, fill_mtp, seed_only);
             if (fill_draft) {
                 const bool save_ring = eligible && off == 0 && warm;
                 const int  start     = draft_warm_start(cnt, n - off - cnt, save_ring);
@@ -5234,8 +5239,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     }
     const auto t0        = Clock::now();
     int        logit_row = 0;
-    int32_t    token =
-        impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row, use_block, session, &res.cached_tokens);
+    int32_t    token     = impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row, use_block, session,
+                                                  &res.cached_tokens, true);
     const auto t_first   = Clock::now();
     res.prefill_ms       = elapsed_ms(t0, t_first);
     res.ttft_ms          = res.prefill_ms;
