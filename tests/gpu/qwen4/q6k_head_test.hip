@@ -243,6 +243,41 @@ template <int T, bool Filter = false> void test_screen() {
     }
 }
 
+// Poison the scratch between steps. All live scores tie at zero, so
+// every omitted ID must disappear from both the maximum and softmax.
+void test_mtp_filter_gap() {
+    constexpr int   rows = 248320;
+    Buffer<uint8_t> bank(rows * kFilterStride);
+    Buffer<int8_t>  input(2048);
+    Buffer<float>   scales(64), scores(rows + 1), pv(kParts), ps(kParts), prob(1);
+    Buffer<int32_t> pi(kParts), ids(1);
+    check(hipMemset(bank.ptr, 0, rows * kFilterStride));
+    check(hipMemset(input.ptr, 0, 2048));
+    check(hipMemset(scales.ptr, 0, 64 * sizeof(float)));
+    std::vector<float> values(rows + 1);
+    for (int begin : { 98304, 147456, 0 }) {
+        const int end = begin == 98304 ? 147456 : begin ? 245760 : 0;
+        std::fill(values.begin(), values.end(), 100.f);
+        check(hipMemcpy(scores.ptr, values.data(), values.size() * sizeof(float), hipMemcpyHostToDevice));
+        check(mtp_filter_scores(bank.ptr, input.ptr, scales.ptr, scores.ptr, rows, begin, end, nullptr));
+        qwen4_argmax_stage1_kernel<true><<<kParts, 256>>>(scores.ptr, pv.ptr, pi.ptr, rows, nullptr, 0, ps.ptr);
+        qwen4_argmax_stage2_kernel<true><<<1, 256>>>(pv.ptr, pi.ptr, ids.ptr, kParts, ps.ptr, prob.ptr);
+        int   winner;
+        float p;
+        check(hipMemcpy(&winner, ids.ptr, sizeof(winner), hipMemcpyDeviceToHost));
+        check(hipMemcpy(&p, prob.ptr, sizeof(p), hipMemcpyDeviceToHost));
+        check(hipMemcpy(values.data(), scores.ptr, values.size() * sizeof(float), hipMemcpyDeviceToHost));
+        if (winner || !(std::abs(p * (rows - end + begin) - 1.f) < 1e-5f) || values.back() != 100.f) {
+            throw std::runtime_error("MTP filter winner, probability or guard");
+        }
+        for (int i = 0; i < rows; ++i) {
+            if (!std::isfinite(values[i]) || (i >= begin && i < end ? values[i] > -1e38f : values[i] != 0.f)) {
+                throw std::runtime_error("MTP filter gap boundary");
+            }
+        }
+    }
+}
+
 // Two equal scores in one thread, with the smaller original ID visited last.
 void test_compact_order() {
     constexpr int        n = 257;
@@ -521,6 +556,7 @@ int main() {
     test_compact_union<true>();
     test_screen<8, true>();
     test_compact_order();
+    test_mtp_filter_gap();
     test_compact_union<true, 8>();
     run_correctness(19, 256);
     run_correctness(37, 256);
