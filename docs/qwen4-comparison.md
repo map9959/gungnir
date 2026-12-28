@@ -452,3 +452,22 @@ The captures establish different histories on this run only.
 The throughput targets still apply to the entire fixed panel.
 Repeat all four legs on the integrated build with diagnostics
 on warmup failure.
+
+### Fixed-work warmup failure at `15f2974`
+
+The merged recent-ID build passed 43 CTests, both checkpoint
+replays, six multi-prefill bounds, the oracle and continuation
+checks, and scheduler and width-eight parity. The first 56 fixed
+responses matched the reference deltas. All 10,578 passes plus
+18,038 acceptances accounted for the 28,616 decode tokens. The
+server recorded 4,751,360 bytes of decode reads and no major faults.
+
+**Exclude this comparison.** The first Loom warmup returned no
+answer. The post-failure status reproduced [the streaming warmup
+error](qwen4-latency.md#interrupted-streaming-comparison-at-1b1c573):
+registration changed from ready to failed, code 8, “model residency
+is waiting for capacity”. Both failures reported a peak retained
+allocation of 29,504,909,312 bytes against the 30,601,641,984-byte
+elastic pool limit. The peak sampled VRAM plus GTT here was
+28.68 GiB. The samples do not establish which allocation failed.
+Keep the budget and warmup unchanged for a fresh four-leg comparison.

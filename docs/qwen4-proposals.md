@@ -1620,3 +1620,18 @@ the estimated gains are 0.94% on the original tables and 1.80% on
 all eight. Test a bounded parser only after the strict rule declines.
 The replay used Q8 drafting without automatic handoff; measure the
 effect separately with six-bit draft FFNs and automatic handoff.
+
+The isolated implementation `25cbb57` on `dff1844` reuses the
+integer difference rule, limits formatted values to 12 digits
+and requires consistent thousands separators across columns.
+The plain rule still takes precedence. Variable precision, malformed
+groups or a partial row inconsistent with the prediction disable
+the formatted offer. The target still verifies every token.
+
+Optimized and sanitized C++ reproduced all 324 additional offers
+and the advancing replay exactly. In 50,000 random rounded series,
+including descending sequences, every interval contained the next
+value. The 46,153 complete offers all agreed with the generated
+reference. Mutated separators, incomplete rows, large values and
+guarded buffers passed. These are CPU checks; qualify the candidate
+against `dff1844` before considering adoption.
