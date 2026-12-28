@@ -204,3 +204,57 @@ Fibonacci and dates accounted for 16 extra table passes and 443 ms
 combined. The two Gungnir runs took the same number of passes on
 each code and table prompt. The priority queue used 495 vs 493
 proposals in 190 passes.
+
+## Dense verification overlap (`0738177`)
+
+Repeat the [fixed-work comparison](#fixed-work) in G/L/L/G order
+after the three retrieval changes and [overlap of layer zero with
+PLE reads](qwen4-proposals.md#overlap-solo-verification-with-ple-reads).
+All 156 source, test, benchmark and build configuration files matched
+`0738177`. The [integration checks](qwen4-proposals.md#integration-through-0738177)
+passed. All 224 timed HTTP requests had matching prompt lengths,
+512 outputs and 511 passes plus accepted proposals. Both Gungnir
+legs reproduced all 56 frozen continuations. Each leg used 3,489
+input and 28,672 output tokens.
+
+| Work | G1 tok/s | L1 | L2 | G2 | Pooled G / L | Change vs Loom | G faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Original 50 | 108.908 | 105.428 | 106.632 | 110.422 | 109.660 / 106.026 | +3.43% | 30/50 |
+| Original code | 129.529 | 133.531 | 134.745 | 131.019 | 130.270 / 134.135 | −2.88% | 1/5 |
+| Original tables | 192.140 | 203.188 | 202.361 | 192.324 | 192.232 / 202.774 | −5.20% | 0/5 |
+| Structured records | 160.920 | 164.208 | 164.408 | 165.119 | 162.993 / 164.308 | −0.80% | 3/5 |
+| Additional code | 147.685 | 147.680 | 148.474 | 148.964 | 148.322 / 148.076 | +0.17% | 1/3 |
+| Additional tables | 226.573 | 229.547 | 228.771 | 227.696 | 227.133 / 229.158 | −0.88% | 1/3 |
+| Additional six | 178.815 | 179.730 | 180.077 | 180.101 | 179.456 / 179.903 | −0.25% | 2/6 |
+| All 56 | 113.669 | 110.314 | 111.504 | 115.198 | 114.428 / 110.906 | +3.18% | 32/56 |
+
+**Both original-50 pairs beat Loom; neither reached 112 tok/s.**
+Gungnir used 20,092 passes against 21,410. At the same yield,
+reaching 112 requires saving 0.485 ms per pass. Excluding five
+non-Latin prose prompts gives 114.68 vs 112.40 tok/s. Pooling
+original and additional prompts by category gives 136.50 vs
+139.04 on code and 203.99 vs 211.92 on tables.
+
+Gungnir allocated 24.88 GiB at startup. Loom's peak sampled VRAM
+plus GTT was 29.33 GiB. Neither Gungnir leg had major decode
+faults. Decode storage reads differed (1,468 vs 99 MB), including
+126.28 vs 7.24 MB on code and 22.90 vs 8.68 MB on tables. The
+YAML request alone accounted for 27 of the 28 fewer passes in G2
+(199→172). The fixed panel measures the integrated build against
+Loom. Use the isolated paired trial for the contribution of PLE
+overlap.
+
+Apply the [per-prompt decomposition](#where-the-fixed-work-gaps-come-from)
+to the two original groups. Counts sum both legs. Time effects are
+per five-prompt run; draft and verify intervals use server counters.
+
+| Group | Passes G / L | Proposals G / L | G draft / verify ms per pass | Count effect, ms | Cost effect, ms | Gap, ms | Saving needed per pass, ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Code | 1,602 / 1,636 | 5,318 / 4,796 | 2.95 / 21.41 | −399 | +965 | +565 | 0.71 |
+| Tables | 944 / 914 | 5,040 / 4,958 | 3.16 / 24.85 | +406 | +285 | +691 | 1.46 |
+
+The interval tree cost 726 ms more at 195 vs 153 passes per run.
+The Rust parser saved 849 ms at 140 vs 204. Fibonacci and dates
+accounted for 16 extra passes and 405 ms together. All ten prompts
+repeated their respective pass counts in both engines. The priority
+queue was the only one to change Gungnir's proposal count (494→496).

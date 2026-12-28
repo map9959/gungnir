@@ -50,24 +50,24 @@ Track work individually under GUNG-557. Compare on the same device with
 the original model, FP16 KV and automatic drafting. The [first-text
 comparison at `2819403`](qwen4-latency.md#first-text-confirmation-in-original-order)
 includes encoder batching, prompt screening and early callback delivery.
-Code and tables use the [matched `187e2b8` run](qwen4-comparison.md#combined-draft-network-changes-187e2b8);
+Code and tables use the [matched `0738177` run](qwen4-comparison.md#dense-verification-overlap-0738177);
 four streams use the [changing essay comparison with span reservation](qwen4-concurrency.md#reserve-only-the-current-span-in-the-gdn-ring).
 
 | Task | Baseline | Goal |
 |---|---|---|
 | [GUNG-571: first text](qwen4-latency.md) | 32.534 vs 32.727 s across 138 identical answers | Complete: faster in all four pairs across both orders |
-| [GUNG-559: coding](qwen4-proposals.md) | 130.14 vs 134.46 tok/s | Repeatable parity on fixed work |
-| [GUNG-560: tables](qwen4-proposals.md) | 191.51 vs 203.53 tok/s | Repeatable parity on fixed work |
+| [GUNG-559: coding](qwen4-proposals.md) | 130.27 vs 134.14 tok/s | Repeatable parity on fixed work |
+| [GUNG-560: tables](qwen4-proposals.md) | 192.23 vs 202.77 tok/s | Repeatable parity on fixed work |
 | [GUNG-562: four streams](qwen4-concurrency.md) | 220.78 tok/s (216.01–226.59) | At least 230 tok/s mean on changing essays |
 
 Streaming completion on those same 138 requests took 47.90 vs
-47.11 s. The original 50 reached 108.48 vs 106.31 tok/s; the goal is 112.
+47.11 s. The original 50 reached 109.66 vs 106.03 tok/s; the goal is 112.
 [Complete answers at `73fea66`](qwen4-comparison.md#cold-chunk-merge-and-natural-stops-73fea66)
 took 100.81 vs 101.67 s on the frozen 200 and 48.84 vs 46.92 s on the 138
 identical answers. Preserve the [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
-### Changes awaiting a combined comparison
+### Retrieval, verification and scheduling changes
 
 `b69babb` includes [early callback delivery](qwen4-latency.md#integrated-streaming-checks-2819403),
 the [two draft network changes](qwen4-proposals.md#eight-row-q8-projections-in-the-draft-network)
