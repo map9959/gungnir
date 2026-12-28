@@ -41,3 +41,31 @@ The best break-even saving among rules that actually reused a block
 on the last four prompts was 7.85 ms per reuse (threshold 0.75).
 These are C++ CSV, tournament, Python calendar and book exchange
 histories. The estimates do not establish live code or table throughput.
+
+## Confidence before the MTP vote
+
+The [sensor trace](phase43.md#profile-a-sustained-wide-request) spent
+0.353 ms per pass in the 27 dispatches immediately before selector
+execution, including the MTP vote. Replay the same histories using
+the unassisted first mask when its top-16 probability exceeds a
+threshold. Otherwise average both logits as usual. Recompute every
+following mask from the resulting predecessor and advance by the
+accepted prefix plus one. Deduct 0.345 ms per omitted vote and charge
+0.040 ms per pass for a preliminary decision and readback. Keep KV
+updates in both cases. These are estimates, excluding MTP fallback.
+
+| Threshold | First six: change | Last four: votes skipped | Last four: passes | Last four: change |
+|---|---:|---:|---:|---:|
+| Always assist | — | 0 | 650 | — |
+| 0.99 | +0.08% | 161 | 650 | +0.18% |
+| 0.95 | +0.20% | 239 | 649 | +0.42% |
+| 0.90 | +0.06% | 285 | 649 | +0.49% |
+| 0.80 | −0.02% | 345 | 649 | +0.58% |
+| 0.50 | −1.21% | 516 | 659 | −0.49% |
+| Never assist | −3.74% | 672 | 674 | −1.66% |
+
+In the last row the simulation still charges the preliminary check
+and skips it only for the voting count at depth zero. The best
+threshold on the first six changed two decisions on the last four.
+The limited potential gain depends on an unmeasured extra host
+synchronization. Keep assistance enabled on the existing dense path.

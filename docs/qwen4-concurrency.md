@@ -28,3 +28,43 @@ fell, but mean warm latency rose from 29.53 to 30.39 ms/cycle.
 All legs committed the same 1,315 tokens per repetition. The native
 probe measures synchronous verification; the goal remains a mean
 of 230 tok/s over the standard changing HTTP essay windows.
+
+## Can an eight-row verifier skip expert work on uncertain proposals?
+
+In the width-eight native probe, profile three repetitions of 12
+cycles with the baseline waiting policy. Kernel trace and `FETCH_SIZE`
+agreed on 41,764 dispatch IDs, names and grids. Exclude the four-row
+predictor and prefill. Per cycle:
+
+| Projection | Device ms | Raw MB |
+|---|---:|---:|
+| Q4_K gate/up | 4.084 | 334.9 |
+| Q5_K gate/up | 2.860 | 283.2 |
+| Q6_K down | 2.315 | 241.8 |
+| Q5_K down | 1.692 | 137.2 |
+
+The [earlier pruning experiment](phase24-506.md) found a seven-row
+pass slower than eight. Consider retaining all dense work and masking
+only routed assignments belonging to discarded proposals. Price each
+removed row at one eighth of the 10.95 ms above (1.37 ms), or 1.90 ms
+using the higher [solo table cost](phase43.md#profile-a-sustained-wide-request).
+Both estimates ignore the cost of changing the routing and commit logic.
+Shared experts may still need to be read for retained rows.
+
+Replay the four 400-position lighthouse captures. Advance each slot
+by one plus a hit only when its proposal's lead over the best other
+chunk winner reaches the threshold. Stop at the first cursor ≥399.
+Normalize the 1,545-commit, 236-cycle control to 220.33 tok/s
+(29.71 ms/cycle). Use this cost per cycle less the per-row saving.
+
+| Minimum lead | Cycles | Commits | Removed | ms needed per removal for 230 | Modeled tok/s at 1.37 / 1.90 ms |
+|---|---:|---:|---:|---:|---:|
+| 0.5 | 242 | 1,557 | 104 | 4.05 | 220.91 / 222.65 |
+| 1 | 248 | 1,563 | 207 | 2.77 | 220.60 / 224.07 |
+| 1.5 | 250 | 1,562 | 282 | 2.26 | 221.82 / 226.63 |
+| 2 | 258 | 1,565 | 382 | 2.25 | 219.11 / 225.50 |
+| 3 | 271 | 1,571 | 537 | 2.28 | 214.72 / 223.41 |
+
+The best estimate at the measured average row cost gains under 1%.
+Keep all four proposals. Reconsider if a discarded row also avoids
+enough dense traffic or a better signal predicts more misses.
