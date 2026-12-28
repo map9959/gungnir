@@ -503,3 +503,27 @@ changed by only −0.09%, improving in both pairs on 59 requests.
 Retrieval saved 0.949 s to first text but took 0.011 s longer
 to finish. Measure the combined result directly: faster predictor
 setup reduces the amount of work moved past the callback.
+
+## Internal GDN state layout
+
+The 5,436-token trace (4,096 + 1,340) recorded 330 C16 scans
+taking 108.15 ms, 3.96 raw GB of fetches, 192 VGPRs and no
+scratch. At nine internal boundaries per layer each wave stores
+and reloads FP32 state with adjacent lanes 128 floats apart.
+Test storing each register across all 512 threads consecutively.
+Keep the original layout on entry and exit and preserve C16 cuts.
+
+Against `2819403`, the boundary test passed with aligned splits
+through 1,027 rows. The [operator replay](phase24-511.md#qualification)
+matched FP32 outputs, packed words, history and state for both
+convolution widths and gates at all 12 lengths. All 300 oracle
+tokens matched with zero top-k KL and maximum error.
+
+| Rows | A1 ms | B1 | B2 | A2 | Change |
+|---|---:|---:|---:|---:|---:|
+| 4,047 | 2.7425 | 2.8164 | 2.8173 | 2.8066 | +1.52% |
+| 4,096 | 2.8107 | 2.8524 | 2.8811 | 2.9164 | +0.11% |
+
+**Reject the layout.** Each leg timed 12 calls after warmup.
+Both pairs slowed at 4,047 rows and the direction reversed
+between pairs at 4,096. Skip HTTP qualification.
