@@ -290,3 +290,37 @@ versus roughly 1,010 ms needed at unchanged yield. This estimate
 excludes failed forecasts, predictor cache updates and any change
 in verification count. **Defer the rule** until an advancing replay
 shows a broader benefit.
+
+## Reserve GDN ring space before wide verification
+
+The [sensor trace](phase43.md#profile-a-sustained-wide-request) had
+66 commits at 60–80 µs each. Its 1,950 wide recurrences cost
+0.737 ms per eight-row block. After a partial acceptance the next
+commit can overflow the eight-row deferred ring, requiring 120
+blocks to read and rewrite 60 MiB of base state.
+
+Replay the ten [teacher histories](phase28.md#method) with assisted
+selection and no MTP fallback. Of 1,893 passes, 284 were wide and
+85 overflowed the ring. Flush before verification at five pending
+entries as usual, or earlier when the proposed block could overflow.
+This avoids all 85 overflows but adds 226 ordinary state writes
+(692→918) and 487 replayed rows (7,093→7,580). At 220 GB/s an
+ordinary write takes about 0.29 ms. Each avoided overflow must
+save at least 0.76 ms before charging replay.
+
+Compare against `04a775c` on the [16 native prompts](phase43.md#native-screen).
+The trial passed 43/43 CTests including mixed commit counts and
+300 oracle tokens with zero top-k KL and maximum error. All 8,192
+IDs per leg matched.
+
+| Native tok/s | A1 | B1 | B2 | A2 | Pooled A / B |
+|---|---:|---:|---:|---:|---:|
+| Code | 135.532 | 135.228 | 135.707 | 135.562 | 135.547 / 135.467 |
+| Tables | 202.341 | 202.269 | 201.489 | 201.837 | 202.088 / 201.878 |
+| Both | 162.331 | 162.090 | 162.182 | 162.190 | 162.261 / 162.136 |
+
+**Reject the reservation.** The priority queue request used 66,
+110, 111 and 111 DFlash2 blocks respectively. On the other 15
+requests, draft intervals (including deferred commits) fell by
+202 ms across two legs, but throughput fell 0.07%. Moving work
+from commit into verification did not save elapsed time.

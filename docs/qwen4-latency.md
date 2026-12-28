@@ -418,6 +418,13 @@ saving. All 73 improved by mean and 65 improved in both pairs.
 Mean completion fell 50.232→50.080 s. This comparison changes only
 the prompt head; it keeps predictor setup before the callback.
 
+After integrating the prompt screen with the batched encoder,
+`04a775c` passed 43/43 CTests, prefix replay with and without
+DFlash2, and all six paired prefill bounds checks. The 716 oracle
+tokens matched with zero top-k KL and maximum error. The 26 short,
+26 packed and 21 merged-boundary checks matched all 73 finite
+logit rows and 1,168 continuation IDs.
+
 ## Publish the first verified ID while preparing speculation
 
 In the 5,436-token trace, the first chunk's 14 MTP cache kernels
