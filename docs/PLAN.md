@@ -50,15 +50,15 @@ Track work individually under GUNG-557. Compare on the same device with
 the original model, FP16 KV and automatic drafting. The [first-text
 comparison at `2819403`](qwen4-latency.md#first-text-confirmation-in-original-order)
 includes encoder batching, prompt screening and early callback delivery.
-Code, tables and the original 50 use the [matched `ee52fac` run](qwen4-comparison.md#reverse-order-fixed-work-at-ee52fac);
+Code, tables and the original 50 use the [matched `93561b5` run](qwen4-comparison.md#fixed-work-with-six-bit-drafting-at-93561b5);
 four streams use the [integrated changing essay comparison](qwen4-concurrency.md#integrated-span-reservation-bef330f).
 
 | Task | Baseline | Goal |
 |---|---|---|
 | [GUNG-571: first text](qwen4-latency.md) | 32.534 vs 32.727 s across 138 identical answers | Complete: faster in all four pairs across both orders |
-| [GUNG-557: original 50](qwen4-comparison.md#reverse-order-fixed-work-at-ee52fac) | 111.36 vs 106.05 tok/s | At least 112 tok/s |
-| [GUNG-559: coding](qwen4-proposals.md) | 133.940 vs 133.948 tok/s; one pair each | Repeatable parity on fixed work |
-| [GUNG-560: tables](qwen4-proposals.md) | 193.40 vs 203.24 tok/s | Repeatable parity on fixed work |
+| [GUNG-557: original 50](qwen4-comparison.md#fixed-work-with-six-bit-drafting-at-93561b5) | 111.66 vs 105.81 tok/s | At least 112 tok/s |
+| [GUNG-559: coding](qwen4-proposals.md) | 134.750 vs 133.709 tok/s; ahead twice in one order | Repeatable parity on fixed work |
+| [GUNG-560: tables](qwen4-proposals.md) | 195.72 vs 203.08 tok/s | Repeatable parity on fixed work |
 | [GUNG-562: four streams](qwen4-concurrency.md) | 221.15 tok/s (216.91–225.56) | At least 230 tok/s mean on changing essays |
 
 [Streaming at `bef330f`](qwen4-latency.md#reverse-order-streaming-at-bef330f)

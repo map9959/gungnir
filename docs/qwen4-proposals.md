@@ -417,6 +417,14 @@ The 48 original requests with identical block and advance counts
 gained 0.07%. Check the interaction with six-bit drafting and
 recent-ID recovery before integration.
 
+`dff1844` combines the stricter forecast with `93561b5`. It passed
+43 CTests, the 300-token oracle with zero top-k KL and maximum error,
+47 exact sweeps, prefix and scheduler checks, and width-eight parity.
+All 200 frozen answers, stops and usage matched. Relative to `93561b5`,
+only request 47 changed counts: 122→123 passes, 288→290 proposals
+and 208→207 accepted. The 138 shared answers kept their counts.
+This single run checks correctness; use paired fixed work for timing.
+
 ### Formatted numbers in a repeated row
 
 On the same saved continuations, consider only starts where the

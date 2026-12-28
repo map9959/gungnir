@@ -529,3 +529,45 @@ Gungnir allocated 24.88 GiB at startup, with no major faults and
 VRAM plus GTT. Its process read 1,066 / 228 MB across the two client
 runs, including client warmup. Those totals cannot be attributed to
 individual requests. Check the next integrated build in the other order.
+
+## Fixed work with six-bit drafting at `93561b5`
+
+Repeat in G/L/L/G order with the same Loom preset and budget. Relative
+to `ee52fac`, only the [draft FFNs](qwen4-proposals.md#six-bit-weights-for-the-dflash2-feed-forward-layers)
+use lower precision. Target weights, FP16 KV and greedy verification
+are unchanged. This build predates the compact third-step rule.
+All 224 replies passed the fixed-work checks. Each engine reproduced
+its own visible text on every prompt. The six cross-engine matches
+and every common prefix length were unchanged from `ee52fac`. Only
+Gungnir request 15 varied in proposal counts between legs: 550 vs
+553 proposed, 305 vs 303 accepted and 206 vs 208 passes.
+
+| Decode tok/s | G1 | L1 | L2 | G2 | Pooled G / L | G faster both times |
+|---|---:|---:|---:|---:|---:|---:|
+| Original code | 135.597 | 133.799 | 133.619 | 133.913 | 134.750 / 133.709 | 2/5 |
+| Original tables | 196.357 | 204.214 | 201.955 | 195.092 | 195.722 / 203.078 | 0/5 |
+| Original 50 | 111.605 | 106.237 | 105.379 | 111.719 | 111.662 / 105.806 | 34/50 |
+| Additional code | 150.963 | 147.312 | 148.057 | 149.312 | 150.133 / 147.684 | 1/3 |
+| Additional tables | 230.732 | 230.080 | 229.255 | 230.120 | 230.426 / 229.667 | 2/3 |
+| All 56 | 116.453 | 111.100 | 110.274 | 116.501 | 116.477 / 110.685 | 37/56 |
+
+The original 50 beat Loom by 5.53%. Reaching 112 at 9,937 passes
+per run still requires 0.070 ms less per pass. Coding finished 253
+and 42 ms ahead. The priority queue saved 240 ms on average while
+the other four together lost 93 ms. All eight pooled at 140.134 vs
+138.628 tok/s, ahead twice. None of the eight visible continuations
+matched across engines. Check coding again in reverse order.
+
+The five tables lost 473 ms: [347 ms from counts and 126 ms from
+costs](#where-the-fixed-work-gaps-come-from). Fibonacci accounted for
+232 ms. All eight tables averaged 207.438 vs 212.295 tok/s. The four
+identical continuations averaged 228.619 vs 228.875 tok/s, one win each.
+
+Gungnir allocated 24.88 GiB, with no major faults. Timed decode read
+667 / 584 MB, including 0 / 78 MB on original code and 0 / 19 MB on
+original tables. Loom peaked at 29.33 GiB sampled VRAM plus GTT and
+read 840 / 764 MB including client warmup. Storage activity limits
+comparisons of small changes across runs. The [warmed comparison](qwen4-proposals.md#warmed-http-comparison-of-six-bit-draft-ffns)
+and [streamed completion](qwen4-proposals.md#six-bit-drafting-with-recent-id-recovery-and-packed-prefill)
+support retaining six-bit drafting. `f15bd14` combines it with
+compact third-step confidence for the reverse check.
