@@ -401,6 +401,40 @@ Each prompt improved in both pairs on both measures. HTTP time
 fell 1.00%, saving 12.1 ms per request. This test predates the
 extended packed Q8 reader and measures the encoder in isolation.
 
+### Full Q8 dots for DFlash2 prompt history
+
+The input and KV projections above took 46 ms at 5,436 rows
+before skipping overwritten groups and batching. Try two full
+integer WMMA operations per 32-code Q8 group in place of four
+partly filled ones. Apply the scales once per group. This changes
+FP32 rounding in the draft ring. Restrict it to complete 16-row
+groups in the prompt encoder. Keep partial tails, decode updates
+and target verification unchanged.
+
+Both projection shapes passed guard, finiteness, SNR (>120 dB)
+and peak-relative error (<2 × 10⁻⁶) checks at every multiple of
+16 rows through 128. At 128 rows the 10,240-input projection
+measured 134.93 dB and maximum absolute error 4.58 × 10⁻⁵;
+the 2,048-input projection measured 139.31 dB and 1.53 × 10⁻⁵.
+
+After one untimed retrieval panel, all four legs completed 20
+requests and 35 verification passes apiece.
+
+| Summed ms | A1 | B1 | B2 | A2 | B − A by pair |
+|---|---:|---:|---:|---:|---:|
+| Client completion | 22,796.6 | 22,758.0 | 22,758.5 | 22,766.1 | −38.6 / −7.6 |
+| Engine prefill | 21,528.9 | 21,544.4 | 21,542.3 | 21,497.7 | +15.5 / +44.6 |
+| Client minus prefill | 1,267.7 | 1,213.6 | 1,216.2 | 1,268.4 | −54.1 / −52.2 |
+
+Completion improved 0.10% overall. The longest five requests
+saved 4.0 ms in one pair and lost 8.4 ms in the other. With
+[early delivery](#integrated-streaming-checks-2819403), engine
+prefill waits for the seed event recorded before the prompt
+encoder. Subtracting prefill gives a saving of 2.66 ms per request
+on average, including decode and HTTP overhead. This difference
+does not isolate kernel time. Keep the trial separate pending
+per-request storage, proposal and timing checks.
+
 ## Prompt-final greedy selection
 
 The 53- and 97-row traces each spend 1.84 ms reading the entire
