@@ -47,14 +47,15 @@ docs/
 ## 3. Current Qwen4 tasks
 
 Track work individually under GUNG-557. Compare on the same device with
-the original model, FP16 KV and automatic drafting. The first-text
-measurement includes the [three prefill changes](qwen4-latency.md#matched-streaming-comparison).
+the original model, FP16 KV and automatic drafting. The [first-text
+comparison at `a47bc0f`](qwen4-latency.md#matched-streaming-after-the-packed-reader-a47bc0f)
+predates encoder batching, prompt screening and early callback delivery.
 Code and tables use the [matched `0325986` run](qwen4-comparison.md#fixed-work);
 four streams use the [changing essay comparison](phase43.md#gung-562-width-16-expert-locality).
 
 | Task | Baseline | Goal |
 |---|---|---|
-| [GUNG-571: first text](qwen4-latency.md) | 35.13 vs 32.73 s across 138 identical answers | Match or beat Loom in both streaming pairs |
+| [GUNG-571: first text](qwen4-latency.md) | 34.09 vs 32.83 s across 138 identical answers | Match or beat Loom in both streaming pairs |
 | [GUNG-559: coding](qwen4-proposals.md) | 127.54 vs 134.63 tok/s | Repeatable parity on fixed work |
 | [GUNG-560: tables](qwen4-proposals.md) | 188.23 vs 203.46 tok/s | Repeatable parity on fixed work |
 | [GUNG-562: four streams](qwen4-concurrency.md) | 220.33 tok/s | At least 230 tok/s mean on changing essays |

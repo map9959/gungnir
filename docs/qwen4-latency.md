@@ -331,6 +331,38 @@ prefill fell 14.704→14.535 s. Each of the ten improved on both
 measures in both pairs. The five longest prompts saved 20.9 ms
 each on average.
 
+## Matched streaming after the packed reader (`a47bc0f`)
+
+Repeat the [matched streaming comparison](#matched-streaming-comparison)
+with the cold merge, stop trimming, medium HC and router grids and
+extended packed Q8 reader. This build predates encoder batching,
+prompt screening and early callback delivery. It passed 43/43 CTests,
+both prefix modes, the six paired prefill bounds checks and 716
+oracle tokens with zero top-k KL and maximum error. The 26 short,
+26 packed and 21 merged-boundary checks reproduced all 73 finite
+logit rows and 1,168 continuation IDs.
+
+All 552 streams matched frozen text, stop and usage (83,408 inputs
+and 2,872 outputs per leg). Both Gungnir runs used 512 passes and
+2,678 proposals, with matching counts per request and zero major
+decode faults. Peak sampled VRAM plus GTT during Loom was 28.98 GiB.
+Times are summed client seconds across the same prompts.
+
+| Input tokens | n | First text G1 | L1 | L2 | G2 | Mean completion G / L | G first-text wins by mean / in both pairs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Through 64 | 73 | 5.732 | 5.734 | 5.745 | 5.761 | 8.908 / 9.124 | 54 / 33 |
+| 65–128 | 43 | 4.815 | 4.615 | 4.539 | 4.797 | 14.978 / 14.269 | 4 / 1 |
+| 129–2,047 | 2 | 0.287 | 0.244 | 0.247 | 0.281 | 0.769 / 0.720 | 0 / 0 |
+| Retrieval | 20 | 23.294 | 22.261 | 22.273 | 23.210 | 24.225 / 23.230 | 0 / 0 |
+| All | 138 | 34.128 | 32.853 | 32.804 | 34.049 | 48.879 / 47.343 | 58 / 34 |
+
+Mean first text was 34.089 vs 32.828 s (+3.84%). Gungnir trailed
+by 1.275 and 1.245 s in the two pairs. Retrieval accounted for
+0.986 s of the 1.260 s mean gap. Gungnir finished 64 answers faster
+by mean and 61 in both pairs. Verification took 12.905 and 12.520 s
+in the two Gungnir runs, while decode storage reads fell from
+47.9 to 0.8 MB.
+
 ## Batch complete groups in the draft encoder
 
 The 5,436-row trace above used 24.52 ms and 1.01 raw GB for
