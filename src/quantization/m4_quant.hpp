@@ -65,6 +65,9 @@ void project(Matrix               w,
 // also accept up to 128 tokens in full groups of 16 with 16-byte aligned q.
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
 
+// DFlash2 prompt groups only; accumulates full 32-code dots before scaling.
+void project_encoder(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
+
 // Eight Q8 shared projections plus rank-ordered routed outputs [8,8,2048].
 void shared_down_eight(Matrix         w,
                        const int8_t * q,

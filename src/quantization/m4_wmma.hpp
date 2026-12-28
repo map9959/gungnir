@@ -294,6 +294,50 @@ __device__ __forceinline__ int dense_word(int word, int plane, int half) {
     return half == plane ? word : peer;
 }
 
+// Prompt encoder only. Unlike the target, scale the full integer dot
+// once per Q8_0 group. Its four sublane contributions share both scales.
+template <int Groups>
+__global__ __launch_bounds__(256) void wmma_encoder(Matrix w, const int8_t * x, const float * dx, float * y) {
+    const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    const int col = lane % 16, plane = lane / 16;
+    const int row = blockIdx.y * 16 + col, first = blockIdx.x * 16;
+    float     acc[8] = {};
+#pragma unroll 1
+    for (int g = wave; g < Groups; g += 8) {
+        uint16_t     dh;
+        const WmmaI4 weight = dense_half<Groups>(w, row, g, plane, dh);
+        const int    ix     = (first + col) * Groups + g;
+        const WmmaI4 input  = reinterpret_cast<const WmmaI4 *>(x)[2 * ix + plane];
+        const float  sx = dx[ix], dw = __half2float(__ushort_as_half(dh));
+        WmmaI8       dot = {};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            WmmaI4 a, b;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                a[j] = dense_word(weight[j], plane, h);
+                b[j] = dense_word(input[j], plane, h);
+            }
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b, true, a, dot, false);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] += (dw * __shfl(sx, 2 * i + plane, 32)) * float(dot[i]);
+        }
+    }
+    __shared__ float partial[8][8][32];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        partial[wave][i][lane] = acc[i];
+    }
+    __syncthreads();
+    const float a                                = partial[0][wave][lane] + partial[4][wave][lane];
+    const float b                                = partial[1][wave][lane] + partial[5][wave][lane];
+    const float c                                = partial[2][wave][lane] + partial[6][wave][lane];
+    const float d                                = partial[3][wave][lane] + partial[7][wave][lane];
+    y[(first + 2 * wave + plane) * w.rows + row] = (a + c) + (b + d);
+}
+
 // Exactly eight tokens and complete output tiles. Pack two independent
 // eight-code dots into the low/high token rows of each integer WMMA.
 // Fixed sizes guarantee eight-byte activation alignment at dispatch.
