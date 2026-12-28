@@ -852,3 +852,37 @@ pair's 103.5 ms HTTP difference. The second pair saved 1.8 ms in
 prefill and 5.9 ms in completion across 20 prompts. The five
 longest prompts together took 20.8 and 3.3 ms longer in the two
 pairs. Repeat after a full warmup before deciding.
+
+## Short Q8 projections with 2,048 input channels
+
+At 53 prompt rows, the Q8 projections with 2,048 inputs and 512
+outputs (shared gate/up and attention K/V) took 3.172 ms across
+100 calls, with 66.57 raw MB fetched. Another 30 calls for GDN
+beta/alpha took 0.814 ms and 5.35 raw MB. Extend the [register
+exchange](#short-q8-projections) to this input width through 64
+rows. Keep longer prompts and wider projections unchanged.
+
+The candidate passed 43/43 CTests including the 2,048-channel
+comparison against 64×64 WMMA. Both prefix replays, six paired
+prefill bounds, 716 oracle tokens with zero top-k KL and maximum
+error, 73 finite exact logit rows and 1,168 continuation IDs
+passed. Compare against `187e2b8` at 26 prompt lengths with
+three warm measurements at each length:
+
+| Rows | A1 ms | B1 ms | B2 ms | A2 ms | Mean prefill change |
+|---|---:|---:|---:|---:|---:|
+| 5–64 | 63.423 | 62.350 | 62.316 | 63.335 | −1.65% |
+| 65–128 (control) | 90.668 | 90.877 | 90.774 | 90.493 | +0.27% |
+| 129–512 (control) | 147.586 | 147.758 | 147.658 | 147.400 | +0.15% |
+
+All 33 affected measurements improved in both pairs. Mean savings
+at the 11 affected lengths ranged from 0.88 to 1.23 ms per request.
+
+**Exclude the first streaming comparison from qualification.** All
+552 responses reproduced content, stop and usage. Every leg used
+83,408 input tokens, 2,872 outputs, 512 passes and 2,678 proposals
+with 2,257 accepted. All per-request counts agreed. No major faults.
+A1 read 33.85 MB during prefill and 19.71 MB in decode, the other
+legs zero. On the 73 affected prompts (33–57 inputs), the second
+pair saved 71.4 ms to first text (−1.30%) and 87.7 ms to completion
+(−1.01%). Repeat the full sequence with an untimed panel first.
