@@ -988,3 +988,55 @@ prompts below 3,840 rows improved in both pairs on both client
 metrics. The ten longer controls changed by −0.03% on each.
 Across all 138 prompts, first text fell from 32.714 to 32.612 s
 and completion from 48.151 to 47.996 s.
+
+## Short FP32 GDN scan
+
+At 53 rows, 30 short GDN scans took 3.91 ms with 57.74 MB of
+raw fetches, 96 VGPRs and 16,512 bytes of LDS per block. Each
+wave performs two 32-lane sums per column for eight columns at
+every token. Use the ordered lane permutations from decode for
+both sums, preserving all five XOR steps and the 64-row boundary.
+
+Compare the two libraries on the same random inputs and initial
+state at 15 lengths from 1 to 64, convolution widths three and
+four and both gate settings. All 60 comparisons matched for
+history, final state, packed results and FP32 outputs. Time 100
+calls per leg with HIP events after warmup. Mean milliseconds
+per call across the four configurations:
+
+| Rows | A1 | B1 | B2 | A2 | Change |
+|---|---:|---:|---:|---:|---:|
+| 5 | 0.0280 | 0.0242 | 0.0244 | 0.0281 | −13.38% |
+| 32 | 0.1010 | 0.0781 | 0.0804 | 0.1048 | −23.04% |
+| 53 | 0.1586 | 0.1265 | 0.1298 | 0.1631 | −20.36% |
+| 64 | 0.1892 | 0.1504 | 0.1523 | 0.1934 | −20.90% |
+
+In the shelf-record replay against `2819403`, all 26 logit rows
+were finite and exact and all 416 continuation IDs matched per
+leg. Mean prefill through 64 rows took 63.599 / 62.749 / 62.662 /
+63.614 ms (−1.42%). Of 33 warm samples, 30 improved in both pairs.
+At 53 rows prefill fell from 72.30 to 71.05 ms. The 65–128 and
+129–512 controls moved −0.002% and −0.11%.
+
+The timed implementation passed 43/43 CTests, both prefix replays,
+six paired prefill bounds, 716 oracle tokens with zero top-k KL
+and maximum error, 73 finite logit rows and 1,168 continuation IDs.
+All 552 timed streams matched frozen content, stops and usage.
+Each leg reproduced 83,408 prompt tokens, 2,872 outputs, 512 passes,
+2,678 proposals and 2,257 accepted. Counts matched per request.
+No storage reads or major faults. For the 73 affected prompts
+(33–64 rows):
+
+| Metric | A1 s | B1 s | B2 s | A2 s | Change | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| Server prefill | 5.380 | 5.296 | 5.300 | 5.370 | −1.43% | 70/73 |
+| First text | 5.516 | 5.432 | 5.441 | 5.506 | −1.36% | 64/73 |
+| Completion | 8.659 | 8.550 | 8.598 | 8.638 | −0.86% | 55/73 |
+
+The other 65 prompts took 0.02% longer to first text and 0.04%
+longer to finish. Across all 138, first text fell from 32.697 to
+32.626 s and completion from 48.123 to 48.066 s.
+
+**Keep the shared reduction (`9e0fdba`).** After moving it to
+`gdn_wave.hpp`, gfx1151 instruction encodings matched the timed
+scan and all four `2819403` decode recurrence specializations.

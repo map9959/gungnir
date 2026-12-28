@@ -1,3 +1,4 @@
+#include "gdn_wave.hpp"
 #include "prefill_gdn.hpp"
 
 #include <hip/hip_fp16.h>
@@ -259,7 +260,7 @@ __global__ __launch_bounds__(256) void scan_head_tiled(GDNConfig     c,
                 for (int j = 0; j < 4; ++j) {
                     pred = fmaf(s[col][j], kv[j], pred);
                 }
-                pred              = sum32(pred);
+                pred              = gdn_wave_sum(pred);
                 const float delta = (vp[col] - g * pred) * b;
                 float       res   = 0.f;
 #pragma unroll
@@ -267,7 +268,7 @@ __global__ __launch_bounds__(256) void scan_head_tiled(GDNConfig     c,
                     s[col][j] = fmaf(g, s[col][j], kv[j] * delta);
                     res       = fmaf(s[col][j], qv[j], res);
                 }
-                res = sum32(res);
+                res = gdn_wave_sum(res);
                 if (!lane) {
                     rp[col] = res * scale;
                 }

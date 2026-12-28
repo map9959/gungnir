@@ -105,6 +105,10 @@ separately.
 for dense attention. Retrieval completion fell 0.73% against `187e2b8`,
 with 18 of 20 requests faster in both pairs and all 80 replies matching.
 
+`9e0fdba` uses the [decode wave reduction in the short GDN scan](qwen4-latency.md#short-fp32-gdn-scan).
+Against `2819403`, the 73 affected requests improved 1.36% to first
+text and 0.86% to completion. All 552 measured streams matched.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)

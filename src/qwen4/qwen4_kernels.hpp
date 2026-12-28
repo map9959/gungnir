@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backend.hpp"
+#include "gdn_wave.hpp"
 #include "m4_quant.hpp"
 #include "prefill_wmma.hpp"
 
@@ -4453,16 +4454,6 @@ __global__ __launch_bounds__(128) void grouped_projection(Matrix               w
             project_row(&groups->entries[task / rows], task % rows);
         }
     }
-}
-
-// Same XOR partners as q4_wave_sum (16, 8, 4, 2, 1). Keep the exact tree
-// while moving the recurrence dots off the LDS permute path.
-__device__ __forceinline__ float gdn_wave_sum(float x) {
-    x += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
-    x += __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x), 0xfedcba98, 0x76543210, false, false));
-    x += __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x), 0x32107654, 0xba98fedc, false, false));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, false));
-    return x + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, false));
 }
 
 // Kernel 2: 0-spill float4-coalesced cooperative GDN Recurrence + RMSNorm + SIGMOID(z) gate + Q8_1 quantize!
