@@ -269,3 +269,31 @@ without displacing any hits gives 1,559 commits in 235 cycles.
 That allows 28.84 ms/cycle for 230 tok/s, below the 29.44 ms
 fixed printing press measurement. These are replay estimates;
 no HTTP comparison was run.
+
+## Joint MTP hidden normalization on identical histories
+
+The [earlier trial](phase9-norm.md) diverged on the printing press
+essay at token 154. Recheck the predictor on `bef330f` at fixed
+verification width eight. Replace the four independent hidden RMS
+reductions of 2,048 values with one over 8,192 for both BF16 prompt
+setup and Q8 proposals. Keep embedding normalization, the compact
+Q4_0 draft head and all target operations unchanged.
+
+The diagnostic passed 43/43 CTests and 300 oracle tokens with
+zero top-k KL and maximum error. Both essays reproduced all four
+401-token histories from the [compact head replay](#rescore-compact-mtp-candidates-at-width-eight).
+All anchors, target IDs and reachable bonus IDs agreed. The replay
+matched all 3,680 per-slot commit counts from 230 ordinary cycles
+per essay and arm. The intervening router packing and GDN span
+reservation changes are included in the joint build; compare
+proposal counts on the matched histories only.
+
+| Essay | Changed out of 1,600 | Hits recovered / displaced | Commits in 230 cycles, separate / joint | Replay commits per cycle, separate / joint |
+|---|---:|---:|---:|---:|
+| Printing press | 152 | 25 / 52 | 1,541 / 1,537 | 6.705 / 6.688 |
+| Lighthouse | 170 | 37 / 46 | 1,488 / 1,471 | 6.498 / 6.417 |
+
+**Keep separate normalization.** Advancing until the first cursor
+reached 399 gave 1,545 commits in 231 cycles and 1,553 in 242 with
+joint RMS. Yield fell 0.25% and 1.24% even before accounting for
+the repeated hidden reads. Skip HTTP timing.
