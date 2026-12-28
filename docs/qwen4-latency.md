@@ -464,3 +464,31 @@ changed by only −0.09%, improving in both pairs on 59 requests.
 Retrieval saved 0.949 s to first text but took 0.011 s longer
 to finish. Measure the combined result directly: faster predictor
 setup reduces the amount of work moved past the callback.
+
+## Keep packed HC output on layers without draft taps
+
+At 4,096 rows, the trace has 40 separate activation transposes
+before the wide input projections (3.68 ms, 336 raw MB). The draft
+network reads row-major features at five layers. Use the existing
+direct K32 stores on the other eligible GDN layers instead of
+disabling them for the entire prompt. Saving 23 transposes at
+the mean cost would recover 2.1 ms before producer effects. Keep
+attention, the five taps and the initial unnormalized layers on
+their existing paths.
+
+**Keep the direct stores.** Against `2819403`, 43/43 CTests, both
+prefix replays, six paired bounds and all 716 frozen tokens passed
+with zero top-k KL and maximum error. All 73 finite logit rows and
+1,168 continuation IDs matched. The 80 retrieval responses matched
+content, stops and usage. Per leg: 35 passes, 113 proposals, 101
+accepted, zero major decode faults.
+
+| Retrieval, 20 requests | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Client HTTP completion, s | 23.666 | 23.626 | 23.620 | 23.681 |
+| Server prefill, s | 21.973 | 21.928 | 21.920 | 21.984 |
+
+Mean prefill fell 54.6 ms (−0.25%) and completion fell 49.7 ms
+(−0.21%). Completion improved on 16 requests by mean and 15 in
+both pairs. The gain is small but requires only reusing the tap
+condition at dispatch.
