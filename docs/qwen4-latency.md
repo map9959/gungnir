@@ -786,6 +786,27 @@ to eight with padding. At 2,048 rows padding saved 0.181 ms per
 call against XOR. Measure retrieval over HTTP against each trial's
 own control before selecting a layout.
 
+### Retrieval with XOR indexing
+
+Against `2819403`, the XOR candidate passed 43/43 CTests, both
+prefix replays and all six paired prefill bounds. All 716 frozen
+tokens matched with zero top-k KL and maximum error. All 73 finite
+logit rows and 1,168 continuation IDs matched.
+
+| Retrieval, 20 requests | A1 s | B1 s | B2 s | A2 s | Change |
+|---|---:|---:|---:|---:|---:|
+| Server prefill | 22.106 | 22.000 | 21.966 | 22.127 | −0.60% |
+| HTTP completion | 23.810 | 23.701 | 23.670 | 23.833 | −0.57% |
+
+All 80 replies matched frozen content, stops and usage. Per leg,
+75,708 inputs, 140 outputs, 35 passes and 113 proposals with 101
+accepted. Counts matched per request. No storage reads or major
+faults. Completion improved by 135.5 ms per panel, or 6.78 ms
+per request. All 20 improved by mean and 19 in both pairs. At
+5,434 inputs one request took 12.4 ms longer in the first pair
+and 19.7 ms less in the second. Each group of five at about
+2,135, 3,235, 4,335 and 5,435 inputs improved in both pairs.
+
 ## Contiguous stores for routed down projections
 
 At 4,096 rows the 16 Q5_K and 24 Q6_K down projections took
