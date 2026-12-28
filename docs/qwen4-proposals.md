@@ -318,6 +318,43 @@ forecast, advances by the accepted prefix plus one and moves one
 token when no forecast is available. A live neural draft can step
 over those starts. Check actual pass counts before using the rule.
 
+### Native trial and stricter forecast
+
+The diagnostic build on `bef330f` passed 43 CTests and all 300
+oracle tokens with zero top-k KL and maximum error. Each leg of
+the [native comparison](phase43.md#native-screen) matched all
+8,192 IDs. The two candidate legs agreed on every forecast count.
+The control uses the automatic predictor. No code request took
+a forecast.
+
+| Tables | Forecasts | All seven right | Accepted / proposed | Passes A / B | Mean draft ms A / B | Pooled tok/s A / B |
+|---|---:|---:|---:|---:|---:|---:|
+| Original | 41 | 36 | 266 / 287 | 472 / 474 | 1,499 / 1,377 | 192.39 / 193.48 |
+| Additional | 51 | 47 | 338 / 357 | 222 / 224 | 672 / 528 | 227.59 / 230.28 |
+
+The conversion and amortization tables each took an extra pass
+and slowed down in both pairs. Squares and cubes alone saved
+80 and 57 ms. The extra verification work matters: a miss in
+a wide block can cost more than several saved drafts. Reject
+the permissive rule. Try five matching differences or periodic
+repeats, dropping cross-column copies. Use bounded views of
+committed output. On the same archived starts, this reduced
+imperfect forecasts from 52 to one on original tables and from
+36 to seven on additions. This is development data; remeasure
+actual verification counts and end-to-end times.
+
+| Stricter rule | Offers | All seven right | Fewer than four right |
+|---|---:|---:|---:|
+| Original tables | 277 | 276 | 0 |
+| Additional tables | 402 | 395 | 4 |
+| Code | 0 | 0 | 0 |
+
+This rule requires five equal values or differences up to order
+four, five matches for a period of at most ten, or four confirmations
+of an additive recurrence. It considers at most 32 fields per row.
+The C++17 implementation reproduced these counts under ASan and UBSan
+and passed 50,000 randomized boundary cases.
+
 ## Reserve GDN ring space before wide verification
 
 The [sensor trace](phase43.md#profile-a-sustained-wide-request) had
