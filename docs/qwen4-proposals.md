@@ -381,6 +381,36 @@ The sensor CSV needed 67 passes instead of 66 but cut drafting
 by 120 ms and finished 78 and 81 ms sooner. Check all 56 prompts
 over HTTP after warming both builds before adopting the rule.
 
+### Formatted numbers in a repeated row
+
+On the same saved continuations, consider only starts where the
+stricter forecast declines. Require at least five successive rows
+with matching literal tokens and fixed decimal precision in each
+column. Parse grouped integers as single values and use the same
+finite differences as above. For a decimal progression, use the
+displayed integers in units of the last decimal place. Each pair
+of values `a`, `b` separated by `n` rows constrains the step to
+`[(b-a-1)/n, (b-a+1)/n]` if the values were rounded to nearest.
+Intersect these intervals, project the next value from every row,
+and stop before the first digit on which possible values disagree.
+Require seven tokens without crossing into the next row.
+
+In the first replay the conversion table gained 101 offers, all
+correct. The additional powers table gained 213, of which seven
+missed the same comma when a column first reached 1,000. Check
+for consistent grouping across all columns instead. This gave
+223 additional correct offers on powers and the same 101 on
+conversion, with no other new offers on the 16 histories.
+Optimized and sanitized C++ agreed, including 50,000 randomized
+checks that the interval contained the next rounded value.
+
+The grouping change was informed by the observed miss. The starts
+overlap and the results are exploratory. Even picking successful
+disjoint starts with hindsight, the total on conversion rose from
+10 to 19 and on powers from 5 to 37. Only conversion is in the
+original five tables. Check the effect on advancing passes before
+adding any parser to the engine.
+
 ## Reserve GDN ring space before wide verification
 
 The [sensor trace](phase43.md#profile-a-sustained-wide-request) had
