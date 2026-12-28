@@ -602,6 +602,42 @@ with the latest prefill and decode changes in reverse order. At
 unchanged essay yield the 230 tok/s goal still requires 3.84% less
 time per cycle.
 
+### Reverse-order check of dense-only capacities
+
+Compare `ee52fac` (A) and `7b47acc` (B) in B/A/A/B order. The
+candidate passed 43 CTests, 47 exact sweep rows, 104 prefill seeds,
+both prefix replays, eight prefill bounds and three width-eight
+repetitions. Both 300-token oracle checks had zero top-k KL and
+maximum error. Checkpoint restores at 2,048 and 2,304 capacity
+matched uncached generation after four-row speculation. The scheduler,
+swapped histories and mixed MTP checks passed with zero maximum AR KL.
+All 208 timed HTTP streams completed 400 tokens. Each essay delivered
+400 events and the fixed event counts matched across builds.
+
+| Mean overlap tok/s | Windows per build | B1 | A1 | A2 | B2 | A / B | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Changing essays | 10 | 221.52 | 221.22 | 221.66 | 219.26 | 221.44 / 220.39 | −0.48% |
+| Tables | 4 | 283.56 | 282.79 | 283.46 | 283.34 | 283.13 / 283.45 | +0.11% |
+| Code | 4 | 218.49 | 220.17 | 220.30 | 220.75 | 220.24 / 219.62 | −0.28% |
+| Additional tables | 4 | 310.59 | 307.37 | 309.57 | 310.08 | 308.47 / 310.33 | +0.60% |
+| Additional code | 4 | 245.05 | 245.43 | 245.52 | 247.08 | 245.48 / 246.06 | +0.24% |
+
+Across the 40 essay streams per build, A accepted 6,231 of 9,838
+proposals and B accepted 6,210 of 9,863. Each stream contributes
+399 decode tokens minus its accepted proposals to the slot step count.
+Summed server decode time rose from 289.757 to 290.547 slot-seconds.
+The 21 extra steps account for 0.625 s at A's rate. Time per step
+also rose slightly, from 29.783 to 29.800 ms. These durations include
+tails outside the common window. In the slower second pair B accepted
+41 fewer proposals; the timestamped prompts differ between legs.
+Additional tables reversed the earlier loss, taking 1,939 steps
+versus 1,946 with nearly equal time per step.
+
+**Leave the omission out of integration.** The earlier native gain
+did not produce a repeatable improvement on changing essays. Essay
+ranges were 216.33–224.41 and 213.37–225.51 tok/s. Mean first text
+took 207.79 and 206.78 ms. Neither build reached 230 tok/s.
+
 ## Reusing predictions after an MTP miss
 
 The [earlier lighthouse replay](phase24-506.md#replay-with-changing-cycle-starts)
