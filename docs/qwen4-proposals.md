@@ -840,6 +840,46 @@ the same pass and proposal counts. Repeat against `bef330f`
 after warming both builds, recording DFlash2 blocks, commits
 and verified proposals beyond the third.
 
+### Warmed comparison of the extra budget
+
+Run one full untimed panel per build, then A/B/B/A against
+`bef330f`. The same diagnostic server loaded each engine in turn.
+All 224 measured requests reproduced the saved content deltas,
+with 3,489 inputs and 28,672 outputs per leg. Decode read 0.25,
+2.15, 0.69 and 0 MB with no major faults. Of the 2.15 MB in B1,
+1.70 MB came from the German hydropower essay.
+
+| HTTP tok/s | A1 | B1 | B2 | A2 | Pooled A / B |
+|---|---:|---:|---:|---:|---:|
+| Original code | 131.453 | 132.854 | 132.770 | 131.505 | 131.479 / 132.812 |
+| Original tables | 192.814 | 192.750 | 192.745 | 192.730 | 192.772 / 192.747 |
+| Original 50 | 110.582 | 110.780 | 110.734 | 110.643 | 110.613 / 110.757 |
+| Additional code | 149.267 | 149.256 | 149.196 | 149.345 | 149.306 / 149.226 |
+| Additional tables | 227.642 | 227.690 | 227.643 | 227.778 | 227.710 / 227.666 |
+| All 56 | 115.362 | 115.555 | 115.507 | 115.426 | 115.394 / 115.531 |
+
+Ten prompts changed predictor usage. Across those prompts, DFlash2
+covered 2,418 committed positions in each control leg and 3,259
+and 3,297 in B. Total verification passes fell by 54 and 56.
+Across all 56, verification saved 651 ms on average, while drafting
+took an extra 316 ms. Client decode saved 414 and 176 ms.
+
+| Request | DFlash2 blocks A / B | DFlash2 commits A / B | Hits beyond three A / B | Total passes A / B |
+|---|---:|---:|---:|---:|
+| Priority queue | 136 / 172 | 355 / 510 | 29 / 67 | 189 / 173 |
+| Interval tree | 48 / 63 | 119 / 152 | 13 / 16 | 195 / 196 |
+| Games YAML | 171 / 171 | 510 / 510 | 99 / 99 | 172 / 172 |
+| Portuguese-English phrasebook | 112 / 182 | 301 / 510 | 38 / 75 | 195 / 183 |
+| Bread and leavening | 108 / 195 | 282 / 510 | 23 / 46 | 208 / 196 |
+
+Both pairs reproduced the counts in the table. Original code
+improved 1.01%, but the priority queue accounted for all 15 net
+passes saved per leg. All eight tables retained their pass and
+proposal counts. The original 50 gained 0.13%. Keep this rule
+isolated until checking per-request timing and its interaction
+with recent-ID recovery. Staying on DFlash2 longer reduces the
+number of positions where that recovery can help.
+
 ## Recover recent IDs during sequential MTP fallback
 
 After the [forced handoff](#measured-cost-of-switching-predictors-after-48-blocks),
