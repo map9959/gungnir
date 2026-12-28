@@ -1,8 +1,11 @@
-#include "dflash2_defaults.hpp"
 #include "qwen4_depth.hpp"
+
+#include "dflash2_defaults.hpp"
+#include "qwen4_forecast.hpp"
 
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 using gungnir::qwen4::DraftDepth;
 
@@ -60,9 +63,121 @@ static void test_mtp_gap() {
     }
 }
 
+static void check_forecasts() {
+    // Map digits, numeric punctuation and newlines to their model IDs. The remaining
+    // characters stand for arbitrary single-token field separators.
+    auto encode = [](const std::string & text) {
+        std::vector<int32_t> ids;
+        for (char c : text) {
+            ids.push_back(c == '\n'            ? 198 :
+                          c == ','             ? 11 :
+                          c == '.'             ? 13 :
+                          c >= '0' && c <= '9' ? 15 + c - '0' :
+                                                 int(c));
+        }
+        return ids;
+    };
+    using namespace gungnir::qwen4::forecast;
+    auto check = [&](const std::string & text, const std::string & expected, decltype(&propose) predict = propose) {
+        const auto want = encode(expected);
+        int32_t    got[9]{};
+        const bool ok = predict(encode(text), got + 1);
+        if (ok != !want.empty() || got[0] || got[8] ||
+            (ok && (want.size() != 7 || !std::equal(want.begin(), want.end(), got + 1)))) {
+            throw std::runtime_error("Qwen4 row forecast for " + text + " expected " + expected);
+        }
+    };
+    const std::string grouped = "\n|994|998|\n|995|1,000|\n|996|1,002|\n|997|1,004|\n|998|1,006|\n|999|1,008|\n";
+    check(grouped, "|1,000|", formatted);
+    check(grouped + "|1,000", "|1,010|", formatted);
+    check(grouped + "|1,000|1,010|", "\n|1,001", formatted);
+    check(grouped + "|1,000|1,011|", "", formatted);
+    check(grouped + "|1,001", "", formatted);
+    check(grouped + "|1,00|1,010|\n", "", formatted);
+    check(grouped + "|1000|1,010|\n", "", formatted);
+    check(grouped + "|1,000|1,01|\n", "", formatted);
+    check(grouped + "|1,000|1,010.0|\n", "", formatted);
+    check(grouped + "|1,000!1,010|\n", "", formatted);
+    check(grouped + "|1,000|1,010,000,000,000|\n", "", formatted);
+    const std::string decimals = "\n|0|0.00|\n|1|3.22|\n|2|6.44|\n|3|9.66|\n|4|12.87|\n|5|16.09|\n";
+    check(decimals, "|6|19.3", formatted);
+    check(decimals + "|", "", formatted);
+    check(decimals + "|6|19.31", "|\n|7|22", formatted);
+    check(decimals + "|6|19.31|", "\n|7|22.", formatted);
+    check(decimals + "|6|19.39|", "", formatted);
+    check(decimals + "|6|19.31!", "", formatted);
+    check(decimals + "|6|19.3.0|\n", "", formatted);
+    check(decimals + "|6|019.31|\n", "", formatted);
+    check(decimals + "|6|99.99|\n", "", formatted);
+    check(decimals, "|6|19.3");
+    check(grouped, "|1,000|");
+    std::string squares = "\n";
+    for (int i = 1; i <= 12; ++i) {
+        squares += "|" + std::to_string(i) + "|" + std::to_string(i * i) + "|\n";
+    }
+    check(squares, "|13|169");
+    const auto next = encode("|13|169|\n|14|196|\n");
+    for (int limit = 0; limit <= 16; ++limit) {
+        int32_t   ids[17]{};
+        const int depth    = propose_block(encode(squares), ids + 1, limit);
+        const int expected = limit < 7 ? 0 : limit < 11 ? 7 : limit < 15 ? 11 : 15;
+        if (depth != expected || ids[0] || ids[depth + 1] || !std::equal(ids + 1, ids + depth + 1, next.begin())) {
+            throw std::runtime_error("wide forecast length or content");
+        }
+    }
+    int32_t partial[15]{};
+    if (propose_block(encode(decimals), partial, 15) != 7 || propose_block(encode(squares + "|13|18"), partial, 15)) {
+        throw std::runtime_error("wide forecast ignored uncertain continuation");
+    }
+    const auto history = encode(squares);
+    for (int capture : { 7, 11, 15 }) {
+        for (int rem : { 7, 8, 11, 12, 15, 16, 512 }) {
+            for (int mtp : { 7, 8, 11, 12, 15, 16, 4096 }) {
+                for (int pos : { 0, 2035, 2036, 2039, 2040, 2048, 2051, 2052, 4095 }) {
+                    const int limit    = proposal_limit(capture, rem, mtp, 2051 - pos);
+                    int       expected = 0;
+                    for (int rows : { 8, 12, 16 }) {
+                        if (rows <= rem && rows <= mtp && rows <= capture + 1 && (rows == 8 || pos + rows < 2052)) {
+                            expected = rows - 1;
+                        }
+                    }
+                    if (propose_block(history, partial, limit) != expected) {
+                        throw std::runtime_error("forecast crossed a cache or sparse boundary");
+                    }
+                }
+            }
+        }
+    }
+    check(squares + "|13|16", "9|\n|14|");
+    check(squares + "|13|18", "");
+    check(squares + "|13|!", "");
+    check(squares + std::string(97, '|'), "");
+    check("\n|1|1|\n|2|4|\n|3|9|\n|4|16|\n", "");
+    check("\n|01|1|\n|02|1|\n|03|2|\n|04|3|\n|05|5|\n|06|8|\n", "|07|13|");
+    check("\n|1|A|\n|2|B|\n|3|A|\n|4|B|\n|5|A|\n|6|B|\n|7|A|\n", "|8|B|\n|");
+    check("\n|5|x|\n|4|x|\n|3|x|\n|2|x|\n|1|x|\n|0|x|\n", "");
+    std::string large = "\n";
+    for (int i = 1; i <= 20; ++i) {
+        large += "|" + std::to_string(1000000000000LL + i) + "|\n";
+    }
+    check(large, "");
+    // No wraparound when a partial row ends exactly at the field cap.
+    std::string fields;
+    for (int i = 0; i < 16; ++i) {
+        fields += "|1";
+    }
+    std::string repeated = "\n";
+    for (int i = 0; i < 6; ++i) {
+        repeated += fields + "\n";
+    }
+    check(repeated + fields, "\n|1|1|1");
+    check(repeated + fields + "|", "");
+}
+
 int main() {
     test_recent_draft();
     test_mtp_gap();
+    check_forecasts();
     using gungnir::qwen4::prefill_chunk_rows;
     for (int n : { 1, 4095, 4096, 4097, 4224, 4225, 4336, 5436, 6144, 6145, 7935, 7936, 8192, 16384 }) {
         const int base = std::min(4096, n);
@@ -97,6 +212,14 @@ int main() {
         }
     }
     using gungnir::qwen4::BlockBudget;
+    for (int depth : { 11, 15 }) {
+        BlockBudget wide;
+        for (int i = 0; i < 4; ++i) {
+            if (wide.fallback(depth, depth, 250, false)) {
+                throw std::runtime_error("wide forecast cold cost");
+            }
+        }
+    }
     BlockBudget established;
     for (int i = 0; i < 8; ++i) {
         if (established.fallback(7, 3, 32, true)) {

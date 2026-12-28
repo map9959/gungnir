@@ -66,7 +66,8 @@ class BlockBudget {
     bool fallback(int depth, int accepted, double elapsed, bool warm, const int32_t * committed = nullptr) {
         // Substitute estimated cycle times by depth for cold graph captures.
         constexpr double cold[] = { 17.2, 22, 23.6, 25.3, 29.8, 31.8, 33.2, 32.2 };
-        ms += warm && std::isfinite(elapsed) && elapsed > 0 ? elapsed : cold[depth];
+        const double     estimate = depth > 11 ? 42.0 : depth > 7 ? 36.0 : cold[depth];
+        ms += warm && std::isfinite(elapsed) && elapsed > 0 ? elapsed : estimate;
         tokens += accepted + 1;
         ++cycles;
         // Relax the initial 125 tok/s requirement
