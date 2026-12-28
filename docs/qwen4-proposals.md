@@ -1354,6 +1354,48 @@ on these requests. The other legs incurred none, with zero major
 faults throughout. Repeat the entire comparison after one warmup
 per build. The extra passes could outweigh the cheaper drafting.
 
+### Warmed full-vocabulary MTP (`6a1f48e`)
+
+Recheck the same two builds, including 43 CTests, both prefix
+replays, six prefill bounds, oracle and continuation checks,
+scheduler and three width-eight repetitions. All passed. After a
+full untimed set for each build, all four timed legs reproduced
+4,096 IDs and eight texts apiece with zero major faults and zero
+input blocks. The six affected requests again switched after 48
+blocks and reproduced the pass counts above.
+
+| Native decode | Control tok/s | Full tok/s | Saved ms per pair |
+|---|---:|---:|---:|
+| Moon | 86.65 | 86.98 | 21 / 23 |
+| Snow | 73.01 | 73.82 | 66 / 88 |
+| Paper | 69.01 | 77.44 | 802 / 810 |
+| Printing | 81.81 | 81.77 | −6 / 0.4 |
+| Hanok | 68.90 | 73.02 | 414 / 424 |
+| Housing | 91.03 | 92.35 | 77 / 83 |
+| All six | 77.47 | 80.31 | 1,374 / 1,428 |
+
+Pooled throughput rose 3.67%. Draft time fell by 1,186 ms and
+verification by 87 ms on average despite 47 extra passes. Paper
+and Hanok accounted for 87% of the saving. The other four together
+improved 0.72%. Confirm over HTTP and compare with newer draft
+policies before integration. The three-bit proposal scores change
+MTP ranking and confidence; target verification stays unchanged.
+
+### Inactive ID ranges after the switch
+
+On the two Chinese requests, the first 90 and 97 outputs through
+the handoff bonus contained 44 and 39 IDs in `[98304,147456)`
+and none in `[147456,245760)`. Arabic and Hindi had 60 and 83
+in the latter range and none in the former. The unused ranges
+stayed empty through all 512 outputs. Japanese and Korean used
+both ranges before switching.
+
+Try skipping the unused range in sequential MTP when the other
+has at least 32 observations. Save 81.79 or 40.89 MB per step
+(0.37 or 0.19 ms at 220 GB/s). Restore full scoring on the first
+verified ID in the omitted range. Check graph reuse, stale scores
+and the effect of removing probability mass on predictor depth.
+
 ## Skip an inactive vocabulary range in DFlash2
 
 The [adaptive prefix](#size-the-draft-filter-to-the-recent-vocabulary)
