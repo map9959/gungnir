@@ -3291,10 +3291,17 @@ struct Qwen4Engine::Impl {
             d_eo, d_top_w, d_so, d_sh_router, d_block_out + first * kDim, n_tokens);
     }
 
+    enum class MtpFill { Normal, SuffixOnly, BackfillPrompt };
+
     // Prefill blk.40 (MTP) KV + indexer cache from shifted trunk hidden states (h_{p-1}, token_p).
     // Expects d_tokens[0..n_tokens-1] to hold the current chunk's tokens and trunk_h[0..n_tokens-1]
     // to hold its post-layer-39 res_hc states. Does not touch d_trunk_last or d_argmax.
-    void prefill_mtp_kv(Qwen4Slot & seq, const float * trunk_h, int base_pos, int n_tokens, int tok_off = 0) {
+    void prefill_mtp_kv(Qwen4Slot &   seq,
+                        const float * trunk_h,
+                        int           base_pos,
+                        int           n_tokens,
+                        int           tok_off = 0,
+                        MtpFill       fill    = MtpFill::Normal) {
         if (!has_mtp_block || !seq.mtp_h || n_tokens <= 0) {
             return;
         }
@@ -3318,22 +3325,42 @@ struct Qwen4Engine::Impl {
                 d_attn_k, d_attn_v, mtp_layer.k_norm, seq.mtp_state.kc, seq.mtp_state.vc, m_base, nullptr, cfg.capacity,
                 m_count, cfg.kv_q8, freq_base, rms_eps);
             const int n_kv = m_base + m_count;
-            if (n_kv > kQSATopK + kQSARatio - 1) {
-                const int complete_blks = n_kv / kQSARatio;
-                if (complete_blks > seq.mtp_state.pooled_blks) {
-                    const int n_new = complete_blks - seq.mtp_state.pooled_blks;
-                    qsa_pool_norm_rope_kernel<<<n_new, kIdxDim, 0, stream>>>(
-                        seq.mtp_state.idx_k_cache, mtp_layer.idx_k_norm, seq.mtp_state.idx_k_blk,
-                        seq.mtp_state.pooled_blks, n_new, freq_base, rms_eps);
-                    seq.mtp_state.pooled_blks = complete_blks;
-                }
+            // Pool only a contiguous history. The first MTP chain after
+            // backfill will pool the suffix, including any straddling group.
+            if (fill != MtpFill::SuffixOnly && n_kv > kQSATopK + kQSARatio - 1) {
+                ensure_qsa_pooled(seq.mtp_state, mtp_layer, n_kv);
             }
             hip_check(hipGetLastError(), "prefill_mtp_kv");
+        }
+        if (fill == MtpFill::BackfillPrompt) {
+            return;  // The suffix already supplied the current hidden row and position.
         }
         hip_check(hipMemcpyAsync(seq.mtp_h, trunk_h + size_t(n_tokens - 1) * kHCDim, kHCDim * sizeof(float),
                                  hipMemcpyDeviceToDevice, stream),
                   "save chunk mtp_h");
         seq.mtp_pos = base_pos + n_tokens - 1;
+    }
+
+    // After warm_draft, only the first eight feature rows are live in
+    // decode. Save the prompt outside those rows until MTP is needed.
+    float * save_mtp_prompt(int n) {
+        constexpr size_t skip = 8 * 10240;
+        assert(skip + size_t(n) * kHCDim <= size_t(prefill_ub) * 10240);
+        auto * saved = draft.features + skip;
+        // d_res_hc starts at the arena base in both workspace layouts.
+        hip_check(hipMemcpyAsync(saved, d_res_hc, size_t(n) * kHCDim * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                  "save MTP prompt");
+        save_mtp_hidden(slots[0], 0);
+        slots[0].mtp_pos = n - 1;
+        return saved;
+    }
+
+    void restore_mtp_prompt(const float * saved, const std::vector<int32_t> & prompt) {
+        PrefillWorkspace workspace(*this);
+        hip_check(
+            hipMemcpyAsync(d_tokens, prompt.data(), prompt.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+            "restore MTP prompt tokens");
+        prefill_mtp_kv(slots[0], saved, 0, int(prompt.size()), 0, MtpFill::BackfillPrompt);
     }
 
     // Within the short GDN scan, keep BF16 projections on continuations
@@ -5268,8 +5295,12 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     const auto t0        = Clock::now();
     int        logit_row = 0;
     bool       early     = false;
-    int32_t    token     = impl_->run_prefill_all(prompt_tokens, /*fill_mtp=*/true, &logit_row, use_block, session,
-                                                  &res.cached_tokens, /*greedy=*/true, on_token ? &early : nullptr);
+    // Sparse DFlash2 never consults the MTP voter. Only defer a whole
+    // cold prompt: a checkpoint or another chunk needs its state now.
+    const bool defer = trim_block && session.empty() && max_tokens > 1 && res.prompt_tokens >= kQSATopK + kQSARatio &&
+                       impl_->chunk_rows(res.prompt_tokens, true) == res.prompt_tokens;
+    int32_t    token = impl_->run_prefill_all(prompt_tokens, !defer, &logit_row, use_block, session, &res.cached_tokens,
+                                              /*greedy=*/true, on_token ? &early : nullptr);
     const auto t_first   = Clock::now();
     res.prefill_ms       = elapsed_ms(t0, t_first);
     res.ttft_ms          = res.prefill_ms;
@@ -5294,7 +5325,13 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                                      DraftBudget::Off;
 
     if (!res.stopped_eog && !cancelled) {
+        const float * pending = defer ? impl_->save_mtp_prompt(res.prompt_tokens) : nullptr;
         while (int(res.tokens.size()) < max_tokens && pos < impl_->cfg.capacity) {
+            const bool backfill = pending && !use_block;
+            if (backfill) {
+                impl_->restore_mtp_prompt(pending, prompt_tokens);
+                pending = nullptr;
+            }
             const int  rem = std::min(max_tokens - int(res.tokens.size()), impl_->cfg.capacity - pos);
             const bool use_confidence =
                 impl_->cfg.mtp_min_prob > 0.0f || (budget != DraftBudget::Off && policy.depth() > 0);
@@ -5320,7 +5357,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
             // The first interval can include pending predictor setup.
             // Use the cold estimate instead of charging it to proposal work.
-            const bool warm   = !(early && !res.spec_cycles) &&
+            const bool warm   = !backfill && !(early && !res.spec_cycles) &&
                               (depth > 0 ? (sparse ? impl_->spec_qsa_graph_exec : impl_->spec_graph_exec) :
                                            (sparse ? impl_->qsa_graph_exec : impl_->graph_exec))[depth] != nullptr;
             const bool trace  = impl_->cfg.spec_stats && depth >= 0 && depth < 8;
@@ -5358,7 +5395,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             }
             if (use_block) {
                 impl_->warm_draft(pos, accepted + 1);
-                impl_->prefill_mtp_kv(seq, impl_->d_trunk_last, pos, accepted + 1);
+                impl_->prefill_mtp_kv(seq, impl_->d_trunk_last, pos, accepted + 1, 0,
+                                      pending ? Impl::MtpFill::SuffixOnly : Impl::MtpFill::Normal);
             } else if (copied) {
                 impl_->fill_copied_prefix(seq, batch, accepted + 1);
             } else if (accepted == depth && depth > 0) {

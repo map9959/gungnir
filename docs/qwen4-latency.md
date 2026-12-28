@@ -464,3 +464,43 @@ changed by only −0.09%, improving in both pairs on 59 requests.
 Retrieval saved 0.949 s to first text but took 0.011 s longer
 to finish. Measure the combined result directly: faster predictor
 setup reduces the amount of work moved past the callback.
+
+## Defer MTP prompt projections beyond the dense attention window
+
+The 4,096-row MTP setup above costs 22.17 ms. After position 2,051
+DFlash2 does not use the MTP vote, so only a subsequent switch to
+MTP needs the prompt keys and values. Save the FP32 trunk rows in
+the unused draft feature space after warming the ring. At 220 GB/s
+the extra 128 MiB read and write should cost about 1.2 ms. Test
+whether this saves about 20 ms for a short answer, while preserving
+the original prompt projection shape and accepted-token updates
+when an answer does switch. Keep checkpoint creation synchronous.
+
+**Keep the deferral for complete, cold, single-chunk prompts from
+2,052 rows** with adaptive DFlash2, an empty session and output limit
+above one. Use the spare feature rows after the first eight, without
+allocating more memory. Write each committed suffix at its usual MTP
+position, postponing pooling until the prompt is present. On fallback
+restore the original prompt projections without advancing the current
+hidden state or position. Exclude the restore cost from the first
+MTP width decision, but count it in elapsed time.
+
+43/43 CTests, both prefix replays and all six paired prefill bounds
+passed. All 716 oracle IDs matched with zero top-k KL and maximum
+error, as did the 73 finite logit rows and 1,168 continuation IDs.
+Compare 64 output tokens after eager checkpoint setup and cold
+generation. Each run switched after three DFlash2 passes. Output IDs,
+total cycles and draft counts agreed at 2,051 (25/60), 2,052 (26/56),
+2,053 (26/53) and 4,096 (19/49).
+
+| Retrieval, 20 requests | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Client HTTP completion, s | 23.614 | 23.243 | 23.288 | 23.687 |
+| Server prefill, s | 21.917 | 21.946 | 21.986 | 21.986 |
+
+Against `2819403`, all 80 natural responses matched frozen content,
+stops and usage. Each leg used 75,708 prompt tokens, 140 outputs,
+35 passes and 113 proposals with 101 accepted. No major decode faults.
+Mean HTTP completion fell from 23.650 to 23.266 s (−1.63%). All 20
+improved in both pairs. Early callback delivery already moved these
+projections past the first token. This comparison measures completion.
