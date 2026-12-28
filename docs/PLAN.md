@@ -125,6 +125,11 @@ per-request proposal counts matched.
 Against `187e2b8`, the 73 affected prompts improved 1.77% to first
 text and 1.32% to completion. All 552 measured streams matched.
 
+`15f2974` adds [recent token IDs to sequential MTP fallback](qwen4-proposals.md#warmed-http-comparison-of-recent-ids).
+Against `0738177`, the original 50 improved from 110.57 to 111.01
+tok/s, saving 52 verification passes per leg. Coding improved
+0.37% and tables were flat. All 224 timed replies matched.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)

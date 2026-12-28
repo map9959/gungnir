@@ -1043,6 +1043,35 @@ during decode. The other legs read nothing during prefill and
 all four legs after one full warmup panel per build and record
 the switch positions to isolate changes after handoff.
 
+### Warmed HTTP comparison of recent IDs
+
+Repeat against `0738177` after two untimed 56-request panels, one
+per build. All 224 timed responses reproduced the frozen text,
+usage and accounting. No major faults or prefill reads. Decode
+reads were 1.14 / 0.31 / 0 / 0 MB in ABBA order.
+
+| HTTP tok/s | A1 | B1 | B2 | A2 | Pooled A / B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Original code | 131.383 | 131.893 | 131.912 | 131.458 | 131.421 / 131.903 | +0.37% |
+| Original tables | 192.771 | 192.711 | 192.806 | 192.781 | 192.776 / 192.759 | −0.01% |
+| Original 50 | 110.532 | 110.986 | 111.042 | 110.613 | 110.572 / 111.014 | +0.40% |
+| All 56 | 115.313 | 115.756 | 115.807 | 115.391 | 115.352 / 115.782 | +0.37% |
+
+Each pair saved 52 passes (10,030→9,978 on the original 50).
+The two language groups contributed 39, and the interval tree
+saved three after the same 48-block handoff, finishing 64 and
+62 ms sooner. One request changed handoff by one block and was
+also the only one with over 1 MB of reads. Excluding it, the
+other 49 improved 0.39% and saved 49 passes per leg. Of those,
+24 advanced fewer than 510 positions using DFlash2. They gained
+0.72%, with 17 faster twice and five slower twice. The other 25
+had unchanged pass counts and lost 0.02%.
+
+**Keep recent IDs** (`be36481`, integrated at `15f2974`). The
+original 50 saved 946 and 893 ms, including a mean 866 ms in
+verification. This compares two Gungnir builds. Check the
+combined changes separately against Loom.
+
 ## Skip unused predictor fills at a verified stop
 
 In the matched prefix of the [ring trace](#measured-cost-of-ring-overflow),
