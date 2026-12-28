@@ -325,6 +325,26 @@ requests, draft intervals (including deferred commits) fell by
 202 ms across two legs, but throughput fell 0.07%. Moving work
 from commit into verification did not save elapsed time.
 
+### Measured cost of ring overflow
+
+On `0325986`, profile the native Rust CSV parser and conversion
+table requests with a kernel trace and a separate `FETCH_SIZE` run.
+The first 172,807 dispatch IDs, symbols and grids matched. At
+172,808 the runs took different predictor paths, so exclude the
+remaining dispatches. Separate the 225 fused GDN commits in the
+common prefix by the gap in raw fetch counts (4,488 to 39,643 KiB).
+
+| Commit | Calls | Mean µs | Raw MB/call |
+|---|---:|---:|---:|
+| Ordinary | 217 | 60.97 | 3.09 |
+| Overflow | 8 | 833.53 | 42.55 |
+
+Even replacing every overflow with an ordinary commit for free
+would save just 6.18 ms across these passes, or 0.0275 ms/pass.
+The 44 eight-row passes spent 14.23 ms/pass on routed gate/up
+and down projections alone, with 1,379 raw MB fetched per pass.
+Prioritize reducing that work. Raw fetch includes cache effects.
+
 ## Value the target bonus when choosing verification depth
 
 Each accepted proposal advances the target bonus by one position.
