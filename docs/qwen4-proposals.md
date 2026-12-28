@@ -381,6 +381,42 @@ The sensor CSV needed 67 passes instead of 66 but cut drafting
 by 120 ms and finished 78 and 81 ms sooner. Check all 56 prompts
 over HTTP after warming both builds before adopting the rule.
 
+### Warmed HTTP comparison of row forecasts
+
+Compare `729399f` (A) and `4cf4f82` (B) with a full untimed
+panel per build, then A/B/B/A. The automatic path can forecast
+seven tokens from verified history in place of a neural proposal.
+The block counters include both sources until the switch to MTP.
+All 224 timed replies matched frozen content deltas and usage.
+Passes plus accepted proposals equalled 511 for every request.
+
+| Decode tok/s | A1 | B1 | B2 | A2 | Pooled change | Faster twice |
+|---|---:|---:|---:|---:|---:|---:|
+| Original tables | 192.816 | 193.832 | 193.839 | 192.808 | +0.53% | 3/5 |
+| Additional tables | 227.602 | 231.187 | 231.260 | 227.776 | +1.55% | 3/3 |
+| Records | 165.372 | 166.472 | 166.345 | 165.370 | +0.63% | 2/5 |
+| Original code | 131.454 | 131.421 | 130.931 | 131.467 | −0.22% | 1/5 |
+| Original 50 | 110.552 | 110.650 | 110.590 | 110.572 | +0.05% | 13/50 |
+| All 56 | 115.332 | 115.477 | 115.416 | 115.352 | +0.09% | 18/56 |
+
+All eight tables together improved 204.56→206.35 tok/s (+0.87%).
+The original five kept 472 passes per leg and saved 69/71 ms.
+Squares and cubes saved 55/54 ms, Fibonacci 9/9 and dates 5/6.
+Conversion saved 0.38 ms then lost 0.03 ms; amortization lost
+1.01 ms then saved 1.09 ms. Together the four excluding squares
+and cubes improved 0.14%. The sensor CSV again needed one more
+pass, but saved 78/80 ms. The order CSV and weather records
+saved 76/74 and 22/21 ms respectively.
+
+No major faults occurred. The only storage reads were 32,768 bytes
+on request 16 in A1 and 45,056 on the priority queue in B2. On
+that coding request, B2 switched to MTP after 353 advances versus
+355 on the other legs, needed an extra pass and lost 78 ms.
+The other four coding prompts together changed by −0.03%.
+The 48 original requests with identical block and advance counts
+gained 0.07%. Check the interaction with six-bit drafting and
+recent-ID recovery before integration.
+
 ### Formatted numbers in a repeated row
 
 On the same saved continuations, consider only starts where the
