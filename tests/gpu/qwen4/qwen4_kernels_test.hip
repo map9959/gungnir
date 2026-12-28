@@ -2734,26 +2734,38 @@ void test_gated_prefill() {
             }
         }
     };
-    auto check_narrow = [&](auto k) {
-        constexpr int K = decltype(k)::value;
-        Matrix        projection{ w, 8, K, kHCDownRows };
+    auto check_narrow = [&](auto type, auto k) {
+        constexpr int Type = decltype(type)::value, K = decltype(k)::value;
+        Matrix        projection{ w, Type, K, kHCDownRows };
         for (int t : { 1, 16, 17, 53, 64 }) {
             const int n = t * kHCDownRows;
             check_hip(hipMemset(tmp, 0xff, 2 * n * sizeof(float)), "poison projections");
-            prefill_fast::dense_bf16_wmma_64x64<8, 0>
+            prefill_fast::dense_bf16_wmma_64x64<Type, 0>
                 <<<dim3((kHCDownRows + 63) / 64, 1), 128>>>(projection, x, tmp, nullptr, t);
-            narrow_q8<K><<<dim3((kHCDownRows + 15) / 16, (t + 15) / 16), 32>>>(projection, x, tmp + n, t);
+            narrow_quant<Type, K><<<dim3((kHCDownRows + 15) / 16, (t + 15) / 16), 32>>>(projection, x, tmp + n, t);
             std::vector<float> both(2 * n);
-            check_hip(hipMemcpy(both.data(), tmp, both.size() * sizeof(float), hipMemcpyDeviceToHost), "narrow Q8");
+            check_hip(hipMemcpy(both.data(), tmp, both.size() * sizeof(float), hipMemcpyDeviceToHost), "narrow quant");
             for (int i = 0; i < n; ++i) {
                 if (!std::isfinite(both[i]) || both[i] != both[i + n]) {
-                    throw std::runtime_error("narrow Q8 prefill mismatch");
+                    throw std::runtime_error("narrow quantized prefill mismatch");
                 }
             }
         }
     };
-    check_narrow(std::integral_constant<int, 4096>{});
-    check_narrow(std::integral_constant<int, 8192>{});
+    constexpr std::integral_constant<int, 13> q5{};
+    constexpr std::integral_constant<int, 8>  q8{};
+    auto                                      q5_weights = weights;
+    for (size_t i = 0; i + 176 <= q5_weights.size(); i += 176) {
+        const __half scales[] = { __float2half_rn(.00003f * (2 + det(i))), __float2half_rn(.0003f * (2 + det(i + 9))) };
+        std::memcpy(q5_weights.data() + i, scales, sizeof(scales));
+    }
+    check_hip(hipMemcpy(w, q5_weights.data(), weights.size(), hipMemcpyHostToDevice), "Q5 weights");
+    check_narrow(q5, std::integral_constant<int, 2048>{});
+    check_narrow(q5, std::integral_constant<int, 4096>{});
+    check_narrow(q5, std::integral_constant<int, 8192>{});
+    check_hip(hipMemcpy(w, weights.data(), weights.size(), hipMemcpyHostToDevice), "restore Q8 weights");
+    check_narrow(q8, std::integral_constant<int, 4096>{});
+    check_narrow(q8, std::integral_constant<int, 8192>{});
     Matrix hc{ w, 8, kHCLowRank, kHCDim, 1, 0 };
     for (int t : { 48, 53, 64 }) {
         check_hip(hipMemset(ref, 0, rows * kDim * 2), "clear reference");

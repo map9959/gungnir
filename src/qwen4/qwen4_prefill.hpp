@@ -4,30 +4,47 @@
 
 namespace gungnir::qwen4 {
 
-// Long K, few output tiles: pipeline independent Q8 reads and exchange
+// Long K, few output tiles: pipeline independent reads and exchange
 // each 16-element half with its peer instead of staging through LDS.
-template <int K> __global__ void narrow_q8(Matrix w, const uint16_t * x, float * y, int tokens) {
+template <int Type, int K> __global__ void narrow_quant(Matrix w, const uint16_t * x, float * y, int tokens) {
     using namespace prefill_fast;
-    static_assert(K % 32 == 0);
-    const int    lane    = threadIdx.x;
-    const int    col     = blockIdx.x * 16 + (lane & 15);
-    const int    row     = blockIdx.y * 16;
-    const int    t       = row + (lane & 15);
-    const auto * weights = static_cast<const unsigned char *>(w.data) + size_t(min(col, w.rows - 1)) * (K / 32) * 34;
-    F8           acc{};
-#pragma unroll 4
-    for (int k = 0; k < K; k += 32) {
-        const auto own = load_decode_q8_16_bf16(weights, k / 32, lane >> 4);
-        U32x8      lo, hi;
+    static_assert((Type == 8 || Type == 13) && K % 256 == 0);
+    constexpr int stride  = Type == 8 ? (K / 32) * 34 : (K / 256) * 176;
+    const int     lane    = threadIdx.x;
+    const int     col     = blockIdx.x * 16 + (lane & 15);
+    const int     row     = blockIdx.y * 16;
+    const int     t       = row + (lane & 15);
+    const auto *  weights = static_cast<const unsigned char *>(w.data) + size_t(min(col, w.rows - 1)) * stride;
+    const auto *  values  = reinterpret_cast<const B16 *>(x + size_t(t < tokens ? t : 0) * K);
+    F8            acc{};
+    auto          consume = [&](const U32x8 & own, int group) __attribute__((always_inline)) {
+        U32x8 lo, hi;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const auto other = __shfl_xor(own.v[i], 16);
             lo.v[i]          = lane < 16 ? own.v[i] : other;
             hi.v[i]          = lane < 16 ? other : own.v[i];
         }
-        const auto * values = reinterpret_cast<const B16 *>(x + size_t(t < tokens ? t : 0) * K + k);
-        acc                 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(values[0], __builtin_bit_cast(B16, lo), acc);
-        acc                 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(values[1], __builtin_bit_cast(B16, hi), acc);
+        const auto * v = values + group * 2;
+        acc            = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(v[0], __builtin_bit_cast(B16, lo), acc);
+        acc            = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(v[1], __builtin_bit_cast(B16, hi), acc);
+    };
+    if constexpr (Type == 8) {
+#pragma unroll 4
+        for (int g = 0; g < K / 32; ++g) {
+            consume(load_decode_q8_16_bf16(weights, g, lane >> 4), g);
+        }
+    } else {
+        // The eight groups share one Q5_K header and high-bit plane.
+#pragma unroll 1
+        for (int sb = 0; sb < K / 256; ++sb) {
+            uint4 hdr, high, pkts[4];
+            load_qk_sb_reg<13>(weights, sb, lane >> 4, hdr, high, pkts);
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                consume(decode_qk16_bf16<13, false, 128>(hdr, high, pkts, g / 2, g & 1), sb * 8 + g);
+            }
+        }
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {

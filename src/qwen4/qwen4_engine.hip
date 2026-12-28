@@ -93,13 +93,19 @@ void launch_dense_bf16_impl(Matrix           w,
     if constexpr (Ep == 0) {
         if (tokens <= 64 && w.rows <= 2048) {
             const dim3 grid((w.rows + 15) / 16, (tokens + 15) / 16);
-            if constexpr (Type == 8) {
+            if constexpr (Type == 8 || Type == 13) {
                 if (w.cols == 8192) {
-                    narrow_q8<8192><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
+                    narrow_quant<Type, 8192><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
                     return;
                 }
                 if (w.cols == 4096) {
-                    narrow_q8<4096><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
+                    narrow_quant<Type, 4096><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
+                    return;
+                }
+            }
+            if constexpr (Type == 13) {
+                if (w.cols == 2048) {
+                    narrow_quant<Type, 2048><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
                     return;
                 }
             }

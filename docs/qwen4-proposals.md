@@ -131,3 +131,33 @@ A1 versus 174.47, 174.20 and 174.08 s on the following legs. The
 overall change reversed between pairs. Do not attribute the pooled
 panel gain to the smaller filter. Both code and tables remain below
 the [matched Loom rates](phase43.md#fresh-comparison-with-loom-030).
+
+## MTP cache updates during assisted decoding
+
+In the [512-token sensor trace](phase43.md#profile-a-sustained-wide-request)
+the Q5_K HC down, embedding/hidden projection and KV pair in the MTP
+update took 119, 98 and 60 µs per pass. Raw fetch was 0.80, 3.01 and
+0.75 MB. Most launches have only one 16-row tile, and each wave loads
+a Q5_K header eight times. Load one 256-element block at a time,
+decode its eight groups in registers and preserve the 16-wide WMMA
+accumulation order. Saving half the interval would recover about
+0.14 ms per assisted pass without skipping a vote.
+
+Test this change alone against `e2fc372` in the same native ABBA.
+All 43 CTests and the 300-token oracle passed with zero top-k KL
+and maximum error. Each leg matched the 8,192 saved IDs. The
+priority queue request used 189 passes in A2 versus 190 in all
+other legs. All remaining pass counts matched.
+
+| Native | A1 | B1 | B2 | A2 | Pooled change |
+|---|---:|---:|---:|---:|---:|
+| Code tok/s | 134.88 | 136.05 | 135.69 | 135.07 | +0.66% |
+| Tables tok/s | 199.81 | 201.34 | 201.07 | 199.95 | +0.66% |
+| All 16 tok/s | 161.05 | 162.37 | 162.03 | 161.23 | +0.66% |
+| Draft ms | 6,683 | 6,458 | 6,448 | 6,694 | −3.52% |
+
+The integration shares the fragment exchange and output handling
+with the [Q8 path](qwen4-latency.md#short-q8-projections). Check
+both against the original 64×64 WMMA reference at 1, 16, 17, 53
+and 64 input rows and 260 output channels, including a partial
+16-channel tile.
