@@ -1332,3 +1332,34 @@ seven proposals and probabilities at every visited draft start,
 and compare token IDs with the original 16 native references.
 This diagnostic excludes sequential fallback. Its timings include
 instrumentation and an extra final fill.
+
+### Widen when the first three masks are nearly certain
+
+Use the [older ten histories](phase28.md#method) to select a
+single rule before testing the fixed code and table continuations.
+Keep every narrow decision except the choice between three and
+seven proposals. After three hits, the target supplies the fourth
+token. A hard fifth token can then cost another pass. Test giving
+extra credit for correctly predicting the fourth and moving that
+bonus forward to a less predictable position.
+
+Let `J[i]` be the joint probability through mask `i` (one-based).
+If `J[3]` reaches a minimum, add `w × (J[4] − J[4+h])` to the
+ordinary tail score before comparing with 1.5. This difference
+estimates the probability of a first miss on one of the next `h`
+masks after four hits. Try minima 0.5, 0.75 and 0.9, weights
+0.5, 1 and 1.5 and horizons 1 and 3. Choose the greatest estimated
+saving among rules improving at least two of the first six requests
+and slowing none. Use the [same costs and exclusions](phase41.md#verification-cost).
+The optimized and sanitized C++ runs agreed.
+
+| Replay, minimum 0.9, weight 1.5, horizon 3 | Passes | Wide passes | Estimated ms saved | Throughput change |
+|---|---:|---:|---:|---:|
+| First six | 1,243→1,236 | 156→167 | 91.9 | +0.30% |
+| Last four | 650→644 | 128→135 | 97.3 | +0.58% |
+
+On the last four, the CSV reader, tournament and book exchange
+saved 34, 31 and 39 ms respectively. The calendar spent 6.9 ms
+on one extra wide pass. These are small modeled savings on
+previously studied traces. Check the selected rule unchanged on
+the 16 fixed continuations with both historical and measured costs.
