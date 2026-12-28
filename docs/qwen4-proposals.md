@@ -262,3 +262,31 @@ At those visited anchors and selected depths it gained 10 prefix
 hits but displaced 14. Passes rose 650→652 with 128 wide in each
 walk. Modeled rates changed −0.85%, +0.12%, +0.05% and −0.46%
 respectively (−0.30% pooled). **Reject the extra vote.**
+
+## Numeric continuation from completed lines
+
+Can a repeated record bypass the neural draft pass? At every possible
+seven-proposal start in each [native ID stream](phase43.md#native-screen),
+inspect only output through the anchor. Split the previous four to
+eight lines into runs of decimal digits and individual non-digit IDs.
+Require equal field counts. Match literal tokens on the last four rows,
+and extrapolate digit runs when the last three values or finite
+differences agree (through order four). Respect a partially emitted
+number. Decline if the next seven tokens cannot be forecast within
+the line. Use subsequent IDs only to score each forecast.
+
+| Work | Starts offering seven | All seven correct | Fewer than four correct | Disjoint full hits |
+|---|---:|---:|---:|---:|
+| Original five tables | 247 | 224 | 10 | 43 |
+| Three additional tables | 210 | 175 | 13 | 45 |
+| Eight code requests | 0 | 0 | 0 | 0 |
+
+Overlapping starts overstate the opportunity. Even selecting successful
+starts with hindsight, at most 43 eight-token advances fit without
+overlap on the original tables. Of those, 34 come from one request.
+At [3.48 ms per draft interval](qwen4-comparison.md#fixed-work),
+bypassing those drafts alone would save about 150 ms per panel,
+versus roughly 1,010 ms needed at unchanged yield. This estimate
+excludes failed forecasts, predictor cache updates and any change
+in verification count. **Defer the rule** until an advancing replay
+shows a broader benefit.
