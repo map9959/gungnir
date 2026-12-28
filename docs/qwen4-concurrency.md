@@ -747,3 +747,38 @@ of A1 read from storage (62.06 MB, 30.2406 ms/cycle). No major
 faults occurred. Repeat in reverse order after a full 196-cycle
 warmup per build. Require zero timed reads and major faults, both
 paired gains, then confirmation on changing essay streams.
+
+### Paired GDN confirmation
+
+After a full 196-cycle warmup per build, repeat in B/A/A/B order.
+All 18 repetitions including warmup matched the reference IDs and
+counts. None of the 12 timed repetitions incurred reads or major
+faults. Mean time over repetitions one and two in each process was
+29.3533 / 29.4619 / 29.4301 / 29.3891 ms per cycle, saving 109 and
+41 µs. The native gain held in both orders.
+
+The [four-stream HTTP comparison](#integrated-span-reservation-bef330f)
+completed all 208 timed streams. Essays returned 400 events each;
+fixed prompt event counts matched. Both builds allocated 23.91 GiB.
+
+| Mean overlap tok/s | Windows per build | A1 | B1 | B2 | A2 | A / B | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Changing essays | 10 | 220.66 | 220.40 | 221.29 | 221.17 | 220.91 / 220.84 | −0.03% |
+| Tables | 4 | 281.44 | 282.87 | 283.75 | 282.33 | 281.88 / 283.31 | +0.51% |
+| Code | 4 | 218.47 | 220.47 | 220.49 | 220.29 | 219.38 / 220.48 | +0.50% |
+| Additional tables | 4 | 308.21 | 310.09 | 307.22 | 307.03 | 307.62 / 308.66 | +0.34% |
+| Additional code | 4 | 240.99 | 244.49 | 247.02 | 244.12 | 242.55 / 245.75 | +1.32% |
+
+Essay ranges were 216.62–225.00 and 216.93–226.04 tok/s; mean
+first text took 207.27 and 207.74 ms. A accepted 6,237 of 9,841
+proposals and B accepted 6,220 of 9,852. Summed decode time including
+tails rose from 289.237 to 289.998 slot-seconds. The extra 17 slot
+steps account for 0.506 s at A's rate. Time per step also rose,
+29.748→29.774 ms. Additional code used 88 fewer steps but took
+1.14% longer per step. The timing gains on that group cannot all
+be attributed to faster recurrence.
+
+**Keep `76878ea` isolated.** The changing essay comparison split
+by pair and the mean stayed below 230 tok/s. All four fixed groups
+improved in both pairs, so retain the branch for a future combined
+test if the surrounding kernels change.
