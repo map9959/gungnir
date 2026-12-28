@@ -81,6 +81,16 @@ int main() {
     const int32_t low[]  = { 65535, 248044, 65536 };
     const int32_t high[] = { 65536, 248043 };
     BlockBudget   delayed(512, 384), short_request(511, 384), near_sparse(512, 383), legacy(512, 384);
+    BlockBudget   half(512, 384), less(512, 384), short_output(511, 384);
+    const int32_t split[] = { 65536, 248044 };
+    for (int i = 1; i <= 48; ++i) {
+        half.fallback(2, 1, 18, true, split);
+        less.fallback(2, 1, 18, true, i == 1 ? low : split);
+        short_output.fallback(2, 1, 18, true, split);
+        if (half.test_full_mtp() != (i == 48) || less.test_full_mtp() || short_output.test_full_mtp()) {
+            throw std::runtime_error("low coverage handoff");
+        }
+    }
     for (int i = 1; i <= 49; ++i) {
         if (delayed.fallback(2, 1, 32, true, low) != (i >= 48) ||
             short_request.fallback(2, 1, 32, true, low) != (i >= 3) ||

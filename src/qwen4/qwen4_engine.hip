@@ -4003,7 +4003,11 @@ struct Qwen4Engine::Impl {
                                                          nullptr, d_tokens + d + 1, nullptr, 1, stream);
                 }
             } else {
-                if (contextual) {
+                if (head_rows_limit == vocab && cfg.draft_vocab_limit == 65536 && screen.three_bit && draft.bank &&
+                    !contextual) {
+                    filter_scores<1><<<(vocab + 31) / 32, 128, 0, stream>>>(
+                        static_cast<const unsigned char *>(screen.bank.data), d_mixed_q8, d_mixed_d, d_logits, vocab);
+                } else if (contextual) {
                     qwen4_q6k_gemv_kernel<1, true><<<(hmat.rows + 3) / 4, 128, 0, stream>>>(
                         hmat, d_mixed_q8, d_mixed_d, d_logits, d_draft_ids, prefix);
                 } else {
@@ -5339,6 +5343,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     auto &        seq = impl_->slots[0];
     DraftDepth    policy(std::min(3, draft_depth));
     DraftCoverage coverage;
+    bool          full_mtp = false;
     const bool    eligible = draft_depth == 3 && impl_->cfg.parallel == 1 && impl_->cfg.mtp_min_prob == 0 &&
                           !impl_->draft.bank && !impl_->draft_extension.data && impl_->cfg.draft_vocab_limit == 65536 &&
                           impl_->mtp_q4_head.data && !impl_->d_draft_ids;
@@ -5372,8 +5377,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                     depth = before_stop(batch + 1, depth, [&](int32_t id) { return impl_->tok.is_eog(id); });
                 }
             } else if (req_depth > 0 && !copied) {
-                const int limit =
-                    impl_->draft_extension.data ? coverage.prefix(res.tokens) : impl_->cfg.draft_vocab_limit;
+                const int limit = full_mtp                    ? impl_->vocab :
+                                  impl_->draft_extension.data ? coverage.prefix(res.tokens) :
+                                                                impl_->cfg.draft_vocab_limit;
                 depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row, budget);
             }
             const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
@@ -5446,7 +5452,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                                           cost.fallback(depth, accepted, elapsed_ms(start, Clock::now()), warm,
                                                         impl_->relative_block ? batch : nullptr) :
                                           res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles;
-                if (fallback || pos >= 8192) {
+                full_mtp = trim_block && impl_->relative_block && impl_->screen.three_bit && !impl_->d_draft_ids &&
+                           impl_->cfg.parallel == 1 && cost.test_full_mtp();
+                if (fallback || full_mtp || pos >= 8192) {
                     use_block = false;
                 }
             } else {

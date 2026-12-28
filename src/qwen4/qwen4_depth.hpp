@@ -50,6 +50,10 @@ class BlockBudget {
     // Keep the short trial for small requests and near the sparse boundary.
     BlockBudget() = default;
 
+    bool test_full_mtp() const {
+        return min_cycles == extended_cycles && cycles == extended_cycles && 2 * missing >= tokens;
+    }
+
     BlockBudget(int output_limit, int dense_positions) {
         if (output_limit >= 512 && dense_positions >= 8 * extended_cycles) {
             min_cycles = extended_cycles;
