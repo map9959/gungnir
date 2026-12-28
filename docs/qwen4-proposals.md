@@ -769,6 +769,34 @@ These are isolated comparisons against Q8 drafting. Check the
 frozen natural answers and the combined build with recent-ID
 recovery before drawing conclusions about parity with Loom.
 
+### Frozen answers with six-bit draft FFNs
+
+Apply the same five-file change to `647b5ef`, which has the engine
+and tests of `1b1c573`. This build predates recent-ID recovery and
+shared packed FFN inputs. It passed 43 CTests, both prefix replays,
+six prefill bounds, the eager/deferred handoff checks and the
+oracle and continuation checks. All three width-eight repetitions
+matched 1,315 commits and 784 counts. The scheduler passed stalled
+reader, cancellation and reuse tests.
+
+At 8,192 context all 200 natural HTTP answers matched the frozen
+Gungnir text, stop and usage exactly (87,513 input and 8,282 output
+tokens). This preserves the original grades on the same samples.
+The server reported 25.33 GiB allocated, no major faults and
+35.88 MB of reads. Exclude the single leg from timing comparisons.
+
+| Natural requests | Q8 reference / six-bit passes | Proposals | Accepted | Requests with changed counts |
+|---|---:|---:|---:|---:|
+| All 200 | 2,456 / 2,449 | 8,089 / 8,167 | 5,699 / 5,706 | 32 |
+| 138 identical across engines | 512 / 514 | 2,678 / 2,699 | 2,257 / 2,258 | 10 |
+| 50 C++ | 781 / 771 | 4,180 / 4,238 | 3,407 / 3,415 | 7 |
+
+Relative to the archived Q8 counts at `187e2b8`, six answers
+changed pass count. Request 47 alone saved 12 passes. The two
+changes on identical answers each cost a pass: request 10 (C++)
+and 144 (Vietnamese). Compare `ee52fac` and `93561b5` directly on
+the identical streaming answers to check completion and first text.
+
 ## Measured cost of switching predictors after 48 blocks
 
 The [historical walks](phase31-544.md) estimated the cost of MTP
