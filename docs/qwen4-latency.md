@@ -504,6 +504,22 @@ Retrieval saved 0.949 s to first text but took 0.011 s longer
 to finish. Measure the combined result directly: faster predictor
 setup reduces the amount of work moved past the callback.
 
+## Integrated streaming checks (`2819403`)
+
+With encoder batching, prompt screening and early delivery together,
+43/43 CTests passed. Prefix replay passed with and without DFlash2,
+as did the six paired prefill bounds checks at 1,024, 2,048 and
+4,096 rows with and without MTP. All 716 oracle IDs matched with
+zero top-k KL and maximum error. The 26 short, 26 packed and 21
+merged-boundary checks reproduced 73 finite logit rows and 1,168
+continuation IDs. The four-slot smoke test used fixed tables.
+
+Exclude the incomplete G/L/L/G comparison. The first Loom warmup
+returned an empty HTTP reply before any measured Loom request.
+Peak sampled VRAM plus GTT was 28.68 GiB. Restart all four legs in
+L/G/G/L order with the same 29,184 MiB budget, preset, warmup and
+138 frozen requests.
+
 ## Internal GDN state layout
 
 The 5,436-token trace (4,096 + 1,340) recorded 330 C16 scans
