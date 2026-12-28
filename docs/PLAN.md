@@ -65,11 +65,12 @@ finished those 138 identical answers in 47.175 vs 47.420 s (−0.52%),
 ahead in all four pairs across both orders. The interval after
 first text still took 14.807 vs 14.539 s. The original 50 reached
 109.66 vs 106.03 tok/s; the goal is 112.
-[Non-streaming answers at `bef330f`](qwen4-comparison.md#complete-answers-at-bef330f)
-took 98.361 vs 102.622 s on the frozen 200 with 568 fewer output tokens
-and 47.112 vs 47.414 s on the 138 identical answers. Both G/L/L/G
-pairs favored Gungnir. All 138 passed the storage check. Confirm
-the 0.64% identical-answer lead in reverse order. Preserve the
+[Non-streaming answers at `bef330f`](qwen4-comparison.md#non-streaming-completion-in-both-orders)
+took 98.104 vs 102.141 s on the frozen 200 with 568 fewer output tokens
+and 47.106 vs 47.306 s on the 138 identical answers (−0.42%).
+All four pairs across both orders favored Gungnir. All 138 passed
+the storage check. Multilingual answers saved 346 ms; identical
+C++ answers still took 3.00% longer. Preserve the
 [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 

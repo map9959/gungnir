@@ -360,9 +360,41 @@ Decode reads differed (293.26 vs 23.27 MB) and verification took
 prefill and decode reads in either Gungnir leg retained 159 answers.
 Gungnir finished these in 50.616 vs 51.715 s (−2.12%), ahead in
 both pairs. All 138 identical answers remained, with 5.02 and
-0.32 MB read in total. Confirm in reverse order.
+0.32 MB read in total.
 The [two-order streaming comparison](qwen4-latency.md#reverse-order-streaming-at-bef330f)
 measures a separate endpoint.
+
+### Non-streaming completion in both orders
+
+Repeat the comparison at `bef330f` in L/G/G/L order. All 800
+responses reproduced each engine's frozen text, natural stop and
+usage. Across both orders the same 138 answers matched between
+engines, including 2,872 generated tokens per leg. Gungnir repeated
+its per-request proposal counts. Reverse-order prefill recorded
+zero storage reads; decode read 126,976 and zero bytes, with no
+major faults. Loom's peak sampled VRAM plus GTT was 29.15 GiB.
+
+| Order | Identical 138, mean seconds G / L | G time saved per pair, ms | Full 200, mean seconds G / L |
+|---|---:|---:|---:|
+| G/L/L/G | 47.112 / 47.414 | 283 / 321 | 98.361 / 102.622 |
+| L/G/G/L | 47.100 / 47.197 | 136 / 59 | 97.847 / 101.660 |
+| Both | 47.106 / 47.306 | 200 on average | 98.104 / 102.141 |
+
+**Gungnir finished the identical panel faster in all four pairs**
+(−0.42% pooled). It finished 90 of 138 requests faster by mean
+and 83 faster every time. All 138 survived the storage check across
+four Gungnir legs. The full panel improved 3.95%, with 568 fewer
+generated tokens per leg. The 159 requests surviving the same
+storage check took 50.588 vs 51.578 s (−1.92%).
+
+The lead depends on the request mix. The 25 multilingual answers
+saved 346 ms on average (2.392 vs 2.738 s), winning every comparison.
+The other 113 identical answers together took 147 ms longer
+(44.714 vs 44.567 s). The 33 identical C++ replies took 13.806 vs
+13.404 s (+3.00%), with five faster by mean. Retrieval saved 52 ms
+on average (23.239 vs 23.291 s), just 5 ms in the last pair. These
+are repeat measurements of one frozen panel. Check newer integrated
+builds separately.
 
 ## Fixed continuation capture at `cad2f6c`
 
