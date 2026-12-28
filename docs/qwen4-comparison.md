@@ -363,3 +363,60 @@ both pairs. All 138 identical answers remained, with 5.02 and
 0.32 MB read in total. Confirm in reverse order.
 The [two-order streaming comparison](qwen4-latency.md#reverse-order-streaming-at-bef330f)
 measures a separate endpoint.
+
+## Fixed continuation capture at `cad2f6c`
+
+The integrated [padded attention transpose](qwen4-latency.md#retrieval-with-padding)
+passed 43 CTests, both prefix replays, six paired multi-prefill
+bounds and the scheduler checks. All 716 oracle tokens matched
+with zero top-k KL and maximum error. The 73 finite logit rows and
+1,168 continuation IDs matched. Each of three 196-cycle four-slot
+runs reproduced all 1,315 IDs and 784 counts.
+
+**Exclude the timing comparison.** The second Loom warmup in
+G/L/L/G order returned `curl` 52 with an empty response. Status
+before warmup showed ready, admission open and zero compilation
+errors. The log contained only the ready event. Peak sampled
+VRAM plus GTT in that leg was 28.66 GiB. The last sample came
+5.93 s after the first above 2 GB VRAM. The cause remains unknown.
+The completed Loom leg also recorded 1.046 GB of process reads
+across the client run, including the client warmup. Gungnir had
+zero timed decode reads or major faults.
+
+### Same token count, different text
+
+Keep the two completed legs for a diagnostic. Both produced
+56 responses of 512 tokens, with 3,489 prompt tokens per leg.
+Passes and accepted proposals summed to 511 on each request. Gungnir
+matched all frozen content deltas. For each engine concatenate
+the decoded JSON content strings before comparing: one stream
+can group several tokens into an event. Count the common prefix
+in Unicode code points, without normalizing whitespace.
+
+Only **six of 56** continuations matched exactly: the order CSV,
+triangle, squares and cubes, and all three additional tables.
+None of the eight code continuations matched. These are single
+observations per engine. Equality of visible text does not prove
+equality of token IDs.
+
+| Original prompt | Common prefix | Passes G / L |
+|---|---:|---:|
+| Rust parser | 304 | 140 / 204 |
+| Priority queue | 20 | 189 / 200 |
+| Interval tree | 58 | 195 / 153 |
+| Event streams | 354 | 151 / 145 |
+| Forest | 6 | 125 / 116 |
+| Conversion | 189 | 88 / 90 |
+| Squares and cubes | 680 (identical) | 77 / 78 |
+| Amortization | 258 | 88 / 86 |
+| Fibonacci | 3 | 120 / 113 |
+| Dates | 0 | 99 / 90 |
+
+For the dates request, Gungnir began with an introduction and
+Loom opened a Markdown fence. Fibonacci diverged after “To ”.
+These two requests account for 16 extra passes here, as in the
+[earlier comparison](#dense-verification-overlap-0738177).
+The captures establish different histories on this run only.
+The throughput targets still apply to the entire fixed panel.
+Repeat all four legs on the integrated build with diagnostics
+on warmup failure.
