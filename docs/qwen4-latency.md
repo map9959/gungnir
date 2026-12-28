@@ -1479,3 +1479,22 @@ completion fell 0.39% (132 and 45 ms saved). Completion improved
 on 17 of 20 requests by mean and 14 in both pairs. The five
 longest prompts saved 67 and 38 ms. At roughly 3,235 rows the
 pairs disagreed, saving 14 ms then losing 13 ms.
+
+## Interrupted streaming comparison at `1b1c573`
+
+The integrated build through the short Q8 reader passed 43 CTests,
+both prefix replays, six prefill bounds and the oracle, continuation
+and scheduler checks. All three 196-cycle repetitions matched the
+width-eight control IDs and counts. The first streaming leg validated
+138 answers (83,408 input and 2,872 output tokens), with 512 passes
+and 2,257 accepted proposals out of 2,678.
+
+**Exclude the timing.** The first Loom warmup returned an empty
+reply after the usual 15-second delay. With a 29,184 MiB budget,
+the initial status showed ready, with 26,937,995,264 primary bytes
+reserved and none committed. The server remained reachable. Its
+next status showed registration failed, code 8, “model residency
+is waiting for capacity”. Peak sampled VRAM plus GTT was 28.67 GiB.
+This identifies the reported error for this attempt only. Earlier
+empty replies lack a post-failure status. Use a complete comparison
+on the newer integrated engine.
