@@ -94,6 +94,13 @@ tok/s in the isolated comparison. The two table groups lost 0.43%
 and 0.30%. At unchanged yield, essays need another 4.01% reduction
 in time per cycle.
 
+`4c665ee` extends the [BF16 gate/up decoder](qwen4-latency.md#reuse-the-long-gateup-decoder-on-short-expert-tiles)
+to short expert tiles. In a warmed comparison against `2819403`,
+the 128 affected requests improved 0.53% to first text and 0.45%
+to completion. All 552 timed responses matched. This comparison
+isolates the decoder change; measure the combined build against Loom
+separately.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)

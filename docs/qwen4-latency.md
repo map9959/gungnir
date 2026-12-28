@@ -886,3 +886,60 @@ A1 read 33.85 MB during prefill and 19.71 MB in decode, the other
 legs zero. On the 73 affected prompts (33–57 inputs), the second
 pair saved 71.4 ms to first text (−1.30%) and 87.7 ms to completion
 (−1.01%). Repeat the full sequence with an untimed panel first.
+
+## Reuse the long gate/up decoder on short expert tiles
+
+At 53 rows the 24 Q4_K and 16 Q5_K routed gate/up projections
+took 12.44 and 11.16 ms with 1.91 and 1.74 raw GB fetched.
+At 1,340 rows the same projections took 55.39 ms. Both shapes
+use 128-row expert tiles. Test the [160-row decoder](phase24-500.md#isolated-decoder-comparison)
+on gate/up only: convert four bytes from a single masked word and
+permute the high halves after the same BF16 rounding bias. A 4%
+improvement here would save 0.94 ms per 53-row request. Leave the
+Q5_K down projection and narrow predictor arithmetic alone.
+
+Against `2819403`, the candidate passed 43/43 CTests, prefix
+replay with and without DFlash2, six paired prefill bounds checks
+and all 716 oracle tokens with zero top-k KL and maximum error.
+All 73 finite logit rows and 1,168 continuation IDs matched.
+
+| Rows | A1 ms | B1 ms | B2 ms | A2 ms | Change | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| 5–64 | 63.585 | 63.234 | 63.163 | 63.495 | −0.54% | 30/33 |
+| 65–128 | 90.837 | 90.406 | 90.354 | 90.759 | −0.46% | 14/15 |
+| 129–512 | 148.099 | 146.799 | 146.847 | 147.702 | −0.73% | 30/30 |
+
+Mean warm prefill improved at all 26 shelf-record lengths.
+The 53-row saving was 0.27 ms; at 240 rows it was 1.13 ms.
+
+In the first streaming ABBA, all 552 streams matched the frozen
+content, stops and usage. Each leg used 83,408 input tokens,
+2,872 outputs, 512 cycles, 2,678 proposals and 2,257 acceptances.
+Counts matched per request. First text took 32.741 / 32.487 /
+32.488 / 32.597 s; completion took 48.476 / 47.788 / 47.807 /
+47.905 s. A1 read 75.25 MB during prefill and 35.73 MB during
+decode. B1 had one major decode fault and a 4 KiB read.
+
+Exclude this ABBA from the decision. In the second pair alone,
+neither leg recorded a major fault or storage read. Across the
+128 prompts below 3,840 rows, first text fell from 18.475 to
+18.359 s (−0.63%, 100 faster), and completion from 32.880 to
+32.772 s (−0.33%, 93 faster). The ten unchanged long prompts
+took 0.05% longer to first text. Repeat after one untimed panel
+to warm the file cache, still with prefix caching disabled.
+
+**Keep the decoder after the warmed repeat.** All 552 timed
+responses again reproduced content, stops, usage and proposal
+counts. No timed leg recorded storage reads or major faults.
+Across the 128 affected prompts, summed client times were:
+
+| Metric | A1 s | B1 s | B2 s | A2 s | Change | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| First text | 18.532 | 18.435 | 18.420 | 18.519 | −0.53% | 74/128 |
+| Completion | 33.069 | 32.901 | 32.916 | 33.047 | −0.45% | 93/128 |
+
+Server prefill fell 0.57% on these requests. All ten retrieval
+prompts below 3,840 rows improved in both pairs on both client
+metrics. The ten longer controls changed by −0.03% on each.
+Across all 138 prompts, first text fell from 32.714 to 32.612 s
+and completion from 48.151 to 47.996 s.
