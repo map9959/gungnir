@@ -665,10 +665,43 @@ priority queue accounted for the entire original coding pass
 reduction (190 / 173 / 173 / 189). The interval tree stayed at
 195 passes and changed direction on timing.
 
-Keep the candidate isolated pending warmed HTTP comparisons
-against the Q8 draft model. Check all frozen continuations, pass
-counts and switch positions, including prompts outside code and
-tables. The native screen does not measure parity with Loom.
+### Warmed HTTP comparison of six-bit draft FFNs
+
+Compare `bef330f` (A) and `9bc3f0d` (B) with the same instrumented
+HTTP server, automatic handoff and 4,096 context. Warm each build
+on the whole panel, then run A/B/B/A. All 224 timed replies matched
+the frozen text deltas and prompt lengths. Every request accounted
+for 511 tokens after the first as passes plus accepted proposals.
+
+| Decode tok/s | A1 | B1 | B2 | A2 | Pooled change | Faster twice |
+|---|---:|---:|---:|---:|---:|---:|
+| Original code | 131.421 | 134.532 | 134.579 | 131.444 | +2.38% | 5/5 |
+| Original tables | 192.768 | 195.420 | 195.399 | 192.750 | +1.38% | 5/5 |
+| Additional code | 149.202 | 150.386 | 150.402 | 149.239 | +0.79% | 2/3 |
+| Additional tables | 227.670 | 229.609 | 229.682 | 227.665 | +0.87% | 3/3 |
+| Original 50 | 110.588 | 111.561 | 111.569 | 110.605 | +0.88% | 47/50 |
+| All 56 | 115.365 | 116.376 | 116.385 | 115.384 | +0.87% | 52/56 |
+
+The priority queue advanced 510 tokens with DFlash2 instead of
+355, saving 16 passes and 294/296 ms. The other four original
+coding prompts stayed at 611 passes and gained 1.05% together.
+The interval tree saved 10/12 ms. One additional coding prompt
+needed another pass and lost 5/6 ms. Across all eight code prompts
+the rate rose 137.58→140.09 tok/s; all eight tables improved,
+204.52→206.98 tok/s, with 694→692 passes per leg.
+
+The original 50 used 10,030 / 9,984 / 9,985 / 10,030 passes.
+All 27 with unchanged DFlash2 block and advance counts improved
+in both pairs (107.69→108.32 tok/s). Their combined draft time
+fell by 742 ms per leg on average, with 2,735 DFlash2 blocks and
+5,643 verification passes each. Neither build incurred major faults. Only B read
+from storage during decode: 1.565 MB on request 18 in B1 and
+0.123 MB on request 6 in B2. Excluding both requests from all
+legs gave +0.87% across 48 prompts. Keep all 50 for the target.
+
+These are isolated comparisons against Q8 drafting. Check the
+frozen natural answers and the combined build with recent-ID
+recovery before drawing conclusions about parity with Loom.
 
 ## Measured cost of switching predictors after 48 blocks
 
