@@ -1565,3 +1565,58 @@ below 0.04% on the first six. At 512 outputs exactly, the 0.8 rule
 changed only one of ten requests, saving an estimated 12.7 ms.
 Keep the current cap unless the fixed table histories show a
 larger opportunity.
+
+### Results on all 16 fixed histories
+
+The diagnostic build passed 43 CTests and 300 oracle tokens with
+zero top-k KL and maximum error. It reproduced all 8,192 reference
+IDs. Backward replay at 8,176 positions reproduced the visited
+widths and acceptances and all seven IDs and probabilities at each
+visited draft start. Forward replay recovered 1,856 passes, 8,372
+proposals, 6,320 acceptances and 897 seven-proposal passes. Optimized
+and sanitized C++ agreed on all four replays below.
+
+Estimate costs a second way using medians after the first 16 output
+positions. Drafting took 3.76, 3.15 and 2.88 ms with the full,
+98,304 and 16,384 vocabulary prefixes respectively. Verification
+at depths 1, 2, 3 and 7 took 17.36, 18.99, 20.73 and 26.95 ms
+on code and 17.30, 18.91, 20.62 and 27.79 ms on tables. These
+medians exclude commit and catch-up. For the hindsight estimate,
+minimize cost backwards over those four depths, using the actual
+first miss at each position. Allow depth zero only for a final
+single token.
+
+| Fixed widening rule | Passes | Wide passes | Historical gain | Median-cost gain | Median-cost ms saved / hindsight |
+|---|---:|---:|---:|---:|---:|
+| Original code | 768→762 | 232→246 | +0.23% | +0.24% | 46 / 2,259 |
+| All code | 1,162→1,155 | 399→419 | +0.10% | +0.11% | 31 / 3,551 |
+| Original tables | 472→467 | 300→309 | +0.47% | +0.41% | 53 / 1,243 |
+| All tables | 694→689 | 498→507 | +0.32% | +0.27% | 53 / 1,498 |
+
+The rule slowed four of eight code prompts and dates, and had no
+effect on the three additional tables. Keep the existing threshold.
+With the separate 0.8 final-width rule, three original tables and
+one original code request saved a pass at 512 tokens, worth 44.6
+and 12.7 ms respectively before graph setup. The other six prompts
+were unchanged. Across the 481 correlated lengths per request,
+original and additional table gains were 0.22% and 0.37%. Test
+graph costs before drawing a conclusion about wider final passes.
+
+### Advancing replay of formatted numbers
+
+Use the same captured proposals and median costs. Remove the draft
+cost when a forecast supplies a complete seven-token block. The
+[strict rule](#stricter-forecast-on-live-proposals) supplied 77
+blocks on the eight tables, with one miss. Extending a partially
+neural proposal with a forecast changed just one verified block in
+62 attempts and saved no time. Drop that variant.
+
+The [formatted rule](#formatted-numbers-in-a-repeated-row) supplied
+37 more full blocks, all correct. Conversion took 85 passes instead
+of 88 with ten extra forecasts, saving an estimated 122.5 ms.
+Powers took 70 instead of 76 with 27 extra forecasts, saving
+224.4 ms. No other request changed. Against strict forecasting,
+the estimated gains are 0.94% on the original tables and 1.80% on
+all eight. Test a bounded parser only after the strict rule declines.
+The replay used Q8 drafting without automatic handoff; measure the
+effect separately with six-bit draft FFNs and automatic handoff.
