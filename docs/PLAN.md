@@ -121,6 +121,10 @@ Against `b69babb`, warmed decode time fell 2.11% and completion
 time fell 0.27% on 67 one-pass answers. All 268 responses and
 per-request proposal counts matched.
 
+`cac46ef` extends [short Q8 projections to 2,048 input channels](qwen4-latency.md#warmed-streaming-with-2048-input-channels).
+Against `187e2b8`, the 73 affected prompts improved 1.77% to first
+text and 1.32% to completion. All 552 measured streams matched.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)

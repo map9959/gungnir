@@ -972,7 +972,29 @@ with 2,257 accepted. All per-request counts agreed. No major faults.
 A1 read 33.85 MB during prefill and 19.71 MB in decode, the other
 legs zero. On the 73 affected prompts (33–57 inputs), the second
 pair saved 71.4 ms to first text (−1.30%) and 87.7 ms to completion
-(−1.01%). Repeat the full sequence with an untimed panel first.
+(−1.01%).
+
+### Warmed streaming with 2,048 input channels
+
+Repeat against `187e2b8` after an untimed 138-request panel.
+All 552 timed streams reproduced content, stops, usage and
+per-request proposal counts. Every measured leg had zero storage
+reads and major faults. The warmup read 57.12 MB in prefill and
+35.89 MB in decode.
+
+| Summed seconds | n | A1 | B1 | B2 | A2 | Change | Faster twice |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Short prefill | 73 | 5.376 | 5.286 | 5.285 | 5.388 | −1.80% | 71 |
+| Short first text | 73 | 5.513 | 5.422 | 5.423 | 5.527 | −1.77% | 71 |
+| Short completion | 73 | 8.633 | 8.518 | 8.523 | 8.635 | −1.32% | 69 |
+| All first text | 138 | 32.707 | 32.608 | 32.606 | 32.712 | −0.31% | 90 |
+| All completion | 138 | 48.004 | 47.825 | 47.889 | 47.972 | −0.27% | 88 |
+
+**Keep the short Q8 dispatch.** All 73 affected prompts improved
+by mean on all three metrics. The 65 unchanged requests varied
+by −0.02% to first text and −0.04% to completion. The comparison
+isolates `cac46ef`; it predates the short expert decoder and GDN
+scan changes on the integration branch.
 
 ## Reuse the long gate/up decoder on short expert tiles
 

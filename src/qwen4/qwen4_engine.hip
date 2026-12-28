@@ -113,8 +113,6 @@ void launch_dense_bf16_impl(Matrix           w,
                     narrow_quant<Type, 4096><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
                     return;
                 }
-            }
-            if constexpr (Type == 13) {
                 if (w.cols == 2048) {
                     narrow_quant<Type, 2048><<<grid, 32, 0, stream>>>(w, x_bf16, y, tokens);
                     return;
