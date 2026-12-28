@@ -662,6 +662,43 @@ request matched across modes, with unchanged cycle and proposal
 counts at every length. The four-stream smoke test used fixed
 tables and does not measure changing essay throughput.
 
+### Keep deferred MTP prompt rows in place
+
+At 4,096 rows, saving the residuals before decoding reads and
+writes 128 MiB each way. Try placing the decode workspace and
+rollback buffers after the residuals when both fit in the existing
+prefill allocation. Keep graph addresses fixed and use eager setup
+if there is insufficient space. Across 75,708 retrieval prompt tokens,
+avoiding the copies could save 22.6 ms at 220 GB/s.
+
+Compare against `f35a302` at 12,288 context with prefix caching
+disabled. Use shelf records ending in a request for the history
+of the printing press. Force eager setup with a nonempty session,
+then repeat with an empty session. Generate 64 tokens ignoring
+stops, checking every callback. Both modes handed off to MTP.
+
+| Prompt rows | DFlash2 passes (32 GiB / 28 GiB) | Total passes | Proposals |
+|---|---:|---:|---:|
+| 2,051 | 3 / 3 | 25 | 60 |
+| 2,052 | 3 / 3 | 26 | 56 |
+| 2,053 | 3 / 3 | 26 | 53 |
+| 4,096 | 3 / 3 | 19 | 49 |
+| 4,224 | 3 / 3 | 25 | 51 |
+| 4,225 | 4 / 3 | 26 | 60 |
+| 5,436 | 3 / 3 | 30 | 62 |
+| 6,144 | 3 / 3 | 28 | 54 |
+| 6,145 | 3 / 3 | 27 | 59 |
+
+Both builds allocated 25.428 GiB by default and 25.074 GiB under
+the 28 GiB cap, retaining the 2 GiB reserve. Explicitly limiting
+prefill to 4,096 rows reproduced the lower allocation, IDs and
+counts. Across 108 complete runs, eager and cold generation agreed
+on IDs, pass and proposal counts, acceptances and per-depth counts.
+At each configuration the builds matched on allocation, output IDs,
+DFlash2 passes, total passes and proposals. At 4,225 and 6,144 rows,
+cancelling after 1, 3 or 25 callbacks reproduced the eager prefix
+in all 36 cases. Check retrieval completion before adopting the change.
+
 ## Keep packed HC output on layers without draft taps
 
 At 4,096 rows, the trace has 40 separate activation transposes
