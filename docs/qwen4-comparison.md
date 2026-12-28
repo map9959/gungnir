@@ -219,7 +219,46 @@ any measured request. Registration was ready, admission open
 and compilation reported zero errors. Peak sampled VRAM plus GTT
 was 28.68 GiB in this leg, below the 32 billion byte cutoff.
 The only server log entry reported readiness. The cause remains
-unknown. Repeat all four legs with the same settings.
+unknown.
+
+### Complete answers at `187e2b8`
+
+Repeat all four legs in L/G/G/L order with the same settings and
+additional diagnostics on warmup failure. Both Loom warmups succeeded.
+All 156 source, test, benchmark and build configuration files matched
+`187e2b8`. Gungnir allocated 25.33 GiB at startup. Peak sampled VRAM
+plus GTT during Loom was 29.15 GiB.
+
+All 800 non-streaming HTTP replies returned 200 and matched the
+respective frozen content, natural stops and token counts. Each leg
+used 87,513 input tokens. Gungnir generated 8,282 tokens and Loom
+8,850. The [original quality grades](phase41.md#natural-answers-gung-563)
+still apply. Both Gungnir legs matched the interrupted run's counts
+on every request, including 2,456 passes, 8,089 proposals and
+5,699 acceptances per panel.
+
+| Summed client seconds | n | L1 | G1 | G2 | L2 | Mean G / L | G faster by mean / in both pairs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Full panel | 200 | 102.480 | 100.061 | 99.001 | 102.575 | 99.531 / 102.527 | 115 / 108 |
+| Identical answers | 138 | 47.240 | 47.931 | 47.976 | 47.433 | 47.954 / 47.336 | 77 / 73 |
+| Different answers | 62 | 55.240 | 52.130 | 51.025 | 55.142 | 51.578 / 55.191 | 38 / 35 |
+| Retrieval (within identical) | 20 | 23.286 | 23.970 | 23.995 | 23.294 | 23.982 / 23.290 | 1 / 1 |
+| Other identical answers | 118 | 23.954 | 23.961 | 23.981 | 24.139 | 23.971 / 24.047 | 76 / 72 |
+
+Gungnir finished the full panel **2.92% sooner** with 568 fewer
+output tokens. On identical answers both engines used 83,408 inputs
+and 2,872 outputs. Gungnir took **1.30% longer** there, losing both
+pairs. Retrieval alone cost an extra 693 ms on average, more than
+the 617 ms deficit. This build predates the [three retrieval
+changes](PLAN.md#retrieval-verification-and-scheduling-changes).
+
+Gungnir recorded no major faults. G1 read 0.51 MB in prefill and
+153.88 MB in decode; G2 read nothing. Verification took 53.24 and
+52.16 seconds respectively. Excluding requests with over 1 MB
+combined reads in either Gungnir leg leaves 174 prompts at 58.426
+vs 59.770 seconds, with Gungnir ahead in both pairs. All 138
+identical answers remain in that subset. The original interrupted
+comparison stays excluded.
 
 ## Dense verification overlap (`0738177`)
 
