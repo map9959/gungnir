@@ -481,6 +481,40 @@ proposal counts. Test only full 128-row batches when a single
 update covers the entire 2,048-row DFlash2 ring. This leaves
 shorter updates and partial tails on the existing arithmetic.
 
+### Full Q8 dots during a complete ring refresh
+
+`0e16969` applies the new accumulation order only when at least
+2,048 rows remain after skipping overwritten groups and the current
+batch has 128 rows. Optimized and sanitized C++ checked 327,680
+combinations of prompt length, chunk limit and checkpoint policy.
+On the 138 streamed requests, only the 20 retrieval prompts qualified,
+with 16 full batches each. Target verification is unchanged. Rounding
+in the draft history can still change proposals on other long prompts.
+
+Against `ee52fac`, all 43 CTests, the 300-token oracle, 47 exact
+sweep rows, both prefix replays, six multi-prefill bounds, scheduler
+checks and three width-eight repetitions passed. After one untimed
+control panel, all 552 timed streams matched frozen content, stop and
+usage. Every request reproduced its pass, proposal and acceptance
+counts across all legs, including requests 4, 31, 45 and 98. Each
+leg used 512 passes and accepted 2,257 of 2,678 proposals, with zero
+timed storage reads and major faults.
+
+| Summed time, ms | A1 | B1 | B2 | A2 | B − A by pair |
+|---|---:|---:|---:|---:|---:|
+| Retrieval first text | 21,628.7 | 21,637.1 | 21,639.6 | 21,643.6 | +8.4 / −4.0 |
+| Retrieval draft | 435.9 | 381.9 | 381.5 | 436.6 | −54.0 / −55.1 |
+| Retrieval completion | 22,848.4 | 22,797.2 | 22,798.9 | 22,859.2 | −51.1 / −60.4 |
+| All 138 complete | 46,429.4 | 46,377.8 | 46,345.9 | 46,459.4 | −51.6 / −113.5 |
+
+All 20 retrieval requests improved twice on drafting and on time from
+first text to completion. Eighteen finished sooner twice. Mean retrieval
+completion fell 0.24%, with no consistent first-text improvement.
+The 118 unaffected requests contributed 0.5 and 53.1 ms of the panel
+savings. Keep the estimate specific to retrieval. Test `a8c305d`
+against `8c5f4a2` with the compact third-step policy, all 200 frozen
+answers and a separate reverse-order non-streaming retrieval comparison.
+
 ## Prompt-final greedy selection
 
 The 53- and 97-row traces each spend 1.84 ms reading the entire
