@@ -204,3 +204,39 @@ per panel, with 1.182 s less in verification. Avoid attributing
 the remaining 0.291 s on unchanged requests to trimming. The 138
 answers shared with Loom took 50.319→49.418 s. Both arms here used
 Gungnir; a fresh matched run is needed for the cross-engine result.
+
+## DFlash2 historical keys
+
+The [sensor trace](phase43.md#profile-a-sustained-wide-request)
+has 330 draft attention calls at 32 VGPRs, 8,256 bytes LDS and zero
+scratch. Mean time rises from 23.66 µs over the first 50 calls to
+96.22 µs over the last 30. Raw fetch rises from 0.103 to 0.337 MB.
+Five layers average 0.293 ms per pass. After [grouping value reads](phase27-532.md),
+try scoring four independent historical positions per wave iteration.
+Keep each dot and the value sum in their original FP32 order. A
+third off attention would save about 0.10 ms per pass.
+
+The trial on `73fea66` passed 43/43 CTests and the 300-token
+oracle with zero top-k KL and maximum error. At positions 13, 24,
+25, 32, 511, 2,040, 2,053 and 4,107, grouped attention matched the
+original kernel exactly. Minimum SNR against the CPU reference
+was 123.67 dB, maximum error 1.89 × 10⁻⁶.
+
+Repeat the [16-request native screen](phase43.md#native-screen)
+against `f692274`. The intervening natural-stop change is inactive
+when ignoring EOS. All 8,192 IDs matched the reference per leg.
+
+| Native | A1 | B1 | B2 | A2 | Pooled change |
+|---|---:|---:|---:|---:|---:|
+| Code tok/s | 134.19 | 136.39 | 136.27 | 135.76 | +1.01% |
+| Tables tok/s | 199.00 | 203.49 | 203.35 | 202.15 | +1.43% |
+| All 16 tok/s | 160.29 | 163.32 | 163.19 | 162.43 | +1.18% |
+| Draft ms | 6,324 | 6,086 | 6,090 | 6,323 | −3.72% |
+
+Fifteen requests improved in both pairs. The priority queue used
+189 passes on A1 and 190 otherwise. All legs used 851 depth-seven
+blocks, with 1,658–1,660 total DFlash2 blocks. Mean draft time
+fell 235 ms per panel (about 142 µs per DFlash2 block), while
+total decode time fell 589 ms. The first control was 672 ms slower
+than the last despite similar draft times. Check the HTTP result
+separately before attributing any additional saving.
