@@ -167,6 +167,19 @@ errors or cancellations. The fixed groups repeated the same content
 event counts per prompt. Essay windows had 400 events per stream;
 mean first text took 213.26 / 214.38 ms.
 
+Mean essay results by client index over ten windows per build:
+
+| Client | Decode tok/s A / B | First text ms A / B |
+|---|---:|---:|
+| 1 | 54.35 / 55.00 | 255.55 / 256.89 |
+| 2 | 54.46 / 54.58 | 170.91 / 171.73 |
+| 3 | 55.11 / 55.84 | 238.80 / 239.93 |
+| 4 | 54.90 / 54.94 | 187.78 / 188.98 |
+
+Individual streams ranged from 51.44 to 56.91 tok/s in A and
+52.63 to 57.62 in B. Each uses its own decode interval. The
+aggregate uses only the interval common to all four streams.
+
 **Keep the span reservation.** Both essay pairs improved (+0.53%
 overall), consistent with the fixed native timing. The two table
 groups lost 0.43% and 0.30%. Essay ranges overlap (217.24–222.16
@@ -195,3 +208,13 @@ with 1,315 commits.
 
 **Reject the combined reduction.** Warm median latency rose from
 29.515 to 29.540 ms/cycle (+0.08%). Both paired means regressed.
+
+## Dense input bandwidth at eight rows
+
+In the same 36-cycle trace, the 30 GDN input projections took
+3.762 ms per pass. Their 406.73 raw MB correspond to 806.34 MB
+of logical weights (`30 × 12,352 × 64 × 34` bytes), about 214 GB/s.
+Even at 230 GB/s that leaves 0.256 ms, compared with about 1.18 ms
+needed per cycle at unchanged essay yield. This agrees with the
+[earlier reader measurements](phase22-476.md). Defer changes
+that leave the dense payload unchanged.
