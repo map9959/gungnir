@@ -1321,6 +1321,39 @@ and verifying 425 fewer cost 60 extra passes. The interval tree
 lost 21 ms. The captures predate recent-ID recovery. Check live
 dense fallback with that change in both arms before deciding.
 
+### Third-step launch threshold with recent-ID recovery
+
+Compare `15f2974` and `402c26b` with the same 22 prompts as the
+replay. Require joint confidence of 0.9 to launch step three only
+in dense sequential fallback from adaptive DFlash2. Keep the 0.4
+verification threshold. Both builds include recent-ID recovery.
+43 CTests, both prefix replays, six bounds checks, oracle and
+continuation checks, scheduler and width-eight parity passed.
+After one untimed set per build, each ABBA leg matched all 11,264
+reference IDs and 22 decoded texts. Timed legs had zero major faults
+and zero input blocks.
+
+| Native decode | A / B tok/s | Change | B faster twice | Passes A / B | Saved ms per pair |
+|---|---:|---:|---:|---:|---:|
+| Development | 95.73 / 96.72 | +1.03% | 7/8 | 1,962 / 1,984 | 435 / 440 |
+| Reserved | 94.59 / 95.11 | +0.55% | 10/14 | 3,455 / 3,509 | 420 / 403 |
+| All | 95.00 / 95.69 | +0.72% | 17/22 | 5,417 / 5,493 | 854 / 843 |
+| Unchanged handoff | 94.41 / 95.07 | +0.70% | 16/21 | 5,212 / 5,289 | 803 / 779 |
+
+Draft time fell by 1,027 and 1,030 ms. Verification took 176 and
+184 ms longer. Only the recipe-card plan switched predictors at a
+different point: B2 left DFlash2 after 158 blocks and 405 advances,
+versus 163 and 416 elsewhere. Excluding it left a 0.50% improvement
+on the other 13 reserved requests. The YAML and Korean requests
+reached 510 advances on DFlash2, leaving no third step to suppress.
+
+The two coding prompts together lost 0.04%. The priority queue
+needed two extra passes and lost 13 and 11 ms. The interval tree
+needed five extra passes but saved 11 and 8 ms. The largest other
+losses were the theater design review (22 ms in each pair) and
+the desert narrative (14 and 11 ms). Check the warmed HTTP panel
+and the unaffected predictor modes before integration.
+
 ## Full vocabulary for sequential MTP after frequent exclusions
 
 At `0738177`, the five non-Latin prose requests spent 5.21 s in
