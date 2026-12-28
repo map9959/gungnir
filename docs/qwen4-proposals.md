@@ -161,3 +161,46 @@ with the [Q8 path](qwen4-latency.md#short-q8-projections). Check
 both against the original 64×64 WMMA reference at 1, 16, 17, 53
 and 64 input rows and 260 output channels, including a partial
 16-channel tile.
+
+## Stop proposals on natural answers
+
+In the first Gungnir leg of the [matched natural panel](phase43.md#final-natural-answer-comparison),
+42 one-pass answers had two to four output IDs including the stop,
+with at least as many accepted proposals as output IDs. Twenty of
+these used seven proposals, costing 32–37 ms after prefill. The
+target row preceding a proposed stop already predicts the stop or
+its correction. Try verifying through that preceding row only when
+this gives one to four rows. Leave the expensive five- to seven-row
+shapes alone. At 6 ms saved per occurrence these 42 answers alone
+could save 0.25 s. Keep exact target verification and all fixed-length
+requests that ignore stops unchanged.
+
+**Keep the shorter verification.** In adaptive depth-seven generation
+with natural stopping, a stop at proposal 1–4 ends the input tile
+just before that proposal. The target still chooses the emitted ID.
+If an earlier proposal fails, publish the usual correction instead.
+If the stop itself is wrong, the bonus prediction supplies the next
+anchor. The CPU test covers all 64 combinations of depth and first
+stop offset from zero through seven.
+
+Compare against `0325986` on gfx1151, ROCm Clang 22 Release, the
+original model and drafter, FP16 KV, 8,192 context, automatic
+drafting, no cache keys and thinking off. The candidate passed
+43/43 CTests and the 300-token oracle with zero top-k KL and maximum
+error. All 800 non-streaming replies reproduced Gungnir's frozen
+content, natural stop and usage (87,513 prompt and 8,282 output
+tokens per leg). Each request took the same number of verification
+passes across the four legs, 2,456 per panel.
+
+| Complete HTTP seconds | n | A1 | B1 | B2 | A2 | B faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| Fewer proposals | 139 | 50.050 | 48.768 | 48.768 | 49.895 | 137 |
+| Unchanged proposal count | 61 | 52.446 | 51.923 | 51.913 | 51.972 | 47 |
+| Total | 200 | 102.496 | 100.691 | 100.681 | 101.866 | 184 |
+
+Summed time fell 102.181→100.686 s (−1.46%). The 139 affected
+requests used 4,235→3,647 proposals and saved 1.204 s on average
+per panel, with 1.182 s less in verification. Avoid attributing
+the remaining 0.291 s on unchanged requests to trimming. The 138
+answers shared with Loom took 50.319→49.418 s. Both arms here used
+Gungnir; a fresh matched run is needed for the cross-engine result.

@@ -5258,6 +5258,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                                 prompt_draft(seq.token_history, res.prompt_tokens, token, req_depth, batch + 1);
             if (use_block && req_depth > 0) {
                 depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens));
+                if (trim_block && !ignore_eos) {
+                    depth = before_stop(batch + 1, depth, [&](int32_t id) { return impl_->tok.is_eog(id); });
+                }
             } else if (req_depth > 0 && !copied) {
                 const int limit =
                     impl_->draft_extension.data ? coverage.prefix(res.tokens) : impl_->cfg.draft_vocab_limit;

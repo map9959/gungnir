@@ -88,6 +88,17 @@ inline int block_prefix(const float * confidence, int limit) {
     return limit == 7 && tail >= 1.5f ? 7 : narrow;
 }
 
+// The target's bonus prediction verifies a proposed stop or supplies
+// its replacement. Only shorten to a cheap verification width (1–4).
+template <class IsStop> int before_stop(const int32_t * proposals, int depth, IsStop is_stop) {
+    for (int i = 0; i < std::min(4, depth); ++i) {
+        if (is_stop(proposals[i])) {
+            return i;
+        }
+    }
+    return depth;
+}
+
 enum class DraftBudget { Off, Pair, Sequential };
 
 inline DraftBudget draft_budget(const char * option, int prompt_tokens) {
