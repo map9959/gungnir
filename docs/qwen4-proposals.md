@@ -1297,3 +1297,38 @@ ID in the gap. Only Arabic changed proposal count (570→568).
 The Japanese, German, Rust and dialogue requests had no eligible
 starts. All nine together improved 0.68%. Check warmed HTTP
 across the full panel before adopting the change.
+
+## Read BF16 index keys directly on short fills
+
+In 96 aligned DFlash2 passes, the 128-channel BF16 MTP index
+projection took 33.68 µs per call with 264.31 raw KiB of fetches.
+Try the [short router](qwen4-latency.md#medium-prompts-narrow-hc-and-router-grids)
+reader with eight output tiles. Against `bef330f` the trial passed
+43 CTests, including 30 exact, finite router and index shapes,
+both prefix replays and the oracle and continuation checks.
+All 104 prefill seeds matched per leg. On 48 warmed samples at
+up to 128 rows, total prefill time fell by 7.39 and 4.73 ms
+(−0.17% pooled); 20 improved in both pairs.
+
+All 8,192 native IDs per leg matched. Each leg used 1,888 passes,
+1,685 DFlash2 blocks and 852 wide verifications. Draft time fell
+by 16 and 21 ms, but decode took about 6 ms longer in the first
+pair and 4 ms less in the second. Only three of 16 requests
+improved twice. Pooled throughput was 164.774 vs 164.770 tok/s.
+**Reject the new dispatch** and skip HTTP qualification.
+
+## Replay verification depth on the fixed code and table continuations
+
+The [bonus rule](#value-the-target-bonus-when-choosing-verification-depth)
+saved passes in simulation but paid for too many wide verifications
+on live code. Measure how much time a better width choice could
+save at the current draft accuracy. On `15f2974`, retain assisted
+DFlash2 throughout each 512-token continuation, including past a
+possible automatic handoff. Save the verified hidden state for
+each possible anchor. With the prompt and output together below
+the 2,048-row ring size, replay the anchors backwards so the
+provisional MTP key never overwrites a needed prefix. Check all
+seven proposals and probabilities at every visited draft start,
+and compare token IDs with the original 16 native references.
+This diagnostic excludes sequential fallback. Its timings include
+instrumentation and an extra final fill.

@@ -517,3 +517,34 @@ zero storage reads and major faults.
 **Reject the reordering.** Mean cycle time increased by 109 and
 105 µs in the two pairs. Warm median latency rose from 29.5274
 to 29.6363 ms (+0.37%). Skip HTTP qualification.
+
+## Skip sparse index work when context capacity rules out QSA
+
+The 36-cycle width-eight trace used a 1,024-token context. The
+ten target key index projections and stores took 0.0733 ms/cycle
+(2.97 raw MB), with additional index work during prediction and
+catch-up. Sparse attention first runs at 2,052 tokens. The engine
+requires capacities divisible by 256, so through 2,048 tokens we
+can omit both index histories, their projections and stores and
+their checkpoint copies. At 1,024 this saves 13.75 MiB across
+four slots and four predictors. At 2,304 and above, retain the
+index from the first token, including during dense prefill.
+
+Against `bef330f`, the candidate passed 43 CTests, both prefix
+replays, all six long multi-prefill bounds and the short six-slot
+bounds with and without MTP. Both the default and 2,048-context
+300-token oracle checks returned zero top-k KL and maximum error.
+The scheduler, ordinary and mixed sparse MTP paths passed, including
+stalled readers, cancellation, slot reuse and swapped histories.
+All 12 runs of the fixed 196-cycle probe matched the 1,315 IDs
+and 784 per-slot counts. No warm repetition had a major fault
+or storage read.
+
+| Native ms/cycle | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Warm repetition 1 | 29.5267 | 29.3772 | 29.3723 | 29.4874 |
+| Warm repetition 2 | 29.5276 | 29.4159 | 29.3790 | 29.5315 |
+
+Warm median latency fell 29.5272→29.3781 ms/cycle (−0.50%).
+The two paired means saved 131 and 134 µs. Check changing essay
+windows and short-context checkpoint restores before integration.
