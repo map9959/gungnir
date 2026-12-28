@@ -1014,3 +1014,36 @@ Mean decode fell 2.11% (37.43 ms, or 0.56 ms per answer), with
 fell 0.27% (38.6 ms), with 40 faster twice and 56 faster by mean.
 This subset isolates the final fill; it does not measure how often
 longer answers finish before switching to MTP.
+
+## Replay sequential MTP after the automatic handoff
+
+Sequential MTP uses the same joint probability threshold (0.4)
+to launch another predictor step and to keep a proposal already
+computed. At 9 ms per commit, a 2 ms marginal verification row
+breaks even at 0.22 extra hits. Test whether keeping more of the
+computed proposals can save passes without launching extra steps.
+
+In an isolated probe on `994c5a0`, save the target hidden state
+for each committed position after switching predictors. Replay
+three MTP steps from each suffix position in reverse order so
+that writes affect only the current and later cache entries.
+At starts visited during generation, check every recorded proposal
+ID and probability for exact agreement. Unvisited starts use the
+original cache prefix, which could differ on a new trajectory.
+
+Use one-based [panel](phase36-prompts.txt) requests 3, 8, 10, 11,
+13, 18, 19 and 20 for development. Reserve 21, 23, 25, 28, 29,
+30, 33, 38, 39, 40, 43, 48, 49 and 50 for confirmation of only
+the rule selected on development. Keep the handoff unchanged.
+
+| Capture | Requests | Total passes | DFlash2 passes | Remaining passes |
+|---|---:|---:|---:|---:|
+| Development | 8 | 1,977 | 505 | 1,472 |
+| Confirmation | 14 | 3,522 | 991 | 2,531 |
+
+All 43 CTests passed and 300 oracle tokens matched with zero
+top-k KL and maximum error. The probe completed its internal
+checks across 8,101 suffix positions, including 4,003 passes
+after handoff. The separate frozen-text comparison stopped on
+a shell expansion error. Verify the saved continuations and
+reproduce production decisions before scoring alternatives.
