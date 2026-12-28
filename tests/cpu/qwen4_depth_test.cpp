@@ -31,8 +31,38 @@ static void test_recent_draft() {
     }
 }
 
+static void test_mtp_gap() {
+    using gungnir::qwen4::MtpGap;
+    for (int id : { 98304, 147455, 147456, 245759 }) {
+        std::vector<int32_t> output(31, id);
+        output.insert(output.end(), { 98303, 245760, 248044, 248319 });
+        if (MtpGap::select(output).end) {
+            throw std::runtime_error("early MTP gap");
+        }
+        output.push_back(id);
+        const int first = id < 147456 ? 147456 : 98304;
+        const int last  = id < 147456 ? 245760 : 147456;
+        for (int hit : { first, last - 1 }) {
+            auto gap = MtpGap::select(output);
+            gap.observe(first - 1);
+            gap.observe(last);
+            if (gap.begin != first || gap.end != last) {
+                throw std::runtime_error("wrong MTP gap");
+            }
+            output.push_back(hit);
+            gap.observe(hit);
+            gap.observe(id);
+            if (gap.begin || gap.end || MtpGap::select(output).end) {
+                throw std::runtime_error("missed MTP restoration");
+            }
+            output.pop_back();
+        }
+    }
+}
+
 int main() {
     test_recent_draft();
+    test_mtp_gap();
     using gungnir::qwen4::prefill_chunk_rows;
     for (int n : { 1, 4095, 4096, 4097, 4224, 4225, 4336, 5436, 6144, 6145, 7935, 7936, 8192, 16384 }) {
         const int base = std::min(4096, n);
@@ -101,6 +131,20 @@ int main() {
     const int32_t low[]  = { 65535, 248044, 65536 };
     const int32_t high[] = { 65536, 248043 };
     BlockBudget   delayed(512, 384), short_request(511, 384), near_sparse(512, 383), legacy(512, 384);
+    BlockBudget   half(512, 384), less(512, 384), short_output(511, 384);
+    const int32_t split[] = { 65536, 248044 };
+    for (int i = 1; i <= 48; ++i) {
+        half.fallback(2, 1, 18, true, split);
+        less.fallback(2, 1, 18, true, i == 1 ? low : split);
+        short_output.fallback(2, 1, 18, true, split);
+        if (half.prefer_full_mtp() != (i == 48) || less.prefer_full_mtp() || short_output.prefer_full_mtp()) {
+            throw std::runtime_error("low coverage handoff");
+        }
+    }
+    half.fallback(2, 1, 18, true, split);
+    if (half.prefer_full_mtp()) {
+        throw std::runtime_error("late full-vocabulary handoff");
+    }
     for (int i = 1; i <= 49; ++i) {
         if (delayed.fallback(2, 1, 32, true, low) != (i >= 48) ||
             short_request.fallback(2, 1, 32, true, low) != (i >= 3) ||

@@ -677,6 +677,7 @@ struct Qwen4Slot {
     hipGraphExec_t       draft_step_qsa[4]{};
     hipGraphExec_t       kv_fill_graph = nullptr;
     int                  draft_limit   = -1;
+    MtpGap               draft_gap{};
     bool                 contextual    = false;
 };
 
@@ -3983,7 +3984,8 @@ struct Qwen4Engine::Impl {
                       int         head_rows_limit,
                       int32_t *   out_drafts,
                       int         logit_row = -1,
-                      DraftBudget budget    = DraftBudget::Off) {
+                      DraftBudget budget    = DraftBudget::Off,
+                      MtpGap      gap       = {}) {
         if (depth <= 0) {
             return 0;
         }
@@ -4025,7 +4027,10 @@ struct Qwen4Engine::Impl {
         }
         // The sequential graphs are separate from fixed chains. Their
         // solo head uses only the first of eight rows of argmax scratch.
-        const bool  extend = adaptive_block && vocab == 248320 && budget == DraftBudget::Sequential && depth >= 2;
+        // Only the compact head needs the extra IDs. The full-vocabulary
+        // handoff already scores them and uses a different graph key.
+        const bool extend = adaptive_block && vocab == 248320 && budget == DraftBudget::Sequential && depth >= 2 &&
+                            head_rows_limit == mtp_q4_head.prefix_rows && !contextual;
         RecentDraft recent;
         if (extend) {
             recent = recent_draft(seq.token_history, seed_token);
@@ -4057,7 +4062,13 @@ struct Qwen4Engine::Impl {
                                                          nullptr, d_tokens + d + 1, nullptr, 1, stream);
                 }
             } else {
-                if (contextual) {
+                if (head_rows_limit == vocab && adaptive_block && screen.three_bit && !contextual) {
+                    // Approximate scores are for proposing only. The target
+                    // still verifies the selected IDs with its ordinary head.
+                    hip_check(mtp_filter_scores(static_cast<const unsigned char *>(screen.bank.data), d_mixed_q8,
+                                                d_mixed_d, d_logits, vocab, gap.begin, gap.end, stream),
+                              "mask inactive MTP logits");
+                } else if (contextual) {
                     qwen4_q6k_gemv_kernel<1, true><<<(hmat.rows + 3) / 4, 128, 0, stream>>>(
                         hmat, d_mixed_q8, d_mixed_d, d_logits, d_draft_ids, prefix);
                 } else {
@@ -4082,7 +4093,9 @@ struct Qwen4Engine::Impl {
         if (is_sparse) {
             ensure_qsa_pooled(seq.mtp_state, mtp_layer, start_pos);
         }
-        if (seq.draft_limit != head_rows_limit || seq.contextual != contextual) {
+        if (seq.draft_limit != head_rows_limit || seq.contextual != contextual || seq.draft_gap.begin != gap.begin ||
+            seq.draft_gap.end != gap.end) {
+            seq.draft_gap  = gap;
             seq.contextual = contextual;
             for (auto & g : seq.draft_chain) {
                 if (g) {
@@ -5394,6 +5407,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     auto &        seq = impl_->slots[0];
     DraftDepth    policy(std::min(3, draft_depth));
     DraftCoverage coverage;
+    bool          full_mtp = false;
+    MtpGap        gap{};
     const bool    eligible = draft_depth == 3 && impl_->cfg.parallel == 1 && impl_->cfg.mtp_min_prob == 0 &&
                           !impl_->draft.bank && !impl_->draft_extension.data && impl_->cfg.draft_vocab_limit == 65536 &&
                           impl_->mtp_q4_head.data && !impl_->d_draft_ids;
@@ -5427,9 +5442,11 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                     depth = before_stop(batch + 1, depth, [&](int32_t id) { return impl_->tok.is_eog(id); });
                 }
             } else if (req_depth > 0 && !copied) {
-                const int limit =
-                    impl_->draft_extension.data ? coverage.prefix(res.tokens) : impl_->cfg.draft_vocab_limit;
-                depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row, budget);
+                const int limit = full_mtp                    ? impl_->vocab :
+                                  impl_->draft_extension.data ? coverage.prefix(res.tokens) :
+                                                                impl_->cfg.draft_vocab_limit;
+                depth =
+                    impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row, budget, gap);
             }
             const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
             // The first interval can include pending predictor setup.
@@ -5501,7 +5518,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                                           cost.fallback(depth, accepted, elapsed_ms(start, Clock::now()), warm,
                                                         impl_->relative_block ? batch : nullptr) :
                                           res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles;
-                if (fallback || pos >= 8192) {
+                full_mtp = trim_block && impl_->relative_block && impl_->screen.three_bit && !impl_->d_draft_ids &&
+                           impl_->cfg.parallel == 1 && cost.prefer_full_mtp();
+                if (fallback || full_mtp || pos >= 8192) {
                     use_block = false;
                 }
             } else {
@@ -5563,6 +5582,13 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 if (on_token && !on_token(next_tok)) {
                     cancelled = true;
                     break;
+                }
+            }
+            if (block_cycle && full_mtp) {
+                gap = MtpGap::select(res.tokens);
+            } else if (gap.end) {
+                for (int i = 0; i <= accepted; ++i) {
+                    gap.observe(verified[i]);
                 }
             }
         }
