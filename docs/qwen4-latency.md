@@ -1040,3 +1040,55 @@ longer to finish. Across all 138, first text fell from 32.697 to
 **Keep the shared reduction (`9e0fdba`).** After moving it to
 `gdn_wave.hpp`, gfx1151 instruction encodings matched the timed
 scan and all four `2819403` decode recurrence specializations.
+
+## Matched streaming at `bef330f`
+
+Repeat the [G/L/L/G comparison](#first-text-confirmation-in-original-order)
+through multi-slot span reservation, before the short expert decoder,
+attention transpose and short scan. All 552 streams matched the frozen
+answers, stops and usage. Each leg used 83,408 prompt and 2,872 output
+tokens. Gungnir reproduced the `2819403` per-request counts in both
+orders: 512 passes, 2,678 proposals and 2,257 accepted per leg.
+Startup used 25.33 GiB. Peak sampled Loom VRAM plus GTT was 29.33 GiB.
+
+| Summed HTTP seconds | Gungnir 1 | Loom 1 | Loom 2 | Gungnir 2 |
+|---|---:|---:|---:|---:|
+| First text | 32.3941 | 32.8410 | 32.9066 | 32.3531 |
+| Complete | 47.2662 | 47.3527 | 47.4382 | 47.1644 |
+
+Gungnir finished the 138 identical answers sooner in both pairs,
+by **86 and 274 ms**. Mean time fell 1.52% to first text and 0.38%
+to completion. The margin warrants confirmation in reverse order.
+
+| Input tokens | n | First text G / L, s | G wins by mean / twice | Complete G / L, s | G wins by mean / twice |
+|---|---:|---:|---:|---:|---:|
+| Up to 64 | 73 | 5.519 / 5.751 | 73 / 73 | 8.632 / 9.131 | 63 / 63 |
+| 65–128 | 43 | 4.596 / 4.580 | 16 / 11 | 14.608 / 14.288 | 13 / 10 |
+| 129–2,047 | 2 | 0.273 / 0.245 | 0 / 0 | 0.751 / 0.720 | 0 / 0 |
+| Retrieval | 20 | 21.985 / 22.298 | 15 / 14 | 23.224 / 23.256 | 13 / 13 |
+| All | 138 | 32.374 / 32.874 | 104 / 98 | 47.215 / 47.395 | 89 / 86 |
+
+From first text to completion, Gungnir still took 14.842 vs 14.522 s.
+It saved 267 ms on the shortest prompts but lost 304 ms at 65–128
+tokens and 281 ms on retrieval. The latter gap was 714 ms in the
+earlier G/L/L/G run. These are separate matched panels; use the
+isolated comparisons above to attribute individual changes.
+
+Gungnir read 38.78 / 0.004 MB during prefill and 8.36 / 3.62 MB
+during decode. The second leg recorded one major prefill fault on
+the first request. No major decode faults. As a sensitivity check,
+exclude requests with any Gungnir major fault or over 1 MB read
+across its two legs. For the remaining 134 answers, completion still
+favored Gungnir in each pair (43.631 vs 43.783, 43.587 vs 43.888 s).
+
+### Interrupted natural panel
+
+Exclude the separate 200-request L/G/G/L timings. The final Loom
+warmup returned an empty reply (`curl` 52) after reporting ready
+with zero compilation errors. Its log recorded only readiness and
+peak sampled VRAM plus GTT was 28.68 GiB. The cause remains unknown.
+All 600 completed responses matched their own frozen answers, stops
+and usage. Each leg used 87,513 prompt tokens; Gungnir generated
+8,282 tokens and Loom 8,850. Both Gungnir legs matched per request
+at 2,456 passes, 8,089 proposals and 5,699 accepted. Repeat all
+four legs in G/L/L/G order with the same warmup and memory budget.

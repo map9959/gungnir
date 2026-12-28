@@ -60,8 +60,11 @@ four streams use the [changing essay comparison with span reservation](qwen4-con
 | [GUNG-560: tables](qwen4-proposals.md) | 192.23 vs 202.77 tok/s | Repeatable parity on fixed work |
 | [GUNG-562: four streams](qwen4-concurrency.md) | 220.78 tok/s (216.01–226.59) | At least 230 tok/s mean on changing essays |
 
-Streaming completion on those same 138 requests took 47.90 vs
-47.11 s. The original 50 reached 109.66 vs 106.03 tok/s; the goal is 112.
+[Streaming at `bef330f`](qwen4-latency.md#matched-streaming-at-bef330f)
+finished those 138 identical answers in 47.215 vs 47.395 s, ahead
+in both G/L/L/G pairs. Confirm in reverse order. The interval after
+first text still took 14.842 vs 14.522 s. The original 50 reached
+109.66 vs 106.03 tok/s; the goal is 112.
 [Complete answers at `73fea66`](qwen4-comparison.md#cold-chunk-merge-and-natural-stops-73fea66)
 took 100.81 vs 101.67 s on the frozen 200 and 48.84 vs 46.92 s on the 138
 identical answers. Preserve the [paired quality gate](phase41.md#natural-answers-gung-563).
