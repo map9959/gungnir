@@ -797,6 +797,47 @@ changes on identical answers each cost a pass: request 10 (C++)
 and 144 (Vietnamese). Compare `ee52fac` and `93561b5` directly on
 the identical streaming answers to check completion and first text.
 
+### Six-bit drafting with recent-ID recovery and packed prefill
+
+`93561b5` passed 43 CTests, the 300-token oracle with zero top-k KL
+and maximum error, 47 exact sweep rows, both prefix replays, six
+multi-prefill bounds, scheduler cancellation and reuse, and three
+196-cycle width-eight checks. All 200 frozen natural answers matched
+the text, stop and usage (87,513 input and 8,282 output tokens).
+The server recorded no major faults and 284.64 MB read. Use this
+single leg for correctness only.
+
+The 200 answers took 2,455 passes, accepting 5,703 of 8,121 proposals.
+Relative to the earlier six-bit trial, request 47 took seven extra
+passes and 188 saved one. Request 191 changed only its proposal count.
+The 138 answers shared with Loom reproduced the earlier six-bit counts
+per request. These comparisons span builds and the automatic handoff
+depends on timing.
+
+For a direct comparison, warm each build on all 138 requests and
+then run `ee52fac` (A) and `93561b5` (B) in A/B/B/A order. All
+552 timed streams matched the frozen content, stop, `[DONE]` and
+usage. Each build repeated its own counts in both timed legs and
+warmup. Both allocated 25.33 GiB. No storage reads or major faults
+occurred during any request.
+
+| Summed HTTP seconds | A1 | B1 | B2 | A2 | Mean change | B faster twice |
+|---|---:|---:|---:|---:|---:|---:|
+| First text | 31.7875 | 31.7837 | 31.7824 | 31.7816 | −0.005% | 45/138 |
+| After first text | 14.6613 | 14.5890 | 14.5889 | 14.6438 | −0.43% | 125/138 |
+| Complete | 46.4487 | 46.3727 | 46.3714 | 46.4254 | −0.14% | 86/138 |
+| C++ complete | 13.7137 | 13.6470 | 13.6497 | 13.7023 | −0.44% | 28/33 |
+
+**Completion improved by 76 and 54 ms.** First text split the pairs.
+Mean server draft time fell 131 ms while verification took 66 ms
+longer. The 128 answers with unchanged counts saved 123 ms on average;
+the other ten lost 58 ms. Two needed an extra pass. Request 10
+(82 C++ tokens) took 20 and 21 ms longer. Request 144 (three
+Vietnamese tokens) went from one pass to two, increasing mean
+completion from 87.5 to 107.8 ms. The 25 multilingual answers
+together took 0.30% longer. The streamed answers do not establish
+fixed-work coding or table parity with Loom.
+
 ## Measured cost of switching predictors after 48 blocks
 
 The [historical walks](phase31-544.md) estimated the cost of MTP
