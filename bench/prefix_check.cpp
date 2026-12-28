@@ -17,6 +17,7 @@ int main(int argc, char ** argv) try {
     cfg.enable_mtp        = true;
     cfg.draft_vocab_limit = 65536;
     cfg.prefix_cache      = true;
+    cfg.spec_stats        = true;
     if (argc == 3) {
         cfg.dflash2_path = argv[2];
     }
@@ -62,6 +63,29 @@ int main(int argc, char ** argv) try {
         }
     }
     if (argc == 3) {
+        // A named checkpoint fills MTP eagerly. Cold sparse generation
+        // must reproduce the same proposals after switching predictors.
+        const auto suffix = e.tokenizer().encode("\nExplain the history of the printing press in detail.\n", false);
+        for (int n : { 2051, 2052, 2053, 4096 }) {
+            ids.assign(all.begin(), all.begin() + n - suffix.size());
+            ids.insert(ids.end(), suffix.begin(), suffix.end());
+            auto compare = [&](const std::string & session) {
+                auto r      = e.generate_m4(ids, 64, 7, true, [](int32_t) { return true; }, session);
+                int  blocks = 0;
+                for (const auto & s : r.by_depth) {
+                    blocks += s.dflash_cycles;
+                }
+                std::cout << n << " blocks=" << blocks << " cycles=" << r.spec_cycles << " drafts=" << r.spec_drafted
+                          << std::endl;
+                return r;
+            };
+            const auto eager = compare("sparse");
+            const auto cold  = compare("");
+            if (cold.tokens != eager.tokens || cold.spec_drafted != eager.spec_drafted ||
+                cold.spec_cycles != eager.spec_cycles) {
+                throw std::runtime_error("sparse MTP replay mismatch at " + std::to_string(n));
+            }
+        }
         for (int n : { 256, 512, 1024, 2048, 4095, 4096 }) {
             ids.assign(all.begin(), all.begin() + n);
             const auto cold      = e.eval_last_logits(ids);
