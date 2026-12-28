@@ -51,14 +51,14 @@ the original model, FP16 KV and automatic drafting. The [first-text
 comparison at `a47bc0f`](qwen4-latency.md#matched-streaming-after-the-packed-reader-a47bc0f)
 predates encoder batching, prompt screening and early callback delivery.
 Code and tables use the [matched `0325986` run](qwen4-comparison.md#fixed-work);
-four streams use the [changing essay comparison](phase43.md#gung-562-width-16-expert-locality).
+four streams use the [changing essay comparison with span reservation](qwen4-concurrency.md#reserve-only-the-current-span-in-the-gdn-ring).
 
 | Task | Baseline | Goal |
 |---|---|---|
 | [GUNG-571: first text](qwen4-latency.md) | 34.09 vs 32.83 s across 138 identical answers | Match or beat Loom in both streaming pairs |
 | [GUNG-559: coding](qwen4-proposals.md) | 127.54 vs 134.63 tok/s | Repeatable parity on fixed work |
 | [GUNG-560: tables](qwen4-proposals.md) | 188.23 vs 203.46 tok/s | Repeatable parity on fixed work |
-| [GUNG-562: four streams](qwen4-concurrency.md) | 220.33 tok/s | At least 230 tok/s mean on changing essays |
+| [GUNG-562: four streams](qwen4-concurrency.md) | 220.78 tok/s (216.01–226.59) | At least 230 tok/s mean on changing essays |
 
 The original 50 reached 107.41 vs 106.32 tok/s; the goal is 112.
 [Complete answers at `73fea66`](qwen4-comparison.md#cold-chunk-merge-and-natural-stops-73fea66)
@@ -83,6 +83,15 @@ All 240 responses reproduced the frozen content, stop and token counts.
 Deferred MTP setup affects completion after the first callback. Measure
 the combined build directly for both timing endpoints before updating
 the matched comparison.
+
+`0738177` adds [overlap of layer zero and PLE reads](qwen4-proposals.md#overlap-solo-verification-with-ple-reads)
+for dense solo verification. Against `2819403`, all 16 fixed code
+and table prompts improved in both HTTP pairs (+0.80% pooled).
+`bef330f` also reserves GDN ring entries by verification span on
+multi-slot requests. Essay throughput rose from 219.61 to 220.78
+tok/s in the isolated comparison. The two table groups lost 0.43%
+and 0.30%. At unchanged yield, essays need another 4.01% reduction
+in time per cycle.
 
 ## Historical phases
 
