@@ -151,3 +151,29 @@ pairs. Mean prefill fell from 69.39 to 65.98 ms (−4.91%).
 | 53 | 78.78 | 74.87 |
 | 64 | 83.14 | 78.44 |
 | 65 (unchanged) | 92.63 | 92.55 |
+
+## Prompt-final greedy selection
+
+The 53- and 97-row traces each spend 1.84 ms reading the entire
+417 MB Q6_K output head for the first token. With 211 MB raw fetch
+in the 97-row trace, this is close to the bandwidth ceiling. For
+greedy generation with no need for full logits, test the exact
+three-bit screen used for verification. Saving 0.7 ms per prompt
+would save 97 ms summed over the streaming panel. Preserve dense
+exports, contextual proposals and reusable checkpoints.
+
+Against `0325986`, the initial trial passed 43/43 CTests and the
+300-token oracle, with zero top-k KL and maximum error. All 26
+exported dense rows and 416 continuation IDs matched in every leg.
+The short shelf-record probe gave these mean warm prefill times
+in milliseconds:
+
+| Input rows | A1 | B1 | B2 | A2 | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|
+| 5 | 41.33 | 41.63 | 41.65 | 41.27 | 0/3 |
+| 16–64 | 66.99 | 66.03 | 66.03 | 66.86 | 30/30 |
+| 65–128 | 100.51 | 99.47 | 99.30 | 100.24 | 15/15 |
+| 129–512 | 150.07 | 149.03 | 148.72 | 149.71 | 29/30 |
+
+Leave inputs shorter than 16 on the original dense path. Screening
+cost depends on the number of candidate rows requiring exact rescoring.

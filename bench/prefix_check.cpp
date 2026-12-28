@@ -38,6 +38,20 @@ int main(int argc, char ** argv) try {
         }
         return r.tokens;
     };
+    // A greedy-only prompt may use the compact target screen. Dense
+    // exports and exact retry checkpoints must still contain every logit.
+    for (int n : { 4, 5, 15, 16, 17, 53, 97, 255, 256 }) {
+        ids.assign(all.begin(), all.begin() + n);
+        const auto dense = e.eval_last_logits(ids);
+        if (dense.size() != size_t(e.vocab_size()) ||
+            !std::all_of(dense.begin(), dense.end(), [](float x) { return std::isfinite(x); })) {
+            throw std::runtime_error("invalid prompt distribution");
+        }
+        const auto winner = std::max_element(dense.begin(), dense.end()) - dense.begin();
+        if (run("", 0, true).front() != winner) {
+            throw std::runtime_error("prompt winner mismatch at " + std::to_string(n));
+        }
+    }
     if (argc == 3) {
         for (int n : { 256, 512, 1024, 2048, 4095, 4096 }) {
             ids.assign(all.begin(), all.begin() + n);
