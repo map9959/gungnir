@@ -171,3 +171,27 @@ mean first text took 213.26 / 214.38 ms.
 overall), consistent with the fixed native timing. The two table
 groups lost 0.43% and 0.30%. Essay ranges overlap (217.24–222.16
 vs 216.01–226.59 tok/s); even the fastest window missed 230.
+
+## Reduce three or four expert consumers together
+
+The two 32-row routed down kernels took 4.01 ms per eight-row cycle
+in the four-slot trace. A 2% reduction would save 0.08 ms per cycle.
+For three and four consumers, apply the [gate/up reduction](phase25-519.md)
+across consumers of a single output channel. Preserve the XOR tree
+and store from lanes 0, 8, 16 and (only at four) 24 together. Keep
+smaller fanouts and narrower stripes unchanged.
+
+In both Q5_K and Q6_K, static global stores fell from ten to five,
+`permlane16` from ten to five and `permlanex16` from ten to seven.
+Neither build used scratch. The candidate passed 43/43 CTests and
+300 oracle tokens with zero top-k KL and maximum error. Against
+`187e2b8`, all 196-cycle repetitions matched IDs and per-slot counts
+with 1,315 commits.
+
+| Native ms/cycle | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Warm repetition 1 | 29.501 | 29.558 | 29.511 | 29.539 |
+| Warm repetition 2 | 29.530 | 29.532 | 29.548 | 29.497 |
+
+**Reject the combined reduction.** Warm median latency rose from
+29.515 to 29.540 ms/cycle (+0.08%). Both paired means regressed.
