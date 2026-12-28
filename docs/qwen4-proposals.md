@@ -1254,3 +1254,46 @@ radio dialogue controls held at 140 and 271 verification passes.
 on these requests. The other legs incurred none, with zero major
 faults throughout. Repeat the entire comparison after one warmup
 per build. The extra passes could outweigh the cheaper drafting.
+
+## Skip an inactive vocabulary range in DFlash2
+
+The [adaptive prefix](#size-the-draft-filter-to-the-recent-vocabulary)
+reverts to the full 206.60 MB scan when a recent ID is above the
+prefix and below the control partition. Check whether those IDs
+concentrate in one of two ranges: `[98304,147456)` and
+`[147456,245760)`. After 64 outputs, if at least 32 of the last
+128 fall in one range and none in the other, skip the unused
+range for this draft. Retain both ends of the vocabulary. Prefer
+the existing shorter prefixes whenever eligible. The target
+always verifies against the original vocabulary.
+
+Omitting 49,152 or 98,304 IDs saves 40.89 or 81.79 MB per scan,
+about 0.19 or 0.37 ms at 220 GB/s. Both boundaries align with
+the top-16 selector's 2,048-ID partitions. Check that stale
+scores at both edges of each gap cannot win, including when
+the preceding and following partitions contain the runners-up.
+The candidate passed 43 CTests, the 300-token oracle with zero
+top-k KL and maximum error, and 50,000 randomized CPU cases
+with address and undefined behavior sanitizers.
+
+Native ABBA against `729399f` (`c44ad88` has identical engine
+and test sources). Each leg reproduced all 4,608 IDs and nine
+texts, with zero major faults or input blocks. Replay the actual
+IDs at **every** possible start in the DFlash2 portion, including
+those skipped by a previous hit. Count how often the next seven
+IDs include one in the omitted range. Time the live requests.
+
+| Request | Eligible starts | Gap hit within seven | Passes A and B | Draft ms saved, pairs 1 / 2 | Decode ms saved, pairs 1 / 2 |
+|---|---:|---:|---:|---:|---:|
+| Moon (Chinese) | 444 | 0 | 257 | 96.8 / 96.4 | 113.1 / 115.1 |
+| Paper (Arabic) | 447 | 0 | 319 | 59.9 / 61.3 | 62.7 / 69.8 |
+| Printing (Chinese) | 434 | 0 | 272 | 102.7 / 103.0 | 106.9 / 115.4 |
+| Hanok (Korean) | 129 | 7 | 316 | 16.7 / 17.9 | 16.5 / 23.7 |
+| Housing (Hindi) | 447 | 0 | 241 | 46.3 / 46.0 | 50.5 / 51.3 |
+
+All five improved twice, 78.450→79.333 tok/s pooled (+1.13%).
+The Korean request had one eligible start with the very next
+ID in the gap. Only Arabic changed proposal count (570→568).
+The Japanese, German, Rust and dialogue requests had no eligible
+starts. All nine together improved 0.68%. Check warmed HTTP
+across the full panel before adopting the change.
