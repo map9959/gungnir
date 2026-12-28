@@ -235,3 +235,30 @@ blocks. B1 used one more DFlash2 block on the priority queue request.
 on average, about 31 µs per DFlash2 block. End-to-end differences
 reversed between pairs on both workloads. Pooled throughput changed
 by −0.11% on code and +0.04% on tables (−0.05% combined).
+
+## Voting with the previous block
+
+Instead of bypassing the next draft, use a previous shortlist to
+break close decisions in the new block. In the [assisted replay](phase41.md#verification-cost),
+align overlapping masks by absolute position. When the current
+predecessor (verified anchor or current pick) appears on the earlier
+shortlist, use its index to recompute the earlier mask's scores.
+This also works when the anchor corrected a rejected proposal.
+Use only the immediate preceding block; advance each policy
+independently. No MTP fallback or extra cost for the vote.
+
+On the first six histories, test averaging the distributions with
+weights ⅛, ¼ or ½ on the older vote, adding its probability times
+a coefficient to each logit, or adding that coefficient just to its
+winner. Use coefficients −½, −¼, ⅛, ¼, ½ and 1. Limit changes to
+one, three or all overlapping masks and compare preserving the
+original peak confidence with recomputing it after adjustment.
+
+The best training rate rose 0.28% (1,243→1,239 passes) by adding
+0.5 to the old winner's logit wherever available and retaining the
+current peak confidence from before the adjustment. On the last
+four histories this rule changed 22 verified proposal sequences.
+At those visited anchors and selected depths it gained 10 prefix
+hits but displaced 14. Passes rose 650→652 with 128 wide in each
+walk. Modeled rates changed −0.85%, +0.12%, +0.05% and −0.46%
+respectively (−0.30% pooled). **Reject the extra vote.**
