@@ -234,3 +234,39 @@ blocks. B1 used one more DFlash2 block on the priority queue request.
 on average, about 31 µs per DFlash2 block. End-to-end differences
 reversed between pairs on both workloads. Pooled throughput changed
 by −0.11% on code and +0.04% on tables (−0.05% combined).
+
+## Eight-row Q8 projections in the draft network
+
+In the [sensor trace](phase43.md#profile-a-sustained-wide-request),
+the five draft FFNs cost 0.669 ms for gate/up and 0.347 ms for down
+per pass (67.15 and 33.63 raw MB). The regular eight-row grid uses
+80 VGPRs, 8 KiB LDS and no scratch. Its 200.54 MB of logical FFN
+weights cost about 0.91 ms at 220 GB/s. Use the target's fixed
+eight-row reader to pack two independent integer dots per WMMA,
+preserving their FP32 order. Include the smaller Q8 projections
+in the mask network. Recovering half the FFN gap would save about
+0.05 ms per block before any smaller projection savings.
+
+The trial on `2abf4a7` passed 43/43 CTests and 300/300 frozen
+tokens with zero top-k KL and maximum error. Check all new matrix
+shapes against single-row projections with finite outputs and
+unchanged guards. In the [native screen](phase43.md#native-screen),
+all four legs matched the saved 8,192 IDs.
+
+| Native | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Code tok/s | 127.19 | 130.93 | 134.07 | 130.49 |
+| Tables tok/s | 191.50 | 198.80 | 198.03 | 198.08 |
+| All 16 tok/s | 152.85 | 157.88 | 159.89 | 157.33 |
+| Code passes | 1,233 | 1,230 | 1,195 | 1,233 |
+| Table passes | 694 | 694 | 694 | 694 |
+| Draft ms | 6,319 | 6,128 | 6,132 | 6,281 |
+
+Pooled rates rose 128.82→132.48 on code and 194.73→198.41 on
+tables. The second table pair was effectively tied. The Rust
+parser used 140 DFlash2 blocks in B2, versus 50–53 otherwise, as
+the automatic fallback changed. The priority queue also switched
+at different times. Across the other six code requests combined,
+draft intervals fell 5.771→5.604 s over both legs. Tables took
+693 DFlash2 blocks per leg; draft intervals fell 4.861→4.623 s.
+Use fresh HTTP pairs to check repeatability.
