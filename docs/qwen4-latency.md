@@ -1053,6 +1053,20 @@ metrics. The ten longer controls changed by −0.03% on each.
 Across all 138 prompts, first text fell from 32.714 to 32.612 s
 and completion from 48.151 to 47.996 s.
 
+### Integrated short expert decoder (`f35a302`)
+
+After merging the decoder into `bef330f`, all 43 CTests, both
+prefix replays and six paired prefill bounds checks passed. The
+five oracle runs matched 716 tokens with zero top-k KL and maximum
+error. All 47 medium and packed-boundary comparisons reported zero
+error and matching continuation IDs.
+
+The scheduler passed stalled-reader, cancellation and reuse checks.
+Three width-eight runs of 196 cycles each matched the [span
+control](qwen4-concurrency.md#integrated-span-reservation-bef330f)
+on all token IDs and 784 per-slot counts per run. Each committed
+1,315 tokens. The single fixed HTTP smoke window checks serving only.
+
 ## Short FP32 GDN scan
 
 At 53 rows, 30 short GDN scans took 3.91 ms with 57.74 MB of
