@@ -294,11 +294,57 @@ __device__ __forceinline__ int dense_word(int word, int plane, int half) {
     return half == plane ? word : peer;
 }
 
+// Each tile holds the same 32 input channels for 16 output rows.
+// Store the fourth word in the low two bits of the other three.
+__global__ void pack_mask_six(const unsigned char * src, unsigned char * dst, int groups) {
+    const int i    = blockIdx.x * 256 + threadIdx.x;
+    const int tile = i / 32, lane = i % 32;
+    const int row = tile / groups * 16 + lane % 16;
+    src += (row * groups + tile % groups) * 34;
+    dst += tile * 416;
+    if (lane < 16) {
+        __half scale;
+        memcpy(&scale, src, 2);
+        // Preserve the FP32 rounding step before conversion to FP16.
+        // A single mixed-precision FMA can put ties on the wrong side.
+        float scaled = __half2float(scale) * (127.f / 124.f);
+        asm("" : "+v"(scaled));
+        scale = __float2half_rn(scaled);
+        memcpy(dst + 384 + 2 * lane, &scale, 2);
+    }
+    const auto * q = reinterpret_cast<const int8_t *>(src + 2 + (lane / 16) * 16);
+    unsigned     words[4]{};
+    for (int j = 0; j < 16; ++j) {
+        const int code = int(roundf(float(q[j]) * (31.f / 127.f)));
+        words[j / 4] |= (unsigned(code * 4) & 255u) << (8 * (j % 4));
+    }
+    for (int j = 0; j < 3; ++j) {
+        const unsigned bits = words[j] | ((words[3] >> (2 + j * 2)) & 0x03030303u);
+        memcpy(dst + 128 * j + 4 * lane, &bits, 4);
+    }
+}
+
+template <int Groups> __device__ __forceinline__ WmmaI4 mask_half(Matrix w, int row, int g, int plane, uint16_t & d) {
+    const auto * p = static_cast<const unsigned char *>(w.data) + (row / 16 * Groups + g) * 416;
+    memcpy(&d, p + 384 + row % 16 * 2, 2);
+    WmmaI4   weight{};
+    unsigned last = 0;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        unsigned bits;
+        memcpy(&bits, __builtin_assume_aligned(p + 128 * j + (plane * 16 + row % 16) * 4, 4), 4);
+        weight[j] = int(bits & 0xfcfcfcfcu);
+        last |= (bits & 0x03030303u) << (2 + 2 * j);
+    }
+    weight[3] = int(last);
+    return weight;
+}
+
 // Exactly eight tokens and complete output tiles. Pack two independent
 // eight-code dots into the low/high token rows of each integer WMMA.
 // Fixed sizes guarantee eight-byte activation alignment at dispatch.
 // The dynamic fallback preserves project_wide's four-byte contract.
-template <int Groups, DenseSet Set = DenseSet::Single>
+template <int Groups, DenseSet Set = DenseSet::Single, bool Six = false>
 __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
                                                         const int8_t * x,
                                                         const float *  dx,
@@ -319,7 +365,7 @@ __global__ __launch_bounds__(256) void wmma_dense_eight(Matrix         w,
 #pragma unroll 1
     for (int g = wave; g < groups; g += 8) {
         uint16_t     d;
-        const WmmaI4 weight = dense_half<Groups>(w, row, g, plane, d);
+        const WmmaI4 weight = Six ? mask_half<Groups>(w, row, g, plane, d) : dense_half<Groups>(w, row, g, plane, d);
         const int    ix     = (col % 8) * groups + g;
         const float  sx     = dx[ix];
         float        scale[4];

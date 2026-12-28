@@ -1827,6 +1827,16 @@ struct Qwen4Engine::Impl {
         d.selector = alloc<float>(8 * 256);
         d.partial  = alloc<int>(7 * 128 * 16);
         d.ids      = alloc<int>(7 * 16);
+        for (int l = 0; l < 5; ++l) {
+            for (const char * suffix : { "gate.weight", "up.weight", "down.weight" }) {
+                const auto & t = d.file.tensor("blk." + std::to_string(l) + ".ffn_" + suffix);
+                if (t.dims[0] * t.dims[1] != 2048 * 6144) {
+                    throw std::runtime_error("invalid draft FFN shape");
+                }
+                m4::pack_mask_ffn(d.bank + t.offset, int(t.dims[0]), d.logits, 8 * vocab * sizeof(float), stream);
+            }
+        }
+        hip_check(hipStreamSynchronize(stream), "pack draft FFN");
     }
 
     void draft_quant(const float * x, int rows, int cols) {
@@ -1893,10 +1903,10 @@ struct Qwen4Engine::Impl {
                 df2::conv<false><<<64, 256, 0, stream>>>(d.norm, d.dyn, d.weight(b + "conv_base"), d.conv);
                 draft_quant(d.conv, 8, 2048);
                 if (ffn) {
-                    draft_linear(b + "gate.weight", d.gate, 8);
-                    draft_linear(b + "up.weight", d.up, 8);
+                    m4::project_mask_ffn(d.matrix(b + "gate.weight"), d.quant, d.scale, d.gate, stream);
+                    m4::project_mask_ffn(d.matrix(b + "up.weight"), d.quant, d.scale, d.up, stream);
                     qwen4_silu_mul_quant_kernel<<<192, 256, 0, stream>>>(d.gate, d.up, d.quant, d.scale, 8 * 192);
-                    draft_linear(b + "down.weight", d.out, 8);
+                    m4::project_mask_ffn(d.matrix(b + "down.weight"), d.quant, d.scale, d.out, stream);
                 } else {
                     draft_linear(b + "q.weight", d.q, 8);
                     draft_linear(b + "k.weight", d.k, 8);
