@@ -143,6 +143,13 @@ from 1,024 rows on compatible layers. Against `2095fea`, warmed
 retrieval completion fell 0.39% with 14 of 20 prompts faster in
 both pairs. All 80 timed replies matched.
 
+`8c5f4a2` requires [0.9 joint confidence for the third compact MTP step](qwen4-proposals.md#warmed-http-comparison-of-third-step-confidence)
+in dense adaptive fallback. The isolated comparison against `15f2974`
+improved the original 50 from 111.10 to 111.56 tok/s. Coding lost
+0.06% and tables were flat. All 224 timed responses matched, as did
+the standalone, paired, explicit-floor and sparse controls. Check
+the integrated build against Loom before counting this toward 112.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)

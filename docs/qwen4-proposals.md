@@ -1399,6 +1399,43 @@ losses were the theater design review (22 ms in each pair) and
 the desert narrative (14 and 11 ms). Check the warmed HTTP panel
 and the unaffected predictor modes before integration.
 
+### Warmed HTTP comparison of third-step confidence
+
+**Keep `402c26b`, integrated at `8c5f4a2`.** Against `15f2974`,
+warm each build with all 56 prompts, then run ABBA. The 224 timed
+responses matched the frozen text deltas, prompt counts and 511
+decode tokens per request. All timed legs had zero storage reads
+and zero major faults.
+
+| HTTP decode | A / B tok/s | Change | Faster twice | Saved ms per pair |
+|---|---:|---:|---:|---:|
+| Development | 95.793 / 96.787 | +1.04% | 7/8 | 458 / 418 |
+| Reserved | 94.575 / 95.088 | +0.54% | 10/14 | 456 / 361 |
+| Five explanations outside the replay | 110.047 / 110.525 | +0.43% | 5/5 | 109 / 92 |
+| Original 25 with MTP fallback | 98.344 / 99.062 | +0.73% | 22/25 | 1,007 / 876 |
+| Original code | 131.993 / 131.917 | −0.06% | 1/5 | 0 / −23 |
+| Original tables | 192.872 / 192.881 | +0.005% | 0/5 | 15 / −14 |
+| Original 50 | 111.099 / 111.556 | +0.41% | 22/50 | 1,089 / 792 |
+| All 56 | 115.868 / 116.309 | +0.38% | 23/56 | 1,101 / 771 |
+
+On the original 50 the candidate spent 1,211 ms less drafting
+and 264 ms more verifying on average. Passes rose from 9,978 to
+10,073. Only the priority queue changed handoff: B2 switched
+one block earlier, after 353 instead of 355 advances. The other
+24 fallback prompts improved 0.77%. The three fallback losses
+were the priority queue (12/17 ms), theater review (20/25 ms)
+and desert narrative (11/22 ms). The interval tree saved 10/6 ms.
+All 31 requests reaching 510 or 511 advances on DFlash2 kept
+their pass, proposal and acceptance counts.
+
+For each build, generate 96 tokens on two requests in four modes:
+standalone sequential MTP, paired MTP, explicit 0.4 probability
+floor and adaptive DFlash2 with a 2,052-token prompt. Both sparse
+requests switched to MTP, after four and seven draft blocks.
+All 768 IDs per build and all per-depth cycle, acceptance, rejection
+and draft-block counts matched. The gain supports overall throughput;
+coding parity still needs a matched comparison.
+
 ## Full vocabulary for sequential MTP after frequent exclusions
 
 At `0738177`, the five non-Latin prose requests spent 5.21 s in
