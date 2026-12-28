@@ -590,6 +590,56 @@ gives a 1.09% gain. Mean draft time fell 6.323 → 5.829 seconds
 per panel. Both sides used Gungnir; the matched HTTP comparison
 with Loom measures a different workload.
 
+## Six-bit weights for the DFlash2 feed-forward layers
+
+In 96 aligned draft passes before the [eight-row reader](#eight-row-q8-projections-in-the-draft-network),
+the 15 FFN projections averaged 1.006 ms per pass. The previous
+[four-bit experiment](phase32-548.md) saved 0.32 ms but added three
+verification passes on C++. Try six-bit precision on these matrices
+only. Keep the Q8_0 checkpoint on disk and the original target
+weights and verification. Draft decisions can change.
+
+During upload, round each signed Q8 code to `4 × round(31 × q / 127)`
+and rescale its multiplier by `127 / 124`. Pack 32 codes and one
+FP16 scale in 26 bytes, grouped into 416-byte tiles for 16 output
+rows. Reuse draft logits to pack half a matrix at a time in place.
+This reduces the logical weight payload per pass from 200.54 to
+153.35 MB (0.214 ms at 220 GB/s). The allocation stays the same.
+
+The first build failed the packing test. The strengthened check
+found 1,494 scale mismatches and zero code mismatches on the first
+matrix. The compiler fused the multiply and narrow, changing
+rounding near FP16 ties. Forcing FP32 rounding before narrowing
+removed all mismatches across both shapes (786,432 scales and
+25,165,824 codes). Outputs matched the independently rounded Q8
+reference with intact guards. Against the original Q8 projections,
+SNR was 35.89 dB for gate/up and 35.99 dB for down.
+
+The corrected trial based on `bef330f` passed all 43 CTests and
+300 oracle tokens with zero top-k KL and maximum error. Run the
+[native screen](phase43.md#native-screen) with automatic handoff:
+
+| Native tok/s | A1 | B1 | B2 | A2 | Pooled change | Faster twice |
+|---|---:|---:|---:|---:|---:|---:|
+| Original code | 130.146 | 133.879 | 134.565 | 131.390 | +2.64% | 4/5 |
+| Original tables | 191.397 | 195.844 | 195.828 | 193.199 | +1.84% | 5/5 |
+| Additional code | 148.202 | 150.112 | 150.682 | 149.579 | +1.01% | 2/3 |
+| Additional tables | 227.157 | 229.344 | 230.327 | 228.254 | +0.94% | 3/3 |
+| All 16 | 163.280 | 166.765 | 167.322 | 164.721 | +1.86% | 14/16 |
+
+Both candidate legs used 1,871 passes vs 1,889 and 1,888.
+Original code saved 17 and 16 passes, original tables saved two
+in each pair, additional code needed one more, and additional
+tables were unchanged. Mean draft time fell 5.834→5.377 s even
+as DFlash2 blocks increased from 1,668 and 1,685 to 1,720. On
+the 12 prompts with unchanged block counts, throughput rose 1.25%.
+Block counts alone do not establish identical proposals.
+
+Keep the candidate isolated pending warmed HTTP comparisons
+against the Q8 draft model. Check all frozen continuations, pass
+counts and switch positions, including prompts outside code and
+tables. The native screen does not measure parity with Loom.
+
 ## Measured cost of switching predictors after 48 blocks
 
 The [historical walks](phase31-544.md) estimated the cost of MTP
