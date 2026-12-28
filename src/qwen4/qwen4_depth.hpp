@@ -51,7 +51,9 @@ class BlockBudget {
     // Keep the short trial for small requests and near the sparse boundary.
     BlockBudget() = default;
 
-    bool test_full_mtp() const {
+    // Only at the end of the dense trial, when at least half of the
+    // committed IDs were missing from the compact head.
+    bool prefer_full_mtp() const {
         return min_cycles == extended_cycles && cycles == extended_cycles && 2 * missing >= tokens;
     }
 

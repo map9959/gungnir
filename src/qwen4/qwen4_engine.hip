@@ -4015,7 +4015,10 @@ struct Qwen4Engine::Impl {
         }
         // The sequential graphs are separate from fixed chains. Their
         // solo head uses only the first of eight rows of argmax scratch.
-        const bool  extend = adaptive_block && vocab == 248320 && budget == DraftBudget::Sequential && depth >= 2;
+        // Only the compact head needs the extra IDs. The full-vocabulary
+        // handoff already scores them and uses a different graph key.
+        const bool extend = adaptive_block && vocab == 248320 && budget == DraftBudget::Sequential && depth >= 2 &&
+                            head_rows_limit == mtp_q4_head.prefix_rows && !contextual;
         RecentDraft recent;
         if (extend) {
             recent = recent_draft(seq.token_history, seed_token);
@@ -4047,8 +4050,9 @@ struct Qwen4Engine::Impl {
                                                          nullptr, d_tokens + d + 1, nullptr, 1, stream);
                 }
             } else {
-                if (head_rows_limit == vocab && cfg.draft_vocab_limit == 65536 && screen.three_bit && draft.bank &&
-                    !contextual) {
+                if (head_rows_limit == vocab && adaptive_block && screen.three_bit && !contextual) {
+                    // Approximate scores are for proposing only. The target
+                    // still verifies the selected IDs with its ordinary head.
                     filter_scores<1><<<(vocab + 31) / 32, 128, 0, stream>>>(
                         static_cast<const unsigned char *>(screen.bank.data), d_mixed_q8, d_mixed_d, d_logits, vocab);
                 } else if (contextual) {
@@ -5497,7 +5501,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                                                         impl_->relative_block ? batch : nullptr) :
                                           res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles;
                 full_mtp = trim_block && impl_->relative_block && impl_->screen.three_bit && !impl_->d_draft_ids &&
-                           impl_->cfg.parallel == 1 && cost.test_full_mtp();
+                           impl_->cfg.parallel == 1 && cost.prefer_full_mtp();
                 if (fallback || full_mtp || pos >= 8192) {
                     use_block = false;
                 }

@@ -107,9 +107,13 @@ int main() {
         half.fallback(2, 1, 18, true, split);
         less.fallback(2, 1, 18, true, i == 1 ? low : split);
         short_output.fallback(2, 1, 18, true, split);
-        if (half.test_full_mtp() != (i == 48) || less.test_full_mtp() || short_output.test_full_mtp()) {
+        if (half.prefer_full_mtp() != (i == 48) || less.prefer_full_mtp() || short_output.prefer_full_mtp()) {
             throw std::runtime_error("low coverage handoff");
         }
+    }
+    half.fallback(2, 1, 18, true, split);
+    if (half.prefer_full_mtp()) {
+        throw std::runtime_error("late full-vocabulary handoff");
     }
     for (int i = 1; i <= 49; ++i) {
         if (delayed.fallback(2, 1, 32, true, low) != (i >= 48) ||
