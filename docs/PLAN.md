@@ -66,6 +66,24 @@ took 100.81 vs 101.67 s on the frozen 200 and 48.84 vs 46.92 s on the 138
 identical answers. Preserve the [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
+### Changes awaiting a combined comparison
+
+`b69babb` includes [early callback delivery](qwen4-latency.md#integrated-streaming-checks-2819403),
+the [two draft network changes](qwen4-proposals.md#eight-row-q8-projections-in-the-draft-network)
+and three further retrieval improvements. Against `2819403`, measured
+separately on 20 retrieval requests in ABBA order:
+
+| Change | HTTP completion time | Faster in both pairs |
+|---|---:|---:|
+| [Defer sparse MTP setup](qwen4-latency.md#defer-mtp-prompt-projections-beyond-the-dense-attention-window) | −1.63% | 20/20 |
+| [Keep GDN inputs packed](qwen4-latency.md#keep-packed-hc-output-on-layers-without-draft-taps) | −0.21% | 15/20 |
+| [Reuse packed router inputs](qwen4-latency.md#reuse-packed-activations-for-the-router-and-shared-expert) | −1.01% | 20/20 |
+
+All 240 responses reproduced the frozen content, stop and token counts.
+Deferred MTP setup affects completion after the first callback. Measure
+the combined build directly for both timing endpoints before updating
+the matched comparison.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)
