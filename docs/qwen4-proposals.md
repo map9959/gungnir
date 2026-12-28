@@ -851,3 +851,60 @@ paired pass counts (189 and 190). The other 14 requests together
 lost 3 ms on average. Only three prompts improved in both pairs.
 Check the full 56-request HTTP panel because the +0.12% native
 result covers few sustained fallback requests.
+
+## Skip unused predictor fills at a verified stop
+
+In the matched prefix of the [ring trace](#measured-cost-of-ring-overflow),
+95 deferred commits had five DFlash2 stores and a complete MTP
+fill immediately afterwards. The 24 draft encoder kernels averaged
+225 µs in total, then the 14 MTP operations averaged 197 µs. On the
+67 one-pass natural responses in the first `73fea66` run, avoiding
+these updates at a verified stop could save about 28 ms of the
+1,639 ms spent decoding. Keep target commits and the final stream
+wait. Single-slot generation resets on the next request, prefix
+checkpoints are saved before decode and the public batching API
+requires at least two slots. Do not change any batch update.
+
+The trial against `b69babb` passed 43/43 CTests, prefix replay
+with and without DFlash2, six paired bounds and 716 frozen tokens
+with zero top-k KL and maximum error. All 73 logit rows and 1,168
+continuation IDs matched. Prefix replay includes a two-output cap
+with cancellation on the verified bonus, then a retry on the same
+session. Check only the accepted prefix and the bonus for EOG;
+later rows belong to a rejected branch. Ignore EOG when requested.
+
+HTTP ABBA, 67 one-pass natural answers. All 268 responses matched
+the frozen content, usage and stop. Each leg used 29,968 input and
+246 output tokens, 67 passes and 128 acceptances from 133 proposals.
+
+| Sum over 67 requests | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Prefill ms | 12,503.4 | 12,387.3 | 12,372.2 | 12,412.9 |
+| Decode ms | 1,835.25 | 1,752.41 | 1,753.00 | 1,786.08 |
+| Client seconds | 14.4795 | 14.2832 | 14.2666 | 14.3432 |
+
+**Exclude this timing run.** A1 read 54.61 MB during prefill and
+3.89 MB during decode; the other three legs read zero. No major
+faults were recorded. In the clean second pair, decode saved
+33.08 ms; of the 76.6 ms client difference, 40.7 ms came from
+prefill, which finishes before the change can take effect.
+Repeat after a full warmup panel.
+
+**Keep the change.** Warm both the model and the 67 requests with
+one untimed control panel, then repeat all four legs. All 268
+measured responses matched the frozen answers, stops and usage.
+Input, output, passes, acceptances and proposals matched per
+request across both experiments. No storage reads or major faults
+in measured prefill or decode.
+
+| Sum over 67 requests | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Prefill ms | 12,393.5 | 12,375.8 | 12,406.4 | 12,388.8 |
+| Decode ms | 1,779.88 | 1,750.29 | 1,730.08 | 1,775.35 |
+| Client seconds | 14.3170 | 14.2688 | 14.2787 | 14.3077 |
+
+Mean decode fell 2.11% (37.43 ms, or 0.56 ms per answer), with
+62 of 67 faster twice and all 67 faster by mean. Client completion
+fell 0.27% (38.6 ms), with 40 faster twice and 56 faster by mean.
+This subset isolates the final fill; it does not measure how often
+longer answers finish before switching to MTP.

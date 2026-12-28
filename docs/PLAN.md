@@ -112,6 +112,11 @@ with 18 of 20 requests faster in both pairs and all 80 replies matching.
 Against `2819403`, the 73 affected requests improved 1.36% to first
 text and 0.86% to completion. All 552 measured streams matched.
 
+`42448f6` skips [unused predictor updates at the end of generation](qwen4-proposals.md#skip-unused-predictor-fills-at-a-verified-stop).
+Against `b69babb`, warmed decode time fell 2.11% and completion
+time fell 0.27% on 67 one-pass answers. All 268 responses and
+per-request proposal counts matched.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)
