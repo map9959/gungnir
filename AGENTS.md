@@ -34,3 +34,18 @@ Read [`docs/PLAN.md`](docs/PLAN.md) for current architecture and active phases.
   - Never use `hipMallocManaged` / `GGML_CUDA_ENABLE_UNIFIED_MEMORY` (`XNACK: 0`).
 - **Profiling skill:** For performance investigations and optimization rounds,
   load `.opencode/skills/profiling-loop/SKILL.md`.
+
+## Database and trace analysis
+
+- Put a wall-clock limit on every ad hoc analysis. Default to
+  `timeout --kill-after=5s 60s sqlite3 -readonly -bail trace.db < analysis.sql`.
+  For remote work, run `timeout` on the host executing the query. Keep GPU
+  lock waits (`--wait`) separate from job runtime limits (`--timeout`).
+- Analyze a local copy of the completed trace whenever possible. Keep CPU and
+  temporary-file traffic off the benchmark machine during timed runs.
+- Check `EXPLAIN QUERY PLAN` before expensive joins. For profiler self-joins,
+  [materialize and index the required columns](.opencode/skills/profiling-loop/references/gungnir.md#sqlite-trace-analysis)
+  and confirm the inner lookup uses an indexed search.
+- If an analysis times out or runs unexpectedly long, diagnose it before
+  retrying, increasing the limit or queuing related work. Discard partial
+  results and repeat any benchmark affected by interference.
