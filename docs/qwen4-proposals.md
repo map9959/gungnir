@@ -1363,3 +1363,31 @@ saved 34, 31 and 39 ms respectively. The calendar spent 6.9 ms
 on one extra wide pass. These are small modeled savings on
 previously studied traces. Check the selected rule unchanged on
 the 16 fixed continuations with both historical and measured costs.
+
+### Finish a short remainder in one verification pass
+
+With five to seven output tokens left, even perfect proposals
+currently take two passes. Test verifying the entire remainder
+when the product of the four, five or six proposal probabilities
+reaches 0.8. The bonus supplies the last token. Keep the existing
+policy at every other width. Advance each replay independently,
+including after a miss. Use the [same historical costs](phase41.md#verification-cost)
+and charge an additional 5 ms per attempted wider finish in a
+separate sensitivity check for graph setup.
+
+Repeat the calculation for output limits 32 through 512 on each
+of the ten archived histories. These are correlated prefixes.
+They do not model natural stopping or the switch to sequential
+MTP. The optimized and sanitized C++ replays agreed.
+
+| Histories | Prefixes | Attempts | One-pass finishes | Net passes saved | Estimated ms saved | With 5 ms surcharge |
+|---|---:|---:|---:|---:|---:|---:|
+| First six | 2,886 | 185 | 156 | 157 | 2,108 | 1,183 |
+| Last four | 1,924 | 134 | 125 | 126 | 1,750 | 1,080 |
+
+The estimated throughput gains before the surcharge were 0.027%
+and 0.040%. Thresholds of 0.5, 0.65, 0.9 and 0.95 also stayed
+below 0.04% on the first six. At 512 outputs exactly, the 0.8 rule
+changed only one of ten requests, saving an estimated 12.7 ms.
+Keep the current cap unless the fixed table histories show a
+larger opportunity.
