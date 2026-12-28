@@ -381,3 +381,28 @@ No storage reads or major faults in the timed repetitions.
 Warm median latency fell from 29.531 to 29.415 ms/cycle (−0.39%).
 The paired means saved 0.089 and 0.121 ms. Check changing essays
 over HTTP before promoting the fusion.
+
+## Move Q6_K centering to the activation
+
+The 864 width-eight Q6_K down calls averaged 96.46 µs, or
+2.315 ms per cycle. Try computing the dot of each four-byte
+activation with four copies of −32 once, then use that integer
+as the accumulator for unsigned six-bit weights throughout the
+stripe. This preserves each dot and the FP32 evaluation order.
+
+For all group sizes, 32-row stripes grew from 59 to 77 VGPRs,
+16-row stripes from 65 to 81, without spills. Skip timing this
+version. Restricting the change to groups of one or two consumers
+kept both original register counts and zero scratch. The latter
+passed 43 CTests and matched 300 oracle tokens with zero top-k KL
+and maximum error. All four timed legs reproduced the reference
+IDs, per-slot counts and 1,315 commits per 196 cycles.
+
+| Native ms/cycle against `bef330f` | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Warm repetition 1 | 29.474 | 29.521 | 29.489 | 29.504 |
+| Warm repetition 2 | 29.482 | 29.529 | 29.482 | 29.499 |
+
+**Reject both variants.** The restricted version cost 0.047 ms
+in the first pair and saved 0.016 ms in the second. Warm median
+latency rose from 29.491 to 29.505 ms per cycle.
