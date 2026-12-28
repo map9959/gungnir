@@ -35,24 +35,47 @@ static void test_recent_draft() {
 }
 
 static void check_forecasts() {
-    // Map decimal digits and newlines to their model IDs. The remaining
+    // Map digits, numeric punctuation and newlines to their model IDs. The remaining
     // characters stand for arbitrary single-token field separators.
     auto encode = [](const std::string & text) {
         std::vector<int32_t> ids;
         for (char c : text) {
-            ids.push_back(c == '\n' ? 198 : c >= '0' && c <= '9' ? 15 + c - '0' : int(c));
+            ids.push_back(c == '\n'            ? 198 :
+                          c == ','             ? 11 :
+                          c == '.'             ? 13 :
+                          c >= '0' && c <= '9' ? 15 + c - '0' :
+                                                 int(c));
         }
         return ids;
     };
-    auto check = [&](const std::string & text, const std::string & expected) {
+    using namespace gungnir::qwen4::forecast;
+    auto check = [&](const std::string & text, const std::string & expected, decltype(&propose) predict = propose) {
         const auto want = encode(expected);
         int32_t    got[9]{};
-        const bool ok = gungnir::qwen4::forecast::propose(encode(text), got + 1);
+        const bool ok = predict(encode(text), got + 1);
         if (ok != !want.empty() || got[0] || got[8] ||
             (ok && (want.size() != 7 || !std::equal(want.begin(), want.end(), got + 1)))) {
-            throw std::runtime_error("Qwen4 row forecast");
+            throw std::runtime_error("Qwen4 row forecast for " + text + " expected " + expected);
         }
     };
+    const std::string grouped = "\n|994|998|\n|995|1,000|\n|996|1,002|\n|997|1,004|\n|998|1,006|\n|999|1,008|\n";
+    check(grouped, "|1,000|", formatted);
+    check(grouped + "|1,000", "|1,010|", formatted);
+    check(grouped + "|1,001", "", formatted);
+    check(grouped + "|1,00|1,010|\n", "", formatted);
+    check(grouped + "|1000|1,010|\n", "", formatted);
+    check(grouped + "|1,000|1,01|\n", "", formatted);
+    check(grouped + "|1,000|1,010.0|\n", "", formatted);
+    check(grouped + "|1,000!1,010|\n", "", formatted);
+    check(grouped + "|1,000|1,010,000,000,000|\n", "", formatted);
+    const std::string decimals = "\n|0|0.00|\n|1|3.22|\n|2|6.44|\n|3|9.66|\n|4|12.87|\n|5|16.09|\n";
+    check(decimals, "|6|19.3", formatted);
+    check(decimals + "|", "", formatted);
+    check(decimals + "|6|19.3.0|\n", "", formatted);
+    check(decimals + "|6|019.31|\n", "", formatted);
+    check(decimals + "|6|99.99|\n", "", formatted);
+    check(decimals, "|6|19.3");
+    check(grouped, "|1,000|");
     std::string squares = "\n";
     for (int i = 1; i <= 12; ++i) {
         squares += "|" + std::to_string(i) + "|" + std::to_string(i * i) + "|\n";

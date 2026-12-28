@@ -7,7 +7,7 @@
 namespace gungnir::qwen4::forecast {
 
 // Single-token digits and line break in the Qwen4 vocabulary.
-constexpr int zero = 15, newline = 198;
+constexpr int comma = 11, point = 13, zero = 15, newline = 198;
 constexpr int max_rows = 17, max_fields = 32, max_length = 96;
 
 struct Field {
@@ -27,19 +27,24 @@ struct Row {
     uint8_t         offset[max_fields + 1];
     int             count;
 
-    bool parse(const int32_t * start, int length) {
-        if (length > max_length + 7) {
+    bool parse(const int32_t * start, int length, bool formatted = false) {
+        if (length > max_length + (formatted ? 0 : 7)) {
             return false;
         }
-        data  = start;
-        count = 0;
+        data          = start;
+        count         = 0;
+        bool previous = false;
         for (int i = 0; i < length; ++i) {
-            if (!i || digit(start[i]) != digit(start[i - 1])) {
+            const bool numeric =
+                digit(start[i]) || (formatted && previous && (start[i] == point || start[i] == comma) &&
+                                    i + 1 < length && digit(start[i + 1]));
+            if (!i || numeric != previous) {
                 if (count == max_fields) {
                     return false;
                 }
                 offset[count++] = uint8_t(i);
             }
+            previous = numeric;
         }
         offset[count] = uint8_t(length);
         return true;
@@ -47,6 +52,22 @@ struct Row {
 
     Field operator[](int j) const { return { data + offset[j], offset[j + 1] - offset[j] }; }
 };
+
+// Newest first. Four differences of twelve-digit values give an
+// absolute sum below 31 * 10^12, including the extrapolation.
+inline int64_t polynomial(int64_t * values, int n) {
+    int64_t next = 0;
+    for (int order = 0; order <= 4 && n >= 5; ++order, --n) {
+        next += values[0];
+        if (std::equal(values, values + 4, values + 1)) {
+            return next;
+        }
+        for (int k = 0; k + 1 < n; ++k) {
+            values[k] -= values[k + 1];
+        }
+    }
+    return -1;
+}
 
 // Rows are newest first. Return a previous field for a periodic sequence,
 // or write an extrapolated integer to the caller's scratch.
@@ -76,26 +97,7 @@ inline Field predict(const Row * rows, int n, int j, int32_t (&digits)[16]) {
     while (i + 2 < n && values[i] == values[i + 1] + values[i + 2]) {
         ++i;
     }
-    int64_t next = 0;
-    if (i >= 4) {
-        next = values[0] + values[1];
-    } else {
-        // At most four differences of twelve-digit values. The absolute
-        // sum is below 31 * 10^12, which also bounds the digit buffer.
-        for (int order = 0;; ++order) {
-            if (order > 4 || n < 5) {
-                return {};
-            }
-            next += values[0];
-            if (std::equal(values, values + 4, values + 1)) {
-                break;
-            }
-            --n;
-            for (int k = 0; k < n; ++k) {
-                values[k] -= values[k + 1];
-            }
-        }
-    }
+    int64_t next = i >= 4 ? values[0] + values[1] : polynomial(values, n);
     if (next < 0) {
         return {};
     }
@@ -110,7 +112,7 @@ inline Field predict(const Row * rows, int n, int j, int32_t (&digits)[16]) {
 
 // Only offer a complete seven-token block. The target verifies it just as
 // it verifies neural proposals, including the bonus and any early stop.
-inline bool propose(const std::vector<int32_t> & output, int32_t * out) {
+inline bool plain(const std::vector<int32_t> & output, int32_t * out) {
     const int n = int(output.size());
     Row       history[max_rows + 1], partial{};
     Row *     rows = history + 1;
@@ -178,6 +180,193 @@ inline bool propose(const std::vector<int32_t> & output, int32_t * out) {
         partial.count = 0;
     }
     return false;
+}
+
+// Fit a rounded linear progression in units of the last decimal place.
+// A pair of rounding errors differs by at most one unit. Intersect slope
+// bounds with a common denominator divisible by all row distances.
+inline bool rounded(const int64_t * values, int n, int64_t & low, int64_t & high) {
+    constexpr int64_t den = 720720;  // lcm(1..16)
+    static_assert(max_rows == 17);
+    int64_t lo = INT64_MIN, hi = INT64_MAX;
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            const int64_t delta = values[i] - values[j], unit = den / (j - i);
+            lo = std::max(lo, (delta - 1) * unit);
+            hi = std::min(hi, (delta + 1) * unit);
+        }
+    }
+    if (lo > hi) {
+        return false;
+    }
+    // The oldest/newest pair limits either slope to 10^12/(n-1).
+    auto floor_div = [](int64_t x) {
+        return x / den - (x % den < 0);
+    };
+    low  = 0;
+    high = INT64_MAX;
+    for (int i = 0; i < n; ++i) {
+        low  = std::max(low, values[i] - 1 - floor_div(-(i + 1) * lo));
+        high = std::min(high, values[i] + 1 + floor_div((i + 1) * hi));
+    }
+    return low <= high;
+}
+
+struct Column {
+    int64_t values[max_rows];
+    int     scale;
+
+    // A four-digit whole part must use grouping in every column.
+    // This also avoids treating arbitrary comma-delimited data as a number.
+    bool read(Field f, int index, bool & grouped) {
+        int     digits = 0, width = 0, places = 0;
+        bool    fraction = false, separated = false;
+        int64_t value = 0;
+        for (int i = 0; i < f.size; ++i) {
+            const int id = f.data[i];
+            if (digit(id)) {
+                if (++digits > 12 || (!fraction && digits == 2 && !value)) {
+                    return false;
+                }
+                value = value * 10 + id - zero;
+                places += fraction;
+                ++width;
+            } else {
+                if (fraction || width > 3 || (separated && width != 3)) {
+                    return false;
+                }
+                fraction = id == point;
+                separated |= id == comma;
+                width = 0;
+            }
+        }
+        if ((!fraction && (width > 3 || (separated && width != 3))) || (index && places != scale)) {
+            return false;
+        }
+        grouped |= separated;
+        values[index] = value;
+        scale         = places;
+        return true;
+    }
+
+    // Fourteen digits plus at most four grouping marks and a point.
+    Field render(int64_t value, bool grouped, int32_t (&scratch)[20]) const {
+        int n = 20, digits = 0;
+        do {
+            if (digits && digits == scale) {
+                scratch[--n] = point;
+            } else if (grouped && digits > scale && (digits - scale) % 3 == 0) {
+                scratch[--n] = comma;
+            }
+            scratch[--n] = zero + int(value % 10);
+            value /= 10;
+            ++digits;
+        } while (value || digits <= scale);
+        return { scratch + n, 20 - n };
+    }
+
+    Field predict(int count, bool grouped, int need, int32_t (&scratch)[20]) {
+        if (!scale) {
+            const auto next = polynomial(values, count);
+            return next < 0 ? Field{} : render(next, grouped, scratch);
+        }
+        int64_t low, high;
+        if (!rounded(values, count, low, high)) {
+            return {};
+        }
+        const auto f = render(low, grouped, scratch);
+        if (low != high) {
+            int32_t    other[20];
+            const auto upper = render(high, grouped, other);
+            if (f.size != upper.size || f.size < need || !std::equal(f.data, f.data + need, upper.data)) {
+                return {};
+            }
+        }
+        return f;
+    }
+};
+
+// Recover columns split by decimal points and thousands separators.
+// Require the same literals and decimal precision across complete rows.
+inline bool formatted(const std::vector<int32_t> & output, int32_t * out) {
+    const int n = int(output.size());
+    Column    columns[max_fields / 2];
+    Row       first{};
+    int       count = 0, start = n, end = n;
+    bool      grouped = false, decimal = false;
+    for (int i = n - 1; i >= std::max(0, n - 768) && count < max_rows; --i) {
+        if (output[i] != newline) {
+            continue;
+        }
+        if (end == n) {
+            start = i + 1;
+            if (n - start > max_length) {
+                return false;
+            }
+        } else {
+            Row row{};
+            if (!row.parse(output.data() + i + 1, end - i - 1, true) || row.count < 3 ||
+                (count && row.count != first.count)) {
+                break;
+            }
+            int  col = 0, j = 0;
+            bool commas = false, points = false;
+            for (; j < row.count; ++j) {
+                const auto f = row[j];
+                if (digit(f.data[0])) {
+                    if ((count && !digit(first[j].data[0])) || !columns[col].read(f, count, commas)) {
+                        break;
+                    }
+                    points |= columns[col++].scale != 0;
+                } else if (count && !(f == first[j])) {
+                    break;
+                }
+            }
+            if (j != row.count || col < 2) {
+                break;
+            }
+            if (!count) {
+                first = row;
+            }
+            grouped |= commas;
+            decimal |= points;
+            ++count;
+        }
+        end = i;
+    }
+    if (count < 5 || !(decimal || grouped)) {
+        return false;
+    }
+
+    // Match the whole partial line and stop at the first uncertain digit.
+    int32_t   buffer[max_length + 7];
+    const int used = n - start, need = used + 7;
+    int       len = 0, col = 0;
+    for (int j = 0; j < first.count && len < need; ++j) {
+        auto    f = first[j];
+        int32_t scratch[20];
+        if (digit(f.data[0])) {
+            f = columns[col++].predict(count, grouped, need - len, scratch);
+            if (!f.size) {
+                return false;
+            }
+        }
+        const int take = std::min(f.size, need - len);
+        std::copy_n(f.data, take, buffer + len);
+        len += take;
+    }
+    if (len == need - 1) {
+        buffer[len++] = newline;
+    }
+    if (len != need || !std::equal(output.begin() + start, output.end(), buffer)) {
+        return false;
+    }
+    std::copy_n(buffer + used, 7, out);
+    return true;
+}
+
+inline bool propose(const std::vector<int32_t> & output, int32_t * out) {
+    return plain(output, out) || formatted(output, out);
 }
 
 }  // namespace gungnir::qwen4::forecast
