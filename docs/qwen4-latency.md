@@ -618,6 +618,18 @@ Mean HTTP completion fell from 23.650 to 23.266 s (−1.63%). All 20
 improved in both pairs. Early callback delivery already moved these
 projections past the first token. This comparison measures completion.
 
+### Integration with the draft network (`7becb28`)
+
+Repeat the checks after adding the [two draft network changes](qwen4-proposals.md#combined-draft-network-comparison).
+All 43 CTests, both prefix replays and six paired prefill bounds
+passed. The 716 oracle tokens matched with zero top-k KL and
+maximum error. All 73 finite logit rows and 1,168 continuation IDs
+matched. At all four lengths above, eager and cold generation each
+ran three DFlash2 passes before switching. The 64 output IDs per
+request matched across modes, with unchanged cycle and proposal
+counts at every length. The four-stream smoke test used fixed
+tables and does not measure changing essay throughput.
+
 ## Keep packed HC output on layers without draft taps
 
 At 4,096 rows, the trace has 40 separate activation transposes
