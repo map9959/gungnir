@@ -425,6 +425,12 @@ only request 47 changed counts: 122→123 passes, 288→290 proposals
 and 208→207 accepted. The 138 shared answers kept their counts.
 This single run checks correctness; use paired fixed work for timing.
 
+Native A/B/B/A against `93561b5` matched 8,192 reference IDs per
+leg. The five original tables improved 196.380→197.443 tok/s at
+470 passes each, saving 67/73 ms. All eight improved 208.039→209.755
+despite one extra pass. Coding lost 4 ms then saved 38 ms. The native driver
+had no full warmup or storage counters; confirm over warmed HTTP.
+
 ### Formatted numbers in a repeated row
 
 On the same saved continuations, consider only starts where the
@@ -1580,6 +1586,26 @@ the compact head receives the recent-ID upload. The full head
 already scores those IDs. Keep the 0.4 sequential confidence
 threshold and check the interaction with six-bit drafting before
 integration. The isolated improvements cannot be added together.
+
+### Full fallback with six-bit drafting
+
+Warm both builds on the same native requests before each A/B/B/A
+comparison. All timed legs had zero major faults or input blocks.
+Both builds in each comparison matched the frozen IDs and texts.
+
+* `93561b5` vs `5edcbac`, eight requests. The six handoffs improved
+  78.669→80.736 tok/s, saving 987/1,009 ms despite 1,696→1,743
+  passes. Paper and Hanok saved 722/724 and 341/343 ms. Moon and
+  Printing lost 70/67 and 46/51 ms.
+* `5edcbac` vs `9575a1a`, 27 requests. Requiring 0.9 joint confidence
+  for the third compact proposal saved 788/778 ms (+0.53%). Among
+  21 compact requests, 18 improved twice (+0.72% pooled). All six
+  full handoffs preserved their proposal and pass counts (−0.007%).
+
+`30d5b7a` adds the inactive ranges below to `9575a1a`. All 200
+frozen natural answers matched text, stops and usage, with 2,461
+passes and 5,691 of 8,074 proposals accepted. This single run checks
+correctness. Qualify the combinations on the full fixed panel.
 
 ### Inactive ID ranges after the switch
 

@@ -515,6 +515,13 @@ savings. Keep the estimate specific to retrieval. Test `a8c305d`
 against `8c5f4a2` with the compact third-step policy, all 200 frozen
 answers and a separate reverse-order non-streaming retrieval comparison.
 
+Both `8c5f4a2` and `a8c305d` reproduced all 200 frozen natural
+answers, stops and usage. The pass, proposal and acceptance counts
+matched per request (2,469 passes, 7,978 proposals and 5,683
+accepted). The 138 shared answers retained the original 512
+passes. The runs recorded 0 and 332 MB of reads respectively;
+use these single legs for correctness only.
+
 ## Prompt-final greedy selection
 
 The 53- and 97-row traces each spend 1.84 ms reading the entire
