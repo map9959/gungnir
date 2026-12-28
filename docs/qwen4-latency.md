@@ -871,8 +871,22 @@ A1 read 18.40 MB in prefill and 1.09 MB in decode, the other legs
 zero. The first request alone accounted for 50.0 ms of the first
 pair's 101.1 ms prefill difference. The second pair saved 6.9 ms
 in prefill and 10.0 ms in completion over all 20 requests, with
-11 faster on each metric. Repeat all four legs after warming the
-entire retrieval set.
+11 faster on each metric.
+
+Repeat against `0738177` after warming all 20 retrieval requests.
+The candidate also contains `bef330f`'s multi-slot ring reservation,
+which is inactive on this single-slot workload. All 80 timed
+responses and per-request counts matched. No storage reads or major
+faults in either prefill or decode.
+
+| Summed seconds | A1 | B1 | B2 | A2 | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|
+| Prefill | 21.8292 | 21.7838 | 21.7976 | 21.7569 | 7/20 |
+| HTTP completion | 23.0998 | 23.0540 | 23.0662 | 23.0252 | 6/20 |
+
+**Reject the channel remapping.** The first pair saved 45.81 ms
+to completion and the second lost 41.07 ms. The mean saving of
+0.01% gives no convincing reason to change the layout.
 
 ## Q6_K scale loads in routed prefill
 
