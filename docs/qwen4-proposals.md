@@ -1807,3 +1807,29 @@ complete forecasts matched, including 8,023 crossing into another
 line. Optimized and sanitized C++ agreed. These estimates still
 use Q8 captures and exclude automatic handoff. Check live against
 `25cbb57` with six-bit drafting before adoption.
+
+### Short final blocks after numeric forecasting
+
+Reuse an existing dense eight-row graph for four to six proposals
+only if the [joint confidence reaches 0.8](#finish-a-short-remainder-in-one-verification-pass)
+and all eight rows fit below the sparse boundary and within capacity.
+Count at most the requested proposals and one bonus. Roll back the
+unused suffix even if every requested proposal matched.
+
+Replay the 16 Q8 histories from a cold graph per request, charging
+the measured median cost of eight rows on each widened finish.
+Optimized and sanitized C++ agreed. With `3916e73`, the original
+tables needed 467→464 passes (37.9 ms estimated saving, 0.30%) and
+all eight needed 684→680 (52.5 ms, 0.28%). All 139 forecast calls
+were unchanged. Original code saved one pass (11.2 ms, 0.06%).
+These estimates exclude automatic handoff.
+
+The isolated build passed 43 CTests, the 300-token oracle, 47 exact
+sweep rows, both prefix replays, six multi-prefill bounds, scheduler
+checks and three width-eight repetitions. The separate cancellation test enabled
+prefix caching with a 4,096-token context. The control rejected that
+configuration before generation: a full 4,096-token chunk must
+leave room for another token. Use 8,192 for this test on both builds
+and retain 4,096 without caching for the timed comparison. The
+recorded proposals predict full hits, misses and cancellation at
+each of the three depths. Confirm these on the GPU before timing.
