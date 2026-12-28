@@ -91,3 +91,30 @@ host waits in both builds. All IDs and counts matched, including
 
 **Reject the hints.** Warm median latency rose from 29.535 to
 30.503 ms/cycle. Both pairs regressed, so skip HTTP qualification.
+
+## Supply Q5_K activation sums from the joined router
+
+The width-eight Q5_K gate/up projection took 178.76 µs per layer
+(112 VGPRs, no scratch). Its single-row loop loads the same Q8
+words and scale and recomputes their integer sum four times per
+wave. The [Q4_K test](phase25-519.md) paid for an extra launch.
+Here eight extra blocks in the 25.16 µs joined router wrote the
+two words, sum and scale into unused gate storage. Each consumer
+could then use one vector load in place of three loads and two dots.
+
+Compare with `2819403` using the same native four-slot probe.
+The trial passed 43/43 CTests including exact routed comparisons
+and 300 oracle tokens with zero top-k KL and maximum error.
+All IDs and counts matched, with 1,315 commits per 196 cycles.
+Warm repetitions had no major faults or storage reads.
+
+| Leg | Warm ms/cycle, reps 1 / 2 | Warm tok/s, reps 1 / 2 |
+|---|---:|---:|
+| A1 | 29.539 / 29.536 | 227.13 / 227.15 |
+| B1 | 29.555 / 29.566 | 227.01 / 226.93 |
+| B2 | 29.544 / 29.540 | 227.09 / 227.13 |
+| A2 | 29.516 / 29.549 | 227.30 / 227.06 |
+
+**Reject the extra packing.** Warm median latency rose from
+29.538 to 29.549 ms/cycle (+0.04%). Neither pair improved on
+average, so skip the changing-prompt HTTP comparison.
