@@ -257,8 +257,9 @@ void run_gdn() {
     require(std::equal(expected.begin(), expected.begin() + 8192 * 8, actual.begin()), "unaligned Q mismatch");
 }
 
-void run_wide(int type, int rows, int cols) {
-    constexpr int         first = 4, last = 16, guard = 16;
+void run_wide(int type, int rows, int cols, bool encoder = false) {
+    const int             first = encoder ? 32 : 4, last = encoder ? 128 : 16, step = encoder ? 16 : 1;
+    constexpr int         guard       = 16;
     constexpr float       sentinel    = -1.e30f;
     const int             groups      = cols / 32;
     const int             block_bytes = type == 8 ? 34 : type == 100 ? 144 : 272;
@@ -266,7 +267,7 @@ void run_wide(int type, int rows, int cols) {
     const int             stride      = last * rows + 2 * guard;
     Buffer<unsigned char> w(size_t(rows) * groups / scales * block_bytes);
     Buffer<int8_t>        q(last * cols);
-    Buffer<float>         d(last * groups), ref(last * rows), out((last - first + 1) * stride);
+    Buffer<float>         d(last * groups), ref(last * rows), out(((last - first) / step + 1) * stride);
     Buffer<m4::Control>   one(1);
     Matrix                matrix{ w.p, type, cols, rows, 1, w.n };
 
@@ -304,17 +305,21 @@ void run_wide(int type, int rows, int cols) {
         }
         require(rejected, "project_wide accepted invalid token count");
     }
-    for (int t = 0; t < last; ++t) {
-        m4::project(matrix, q.p + t * cols, d.p + t * groups, ref.p + t * rows, one.p);
+    for (int t = 0; t < last; t += step) {
+        if (encoder) {
+            m4::project_wide(matrix, q.p + t * cols, d.p + t * groups, ref.p + t * rows, step, nullptr);
+        } else {
+            m4::project(matrix, q.p + t * cols, d.p + t * groups, ref.p + t * rows, one.p);
+        }
     }
-    for (int tokens = first; tokens <= last; ++tokens) {
-        m4::project_wide(matrix, q.p, d.p, out.p + (tokens - first) * stride + guard, tokens, nullptr);
+    for (int tokens = first; tokens <= last; tokens += step) {
+        m4::project_wide(matrix, q.p, d.p, out.p + (tokens - first) / step * stride + guard, tokens, nullptr);
     }
     const auto expected = ref.get(), actual = out.get();
-    for (int tokens = first; tokens <= last; ++tokens) {
+    for (int tokens = first; tokens <= last; tokens += step) {
         for (int i = -guard; i < last * rows + guard; ++i) {
             const float want = i >= 0 && i < tokens * rows ? expected[i] : sentinel;
-            const float got  = actual[(tokens - first) * stride + guard + i];
+            const float got  = actual[(tokens - first) / step * stride + guard + i];
             if (!std::isfinite(got) || got != want) {
                 std::fprintf(stderr, "project_wide type=%d K=%d N=%d T=%d index=%d: %a != %a\n", type, cols, rows,
                              tokens, i, got, want);
@@ -814,6 +819,8 @@ int main(int argc, char ** argv) {
             if (type == 8) {
                 run_gdn();
                 run_wide(type, 8192, 2048);
+                run_wide(type, 2048, 10240, true);
+                run_wide(type, 256, 2048, true);
                 run_wide(type, 2048, 4096);
                 run_wide(type, 2048, 512);
             }

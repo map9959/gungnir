@@ -694,6 +694,7 @@ struct TileGraph {
 
 struct Qwen4Engine::Impl {
     struct Draft {
+        static constexpr int encoder_rows = 128;
         GGUFFile  file;
         uint8_t * bank = nullptr;
         float *   features, *x, *norm, *conv, *dyn, *q, *k, *v, *attn, *out, *gate, *up, *scale, *logits, *selector;
@@ -1776,6 +1777,9 @@ struct Qwen4Engine::Impl {
         size_t       available, total;
         hip_check(hipMemGetInfo(&available, &total), "DFlash2 memory");
         // Include the prefill feature bank, F16 ring, block scratch and logits.
+        // The ring and logits use <18 MiB, encoder buffers <4 MiB and
+        // remaining block and selector buffers <1 MiB.
+        static_assert(Draft::encoder_rows * (10240 + 4 * (2 * 2048 + 2 * 256 + 320)) < (4 << 20));
         const size_t need   = bytes + size_t(prefill_ub) * 10240 * 4 + (size_t(24) << 20);
         const size_t budget = cfg.memory_cap_bytes ? std::min(cfg.memory_cap_bytes, total) : total;
         if (budget < cfg.memory_reserve_bytes || available < cfg.memory_reserve_bytes ||
@@ -1790,19 +1794,19 @@ struct Qwen4Engine::Impl {
         d.features = alloc<float>(size_t(prefill_ub) * 10240);
         d.ring     = alloc<__half>(5 * 2048 * 512);
         memory.histories += 5 * 2048 * 512 * sizeof(__half);
-        d.x        = alloc<float>(16 * 2048);
-        d.norm     = alloc<float>(16 * 2048);
+        d.x        = alloc<float>(Draft::encoder_rows * 2048);
+        d.norm     = alloc<float>(Draft::encoder_rows * 2048);
         d.conv     = alloc<float>(8 * 2048);
         d.dyn      = alloc<float>(8 * 512);
         d.q        = alloc<float>(8 * 2048);
-        d.k        = alloc<float>(16 * 256);
-        d.v        = alloc<float>(16 * 256);
+        d.k        = alloc<float>(Draft::encoder_rows * 256);
+        d.v        = alloc<float>(Draft::encoder_rows * 256);
         d.attn     = alloc<float>(8 * 2048);
         d.out      = alloc<float>(8 * 2048);
         d.gate     = alloc<float>(8 * 6144);
         d.up       = alloc<float>(8 * 6144);
-        d.quant    = alloc<int8_t>(16 * 10240);
-        d.scale    = alloc<float>(16 * 320);
+        d.quant    = alloc<int8_t>(Draft::encoder_rows * 10240);
+        d.scale    = alloc<float>(Draft::encoder_rows * 320);
         d.logits   = alloc<float>(8 * vocab);
         d.selector = alloc<float>(8 * 256);
         d.partial  = alloc<int>(7 * 128 * 16);
@@ -1819,8 +1823,11 @@ struct Qwen4Engine::Impl {
 
     void warm_draft(int pos, int count, int start = 0) {
         auto & d = draft;
-        for (int off = start; off < count; off += 16) {
-            const int n = std::min(count - off, 16);
+        for (int off = start; off < count;) {
+            // Batch complete groups only. Keep the original projection
+            // dispatch for partial tails and accepted decode positions.
+            const int left = std::min(count - off, Draft::encoder_rows);
+            const int n    = left < 16 ? left : left / 16 * 16;
             draft_quant(d.features + off * 10240, n, 10240);
             draft_linear("fc.weight", d.x, n);
             df2::norm<<<n, 256, 0, stream>>>(d.x, d.weight("enc.output_norm.weight"), d.norm);
@@ -1832,6 +1839,7 @@ struct Qwen4Engine::Impl {
                 df2::rotate<<<n * 2, 32, 0, stream>>>(d.k, d.weight(p + "k_norm.weight"), 2, pos + off);
                 df2::store<<<n, 256, 0, stream>>>(d.k, d.v, d.ring + l * 2048 * 512, pos + off);
             }
+            off += n;
         }
         hip_check(hipGetLastError(), "DFlash2 warm");
     }

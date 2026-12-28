@@ -61,6 +61,8 @@ void project(Matrix               w,
              hipStream_t          stream        = nullptr);
 // Independent dense tokens, T=rows in [4,16]: q[T,K], scale[T,K/32], out[T,N].
 // K multiple of 32 for Q8_0, 256 for MQ4/RQ8. N need not be tile-aligned.
+// DFlash2 Q8_0 encoder projections (K,N)=(10240,2048) or (2048,256)
+// also accept up to 128 tokens in full groups of 16 with 16-byte aligned q.
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
 
 // Eight Q8 shared projections plus rank-ordered routed outputs [8,8,2048].

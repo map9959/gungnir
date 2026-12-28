@@ -321,7 +321,10 @@ void shared_down_eight(Matrix         w,
 
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream) {
     const bool repacked = w.type == 100 || w.type == 101;
-    if (rows < 4 || rows > 16 || !w.data || !q || !scale || !out || w.experts != 1 || w.rows <= 0 ||
+    const bool encoder  = rows > 16 && rows <= 128 && rows % 16 == 0 && w.type == 8 &&
+                         ((w.cols == 10240 && w.rows == 2048) || (w.cols == 2048 && w.rows == 256)) &&
+                         reinterpret_cast<uintptr_t>(q) % 16 == 0;
+    if (rows < 4 || (rows > 16 && !encoder) || !w.data || !q || !scale || !out || w.experts != 1 || w.rows <= 0 ||
         (w.type != 8 && !repacked) || w.cols <= 0 || w.cols % (repacked ? 256 : 32) ||
         reinterpret_cast<uintptr_t>(w.data) % (repacked ? 16 : 2) || reinterpret_cast<uintptr_t>(q) % 4) {
         throw std::invalid_argument("invalid M4 wide projection arguments");
@@ -331,8 +334,15 @@ void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, 
         throw std::invalid_argument("invalid M4 wide projection stride");
     }
     const int tiles = 1 + (w.rows - 1) / 16;
-    if (w.type == 8 && rows == 8 &&
-        ((w.rows == 8192 && w.cols == 2048) || (w.rows == 2048 && (w.cols == 4096 || w.cols == 512)))) {
+    if (encoder) {
+        const dim3 grid(rows / 16, tiles);
+        if (w.cols == 10240) {
+            wmma_wide_kernel<8, DenseSet::Single, 8, 2, 320, true><<<grid, 256, 0, stream>>>(w, q, scale, out, rows);
+        } else {
+            wmma_wide_kernel<8, DenseSet::Single, 8, 2, 64, true><<<grid, 256, 0, stream>>>(w, q, scale, out, rows);
+        }
+    } else if (w.type == 8 && rows == 8 &&
+               ((w.rows == 8192 && w.cols == 2048) || (w.rows == 2048 && (w.cols == 4096 || w.cols == 512)))) {
         if (reinterpret_cast<uintptr_t>(q) % 8) {
             wmma_dense_eight<0><<<tiles, 256, 0, stream>>>(w, q, scale, out);
         } else if (w.cols == 2048) {
