@@ -125,3 +125,39 @@ CTests and the 300-token oracle with zero top-k KL and maximum error.
 Mean warm prefill across the 23 affected lengths rose from 96.00 to
 97.20 ms (+1.25%). All 23 means regressed, including 78.65 to 79.34 ms
 at 53 and 140.80 to 143.45 ms at 240.
+
+## One cold prefill for medium remainders
+
+At 4,336 rows the separate trace and `FETCH_SIZE` pass matched 9,927
+dispatches. The 240-row remainder consumed 31.4 ms in routed experts
+and 11.3 ms in HC down, while fetching 4.50 and 0.24 raw GB. The
+remainder repeats all the weight reads and has too few rows to pack
+projections. Try a single chunk on cold single-slot DFlash2 requests
+of 4,225–6,144 rows. Avoid the short GDN scan and every checkpoint
+path. Keep 2,048-row attention spans and compare both sides of the
+merge before timing. Saving 50 ms on each of the five 4,336-row
+requests would recover a quarter second of first-text latency.
+
+**Keep the cold merge.** Against `e2fc372`, check 21 shelf-record
+lengths from 4,097 to 7,936, including 4,224/4,225 and 6,144/6,145.
+All 21 finite logit rows and 336 continuation IDs matched. The
+candidate passed 43/43 CTests, paired prefill bounds with and without
+MTP, and 716/716 frozen greedy tokens with zero top-k KL and maximum
+error. Repeat the cold HTTP retrieval ABBA with the same context
+and hardware. Every leg took 35 verification cycles. All 80 responses
+matched frozen content, stop reasons and token counts.
+
+| Summed HTTP seconds | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| 2,134–3,236 (unchanged) | 8.934 | 8.933 | 8.934 | 8.942 |
+| 4,334–4,336 | 7.060 | 6.766 | 6.776 | 7.049 |
+| 5,434–5,436 | 8.785 | 8.477 | 8.479 | 8.781 |
+| All 20 | 24.778 | 24.176 | 24.189 | 24.772 |
+
+All ten affected prompts improved in both pairs, 15.837→15.249
+seconds (−3.71%). Total HTTP time fell 24.775→24.182 seconds
+(−2.39%). Engine allocation rose from 24.97 to 25.33 GiB. Require
+room for the larger arena plus 3 GiB for other allocations and the
+normal reserve. Keep the original schedule with prefix caching,
+multiple slots, Q8 KV, a lower prefill limit or insufficient memory.
+Preserve the 7,936-row merge threshold for plain MTP.
