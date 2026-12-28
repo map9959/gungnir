@@ -228,3 +228,59 @@ tokens with zero top-k KL and maximum error. The 26 short and
 26 packed-boundary rows were finite and matched the references,
 as did all 832 continuation IDs. The four-stream smoke check used
 fixed tables; it does not measure the changing essay goal.
+
+## Medium prompts: narrow HC and router grids
+
+At 97 tokens the baseline trace showed 11.75 ms for 78 HC down
+projections (six blocks per launch) and 4.06 ms for 40 BF16 routers
+(two blocks per launch). Test wave-sized 16×16 tiles through 128
+rows, retaining the existing gate and sum order. Keep HC input
+row-major at these lengths and read native BF16 router fragments
+directly. Cutting these intervals in half would recover about 8 ms
+per request, against a mean first-text gap of 12.75 ms at 65–128.
+
+The kernel trace and separate `FETCH_SIZE` collection matched all
+1,418 dispatches. Raw fetch was 150.4 MB on HC down and 28.94 MB on
+the routers. Keep the reduction order of the wide WMMA reference.
+At 97 inputs, the new kernels launch 119 blocks for HC down and 112
+for the router. At 64 or fewer inputs only the router changes.
+
+Run the short shelf-record probe against `0325986`, with 8,192
+context and DFlash2 depth seven. The candidate passed 43/43 CTests
+and the 300-token frozen oracle with zero top-k KL and maximum error.
+All 26 finite logit rows and 416 continuation IDs matched the saved
+references in each leg. Compare the three warm one-token runs at
+each length. Times below are mean prefill milliseconds.
+
+| Prompt rows | A1 | B1 | B2 | A2 | Change | Faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| 5–64 | 64.69 | 64.26 | 64.23 | 64.81 | −0.78% | 32/33 |
+| 65, 80, 96, 127, 128 | 100.52 | 92.05 | 91.99 | 100.90 | −8.63% | 15/15 |
+| 129–512 (control) | 150.07 | 149.95 | 149.83 | 150.37 | −0.22% | 19/30 |
+
+**Keep both narrow grids.** After expanding the GPU operator tests,
+`6ab01c5` passed 43/43 CTests, prefix replay, paired bounds with
+and without MTP and all 716 frozen oracle tokens with zero top-k
+KL and maximum error. The 52 short and packed-boundary logit rows
+were finite and matched, as did the 832 continuation IDs.
+
+Repeat the [streaming protocol](#matched-streaming-comparison)
+with Gungnir on both sides, A = `0325986`, B = `6ab01c5`.
+All 552 responses matched the frozen text, stop and usage (83,408
+input and 2,872 output tokens per leg). Each request took the same
+number of passes, proposals and acceptances across legs. Each leg
+used 512 passes and 3,135 proposals. Times are summed HTTP seconds.
+
+| Input tokens | n | First text A1 | B1 | B2 | A2 | B faster in both pairs | Mean completion A / B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Up to 64 | 73 | 5.711 | 5.632 | 5.630 | 5.647 | 45 | 9.288 / 9.187 |
+| 65–128 | 43 | 5.168 | 4.727 | 4.718 | 5.109 | 43 | 15.488 / 14.937 |
+| Longer | 22 | 24.236 | 24.206 | 24.191 | 24.199 | 6 | 25.785 / 25.743 |
+| All | 138 | 35.115 | 34.565 | 34.539 | 34.956 | 94 | 50.562 / 49.868 |
+
+Mean first text fell 35.035→34.552 s (−1.38%). The 65–128 group
+saved 0.416 s (−8.10%, 9.68 ms per prompt). All 43 also finished
+sooner in both pairs. Verification took 13.657 s on A1 versus
+13.244, 13.266 and 13.267 s on the following legs, so attribute
+only the prefill improvement to these grids. A fresh matched run
+is needed to assess parity with Loom.

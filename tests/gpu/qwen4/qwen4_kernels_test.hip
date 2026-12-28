@@ -2737,11 +2737,11 @@ void test_gated_prefill() {
     auto check_narrow = [&](auto type, auto k) {
         constexpr int Type = decltype(type)::value, K = decltype(k)::value;
         Matrix        projection{ w, Type, K, kHCDownRows };
-        for (int t : { 1, 16, 17, 53, 64 }) {
+        for (int t : { 1, 16, 17, 53, 64, 65, 97, 128 }) {
             const int n = t * kHCDownRows;
             check_hip(hipMemset(tmp, 0xff, 2 * n * sizeof(float)), "poison projections");
             prefill_fast::dense_bf16_wmma_64x64<Type, 0>
-                <<<dim3((kHCDownRows + 63) / 64, 1), 128>>>(projection, x, tmp, nullptr, t);
+                <<<dim3((kHCDownRows + 63) / 64, (t + 63) / 64), 128>>>(projection, x, tmp, nullptr, t);
             narrow_quant<Type, K><<<dim3((kHCDownRows + 15) / 16, (t + 15) / 16), 32>>>(projection, x, tmp + n, t);
             std::vector<float> both(2 * n);
             check_hip(hipMemcpy(both.data(), tmp, both.size() * sizeof(float), hipMemcpyDeviceToHost), "narrow quant");
@@ -2763,6 +2763,24 @@ void test_gated_prefill() {
     check_narrow(q5, std::integral_constant<int, 2048>{});
     check_narrow(q5, std::integral_constant<int, 4096>{});
     check_narrow(q5, std::integral_constant<int, 8192>{});
+    // A BF16 router consumes 256 complete output channels. Use different
+    // offsets in the input fixture for activation and weight fragments.
+    check_hip(hipMemcpy(w, input.data() + kDim, 256 * kDim * sizeof(uint16_t), hipMemcpyHostToDevice),
+              "router weights");
+    Matrix router_weights{ w, 30, kDim, 256 };
+    for (int t : { 5, 16, 17, 53, 64, 65, 97, 128 }) {
+        const int n = t * 256;
+        check_hip(hipMemset(tmp, 0xff, 2 * n * sizeof(float)), "poison router");
+        prefill_fast::dense_bf16_wmma_128x128<30, 0><<<dim3(2, 1), 256>>>(router_weights, x, tmp, nullptr, t);
+        narrow_router<<<dim3(16, (t + 15) / 16), 32>>>(router_weights, x, tmp + n, t);
+        std::vector<float> both(2 * n);
+        check_hip(hipMemcpy(both.data(), tmp, both.size() * sizeof(float), hipMemcpyDeviceToHost), "narrow router");
+        for (int i = 0; i < n; ++i) {
+            if (!std::isfinite(both[i]) || both[i] != both[i + n]) {
+                throw std::runtime_error("narrow BF16 router mismatch");
+            }
+        }
+    }
     check_hip(hipMemcpy(w, weights.data(), weights.size(), hipMemcpyHostToDevice), "restore Q8 weights");
     check_narrow(q8, std::integral_constant<int, 4096>{});
     check_narrow(q8, std::integral_constant<int, 8192>{});
