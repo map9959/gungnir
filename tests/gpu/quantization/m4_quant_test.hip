@@ -328,6 +328,43 @@ void run_wide(int type, int rows, int cols, bool encoder = false) {
             ++checks;
         }
     }
+    if (encoder) {
+        for (int invalid : { 0, 15, 17, 144 }) {
+            bool rejected = false;
+            try {
+                m4::project_encoder(matrix, q.p, d.p, out.p + guard, invalid, nullptr);
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            require(rejected, "invalid encoder batch");
+        }
+        Buffer<float> enc(last / step * stride);
+        enc.put(std::vector<float>(enc.n, sentinel));
+        for (int tokens = step; tokens <= last; tokens += step) {
+            m4::project_encoder(matrix, q.p, d.p, enc.p + (tokens / step - 1) * stride + guard, tokens, nullptr);
+        }
+        const auto values = enc.get();
+        for (int tokens = step; tokens <= last; tokens += step) {
+            double signal = 0, noise = 0, peak = 0, err = 0;
+            for (int i = -guard; i < last * rows + guard; ++i) {
+                const float got = values[(tokens / step - 1) * stride + guard + i];
+                if (i < 0 || i >= tokens * rows) {
+                    require(got == sentinel, "encoder guard");
+                    continue;
+                }
+                require(std::isfinite(got), "nonfinite encoder output");
+                const double want = expected[i], delta = got - want;
+                signal += want * want;
+                noise += delta * delta;
+                peak = std::max(peak, std::abs(want));
+                err  = std::max(err, std::abs(delta));
+                ++checks;
+            }
+            std::printf("encoder K=%d T=%d SNR=%.2f max_abs=%g peak=%g\n", cols, tokens,
+                        10 * std::log10(signal / std::max(noise, 1.e-30)), err, peak);
+            require(signal > 1.e12 * noise && err < 2.e-6 * peak, "encoder accuracy");
+        }
+    }
 }
 
 void run_quant(int type, int rows, int cols, bool expert, bool down, bool benchmark) {
