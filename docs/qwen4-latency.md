@@ -815,3 +815,40 @@ pair's 101.1 ms prefill difference. The second pair saved 6.9 ms
 in prefill and 10.0 ms in completion over all 20 requests, with
 11 faster on each metric. Repeat all four legs after warming the
 entire retrieval set.
+
+## Q6_K scale loads in routed prefill
+
+At 53 and 97 input tokens the 24 routed Q6_K down projections
+cost 9.59 and 12.01 ms, with 2.38 and 3.01 raw GB fetched. The
+4,096-row trace spent 66.43 ms here (4.12 raw GB). Both tile
+sizes loaded the 16 scale bytes as eight halfwords and read the
+shared FP16 multiplier twice per superblock. Load the scales as
+one unaligned vector and the multiplier once before processing
+either half. Retain the 210-byte stride, FP32 product, BF16
+rounding and WMMA order.
+
+Disassembly of both tile sizes showed 11 → 2 static global
+halfword loads apiece, one additional 128-bit load and no scratch.
+The trial passed 43/43 CTests, six paired prefill bounds, 716
+oracle tokens with zero top-k KL and maximum error, 73 finite
+exact logit rows and 1,168 continuation IDs. Compare short prompts
+against `187e2b8` with three warm measurements at each length:
+
+| Prompt rows | A1 ms | B1 ms | B2 ms | A2 ms | Mean change |
+|---|---:|---:|---:|---:|---:|
+| 5–64 | 63.429 | 63.426 | 63.476 | 63.539 | −0.05% |
+| 65–128 | 90.798 | 90.755 | 90.749 | 90.847 | −0.08% |
+| 129–512 | 147.763 | 147.692 | 147.713 | 147.788 | −0.05% |
+
+The two pairs saved 0.037 and 0.075 ms per request. Nine of 26
+lengths improved in both pairs. These lengths use 128-row tiles.
+
+**Exclude the first retrieval timings.** All 80 responses matched
+content, stop and usage. Each leg used 75,708 inputs, 140 outputs,
+35 passes and 113 proposals with 101 accepted. No major faults.
+A1 read 33.71 MB in prefill and 0.63 MB in decode; the other legs
+read zero. The first prompt accounted for 95.1 ms of the first
+pair's 103.5 ms HTTP difference. The second pair saved 1.8 ms in
+prefill and 5.9 ms in completion across 20 prompts. The five
+longest prompts together took 20.8 and 3.3 ms longer in the two
+pairs. Repeat after a full warmup before deciding.
