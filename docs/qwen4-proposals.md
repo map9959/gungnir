@@ -1590,6 +1590,27 @@ The Japanese, German, Rust and dialogue requests had no eligible
 starts. All nine together improved 0.68%. Check warmed HTTP
 across the full panel before adopting the change.
 
+### Interrupted CPU load during the vocabulary comparison
+
+The warmed HTTP run against `729399f` reproduced all 224 timed
+responses and all 10,646 passes per leg. The candidate passed
+43 CTests, both prefix replays, the oracle and continuation checks,
+scheduler checks and three width-eight repetitions. Server counters
+reported zero major faults and zero storage reads for timed requests.
+
+**Exclude the timing.** A separate SQLite trace analysis consumed
+one CPU core and generated temporary-file traffic until partway
+through the final control leg. The original 50 showed an apparent
+0.09% gain, but the two pairs saved 347 and 57 ms. The five
+eligible requests saved 336 and 287 ms. The remaining 45 saved
+11 ms in one pair and lost 230 ms in the other.
+
+All five eligible requests also switched to full-vocabulary MTP
+after 48 blocks in the [separate handoff trial](#warmed-http-comparison-of-full-vocabulary-fallback).
+That leaves fewer DFlash2 proposals to accelerate. Keep the gap
+isolated and reassess its remaining benefit after deciding the
+handoff policy.
+
 ## Read BF16 index keys directly on short fills
 
 In 96 aligned DFlash2 passes, the 128-channel BF16 MTP index
