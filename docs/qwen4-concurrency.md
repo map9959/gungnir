@@ -418,8 +418,26 @@ No storage reads or major faults in the timed repetitions.
 | Warm repetition 2 | 29.523 | 29.406 | 29.443 | 29.544 |
 
 Warm median latency fell from 29.531 to 29.415 ms/cycle (−0.39%).
-The paired means saved 0.089 and 0.121 ms. Check changing essays
-over HTTP before promoting the fusion.
+The paired means saved 0.089 and 0.121 ms.
+
+Repeat the [four-stream HTTP comparison](#integrated-span-reservation-bef330f)
+against `bef330f`. All 208 timed streams completed 400 tokens
+without errors or cancellation. Fixed prompt event counts matched
+across legs. Each server allocated 23.91 GiB with four predictors
+and 16 verification rows.
+
+| Work | Windows per build | Mean overlap tok/s A / B | Change | Mean first text ms A / B |
+|---|---:|---:|---:|---:|
+| Changing essays | 10 | 222.231 / 221.565 | −0.30% | 214.43 / 214.11 |
+| Tables | 4 | 281.480 / 281.782 | +0.11% | 283.42 / 281.42 |
+| Code | 4 | 218.959 / 219.883 | +0.42% | 216.18 / 220.52 |
+| Additional tables | 4 | 306.059 / 307.306 | +0.41% | 289.53 / 285.50 |
+| Additional code | 4 | 242.157 / 241.943 | −0.09% | 219.18 / 218.48 |
+
+**Reject the fusion.** Changing essays averaged 221.93 / 220.11 /
+223.02 / 222.53 tok/s in A/B/B/A order (−0.82%, +0.22% by pair).
+Window ranges overlapped at 219.24–225.24 and 214.85–227.49 tok/s.
+The native improvement did not repeat on the target workload.
 
 ## Move Q6_K centering to the activation
 
