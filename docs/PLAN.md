@@ -64,7 +64,11 @@ four streams use the [integrated changing essay comparison](qwen4-concurrency.md
 [Streaming at `bef330f`](qwen4-latency.md#reverse-order-streaming-at-bef330f)
 finished those 138 identical answers in 47.175 vs 47.420 s (−0.52%),
 ahead in all four pairs across both orders. The interval after
-first text still took 14.807 vs 14.539 s.
+first text still took 14.807 vs 14.539 s. The newer
+[G/L/L/G run at `ee52fac`](qwen4-latency.md#matched-streaming-at-ee52fac)
+preserved both wins: 31.782 vs 32.689 s to first text and 46.575 vs
+47.131 s to completion. The 33 identical streamed C++ answers took
+3.31% longer to complete.
 [Non-streaming answers at `bef330f`](qwen4-comparison.md#non-streaming-completion-in-both-orders)
 took 98.104 vs 102.141 s on the frozen 200 with 568 fewer output tokens
 and 47.106 vs 47.306 s on the 138 identical answers (−0.42%).

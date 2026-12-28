@@ -1498,3 +1498,49 @@ is waiting for capacity”. Peak sampled VRAM plus GTT was 28.67 GiB.
 This identifies the reported error for this attempt only. Earlier
 empty replies lack a post-failure status. Use a complete comparison
 on the newer integrated engine.
+
+## Matched streaming at `ee52fac`
+
+Both Loom warmups passed at 29,184 MiB. The integrated build through
+shared packed FFN inputs ran in G/L/L/G order, before the third-step
+confidence change. All 552 streams matched the frozen text, stop,
+`[DONE]` and usage. Each leg used 83,408 input and 2,872 output tokens.
+Both Gungnir legs reproduced the `bef330f` per-request counts: 512
+passes, 2,678 proposals and 2,257 accepted. Gungnir started at 25.33
+GiB allocated. Loom's sampled VRAM plus GTT peaked at 28.98 GiB.
+
+| Summed HTTP seconds | Gungnir 1 | Loom 1 | Loom 2 | Gungnir 2 | Mean G / L |
+|---|---:|---:|---:|---:|---:|
+| First text | 31.829 | 32.697 | 32.681 | 31.735 | 31.782 / 32.689 |
+| After first text | 14.830 | 14.478 | 14.406 | 14.756 | 14.793 / 14.442 |
+| Complete | 46.659 | 47.175 | 47.087 | 46.491 | 46.575 / 47.131 |
+
+**First text arrived 2.77% sooner and completion took 1.18% less
+time.** The full panel finished 516 and 596 ms sooner. Of 138
+requests, 96 reached first text sooner in both pairs and 88 finished
+sooner in both. This confirms the advantage for one order on this
+build. The [two-order result](#reverse-order-streaming-at-bef330f)
+uses the earlier build.
+
+| Prompt group | n | Mean completion G / L (s) | G − L after first text (ms) |
+|---|---:|---:|---:|
+| Up to 64 input tokens | 73 | 8.440 / 9.079 | −261 |
+| 65–2,047 | 45 | 15.287 / 14.845 | +375 |
+| Retrieval | 20 | 22.848 / 23.206 | +237 |
+
+The 33 C++ requests in the middle group took 13.764 vs 13.323 s
+to complete (+3.31%). After first text, generation lost 333 ms
+and repair lost 71 ms. Together they used 340 passes, with 1.192 s
+drafting and 8.907 s verifying on average. Closing the 404 ms
+post-first-text gap at unchanged yield requires 1.19 ms per pass.
+These are naturally stopped answers, separate from the
+[fixed-work coding panel](qwen4-comparison.md#reverse-order-fixed-work-at-ee52fac).
+
+Gungnir read 59.07 / 0 MB during prefill and 26.64 / 3.89 MB
+during decode. The only major fault was on request 1 during the
+first prefill. Applying the earlier sensitivity check (exclude any
+major fault or over 1 MB read across both Gungnir legs) leaves
+119 requests. Gungnir still finished 773 and 841 ms sooner. On
+the 22 remaining C++ answers it took 212 ms longer in each pair.
+This filter removes 11 of 33 C++ answers, so keep the full panel
+as the primary comparison.
