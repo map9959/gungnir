@@ -65,6 +65,9 @@ void project(Matrix               w,
 // also accept up to 128 tokens in full groups of 16 with 16-byte aligned q.
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream);
 
+void pack_mask_ffn(unsigned char * weights, int cols, void * scratch, size_t bytes, hipStream_t stream);
+void project_mask_ffn(Matrix w, const int8_t * q, const float * scale, float * out, hipStream_t stream);
+
 // Eight Q8 shared projections plus rank-ordered routed outputs [8,8,2048].
 void shared_down_eight(Matrix         w,
                        const int8_t * q,
