@@ -152,25 +152,37 @@ int main() {
         throw std::runtime_error("stale draft coverage");
     }
 
-    using gungnir::qwen4::covered_block;
+    using gungnir::qwen4::proposal_prefix;
     std::vector<int32_t> recent(15, 98303);
-    if (covered_block(recent)) {
+    if (proposal_prefix(recent)) {
         throw std::runtime_error("premature proposal filter");
     }
     recent.push_back(247808);
-    if (!covered_block(recent)) {
+    if (proposal_prefix(recent) != 98304) {
         throw std::runtime_error("missing control partition");
     }
     for (int id : { 98304, 247807 }) {
         recent.push_back(id);
         recent.insert(recent.end(), 31, 0);
-        if (covered_block(recent)) {
+        if (proposal_prefix(recent)) {
             throw std::runtime_error("uncovered proposal window");
         }
         recent.push_back(1);
-        if (!covered_block(recent)) {
+        if (proposal_prefix(recent) != 98304) {
             throw std::runtime_error("stale proposal history");
         }
+    }
+    recent.assign(63, 16383);
+    if (proposal_prefix(recent) != 98304) {
+        throw std::runtime_error("premature small proposal filter");
+    }
+    recent.push_back(248044);
+    if (proposal_prefix(recent) != 16384) {
+        throw std::runtime_error("missing small proposal filter");
+    }
+    recent.push_back(16384);
+    if (proposal_prefix(recent) != 98304) {
+        throw std::runtime_error("proposal partition boundary");
     }
     using gungnir::qwen4::prompt_draft;
     std::vector<int32_t> history;
