@@ -442,7 +442,44 @@ leg used 75,708 inputs, 140 outputs, 113 proposals and 101 accepted.
 Per-request counts agreed, with zero timed reads or major faults.
 Draft time fell by 54.28 and 54.08 ms. All 20 requests improved
 twice on draft and decode time; 15 improved twice on completion.
-Check the full streaming panel for effects on shorter prompts.
+
+### Streaming with full Q8 dots
+
+Repeat against `2095fea` with a warm panel and A/B/B/A order.
+All 552 measured streams matched the frozen content, stop and
+usage. The subsequent proposal-count comparison failed on the
+third timed request. Inspect all four legs: each build repeated
+its own counts, but four requests differed between builds.
+
+| Request | Input rows | Passes / proposals / accepted A | B |
+|---|---:|---:|---:|
+| 4 | 93 | 9 / 58 / 52 | 9 / 54 / 52 |
+| 31 | 121 | 6 / 38 / 26 | 7 / 37 / 25 |
+| 45 | 117 | 11 / 70 / 59 | 11 / 66 / 59 |
+| 98 | 56 | 3 / 11 / 10 | 3 / 17 / 12 |
+
+Each leg processed 83,408 inputs and 2,872 output tokens.
+All requests satisfied the natural-stop accounting bounds.
+Only B1 read from storage (159,744 bytes on 98 and 49,152
+on 108). No major faults. Request 31 took 18.0 and 17.4 ms
+longer in the engine. Verification of 98 took an extra 68.0
+and 12.6 ms, including the first pair's storage activity.
+
+| Completion, summed seconds | A1 | B1 | B2 | A2 | Mean change |
+|---|---:|---:|---:|---:|---:|
+| 73 prompts through 64 rows | 8.509 | 8.558 | 8.514 | 8.504 | +0.34% |
+| 45 at 65–512 rows | 15.324 | 15.322 | 15.320 | 15.302 | +0.06% |
+| 20 retrieval | 22.981 | 22.945 | 22.938 | 22.991 | −0.20% |
+| All 138 | 46.815 | 46.825 | 46.772 | 46.797 | −0.02% |
+
+**Reject the general dispatch.** Completion moved in opposite
+directions overall. Retrieval repeated the earlier saving:
+each pair saved 54.2 ms of draft time, with all 20 requests
+faster on drafting and 17 faster both times on completion.
+All retrieval prompts had at least 2,134 inputs and unchanged
+proposal counts. Test only full 128-row batches when a single
+update covers the entire 2,048-row DFlash2 ring. This leaves
+shorter updates and partial tails on the existing arithmetic.
 
 ## Prompt-final greedy selection
 
