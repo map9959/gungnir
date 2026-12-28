@@ -644,3 +644,51 @@ Against `2819403`, mean prefill fell 1.09% and completion fell
 1.01%. Both improved on all 20 requests in both pairs. All 80
 responses reproduced frozen content, stops and usage; per leg,
 35 passes, 113 proposals, 101 accepted and no major decode faults.
+
+## Dense attention value transpose
+
+The 5,436-row trace spent 44.71 ms across ten dense attention
+calls on the initial 2,048 rows (0.231 GB raw fetches, 256 VGPRs
+and 28,544 bytes LDS per block). In the FP16 value transpose, 16
+adjacent lanes wrote halfwords eight channels apart at a 36-half
+stride. Their 144-word spacing hit just two of 32 banks. Group
+four positions per lane to write each column as a 64-bit vector.
+Keep the WMMA and softmax order and the existing Q8 KV path.
+Compare two layouts:
+
+1. XOR each channel index with its 16-channel group number to
+   permute the stores across 16 pairs of banks.
+2. Add one 36-half row per 16 channels (576 bytes per block).
+   Starting rows 0, 8, 17, 25, … cover the same 16 bank pairs,
+   with constant offsets for each lane's eight stores.
+
+Both passed `flash-stride`, including a 33-row uniform causal
+average with distinct values per channel, position and KV head.
+Both matched the 300-token oracle with zero top-k KL and maximum
+error. Compare shared libraries on identical random inputs at
+bases 0 and 67 and 14 lengths from 1 to 2,051. All 28 BF16 outputs
+were finite and exact in each comparison.
+
+Time the complete BF16 attention call with HIP events. Each cell
+is the median of five intervals after one warm interval, with 128
+calls per interval through 512 rows and 15 above that. Run the
+original against XOR, then XOR against padding in a separate ABBA.
+
+| A → B | Rows | A1 ms | B1 | B2 | A2 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Original → XOR | 128 | 0.0595 | 0.0576 | 0.0576 | 0.0601 | −3.58% |
+| | 512 | 0.3539 | 0.3206 | 0.3107 | 0.3480 | −10.07% |
+| | 1,024 | 1.3133 | 1.1518 | 1.1513 | 1.3164 | −12.42% |
+| | 2,048 | 4.4643 | 3.7700 | 3.9269 | 4.5455 | −14.57% |
+| | 2,051 | 4.6627 | 4.0018 | 4.0051 | 4.6819 | −14.31% |
+| XOR → padded | 128 | 0.0575 | 0.0560 | 0.0560 | 0.0576 | −2.64% |
+| | 512 | 0.3234 | 0.3096 | 0.3043 | 0.3077 | −2.72% |
+| | 1,024 | 1.1457 | 1.1068 | 1.1087 | 1.1471 | −3.37% |
+| | 2,048 | 3.7672 | 3.5857 | 3.7056 | 3.8867 | −4.74% |
+| | 2,051 | 3.9818 | 3.8126 | 3.8183 | 3.9950 | −4.34% |
+
+Both comparisons improved in both pairs at each length. Static
+scratch loads and stores went from two to 20 with XOR and back
+to eight with padding. At 2,048 rows padding saved 0.181 ms per
+call against XOR. Measure retrieval over HTTP against each trial's
+own control before selecting a layout.
