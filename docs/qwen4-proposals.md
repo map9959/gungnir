@@ -1459,6 +1459,42 @@ improved 0.72%. Confirm over HTTP and compare with newer draft
 policies before integration. The three-bit proposal scores change
 MTP ranking and confidence; target verification stays unchanged.
 
+### Warmed HTTP comparison of full-vocabulary fallback
+
+Compare `729399f` with `6a1f48e` in ABBA order after an untimed
+56-request panel per build. Each of the 224 timed responses matched
+the frozen text deltas, prompt lengths and 511 decode tokens. The
+same six requests switched after 48 blocks in each candidate leg.
+None of the six incurred storage reads or major faults.
+
+| Decode tok/s | Control | Full fallback | Change | Saved ms per pair |
+|---|---:|---:|---:|---:|
+| Six handoffs | 77.419 | 80.314 | +3.74% | 1,439 / 1,416 |
+| Paper and Hanok | 68.930 | 75.159 | +9.04% | 1,231 / 1,227 |
+| Other four handoffs | 82.499 | 83.165 | +0.81% | 208 / 189 |
+| Original code | 131.378 | 131.449 | +0.05% | 17 / 4 |
+| Original tables | 192.812 | 192.844 | +0.02% | 4 / 1 |
+| Original 50 | 110.551 | 111.282 | +0.66% | 1,604 / 1,431 |
+| All 56 | 115.333 | 116.042 | +0.62% | 1,604 / 1,430 |
+
+The six switched requests accounted for 94% of the saving on the
+original 50. Five improved twice; printing was flat (−0.002%).
+Paper and Hanok accounted for 86% of the six-request saving. The
+six took 1,744 rather than 1,697 passes, saving 1,183 ms of draft
+time and 116 ms of verification on average.
+
+The priority queue and recipe-card plan switched one and five
+blocks earlier in A1 than in the other legs. Omitting both leaves
+a 0.68% gain on 48 prompts. The only reads were 598,016 bytes in
+A1 on requests 11, 16 and 19. Omitting all three leaves a 0.68%
+gain on 47 prompts. All legs had zero major faults.
+
+`5edcbac` combines this change with `93561b5` for testing. Only
+the compact head receives the recent-ID upload. The full head
+already scores those IDs. Keep the 0.4 sequential confidence
+threshold and check the interaction with six-bit drafting before
+integration. The isolated improvements cannot be added together.
+
 ### Inactive ID ranges after the switch
 
 On the two Chinese requests, the first 90 and 97 outputs through
