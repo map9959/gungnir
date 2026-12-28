@@ -1,6 +1,7 @@
 #include "flash_attention.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
@@ -50,6 +51,25 @@ int main() try {
         auto expected = run(256);
         if (expected[0] == expected[2048] || expected != run(cap)) {
             throw std::runtime_error("attention output changed with cache stride");
+        }
+    }
+    // Zero queries and gates give a uniform causal prefix and a factor
+    // of one half. V varies along both transpose axes and across heads.
+    std::fill_n(host.begin(), rows * 8192, 0.f);
+    for (int r = 0; r < rows; ++r) {
+        for (int i = 0; i < 512; ++i) {
+            host[rows * (8192 + 512) + r * 512 + i] = float(2 * r + i);
+        }
+    }
+    check(hipMemcpy(q, host.data(), host.size() * sizeof(float), hipMemcpyHostToDevice));
+    Buffer<float> out(rows * 4096);
+    check(gungnir_flash_attention(q, k, v, qw, kw, rows, 0, cap, 16, 2, 256, 64, 10000000.f, kc.p, vc.p, out.p,
+                                  scratch.p, rows * 4608, 1e-6f, nullptr));
+    check(hipMemcpy(host.data(), out.p, rows * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+    for (int i = 0; i < rows * 4096; ++i) {
+        const float expected = 0.5f * float(i / 4096 + (i % 4096 / 2048) * 256 + i % 256);
+        if (!(std::abs(host[i] - expected) < 1e-4f)) {
+            throw std::runtime_error("incorrect dense attention value transpose");
         }
     }
     return 0;

@@ -140,9 +140,9 @@ __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restri
                                                        int cap) {
     __shared__ _Float16 q_s[32][260];
 
-    __shared__ union {
+    __shared__ union alignas(16) {
         _Float16 k[32][132];
-        _Float16 vt[128][36];
+        _Float16 vt[KvQ8 ? 128 : 136][36];
         float    sf[32][32];
     } scratch;
 
@@ -289,12 +289,12 @@ __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restri
 #pragma unroll
         for (int dh = 0; dh < 2; ++dh) {
             const int d_off = dh * 128;
-            // Load V[start..start+31, d_off..d_off+127] and transpose into scratch.vt[128][36].
-            for (int idx = tid; idx < 32 * 16; idx += 128) {
-                const int lk = idx >> 4;
-                const int d8 = (idx & 15) << 3;
-                const int t  = start + lk;
-                if constexpr (KvQ8) {
+            // Transpose V[start..start+31, d_off..d_off+127] into scratch.vt.
+            if constexpr (KvQ8) {
+                for (int idx = tid; idx < 32 * 16; idx += 128) {
+                    const int lk = idx >> 4;
+                    const int d8 = (idx & 15) << 3;
+                    const int t  = start + lk;
                     if (t < last_kv) {
                         const int             dc  = d_off + d8;
                         const unsigned char * blk = v_head_q + size_t(t) * 272 + (dc >> 5) * 34;
@@ -310,15 +310,27 @@ __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restri
                             scratch.vt[d8 + j][lk] = 0;
                         }
                     }
-                } else {
-                    uint4            u  = (t < last_kv) ?
-                                              *reinterpret_cast<const uint4 *>(v_head_h + size_t(t) * 256 + d_off + d8) :
-                                              make_uint4(0, 0, 0, 0);
-                    const _Float16 * hv = reinterpret_cast<const _Float16 *>(&u);
+                }
+            } else {
+                // Load four adjacent positions, then write each column
+                // as a single 64-bit vector. One extra row per 16 channels
+                // spreads stores across banks and keeps j offsets constant.
+                using H8     = _Float16 __attribute__((ext_vector_type(8)));
+                using H4     = _Float16 __attribute__((ext_vector_type(4)));
+                const int lk = (tid >> 4) * 4;
+                const int d8 = (tid & 15) * 8;
+                H8        vec[4]{};
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        scratch.vt[d8 + j][lk] = hv[j];
+                for (int i = 0; i < 4; ++i) {
+                    const int t = start + lk + i;
+                    if (t < last_kv) {
+                        vec[i] = *reinterpret_cast<const H8 *>(v_head_h + size_t(t) * 256 + d_off + d8);
                     }
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const H4 values = { vec[0][j], vec[1][j], vec[2][j], vec[3][j] };
+                    *reinterpret_cast<H4 *>(&scratch.vt[d8 + (d8 >> 4) + j][lk]) = values;
                 }
             }
             __syncthreads();
@@ -327,7 +339,8 @@ __global__ __launch_bounds__(128) void wmma_flash_d256(const _Float16 * __restri
             H16 p1 = load_h16_lds(&p_h[wq * 16 + (lane & 15)][16]);
 #pragma unroll
             for (int dt = 0; dt < 4; ++dt) {
-                const int ld       = wh * 64 + dt * 16 + (lane & 15);
+                const int dim      = wh * 64 + dt * 16 + (lane & 15);
+                const int ld       = KvQ8 ? dim : dim + (dim >> 4);
                 H16       v0       = load_h16_lds(&scratch.vt[ld][0]);
                 H16       v1       = load_h16_lds(&scratch.vt[ld][16]);
                 o_acc[dh * 4 + dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p0, v0, o_acc[dh * 4 + dt]);
