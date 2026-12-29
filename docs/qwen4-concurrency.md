@@ -1601,6 +1601,34 @@ ranges 217.809–223.658 and 218.595–225.390. First text averaged
 with the native comparison. Check independently changing windows
 and solo verification before combining this change.
 
+### Independently changing HTTP prompts at `777cc09`
+
+Repeat A/B/B/A against `bc68b54` with new timestamps at every
+request. Use three warmups and five timed essay windows per server,
+then two windows per structured group. All 80 timed essay streams
+returned 400 tokens in 400 events. The 128 fixed replies matched
+byte for byte, including 50,984 text events, both within this run
+and against the [shortlist comparison](#changing-http-essays-at-c423c9f).
+No cancellations, errors or major faults. All four servers allocated
+23.91 GiB. Essay reads including warmups were 125/125/123/105 MB;
+the fixed groups read at most 283 kB per server.
+
+| Group | Mean overlap tok/s A / B | Change by pair |
+|---|---:|---:|
+| Essays | 219.300 / 219.948 | +0.484%, +0.105% |
+| Tables | 283.090 / 283.039 | −0.012%, −0.024% |
+| Code | 219.865 / 220.368 | +0.068%, +0.390% |
+| Additional tables | 308.097 / 309.242 | +0.257%, +0.487% |
+| Additional code | 244.685 / 243.771 | +0.949%, −1.679% |
+
+The +0.295% essay mean includes a change in accepted proposals
+from 6,167/9,899 to 6,203/9,890. Mean slot steps took 29.861 and
+29.845 ms over 9,793 and 9,757 steps, including tails. First text
+averaged 207.28 and 207.49 ms. Essay medians fell from 219.58 to
+219.44 and ranges were 215.05–222.69 and 212.58–227.32. Attribute
+only a small part of the throughput change to the kernel on this
+evidence. Check the shared reader on solo DFlash2 next.
+
 ## Two-bit shortlisting for four dense MTP proposals
 
 Revisit the [3,200 forced starts](#rescore-compact-mtp-candidates-at-width-eight).
@@ -1693,3 +1721,76 @@ code pairs. In that group all four legs reached 16 rows, but B
 drafted 3,626 tokens versus A's 3,953, accepted 3,070 versus 3,265
 and needed 195 more slot steps. The logs do not identify the exact
 switch positions.
+
+### How much routed work could early rejection save?
+
+For each of the [five HTTP routing captures](phase25-519.md#gateup-q4_k-24-layers),
+remove every possible subset of the four proposal rows while retaining
+all four anchors. Recount consumers by expert and form groups of up
+to four. Check against an independent row mask over all 12,800
+assignments. The unmodified maps have 6,578 distinct layer/expert
+pairs across the captures, forming 7,049 groups. Removing one row
+often leaves another consumer of the same weights.
+
+Apply the frequency of each four-slot miss mask in the 220-cycle
+`c423c9f` runs: 267 rejected proposals on printing press and 318 on
+lighthouse. Assume every miss can be detected at the indicated layer
+for free. Scale the [10.951 ms of routed projections](#can-an-eight-row-verifier-skip-expert-work-on-uncertain-proposals)
+by the fraction of groups eliminated in subsequent layers, or by
+the fraction of distinct experts eliminated. The routing captures
+come from other requests, so these are estimates of average savings.
+Optimized and sanitized replays agreed.
+
+| After layer | Press µs/cycle, groups / experts | Lighthouse µs/cycle, groups / experts |
+|---|---:|---:|
+| 8 | 845 / 704 | 1,014 / 848 |
+| 16 | 621 / 507 | 747 / 613 |
+| 24 | 414 / 332 | 499 / 402 |
+| 32 | 209 / 165 | 251 / 199 |
+
+At 222.599 tok/s and 29.709 ms per slot step, reaching 230 at the
+same yield requires about 956 µs per step. Even the layer-eight
+group estimate on lighthouse leaves only 58 µs for detection and
+masking before accounting for lost hits.
+
+### Test intermediate scores on the two-bit shortlist
+
+Instrument `c423c9f` to run the final HC mix on a snapshot after
+layers 8, 16, 24 and 32. Score the 660 draft candidates per anchor
+with Q6_K at each point and after layer 40. Always finish verification,
+then commit only the anchor. Three focused CTests, the 300-token
+zero-KL oracle and the batch checks passed with instrumentation off.
+With it enabled, both 400-position walks matched all 3,200 frozen
+anchors and target IDs. Check the bonus following every reachable
+hit, the winner reconstructed from both draft rankings, candidate
+ranges and the final
+layer ranking wherever the target was present (1,520 and 1,484
+starts). Advancing replay reproduced all 1,760 commit counts per
+build across both essays. Optimized and ASan/UBSan results agreed.
+
+Let `gap` be the highest other intermediate score minus the proposal
+score, and `lead` the proposal's advantage over the best alternative
+under the Q6_K **draft** scores. Drop the proposal when
+`gap − w × lead > t`. At each layer select `w` from 0, 0.25, 0.5, 1
+and 2 and `t` from 0 to 12 in steps of 0.25 on printing press.
+Price removed groups as above, charge nothing for detection, and
+advance until a cursor reaches 399. Apply the selected rule unchanged
+to lighthouse. Baselines were 1,564 commits / 230 cycles and
+1,557 / 237, priced at 29.591 and 29.797 ms/cycle respectively.
+
+| Layer | w / t | Press modeled gain | Lighthouse drops / hits lost | Lighthouse modeled gain |
+|---|---:|---:|---:|---:|
+| 8 | 0.25 / 8 | +0.011% | 5 / 2 | −0.083% |
+| 16 | 0 / 8.75 | +0.022% | 5 / 4 | −0.169% |
+| 24 | 2 / 5 | +0.031% | 8 / 2 | −0.223% |
+| 32 | 2 / 9.5 | +0.033% | 15 / 2 | +0.034% |
+
+**Reject early masking.** At layer 32 only 10 µs per cycle remain
+on lighthouse, before the extra HC mix, scoring and mask handling.
+The diagnostic did not time these operations.
+
+Also regroup the 98,304 draft IDs into buckets by `(id / 16) % 384`
+instead of `id / 256`, preserving original-ID ties and all controls.
+Among all 1,600 starts the change gained six and lost seven hits on
+printing press, and gained 17 and lost 11 on lighthouse. Advancing
+yield changed by −0.178% and +0.129%. Keep consecutive buckets.
