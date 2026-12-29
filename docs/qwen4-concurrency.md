@@ -1307,3 +1307,33 @@ The selective replacement recovered seven and twelve hits but
 displaced three and two. Even with free drafts the selective
 allocation projects just 225.42 tok/s on lighthouse. Keep the shared
 MTP predictor and skip a live trial.
+
+## Four-stream HTTP with the combined solo forecasts (`bc68b54`)
+
+The [combined build](qwen4-comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
+keeps the 65,536-ID compact MTP prefix at four slots. Start two
+fresh servers with four predictors, up to 16 rows and 1,024 context.
+Run three warmups, five changing essay windows and two windows per
+structured group on each. Report the arithmetic mean of the overlap
+rates. This measures the current level; the changes since `e905d06`
+affect solo decoding.
+
+| Workload | Windows | Server 1 | Server 2 | Mean tok/s | Range | Mean first text ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Changing essays | 10 | 222.096 | 221.477 | 221.786 | 219.208–223.894 | 207.89 |
+| Tables | 4 | 282.513 | 282.333 | 282.423 | 281.600–283.426 | 276.31 |
+| Code | 4 | 219.310 | 219.046 | 219.178 | 217.796–220.296 | 209.80 |
+| Additional tables | 4 | 308.631 | 310.294 | 309.462 | 307.195–313.392 | 279.60 |
+| Additional code | 4 | 243.794 | 241.440 | 242.617 | 240.484–246.655 | 211.23 |
+
+All 104 timed streams completed 400 tokens without errors or
+cancellations. Essay streams produced 400 events each. Structured
+event counts matched the earlier compact controls. Both servers
+allocated 23.91 GiB. Essay rates by client averaged 54.49, 55.61,
+55.40 and 55.34 tok/s; individual streams ranged from 53.17 to 58.01.
+First text by client averaged 166.34, 233.00, 215.97 and 216.23 ms.
+
+Including tails, the 40 essay streams accepted 6,271/9,792 proposals
+over 9,689 slot steps at 29.850 ms/step. No window reached 230 tok/s.
+At unchanged yield the 8.214 tok/s gap corresponds to roughly
+1.066 ms/step, using the ratio of the overlap rates.
