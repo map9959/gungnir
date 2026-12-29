@@ -1456,3 +1456,64 @@ catch-up. Recompute the choices with these charges. Gains fall to
 the unrestricted three-round rule requires more than the 32 cached
 graphs and falls short of the changing essay goal. Leave drafting
 and scheduling unchanged.
+
+## Width-eight expert projections at `bc68b54`
+
+Test two independent changes against the same integrated control.
+The [width-eight profile](#can-an-eight-row-verifier-skip-expert-work-on-uncertain-proposals)
+put Q4_K gate/up at 4.084 ms per cycle and the four routed projections
+together at 10.95 ms. Each trial used a new A/B/B/A comparison at
+1,024 context, with 96 cycles per repetition on each fixed essay.
+Exclude repetition zero in every process. Each build reproduced
+the control IDs and 384 counts in all repetitions: 650 commitments
+on printing press, 630 on lighthouse. No timed reads or major faults.
+
+Both trials passed `qwen4-kernels`, `qwen4-depth`, `qwen4-q6k-head`
+and the solo oracle (300 greedy matches, zero top-k KL and maximum
+error). The stalled reader, cancellation, reuse, swapped histories
+and mixed MTP checks passed, including seven rejected spans with
+AR maximum KL zero.
+
+### Interleave expert groups
+
+At `717b1a5`, visit 16 routed groups before advancing one 32-row
+gate/up stripe or four 32-row down stripes. This mixes groups with
+different numbers of consumers while preserving the router's order.
+On the [five HTTP captures](phase25-519.md#gateup-q4_k-24-layers)
+with split groups placed together, slide a window over 80 consecutive
+active blocks in grid order. Compare the mean consumers per block to
+the layer mean. The RMS difference fell from 0.505 to 0.353 for gate/up
+and from 0.791 to 0.393 for down. Only 12 of 471 split experts crossed
+a tile boundary. Optimized and sanitized replays checked all 200 layers
+and every grid coordinate. This measures the proposed issue order;
+hardware can execute blocks in a different order.
+
+| Native ms/cycle | Median A [range] | Median B [range] | Throughput change by pair |
+|---|---:|---:|---:|
+| Printing press | 29.147 [29.083–29.179] | 29.121 [29.075–29.171] | −0.033%, +0.148% |
+| Lighthouse | 28.888 [28.854–28.926] | 28.866 [28.835–28.891] | +0.048%, +0.119% |
+
+The mean savings of 17 and 24 µs fell well below the projected
+0.22 ms. Printing press split by pair. Skip HTTP and retain the
+original grid.
+
+### Exchange one Q4_K word with a neighboring lane
+
+At `777cc09`, each quad reads pairs starting at words 0, 4, 2 and 6.
+One word per lane is already in place. Exchange the other with the
+adjacent lane using DPP before selecting the two integer dot inputs.
+This keeps native weights, headers and accumulation order. Unlike
+the [earlier DPP trial](phase24-503.md#route-replay), it needs one
+exchange instead of four per pair. On the adjacent reader, static
+`ds_bpermute` fell from 133 to five, `s_waitcnt` from 91 to 61, and
+adjacent quad permutations rose from 20 to 52. Both used 114 global
+load instructions, 223 VGPRs and zero private bytes.
+
+| Native ms/cycle | Median A [range] | Median B [range] | Throughput change by pair |
+|---|---:|---:|---:|
+| Printing press | 29.158 [29.120–29.198] | 29.106 [29.077–29.145] | +0.188%, +0.155% |
+| Lighthouse | 28.861 [28.837–28.890] | 28.833 [28.804–28.861] | +0.089%, +0.115% |
+
+Mean savings were 50 and 29 µs per cycle. Both native pairs improved
+on each essay. Compare the same changing prefixes across HTTP arms
+to separate such a small effect from changes in proposal acceptance.
