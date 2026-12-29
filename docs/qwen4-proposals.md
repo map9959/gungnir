@@ -1677,6 +1677,31 @@ with `e905d06` to measure the full handoff and range filtering
 together. Both include wider verification. The integrated result
 against Loom still needs a matched comparison.
 
+### Interrupted compact-confidence warmup
+
+The first `5edcbac` warmup before comparing with `9575a1a` read
+37.65 MB in prefill and 755.84 MB in decode. Four major decode
+faults occurred on requests 13 and 14. All 56 replies matched the
+saved text. The run stopped before warming the second build.
+Exclude it from timing and repeat with two complete untimed panels
+per build. Require zero storage reads and major faults across both
+prefill and decode in every timed leg.
+
+The interruption matters for which predictor runs. Compared with
+the zero-read warmup of **the same build** above, eight replies
+used fewer DFlash2 blocks. The full 56 took 10,639 instead of 10,605
+passes. Priority queue alone took 189 instead of 173, with DFlash2
+covering 169 instead of 510 positions. This is consistent with the
+elapsed-time fallback, but the runs do not isolate the cause.
+
+As a separate check, compare the two `93561b5` legs of
+[the matched six-bit run](qwen4-comparison.md#fixed-work-with-six-bit-drafting-at-93561b5)
+with both warmed `93561b5` legs above. Only requests 6, 10, 16
+and 36 varied in passes or proposals. Priority queue kept 173 passes
+and 503 proposals in all four, including the matched leg with
+20.95 MB of decode reads on that reply. Keep the existing fallback
+rule. Read volume alone does not predict a change of strategy.
+
 ### Inactive ID ranges after the switch
 
 On the two Chinese requests, the first 90 and 97 outputs through
