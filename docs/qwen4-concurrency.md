@@ -1627,7 +1627,23 @@ from 6,167/9,899 to 6,203/9,890. Mean slot steps took 29.861 and
 averaged 207.28 and 207.49 ms. Essay medians fell from 219.58 to
 219.44 and ranges were 215.05–222.69 and 212.58–227.32. Attribute
 only a small part of the throughput change to the kernel on this
-evidence. Check the shared reader on solo DFlash2 next.
+evidence.
+
+Run a solo DFlash2 control in B/A/A/B order at 4,096 context. In
+each process warm all four requests once, then repeat the same
+four: streaming CSV parser, miles conversion, interval tree and
+integer powers. All 32 responses matched the 512 frozen IDs each.
+All timed passes matched the corresponding depth, rejection and
+cycle counts with zero reads and major faults. Pool by decode time:
+
+| Focused solo control | tok/s A / B | Gain by pair | Mean verification ms A / B per two prompts |
+|---|---:|---:|---:|
+| Code | 132.134 / 132.186 | +0.023%, +0.057% | 6,873.85 / 6,872.03 |
+| Tables | 253.368 / 253.765 | +0.156%, +0.157% | 3,682.29 / 3,676.83 |
+
+The effect is small enough that the solo check primarily rules out
+a large regression on these shapes. Keep `777cc09` available for
+combined testing.
 
 ## Two-bit shortlisting for four dense MTP proposals
 
@@ -1794,3 +1810,68 @@ instead of `id / 256`, preserving original-ID ties and all controls.
 Among all 1,600 starts the change gained six and lost seven hits on
 printing press, and gained 17 and lost 11 on lighthouse. Advancing
 yield changed by −0.178% and +0.129%. Keep consecutive buckets.
+
+### A second proposal from the same stream without a second MTP round
+
+Try moving a single weak first proposal's row to another slot.
+Instead of [widening the tile](phase21-470.md#scratch-designs), keep
+eight total rows. Within each slot look for the longest match to the
+suffix ending in its anchor and proposed ID. Allow matches as short
+as the proposed ID alone. Choose the most frequent observed successor,
+breaking equal counts by latest occurrence. An independent search
+checked every continuation. Only the slot's own verified output is
+available to the lookup.
+
+On one essay estimate first-hit rates in five equal bins of Q6_K
+draft probability over the 660 candidates. Estimate two-hit rates
+also separating one-ID from longer matches, and ambiguous from unique
+successors observed once or repeatedly. Add one observation of
+each outcome per bin. On the other essay take the largest positive
+difference between two-hit and displaced first-hit probability.
+Swap essays and repeat, advancing each slot after every decision.
+
+| Selection | Press transfers, hits gained / lost | Press yield change | Lighthouse transfers, hits gained / lost | Lighthouse yield change |
+|---|---:|---:|---:|---:|
+| Estimated rates | 1, 0 / 0 | 0 | 33, 6 / 13 | −0.62% |
+| Perfect knowledge of continuation hits | 37, 37 / 19 | +1.18% | 26, 26 / 9 | +1.11% |
+| Also require a known first miss | 26, 26 / 0 | +1.82% | 20, 20 / 0 | +1.54% |
+
+The two hindsight checks use greedy choices at each step. Even with
+no charge for selection or extra KV work, the usable policy lost
+yield on lighthouse. Both optimized and sanitized replays agreed.
+Skip a live implementation.
+
+### Why additional code lost wide passes
+
+Replay each four-request group with synchronous starts at 1,024
+context. Use two rows per slot until at least 116 of the last 128
+first proposals succeeded, then four rows while that holds. Count
+only the first proposal at both widths. Stop when any slot has made
+at least 396 commitments after the seed. All seeds and 6,093 / 6,111
+committed IDs matched the frozen solo references. Check the rolling
+counts independently from every slot's advance.
+
+| Group | Cycles, compact / `c423c9f` | Sixteen-row cycles | Commits per cycle |
+|---|---:|---:|---:|
+| Tables | 128 / 126 | 77 / 77 | 11.617 / 11.714 |
+| Code | 218 / 213 | 0 / 0 | 7.060 / 7.202 |
+| Additional tables | 117 / 116 | 83 / 84 | 13.068 / 13.190 |
+| Additional code | 177 / 205 | 41 / 7 | 8.689 / 7.663 |
+
+Additional code had 107 first hits after 32 steps on both builds.
+The first wide pass came at step 59 and 58 respectively, counting
+from zero. The compact build then sustained wide runs of 17 and
+18 passes. The shortlist never stayed wide for more than three.
+This reproduces the loss under synchronized admission; real HTTP
+requests can join at different positions.
+
+At `8fc38e2` keep the compact head until the last 32 first proposals
+per slot have **more than 24 total misses**. New slots contribute
+zero misses. Never count anchor-only advances. Give the two heads
+different draft graph keys while retaining the verification graph.
+The compact control had at most 21 misses on additional code and
+both table groups. In replay the 32-step rule switches once per
+fixed essay and predicts 1,490 and 1,439 commits in 220 cycles.
+Halving both the window and threshold led to nine switches on
+printing press at the same yield. The optimized and ASan/UBSan
+replays agreed, including a direct count of the rolling history.
