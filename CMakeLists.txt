@@ -184,6 +184,10 @@ endif()
 add_executable(gungnir-batch-test tests/batch_integration.cpp)
 target_link_libraries(gungnir-batch-test PRIVATE gungnir_engine Threads::Threads)
 
+add_executable(gungnir-forecast-test EXCLUDE_FROM_ALL tests/forecast_integration.cpp)
+target_link_libraries(gungnir-forecast-test PRIVATE gungnir_engine)
+target_compile_options(gungnir-forecast-test PRIVATE ${GUNGNIR_FLAGS})
+
 enable_testing()
 
 add_executable(gungnir-batch-queue-test tests/cpu/batch_queue_test.cpp src/engine/batch.cpp)
