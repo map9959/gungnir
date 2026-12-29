@@ -852,3 +852,33 @@ A small timing change can therefore alter the number of verification
 passes substantially. The live server did not record the switch
 position. Keep the elapsed-time policy pending evidence that a change
 also benefits other mixed workloads.
+
+### Non-streaming completion in both orders at `bc68b54`
+
+Repeat the [Loom-first comparison](#non-streaming-completion-in-lggl-order-at-bc68b54)
+in G/L/L/G order. All 800 new responses matched the frozen text,
+stop and usage. Across the two complete orders, all 1,600 checks
+passed. Each engine used 87,513 inputs per leg. Gungnir generated
+8,282 tokens and Loom 8,850. The last column averages four legs
+per engine.
+
+| Completion seconds | G1 | L1 | L2 | G2 | Both orders G / L | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| All 200 | 96.840 | 103.160 | 101.577 | 96.946 | 96.618 / 101.886 | −5.17% |
+| Identical 138 | 46.251 | 47.352 | 47.138 | 46.281 | 46.273 / 47.112 | −1.78% |
+| Identical C++ (33) | 13.619 | 13.411 | 13.379 | 13.645 | 13.634 / 13.310 | +2.44% |
+| Retrieval (20) | 22.802 | 23.237 | 23.191 | 22.812 | 22.813 / 23.208 | −1.70% |
+
+All four pairs favored Gungnir on the identical answers, saving
+626, 770, 1,101 and 857 ms. C++ trailed in all four. The only
+per-request proposal counts that varied between orders belonged to
+request 47, outside the identical set. In both new legs it took 126
+passes with 204/273 accepted, versus 115 with 212/335 accepted in
+both earlier legs. Each new leg took 2,472 passes with 5,683/8,012
+accepted overall.
+
+Gungnir allocated 25.34 GiB. Loom's sampled peak was 29.33 GiB.
+Gungnir had no major faults and read 251.11 / 201.67 MB. Excluding
+requests with more than 1 MB of reads in either new Gungnir leg
+retained 162 requests at 50.356 vs 52.549 s (−4.17%). These included
+all 138 identical answers, with 0.08 / 4.44 MB of reads in total.

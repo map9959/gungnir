@@ -70,12 +70,12 @@ first text still took 14.807 vs 14.539 s. The newer
 preserved both wins: 31.782 vs 32.689 s to first text and 46.575 vs
 47.131 s to completion. The 33 identical streamed C++ answers took
 3.31% longer to complete.
-[Non-streaming answers at `bef330f`](qwen4-comparison.md#non-streaming-completion-in-both-orders)
-took 98.104 vs 102.141 s on the frozen 200 with 568 fewer output tokens
-and 47.106 vs 47.306 s on the 138 identical answers (−0.42%).
-All four pairs across both orders favored Gungnir. All 138 passed
-the storage check. Multilingual answers saved 346 ms; identical
-C++ answers still took 3.00% longer. Preserve the
+[Non-streaming answers at `bc68b54`](qwen4-comparison.md#non-streaming-completion-in-both-orders-at-bc68b54)
+took 96.618 vs 101.886 s on the frozen 200 with 568 fewer output tokens
+and 46.273 vs 47.112 s on the 138 identical answers (−1.78%).
+All four pairs across both orders favored Gungnir on the identical
+set. All 138 passed the storage check. The 33 identical C++ answers
+still took 2.44% longer. Preserve the
 [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
