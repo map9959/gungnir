@@ -431,6 +431,27 @@ leg. The five original tables improved 196.380→197.443 tok/s at
 despite one extra pass. Coding lost 4 ms then saved 38 ms. The native driver
 had no full warmup or storage counters; confirm over warmed HTTP.
 
+### Strict forecasts with six-bit drafting over HTTP
+
+Warm `93561b5` (A) and `dff1844` (B) on all 56 requests, then run
+A/B/B/A. All 336 responses matched. The timed legs recorded zero
+storage reads and major faults.
+
+| HTTP decode | A tok/s | B tok/s | Saved ms per pair |
+|---|---:|---:|---:|
+| Original tables | 196.135 | 197.014 | 55 / 61 |
+| Eight tables | 207.745 | 209.268 | 139 / 148 |
+| Records | 167.237 | 168.342 | 103 / 98 |
+| Original code | 135.411 | 135.341 | −7 / −13 |
+| Original 50 | 112.243 | 112.303 | 239 / 5 |
+
+The original tables kept 470 passes. Squares and cubes accounted for
+47/49 ms of savings. Conversion and amortization split their pairs.
+The priority queue stayed at 173 passes. Excluding records and tables,
+the other 40 saved 81 ms then lost 154 ms. Retain the rule for the
+repeatable table and record improvements. The small aggregate change
+does not establish a gain on prose or code.
+
 ### Formatted numbers in a repeated row
 
 On the same saved continuations, consider only starts where the

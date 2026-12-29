@@ -161,6 +161,17 @@ stops and token counts matched. Warming both builds on the 138 shared
 answers before timing gave 0.14% faster streamed completion than
 `ee52fac`. The fixed-work results above exclude the third-step change.
 
+`ee9a762` restricts the [full integer encoder dot](qwen4-latency.md#reverse-order-retrieval-with-full-ring-encoding)
+to complete batches on full-ring refreshes. Retrieval completion
+improved 0.23% in the reverse comparison against `8c5f4a2`.
+
+`e99f041` adds [strict numeric forecasting](qwen4-proposals.md#strict-forecasts-with-six-bit-drafting-over-http)
+and [formatted numbers](qwen4-proposals.md#warmed-http-results-for-grouped-integers-and-rounded-decimals)
+to adaptive seven-token drafting. Each stage improved the five original
+tables in both warmed pairs. The formatted build reached 112.45 tok/s
+on the original 50 before combining with the encoder and third-step
+policy. Check the combined build against Loom.
+
 ## Historical phases
 
 ### Phase 1 — Teardown & Clean Standalone Build (Done in Place)
