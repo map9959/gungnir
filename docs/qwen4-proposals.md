@@ -1623,10 +1623,21 @@ Both builds in each comparison matched the frozen IDs and texts.
   21 compact requests, 18 improved twice (+0.72% pooled). All six
   full handoffs preserved their proposal and pass counts (−0.007%).
 
-`30d5b7a` adds the inactive ranges below to `9575a1a`. All 200
-frozen natural answers matched text, stops and usage, with 2,461
-passes and 5,691 of 8,074 proposals accepted. This single run checks
-correctness. Qualify the combinations on the full fixed panel.
+Each build below reproduced all 200 frozen natural answers, stops
+and usage (87,513 inputs and 8,282 outputs). The third adds inactive
+range filtering to the second.
+
+| Build | Passes | Proposals | Accepted | Passes on 138 matching answers |
+|---|---:|---:|---:|---:|
+| `5edcbac` | 2,448 | 8,168 | 5,707 | 514 |
+| `9575a1a` | 2,461 | 8,074 | 5,691 | 514 |
+| `30d5b7a` | 2,461 | 8,074 | 5,691 | 514 |
+
+The compact confidence change needed 13 additional passes across
+eight natural answers, all in requests 182–199. The inactive ranges
+left each request's counts unchanged. These single runs check
+correctness. Confirm completion latency and fixed-work throughput
+separately before adopting either combination.
 
 ### Inactive ID ranges after the switch
 
@@ -2094,6 +2105,16 @@ All 207,344 decisions and proposed IDs agreed under optimization and
 ASan/UBSan, including 162 conflicting overlaps and 23,241 cases where
 the next forecast declined. Check both output guards and the original
 history on every call. These checks cover proposal construction only.
+
+`aa585c1` passed 43 CTests, all 300 oracle IDs with zero top-k KL
+and maximum error, 47 exact sweep rows, 104 prefill seeds, both
+prefix replays, six prefill bounds and the four-slot scheduler test.
+Three 196-cycle width-eight runs reproduced all 1,315 commits and
+784 counts each. At 8,192 context, the cached check exercised 26
+twelve-row and 45 sixteen-row passes on uncancelled requests,
+including two rejected sixteen-row prefixes. Cancellation at outputs
+110 and 233 and subsequent reuse reproduced the expected IDs. The
+eight-row control never widened. These runs exclude timed comparisons.
 
 ### Two isolated follow-ups for wider verification
 

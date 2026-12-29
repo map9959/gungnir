@@ -571,3 +571,35 @@ comparisons of small changes across runs. The [warmed comparison](qwen4-proposal
 and [streamed completion](qwen4-proposals.md#six-bit-drafting-with-recent-id-recovery-and-packed-prefill)
 support retaining six-bit drafting. `f15bd14` combines it with
 compact third-step confidence for the reverse check.
+
+## Isolate compact third-step confidence at `8c5f4a2`
+
+This parallel comparison adds only the [compact confidence rule](qwen4-proposals.md#warmed-http-comparison-of-third-step-confidence)
+to `ee52fac`. It predates six-bit drafting and numeric forecasting.
+The same G/L/L/G protocol produced 224 valid replies. Both Gungnir
+legs agreed on all 56 texts and per-request counts, with 10,670
+passes, 28,182 proposals and 17,946 accepted. The six cross-engine
+text matches and all common prefix lengths were identical to those
+in the six-bit comparison.
+
+| Decode tok/s | G1 | L1 | L2 | G2 | Pooled G / L |
+|---|---:|---:|---:|---:|---:|
+| Original 50 | 111.878 | 106.559 | 107.009 | 111.888 | 111.883 / 106.783 |
+| Original code | 134.070 | 134.713 | 135.055 | 134.076 | 134.073 / 134.883 |
+| Original tables | 193.402 | 204.748 | 204.889 | 193.475 | 193.438 / 204.819 |
+| All 56 | 116.643 | 111.490 | 111.924 | 116.655 | 116.649 / 111.706 |
+
+Gungnir beat Loom by 4.78% on the original 50 but exceeded the
+228.125 s budget by 250 and 229 ms. Coding lost 91 and 138 ms:
+the priority queue saved 152 ms on average and the other four
+cost 267 ms. Across all eight, code reached 139.538 vs 139.975
+tok/s. No code continuations matched between engines.
+
+The five tables lost 734 ms per panel, 403 ms from pass counts
+and 331 ms from per-pass costs. Fibonacci accounted for 268 ms.
+All eight tables reached 205.219 vs 213.881 tok/s; even the four
+identical continuations trailed twice at 226.695 vs 230.340 pooled.
+
+Gungnir allocated 24.88 GiB, recorded no major decode faults and
+read 1.90 / 0.15 MB during timed decode. Loom peaked at 28.82 GiB
+sampled VRAM plus GTT and read 107 / 5 MB including client warmup.
