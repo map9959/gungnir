@@ -813,3 +813,33 @@ increased yield by 0.11% on printing press and left lighthouse
 unchanged even before charging for selection, separate causal
 attention and recurrent state. No second disjoint transfer fired
 on any printing press replay.
+
+## Adjust MTP scores from previous prediction errors
+
+The [correction dictionary](phase23-494.md#proposal-replay) replaced
+an entire prediction after a miss. Instead, estimate a score adjustment
+per token from its earlier errors in the same request. Reuse the
+[eight compact chunk winners](#rerank-mtp-proposals-with-the-previous-target-scores)
+without another head traversal. For each previously visited start,
+compute probabilities `p` by softmax over those eight scores. For
+each candidate accumulate `E += hit − p` and `V += p × (1 − p)`,
+where `hit` compares that candidate with the verified next ID.
+Apply `strength × E / (prior + V)` to subsequent scores. Only update
+after choosing the proposal. Skip any positions passed over by a hit.
+
+The two 400-position captures reproduced all 1,840 ordinary commit
+counts. Search strengths 0.25, 0.5, 1 and 2, temperatures 0.5, 1
+and 1.5 and priors 0.5 and 2 on printing press. Maximize commits
+per cycle until the first stream reaches position 399. Test only
+the best combination (all three values 0.5) on lighthouse. The
+optimized and ASan/UBSan replays agreed.
+
+| Essay | Commits / cycles, control → trial | Yield change | Commits in 230 cycles | Steps to finish all slots |
+|---|---|---:|---:|---:|
+| Printing press | 1,569 / 234 → 1,565 / 233 | +0.173% | 1,541 → 1,545 | 955 → 954 |
+| Lighthouse | 1,579 / 243 → 1,573 / 242 | +0.032% | 1,488 → 1,489 | 983 → 982 |
+
+**Reject the adjustment.** It saves one slot step on each essay.
+The held-out yield would cover only 9 µs of additional work per
+29.44 ms cycle, before collecting the top eight, looking up errors
+and updating the per-request history. No GPU timing was run.
