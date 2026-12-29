@@ -882,3 +882,37 @@ Gungnir had no major faults and read 251.11 / 201.67 MB. Excluding
 requests with more than 1 MB of reads in either new Gungnir leg
 retained 162 requests at 50.356 vs 52.549 s (−4.17%). These included
 all 138 identical answers, with 0.08 / 4.44 MB of reads in total.
+
+### Warm coding comparison at `bc68b54`
+
+To separate first-use effects from repeated work, start each engine
+fresh with the [fixed-work settings](#fixed-work-in-gllg-order-at-bc68b54).
+After the ordinary warmup, run the original five and additional three
+coding requests twice in the same order. Report the first eight as
+warmup and time the second eight. Each pass has 446 inputs and
+4,096 outputs. Check every 512-token response against that engine's
+frozen text, with 511 timed commitments per request. Each Loom prefill
+counter increment matched the full prompt length. No coding texts
+matched across engines.
+
+| G/L/L/G, tok/s | G1 | L1 | L2 | G2 | Pooled G / L |
+|---|---:|---:|---:|---:|---:|
+| Warmup, original five | 132.023 | 133.938 | 133.990 | 135.796 | 133.883 / 133.964 |
+| Warmup, all eight | 137.948 | 139.000 | 139.008 | 141.084 | 139.498 / 139.004 |
+| Timed, original five | 136.117 | 135.942 | 134.508 | 136.242 | 136.179 / 135.221 |
+| Timed, additional three | 151.505 | 149.821 | 148.506 | 151.524 | 151.515 / 149.160 |
+| Timed, all eight | 141.507 | 140.834 | 139.437 | 141.597 | 141.552 / 140.132 |
+
+All 64 responses matched. The original five saved 24 and 242 ms
+in the timed pairs. The priority queue accounted for 170 and 237 ms
+of savings. The other four together lost 146 ms then saved 4 ms.
+G1 needed 191 passes on the queue during warmup (320/482 accepted),
+then 173 timed (338/503). All other counts matched the Loom-first
+fixed reference throughout, including both queue runs in G2.
+The first five took 781 vs 818 passes per timed leg.
+
+Gungnir allocated 24.88 GiB and had no major faults. Warmup read
+211.01 / 17.57 MB. The only timed reads were 589,824 bytes on the
+G1 queue. Loom peaked at 29.33 GiB and read 151.59 / 31.01 MB
+across both passes per server. The warmed result leaves the original
+full-panel loss in the record.

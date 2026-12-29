@@ -1413,3 +1413,46 @@ lighthouse to +1.10%. With the threshold, those estimates were
 +3.56% and +1.93%. Neither accounts for mask handling, selection,
 graph capture or changes to predictor state. The changing essay
 goal requires +3.70%. Skip a live scheduler change on this evidence.
+
+### Predict the value of another draft round
+
+Use the earlier changing prompts to estimate how the next proposal's
+confidence depends on the current one. Split at 0.25, 0.50, 0.75, 0.90,
+0.99 and 0.999 to distinguish the high-confidence tail. The first
+bin above 0.90 had 523/711 first hits, compared with 847/857 above
+0.999. Use the same smoothing and conditional hit counts as above,
+plus 450/947 third hits. Count 2,829 first-to-second and 2,828
+second-to-third transitions, including proposals that later missed.
+
+For each possible set of four next scores, find the best allocation
+at 0.230 tokens/ms. Weight its value by the product of the four
+conditional bin frequencies. Launch the next round only when that
+average beats the current choice by more than the cost of the round.
+The decision sees only scores already computed. Check the allocation
+at each visited start against exhaustive enumeration. Both C++ builds
+(optimized and ASan/UBSan) agreed.
+
+Use the [measured costs](#cost-of-routing-and-screening-at-four-slots)
+for eight rows, twelve with streamed routing, and sixteen with exact
+screening. Charge 0.972 ms per extra round, subtracting the rounds
+already included in the wider timings. These estimates assume each
+width gets its faster dispatch in one build. Fill each tile. Compare
+equal spans, moving at most one row between slots, and unrestricted
+allocation. One transfer needs only 27 possible layouts: three equal
+widths and 12 donor/recipient pairs at each of eight and twelve rows.
+
+| Allowed choices | Printing press | Lighthouse | Distinct layouts used |
+|---|---:|---:|---:|
+| Equal spans | +2.34% | +0.05% | 3 / 3 |
+| One transfer | +3.38% | +1.99% | 27 / 27 |
+| Unrestricted, two rounds maximum | +1.56% | +1.39% | 20 / 18 |
+| Unrestricted, three rounds maximum | +2.62% | +2.50% | 41 / 36 |
+
+The one-transfer rule needed 166 / 162 second rounds and 53 / 35
+third rounds. In a sensitivity check, charge 50 µs per round for
+selection and 150 µs per unequal eight-row step for losing packed KV
+catch-up. Recompute the choices with these charges. Gains fall to
+2.17% and 0.71%. These charges are assumptions. Even without them,
+the unrestricted three-round rule requires more than the 32 cached
+graphs and falls short of the changing essay goal. Leave drafting
+and scheduling unchanged.
