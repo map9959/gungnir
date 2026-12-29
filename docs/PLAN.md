@@ -97,6 +97,11 @@ experiments separate from the qualified build:
   already reuse most repeated weights: omitting the second groups in an
   [invalid timing control](qwen4-concurrency.md#how-much-do-second-expert-groups-cost)
   saved only 0.11 ms.
+- [Three-round shortlisting with faster routing and exact screening](qwen4-concurrency.md#measure-the-combined-width-costs-at-6f58c51)
+  cut twelve-row lighthouse cycles from 38.71 to 35.60 ms. Eight rows
+  still won on that essay. Replaying automatic width selection with
+  the measured costs gave at most +1.79% there after assumed selection
+  and KV costs. Keep the current scheduler.
 
 ### Experiment test tiers
 

@@ -2113,3 +2113,81 @@ estimated gains became **4.39% / 2.18%**. On lighthouse the rule skipped
 essay gave 3.24% / 2.12%. Optimized and ASan/UBSan replays agreed and
 checked selected layouts against exhaustive search. Skip masking:
 even with this credit it misses the required 3.70% on lighthouse.
+
+### Measure the combined width costs at `6f58c51`
+
+Combine the shortlist on all three rounds with twelve-row expert
+routing from `5383abf` and exact wider target screening from `b775123`.
+Compare with `bc68b54` in A/B/B/A order on gfx1151, ROCm Clang 22
+Release. Use the same native driver for both libraries, 1,024 context,
+four slots and 96 cycles per width. After a full warmup at each width,
+keep two repetitions per process. All three focused CTests, the
+300-token oracle (zero top-k KL and maximum error), cancellation, reuse,
+swapped histories and mixed slots passed. Every repetition matched the
+frozen greedy prefixes and repeated its build's counts. All 48 timed
+repetitions had zero storage reads and major faults.
+
+| Essay | Rows | Commits A / B | Mean ms/cycle A / B | Pooled tok/s A / B | Throughput change by pair |
+|---|---:|---:|---:|---:|---:|
+| Printing press | 8 | 650 / 663 | 29.153 / 29.079 | 232.25 / 237.50 | +2.11%, +2.42% |
+| | 12 | 801 / 811 | 39.020 / 35.513 | 213.83 / 237.88 | +11.00%, +11.49% |
+| | 16 | 870 / 890 | 41.706 / 41.294 | 217.30 / 224.51 | +3.10%, +3.54% |
+| Lighthouse | 8 | 630 / 642 | 28.865 / 28.980 | 227.35 / 230.77 | +1.46%, +1.54% |
+| | 12 | 725 / 757 | 38.706 / 35.597 | 195.12 / 221.52 | +13.61%, +13.45% |
+| | 16 | 769 / 812 | 41.299 / 41.099 | 193.96 / 205.80 | +6.01%, +6.21% |
+
+The twelve-row trial's median ms/cycle [range] was 35.515
+[35.473–35.549] on printing press and 35.600 [35.536–35.651] on
+lighthouse. The latter took 0.53 ms more than estimated by adding the
+separate savings. Twelve rows barely beat the trial's eight on printing
+press and lost 4.0% on lighthouse. The 230.77 tok/s result covers only
+the first 96 native cycles. The [longer run](#native-comparison-at-c423c9f)
+of the same eight-row policy reached 219.97 tok/s over 220 cycles.
+
+Eight-row counts matched both advancing replays exactly. At the trial's
+actual starts, the forced histories disagreed on 12/384 counts on each
+essay at twelve rows and 25/384 and 24/384 at sixteen. Advancing on
+the forced histories instead predicted 816 and 763 commits at twelve,
+894 and 802 at sixteen. [Speculative predictor keys](#measured-width-costs-and-advancing-replay)
+can differ from keys formed after each verified token.
+
+### Reprice automatic widening
+
+Use the paired means above for the corresponding build and essay.
+Compare the shortlist walks through position 399 with compact eight-row
+walks. As before charge 0.972 ms per discarded round, 50 µs per round
+observed for selection and 150 µs extra on unequal eight-row layouts
+for KV catch-up. The latter two are assumptions. Fit confidence either
+on earlier HTTP captures or on the opposite essay. Optimized and
+ASan/UBSan builds agreed.
+
+| Decision | Printing press | Lighthouse |
+|---|---:|---:|
+| HTTP bins, equal widths | +2.64% | +0.51% |
+| HTTP bins, one transfer | +3.09% | +1.68% |
+| Other essay, equal widths | +4.24% | +1.24% |
+| Other essay, one transfer | +4.27% | +1.79% |
+
+The last rule used 27 layouts on both walks. On lighthouse it took
+205 cycles for 1,546 commits and would still need to save 0.61 ms
+per cycle to cover the relative gap to 230. Even removing both
+assumed charges and recomputing decisions gave at most +2.19% on
+lighthouse across these rules.
+
+Test whether including the value of round three in the **first**
+decision helps. Group probabilities at 0.50, 0.90 and 0.99. Estimate
+prefix survival and next-bin frequencies on the other essay, smoothing
+each score sequence with eight observations from the per-round model.
+Keep equal widths. Either commit to the width after round one or
+recursively price the best stop or continue decision over all 256
+next-bin combinations at each of rounds one and two. Only use scores
+already computed on the test essay. Check the limiting cases of free
+and prohibitively expensive widening.
+
+Deciding once gave +3.39% / +0.03%; reconsidering gave +3.86% / +0.58%.
+As a sensitivity check, start the four cursors at offsets 0, 1, 2 and
+3 in all 24 orders, matching starts within each comparison. Recursive
+gains ranged from +1.94% to +3.62% on printing press and −0.54% to
++1.05% on lighthouse. These reuse the same histories. Keep `6f58c51`
+isolated. The width comparison gives no reason to change the scheduler
+or to repeat HTTP with the [unconditional shortlist](#changing-http-essays-at-c423c9f).
