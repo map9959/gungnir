@@ -888,8 +888,46 @@ and lost 15 against the compact head on printing press. It gained
 predict total commits because each hit changes the next start.
 More commits per cycle covered the additional 61 and 13 µs per
 cycle respectively. The two fixed essays averaged 220.77→223.39
-tok/s (+1.18%). Keep the branch isolated pending the changing HTTP
-essay windows and fixed code and table controls.
+tok/s (+1.18%).
+
+### Changing HTTP essays with the larger vocabulary
+
+Compare `e99f041` (A) and `d56ef1a` (B) with four slots and 1,024
+context. Both servers allocated 23.91 GiB. After three essay warmups
+per leg, all 208 timed streams completed 400 tokens without errors
+or cancellations. Every essay delivered 400 events. Event counts
+for the fixed requests matched across builds. Average the individual
+four-stream overlap rates, giving each window equal weight.
+
+| Mean tok/s | Windows per build | A1 | B1 | B2 | A2 | A / B | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Changing essays | 10 | 220.90 | 222.63 | 221.75 | 220.43 | 220.67 / 222.19 | +0.69% |
+| Tables | 4 | 281.49 | 278.35 | 280.58 | 281.83 | 281.66 / 279.46 | −0.78% |
+| Code | 4 | 217.72 | 223.92 | 224.88 | 218.97 | 218.34 / 224.40 | +2.77% |
+| Additional tables | 4 | 307.59 | 307.12 | 309.27 | 308.78 | 308.19 / 308.19 | +0.002% |
+| Additional code | 4 | 243.55 | 248.91 | 246.88 | 245.00 | 244.27 / 247.89 | +1.48% |
+
+Essay windows ranged from 217.14 to 225.98 tok/s on A (median
+219.88) and 215.87 to 227.62 on B (median 223.30). Mean time to the
+first event fell from 211.0 to 206.9 ms. Across 40 timed essay
+streams per build, A accepted 6,265 of 9,843 proposals and B accepted
+6,292 of 9,761. Summed decode time including tails fell from 290.252
+to 288.657 slot-seconds. There were 9,695 versus 9,668 slot steps
+at 29.938 versus 29.857 ms each. Only one of the 27 steps saved
+came from the second pair. Timestamps vary between essay requests.
+
+The first table group lost nine accepted proposals in each pair.
+Across both pairs, prompts of length 63, 66, 70 and 78 lost eight,
+four and seven hits and gained one, respectively. All reached 16
+rows. Time per step fell slightly (41.766→41.730 ms); the extra
+18 steps explain the loss. The two code groups saved 85 and 129
+steps. These are concurrent controls; the single-request table and
+code comparisons use a different draft path.
+
+Carry the wider vocabulary forward for integrated testing. The
+essay gain repeated in both pairs, though the mean remains 7.81
+tok/s below the goal. At unchanged output per step, reaching 230
+would require about 1.01 ms less per 29.86 ms step.
 
 ## Select a common width from the four current proposals
 
