@@ -2663,6 +2663,37 @@ control. Only Fibonacci benefited from wrapped sums. No code
 request widened. The replay does not resolve the storage issue
 in the native comparison.
 
+### Focused table confirmation of neural extensions
+
+Repeat `d37eb89` (A) against `6082761` (B) on the eight affected
+table prompts using the [focused test tiers](PLAN.md#experiment-test-tiers).
+The previous 16-request trial remains excluded. This retry omits
+the eight coding requests, including the unstable priority queue.
+The native order was B/A/A/B after two full warmups per build. Each
+leg matched all 4,096 frozen IDs and its build's per-request pass,
+block, width and rejection counts. The timed legs recorded zero
+reads and major faults.
+
+| Decode tok/s | A | B | Change | Saved ms by pair |
+|---|---:|---:|---:|---:|
+| Native, original five | 205.721 | 209.550 | +1.86% | 232.2 / 221.6 |
+| Native, all eight | 225.901 | 230.165 | +1.89% | 345.2 / 325.3 |
+| HTTP, original five | 205.686 | 209.406 | +1.81% | 227.8 / 213.5 |
+| HTTP, all eight | 225.843 | 230.054 | +1.86% | 336.0 / 326.6 |
+
+HTTP used A/B/B/A after a full warmup per build, 4,096 context and
+24.88 GiB allocated per process. All 48 replies matched the frozen
+texts and 512-token lengths. Timed requests had zero reads and major
+faults. The original five gained in both pairs on every request.
+All eight took 621→602 passes, accepting 3,467/3,928→3,486/3,937.
+Verification saved 344 and 339 ms while drafting cost 10 and 13 ms
+more. The 23 twelve-row passes stayed constant; sixteen-row passes
+rose from 46 to 66 with one partial rejection in each build.
+
+Carry `6082761` into integrated qualification. These are paired
+Gungnir measurements on tables, separate from the fixed-work Loom
+comparison and the changing four-stream target.
+
 ### Extend a repeated fragment after a confident neural draft
 
 Can wider verification help code when the numeric predictor declines?
