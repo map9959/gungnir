@@ -1116,6 +1116,47 @@ gained 1.64% on the fixed lighthouse essay. These compact traces do
 not predict how a broader second round would rank the choices. Leave
 the scheduler unchanged.
 
+### Redistribute rows when choosing between eight and twelve
+
+At the [measured routing costs](#cost-of-routing-and-screening-at-four-slots),
+four more target rows cost 6.09 and 6.06 ms after paying for a second
+round. At 230 tok/s that requires about 1.4 extra commits. Keep the
+3.25 first-probability gate. Once the second round has run, try
+recovering its cost even on cycles that stay narrow:
+
+* Rank chains by their probability products, keeping every anchor.
+  At eight rows, allow a second proposal to replace a weak first.
+  At twelve, allow a third to replace a weak second. Alternatively
+  use another first choice from the eight captured chunk winners,
+  multiplying the first probability by the exponential of the score
+  difference. Such a sibling can only recover a first miss.
+* Compare the earlier 2.25 second gate with selecting twelve when
+  its predicted extra hits cover the target cost at 230 tok/s.
+  For third proposals charge the third round even on narrow passes
+  if the decision uses its scores. Charge 0.972 ms per extra round.
+  Ignore selection, graph capture and branch-state costs.
+
+Advance the same two histories until one cursor reaches 399. Search
+all valid allocations, either permitting one transfer or unrestricted
+transfers. Unrestricted scores agreed with sorting the individual
+probabilities. Optimized and sanitized C++ agreed. Estimated throughput
+changes relative to ordinary eight-row verification, one transfer:
+
+| Twelve-row choice | Gate | Printing press | Lighthouse |
+|---|---|---:|---:|
+| Third proposal | 2.25 | +1.03% | −0.61% |
+| Third proposal | Marginal cost | −0.20% | −1.21% |
+| Sibling | 2.25 | +0.87% | −1.01% |
+| Sibling | Marginal cost | +1.44% | +0.20% |
+
+The last rule recovered six first misses on each essay in 19 and 11
+attempts. It left only 64 µs per lighthouse cycle for all omitted
+costs. Unrestricted transfers did no better on lighthouse. Even with
+the estimated additive screening savings, the best lighthouse gain
+was 1.31%, below the 1.64% measured with the broader vocabulary alone.
+Skip a live implementation. These are compact-history estimates;
+no timing or branch-specific state is inferred from sibling matches.
+
 ## Four independent DFlash2 histories under a sixteen-row cap
 
 The [previous assessment](optimization-history.md#what-would-justify-concurrent-dflash2)
