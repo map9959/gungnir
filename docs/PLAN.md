@@ -47,19 +47,20 @@ docs/
 ## 3. Current Qwen4 tasks
 
 Track work individually under GUNG-557. Compare on the same device with
-the original model, FP16 KV and automatic drafting. The [first-text
-comparison at `2819403`](qwen4-latency.md#first-text-confirmation-in-original-order)
-includes encoder batching, prompt screening and early callback delivery.
-Code, tables and the original 50 use the [matched `93561b5` run](qwen4-comparison.md#fixed-work-with-six-bit-drafting-at-93561b5);
-four streams use the [integrated changing essay comparison](qwen4-concurrency.md#integrated-span-reservation-bef330f).
+the original model, FP16 KV and automatic drafting. The [combined build
+`bc68b54`](qwen4-comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
+includes full-vocabulary fallback and wider numeric and repeated-fragment
+forecasts. The [fixed-work panel](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54)
+pools both complete orders by elapsed decode time, including the leg
+with heavy storage reads. Four streams retain the compact MTP head.
 
 | Task | Baseline | Goal |
 |---|---|---|
-| [GUNG-571: first text](qwen4-latency.md) | 32.534 vs 32.727 s across 138 identical answers | Complete: faster in all four pairs across both orders |
-| [GUNG-557: original 50](qwen4-comparison.md#fixed-work-with-six-bit-drafting-at-93561b5) | 111.66 vs 105.81 tok/s | At least 112 tok/s |
-| [GUNG-559: coding](qwen4-proposals.md) | 134.750 vs 133.709 tok/s; ahead twice in one order | Repeatable parity on fixed work |
-| [GUNG-560: tables](qwen4-proposals.md) | 195.72 vs 203.08 tok/s | Repeatable parity on fixed work |
-| [GUNG-562: four streams](qwen4-concurrency.md) | 221.15 tok/s (216.91–225.56) | At least 230 tok/s mean on changing essays |
+| [GUNG-571: first text](qwen4-latency.md#streaming-in-lggl-order-at-bc68b54) | 31.79 vs 32.79 s across 138 identical answers in L/G/G/L | Complete: both orders at `bef330f` |
+| [GUNG-557: original 50](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54) | 113.59 vs 105.99 tok/s | Met: four legs above 112 |
+| [GUNG-559: coding](qwen4-comparison.md#sensitivity-of-the-priority-queue-to-predictor-cost) | 134.980 vs 134.215 tok/s; ahead in three of four pairs | Repeatable parity on fixed work |
+| [GUNG-560: tables](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54) | 208.39 vs 204.02 tok/s | Complete: ahead in all four pairs |
+| [GUNG-562: four streams](qwen4-concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54) | 221.79 tok/s (219.21–223.89) | At least 230 tok/s mean on changing essays |
 
 [Streaming at `bef330f`](qwen4-latency.md#reverse-order-streaming-at-bef330f)
 finished those 138 identical answers in 47.175 vs 47.420 s (−0.52%),
@@ -78,14 +79,10 @@ C++ answers still took 3.00% longer. Preserve the
 [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
-The [combined candidate at `746376c`](qwen4-comparison.md#non-streaming-completion-at-746376c)
-reproduced all 800 frozen replies in G/L/L/G order, with 46.616 vs
-47.232 s on the 138 identical answers. Its [broader four-slot scan](qwen4-concurrency.md#combined-four-slot-http-check-at-746376c)
+The [broader four-slot scan](qwen4-concurrency.md#combined-four-slot-http-check-at-746376c)
 averaged 220.58 tok/s on changing essays and lost one pair. Keep it
-separate. The [neural table extension](qwen4-proposals.md#focused-table-confirmation-of-neural-extensions)
-reached 209.41 tok/s on the original five in a focused comparison
-against 205.69 for the wider baseline. The matched fixed-work
-results above remain the reference until integrated testing.
+separate. At the [current yield](qwen4-concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
+reaching 230 requires saving roughly 1.07 ms per step.
 
 ### Experiment test tiers
 

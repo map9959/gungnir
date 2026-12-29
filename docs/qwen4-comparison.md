@@ -825,3 +825,30 @@ exceeded 1 MB of reads in G1. Loom peaked at 29.33 GiB and read
 29.21 / 3.65 MB. Elapsed time affects the block draft budget; the
 request counters alone cannot identify the switch position or
 attribute the pass change to storage. Recheck code under warm conditions.
+
+### Sensitivity of the priority queue to predictor cost
+
+Replay the [six-bit block capture](qwen4-proposals.md#six-bit-replay-of-numeric-extensions)
+through `bc68b54`'s `BlockBudget`. Optimized and sanitized C++ agreed
+on the trace checks, including all 1,855 visited starts. The priority
+queue and interval tree made no new forecast offers. Charge captured
+draft and verification times, excluding commit. Compare warm timing
+throughout with the production estimate for the first block, then
+scale the measured intervals uniformly. This isolates the decision;
+the capture does not time the subsequent MTP steps.
+
+After block 136 the queue had advanced 355 tokens, allowing 3,195 ms
+at 9 ms per token. The captured work took 3,163.14 ms, or 3,165.03 ms
+with the first-block estimate. Without extra delay it reached block
+172 and advanced 510 tokens. At just 1% higher measured cost the
+first-block estimate put it over budget at block 136. For comparison,
+the other four original code requests with unchanged pass counts took
+1.14% longer together in G1 than G2, and 1.39% longer than their
+Loom-first Gungnir mean. Applying these two slowdowns to the queue
+triggered fallback at blocks 136 and 135 respectively in both replays.
+The interval tree switched at block 48 in all cases.
+
+A small timing change can therefore alter the number of verification
+passes substantially. The live server did not record the switch
+position. Keep the elapsed-time policy pending evidence that a change
+also benefits other mixed workloads.
