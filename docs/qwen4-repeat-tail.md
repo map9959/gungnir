@@ -12,5 +12,7 @@ fragments, where copying digits can displace a better forecast.
 On the older Q8 replay an exploratory version saved five passes
 on the five original code replies and one on three additional
 replies. Four of the six pass savings were on the CSV parser.
-Require independent replay with the six-bit drafter and live
-paired comparisons including any extra graph and rollback costs.
+The [six-bit trial](qwen4-proposals.md#extend-a-repeated-fragment-after-a-confident-neural-draft)
+confirmed the gain in native and HTTP comparisons. The
+[combined build](qwen4-comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
+also passed the wider rollback, cancellation and reuse checks.

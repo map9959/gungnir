@@ -50,26 +50,24 @@ Track work individually under GUNG-557. Compare on the same device with
 the original model, FP16 KV and automatic drafting. The [combined build
 `bc68b54`](qwen4-comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
 includes full-vocabulary fallback and wider numeric and repeated-fragment
-forecasts. The [fixed-work panel](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54)
+forecasts. Integration commit `96b9a24` has the same code and tests.
+The [fixed-work panel](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54)
 pools both complete orders by elapsed decode time, including the leg
 with heavy storage reads. Four streams retain the compact MTP head.
 
 | Task | Baseline | Goal |
 |---|---|---|
-| [GUNG-571: first text](qwen4-latency.md#streaming-in-lggl-order-at-bc68b54) | 31.79 vs 32.79 s across 138 identical answers in L/G/G/L | Complete: both orders at `bef330f` |
+| [GUNG-571: first text](qwen4-latency.md#streaming-in-both-orders-at-bc68b54) | 31.835 vs 32.776 s across 138 identical answers | Complete: faster in all four pairs |
 | [GUNG-557: original 50](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54) | 113.59 vs 105.99 tok/s | Met: four legs above 112 |
 | [GUNG-559: coding](qwen4-comparison.md#sensitivity-of-the-priority-queue-to-predictor-cost) | 134.980 vs 134.215 tok/s; ahead in three of four pairs | Repeatable parity on fixed work |
 | [GUNG-560: tables](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54) | 208.39 vs 204.02 tok/s | Complete: ahead in all four pairs |
 | [GUNG-562: four streams](qwen4-concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54) | 221.79 tok/s (219.21–223.89) | At least 230 tok/s mean on changing essays |
 
-[Streaming at `bef330f`](qwen4-latency.md#reverse-order-streaming-at-bef330f)
-finished those 138 identical answers in 47.175 vs 47.420 s (−0.52%),
+[Streaming at `bc68b54`](qwen4-latency.md#streaming-in-both-orders-at-bc68b54)
+finished those 138 identical answers in 46.485 vs 47.255 s (−1.63%),
 ahead in all four pairs across both orders. The interval after
-first text still took 14.807 vs 14.539 s. The newer
-[G/L/L/G run at `ee52fac`](qwen4-latency.md#matched-streaming-at-ee52fac)
-preserved both wins: 31.782 vs 32.689 s to first text and 46.575 vs
-47.131 s to completion. The 33 identical streamed C++ answers took
-3.31% longer to complete.
+first text took 14.651 vs 14.479 s. The 33 identical streamed C++
+answers took 2.44% longer to complete.
 [Non-streaming answers at `bc68b54`](qwen4-comparison.md#non-streaming-completion-in-both-orders-at-bc68b54)
 took 96.618 vs 101.886 s on the frozen 200 with 568 fewer output tokens
 and 46.273 vs 47.112 s on the 138 identical answers (−1.78%).
@@ -166,8 +164,8 @@ multi-slot requests. Essay throughput rose from 219.61 to 220.78
 tok/s in the isolated comparison. The two table groups lost 0.43%
 and 0.30%. Integrated against `0738177`, essays averaged 220.51
 vs 221.15 tok/s with opposite results in the two pairs. All 208
-timed streams completed. At unchanged yield, essays need another
-3.85% reduction in time per cycle.
+timed streams completed. At that yield the remaining gap was 3.85%
+of the time per cycle.
 
 The isolated [dense-capacity trial](qwen4-concurrency.md#four-stream-http-at-dense-capacities)
 (`d341fe6` against `bef330f`) skips sparse-attention indexing when
@@ -181,8 +179,7 @@ at `7b47acc` against `ee52fac` lost 0.48% on essays. Leave it out.
 to short expert tiles. In a warmed comparison against `2819403`,
 the 128 affected requests improved 0.53% to first text and 0.45%
 to completion. All 552 timed responses matched. This comparison
-isolates the decoder change; measure the combined build against Loom
-separately.
+isolates the decoder change. The combined timings are above.
 
 `4b7df7d` adds [padded FP16 value transposes](qwen4-latency.md#retrieval-with-padding)
 for dense attention. Retrieval completion fell 0.73% against `187e2b8`,
@@ -215,14 +212,13 @@ both pairs. All 80 timed replies matched.
 in dense adaptive fallback. The isolated comparison against `15f2974`
 improved the original 50 from 111.10 to 111.56 tok/s. Coding lost
 0.06% and tables were flat. All 224 timed responses matched, as did
-the standalone, paired, explicit-floor and sparse controls. Check
-the integrated build against Loom before counting this toward 112.
+the standalone, paired, explicit-floor and sparse controls.
 
 `f15bd14` adds [six-bit DFlash2 FFNs](qwen4-proposals.md#six-bit-weights-for-the-dflash2-feed-forward-layers).
 Only draft precision changes. At `93561b5` all 200 frozen answers,
 stops and token counts matched. Warming both builds on the 138 shared
 answers before timing gave 0.14% faster streamed completion than
-`ee52fac`. The fixed-work results above exclude the third-step change.
+`ee52fac`. The fixed-work results above include the third-step change.
 
 `ee9a762` restricts the [full integer encoder dot](qwen4-latency.md#reverse-order-retrieval-with-full-ring-encoding)
 to complete batches on full-ring refreshes. Retrieval completion
@@ -236,7 +232,18 @@ on the original 50 before combining with the encoder and third-step
 policy. `88933ff` extends [forecasts across a newline](qwen4-proposals.md#warmed-http-results-for-forecasts-across-a-newline).
 The five original tables improved 198.77→200.24 tok/s in the isolated
 HTTP comparison. Both pairs improved on tables; the original 50 split
-by pair. Check the combined build against Loom.
+by pair.
+
+`96b9a24` integrates [wider verification](qwen4-proposals.md#integrated-wider-verification)
+and [full-vocabulary fallback](qwen4-proposals.md#http-confirmation-of-full-fallback-with-wider-forecasts).
+For a seven-token neural draft with joint confidence of at least 0.9,
+the engine checks whether the final three tokens agree with a numeric
+forecast. A match lets it verify [four or eight more](qwen4-proposals.md#focused-table-confirmation-of-neural-extensions)
+in the same pass. If the forecast cannot extend the draft, it checks
+for a [repeated fragment](qwen4-proposals.md#repeated-fragments-with-automatic-fallback).
+Every proposed token still requires greedy target verification. The
+larger statistics arrays require rebuilding clients with matching
+headers and libraries.
 
 ## Historical phases
 

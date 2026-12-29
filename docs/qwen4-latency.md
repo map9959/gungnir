@@ -1631,3 +1631,31 @@ on request 1 in G1, with one fault and 196,608 bytes read during
 decode. Excluding it leaves 137 requests with no major faults and
 at most 1 MB of reads each across the two Gungnir legs. Completion
 still saved 1,002 and 920 ms (45.886 vs 46.847 s, −2.05%).
+
+## Streaming in both orders at `bc68b54`
+
+G/L/L/G reproduced all 552 frozen responses, including text, stop,
+`[DONE]` and usage. Both orders together checked 1,104 streams.
+Each Gungnir leg matched the corresponding non-streaming counts on
+every request. The last column averages the four legs per engine.
+
+| Summed HTTP seconds | G1 | L1 | L2 | G2 | Both orders G / L |
+|---|---:|---:|---:|---:|---:|
+| First text | 31.999 | 32.769 | 32.758 | 31.753 | 31.835 / 32.776 |
+| After first text | 14.808 | 14.432 | 14.407 | 14.604 | 14.651 / 14.479 |
+| Complete | 46.807 | 47.201 | 47.165 | 46.358 | 46.485 / 47.255 |
+
+Gungnir delivered first text 2.87% sooner and finished 1.63% sooner.
+All four pairs favored Gungnir on both sums. Of 138 requests, 95
+reached first text sooner in all four pairs and 84 finished sooner
+in all four. The time after first text averaged 172 ms longer across
+the panel. Completion on the 33 C++ answers took 13.706 vs 13.379 s
+(+2.44%) and on the 20 retrieval answers 22.822 vs 23.210 s (−1.67%).
+
+The G/L/L/G servers allocated 25.34 GiB for Gungnir and peaked at
+29.33 GiB sampled for Loom. Gungnir read 177.16 / 0.39 MB with no
+major faults. Restrict both comparisons to the same requests with no
+major faults and at most 1 MB of reads across the two Gungnir legs
+in **each** order. The remaining 83 took 28.331 vs 29.194 s to
+complete (−2.95%), saving 931, 894, 767 and 859 ms. The full result
+above includes the earlier fault and all heavy reads.
