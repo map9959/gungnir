@@ -1604,3 +1604,30 @@ major fault or over 1 MB read across both Gungnir legs) leaves
 the 22 remaining C++ answers it took 212 ms longer in each pair.
 This filter removes 11 of 33 C++ answers, so keep the full panel
 as the primary comparison.
+
+## Streaming in L/G/G/L order at `bc68b54`
+
+Both Loom warmups passed at 29,184 MiB. All 552 responses passed
+the frozen text, stop, `[DONE]` and usage checks. Each leg used
+83,408 inputs and 2,872 outputs. Both Gungnir legs matched all 138
+per-request counts in the [non-streaming run](qwen4-comparison.md#non-streaming-completion-in-lggl-order-at-bc68b54):
+514 passes, 2,699 proposals and 2,258 accepted.
+
+| Summed HTTP seconds | Loom 1 | Gungnir 1 | Gungnir 2 | Loom 2 | Mean G / L |
+|---|---:|---:|---:|---:|---:|
+| First text | 32.816 | 31.807 | 31.780 | 32.761 | 31.793 / 32.789 |
+| After first text | 14.630 | 14.649 | 14.542 | 14.447 | 14.595 / 14.538 |
+| Complete | 47.446 | 46.455 | 46.322 | 47.208 | 46.389 / 47.327 |
+
+First text arrived 3.04% sooner and completion took 1.98% less
+time. Of 138 requests, 101 reached first text sooner in both pairs
+and 94 finished sooner twice. The 33 identical C++ answers took
+13.657 vs 13.422 s to complete (+1.75%). The 20 retrieval answers
+took 22.803 vs 23.241 s (−1.88%).
+
+Gungnir allocated 25.34 GiB. Loom's sampled peak was 28.98 GiB.
+Gungnir read 3.79 / 0 MB. The strict zero-major-fault check failed
+on request 1 in G1, with one fault and 196,608 bytes read during
+decode. Excluding it leaves 137 requests with no major faults and
+at most 1 MB of reads each across the two Gungnir legs. Completion
+still saved 1,002 and 920 ms (45.886 vs 46.847 s, −2.05%).
