@@ -2071,3 +2071,45 @@ the arithmetic cost 764 µs. Skipping even the arithmetic saved just
 109 µs. This is consistent with substantial cache reuse. Keep the
 current grouping and skip a wider shared reader. The operator replay
 omits map construction and has different cache conditions from decode.
+
+## Use the wider shortlist for all three draft rounds
+
+Extend the [two-bit shortlist](#two-bit-shortlisting-for-four-dense-mtp-proposals)
+to rounds two and three in a diagnostic build of `c423c9f`. Verify
+four rows per slot, commit only the anchor and repeat at 400 positions
+per slot. For the chosen ID compute its softmax probability using the
+660 Q6_K scores, even when the Q4_0 ranking chose the ID. Check the
+bucket and control IDs, finite scores and all reachable target IDs.
+The first proposed ID, its probability (within 1e−6), and both initial
+target IDs agreed with the earlier eight-row captures at all 3,200
+starts. Advancing with just one proposal reproduced all 1,760 counts
+from the 220-cycle shortlist runs. Three CTests, 300 oracle tokens
+with zero top-k KL and maximum error, cancellation, reuse, swapped
+histories and mixed slots passed. Exclude all diagnostic timings.
+
+| Fixed essay, 1,600 starts each | At least one hit, compact → shortlist | At least two | All three |
+|---|---:|---:|---:|
+| Printing press | 1,128 → 1,150 | 666 → 691 | 382 → 397 |
+| Lighthouse | 1,003 → 1,034 | 548 → 584 | 282 → 306 |
+
+Repeat the [next-round decision](#predict-the-value-of-another-draft-round)
+with the historical HTTP confidence bins. First assume the separately
+measured routing and screening savings add: 35.70 / 35.06 ms at
+twelve rows. With 50 µs per round for selection, equal widths gave
+estimated gains over the compact eight-row walk of 3.21% on printing
+press and 2.62% on lighthouse. Allowing one transfer with a further
+150 µs charge for unequal eight-row spans gave 3.38% and 2.38%.
+
+Also try leaving the layout fixed and skipping only the routed
+projections of low-value suffix rows. Removing one proposal from the
+five eight-row maps saved an average of 456.5 of 6,578 distinct expert
+reads, counting each expert once per layer and capture. Credit 0.962 ms
+per skipped row in proportion to the 13.861 ms routed measurement,
+capped at a quarter of the extra verification time at wider widths.
+This extrapolates eight-row reuse to wider tiles. Ignore mask handling
+cost. With three rounds available and the same selection charge,
+estimated gains became **4.39% / 2.18%**. On lighthouse the rule skipped
+165 rows, losing 15 hits. Fitting the confidence bins on the other
+essay gave 3.24% / 2.12%. Optimized and ASan/UBSan replays agreed and
+checked selected layouts against exhaustive search. Skip masking:
+even with this credit it misses the required 3.70% on lighthouse.
