@@ -1935,6 +1935,47 @@ Moon and Printing together saved 354 and 343 ms: 458 ms less
 drafting outweighed 148 ms more verification on average. Confirm
 the net result on the complete HTTP panel.
 
+### HTTP confirmation of full fallback with wider forecasts
+
+Compare `be6b126` (A) and `e905d06` (B) over HTTP at 4,096 context.
+Warm both with 56 requests each, then run B1/A1/A2/B2. All 336
+responses reproduced the frozen content deltas. Every leg had
+3,489 input and 28,672 output tokens, with 511 decode commitments
+per request. The six handoffs repeated the native block, advance
+and pass counts in both pairs.
+
+| HTTP decode | A tok/s | B tok/s | Saved ms by pair |
+|---|---:|---:|---:|
+| Moon | 88.224 | 90.368 | 141 / 134 |
+| Snow | 73.792 | 74.195 | 38 / 37 |
+| Paper | 69.978 | 78.847 | 815 / 827 |
+| Printing | 82.696 | 84.696 | 143 / 149 |
+| Hanok | 70.096 | 73.565 | 346 / 342 |
+| Housing | 92.384 | 94.577 | 128 / 128 |
+| Six handoffs | 78.575 | 81.967 | 1,612 / 1,617 |
+| Other 44 | 120.301 | 120.330 | −100 / 192 |
+| Original 50 | 113.094 | 113.931 | 1,512 / 1,809 |
+| All 56 | 118.364 | 119.179 | 1,496 / 1,809 |
+
+The six gained 4.32%. Drafting saved 1,353 ms per leg and
+verification saved 139 ms despite 45 extra passes. Moon and
+Printing together gained 2.43%. Original code and tables had
+unchanged pass counts (786 and 444) and split by pair: 135.520
+versus 135.430 and 204.993 versus 204.568 tok/s.
+
+The strict zero-read check failed. Across prefill and decode the
+timed legs read 344/132/268/0 KiB in execution order with zero
+major faults. Moon and Paper each read 4 KiB in A2. Exclude all
+16 original requests with any reads in any leg: the remaining
+34 gained 0.45%, saving 679/658 ms. The four remaining handoffs
+saved 655/656 ms. The other 30 were flat (+0.01%). Thus the
+fallback gain persists without the affected requests. Do not
+attribute the small code or table differences to this change.
+
+The original 50 reached 113.886 and 113.977 tok/s on B versus
+113.123 and 113.065 on A. Carry B forward for the combined test
+against Loom. These HTTP legs compare two Gungnir builds.
+
 ## Skip an inactive vocabulary range in DFlash2
 
 The [adaptive prefix](#size-the-draft-filter-to-the-recent-vocabulary)
