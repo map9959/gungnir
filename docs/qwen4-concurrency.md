@@ -929,6 +929,44 @@ essay gain repeated in both pairs, though the mean remains 7.81
 tok/s below the goal. At unchanged output per step, reaching 230
 would require about 1.01 ms less per 29.86 ms step.
 
+### Combined four-slot HTTP check at `746376c`
+
+Compare `e905d06` (A) against `746376c` (B) in A/B/B/A order.
+Both include wider forecasts and full-vocabulary fallback for solo
+requests. B also uses the 98,304-ID draft scan at four slots.
+Keep the same changing essay windows, structured groups and warmups.
+All 208 timed streams completed 400 tokens without cancellation or
+error. Every essay produced 400 events and fixed request event counts
+matched across legs. Each server allocated 23.91 GiB.
+
+| Mean overlap tok/s | A1 | B1 | B2 | A2 | A / B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Changing essays | 219.15 | 221.04 | 220.12 | 220.84 | 220.00 / 220.58 | +0.26% |
+| Tables | 280.86 | 281.33 | 280.20 | 283.47 | 282.16 / 280.77 | −0.50% |
+| Code | 217.39 | 223.79 | 224.83 | 219.53 | 218.46 / 224.31 | +2.68% |
+| Additional tables | 308.60 | 308.80 | 309.73 | 308.86 | 308.73 / 309.26 | +0.17% |
+| Additional code | 242.16 | 245.55 | 247.80 | 243.51 | 242.84 / 246.67 | +1.58% |
+
+Each build contributed ten essay windows and four per fixed group.
+Essay windows ranged from 217.03 to 225.48 on A and 217.40 to
+223.90 on B. Per-stream rates ranged from 52.30 to 57.89 and 52.82
+to 57.57 tok/s. First event times averaged 207.91 and 207.93 ms.
+The four clients on B averaged 54.50, 55.07, 54.67 and 55.56 tok/s.
+
+Including tails, accepted proposals rose from 6,216/9,853 to
+6,281/9,835 across 40 timed essay streams per build. The 65 fewer
+slot steps saved an estimated 1.95 slot-seconds at A's rate, but
+mean time per step rose from 29.928 to 30.028 ms, costing 0.97
+slot-seconds. The first pair saved 57 steps and the second only
+eight. The first table group lost 12 and 16 acceptances; both
+code groups gained in both pairs.
+
+The essay pairs split. The 220.58 tok/s mean leaves 9.42 tok/s
+to reach 230, equivalent to about 1.23 ms per step at unchanged
+yield. Keep the broader four-slot scan isolated pending stronger
+evidence. The [matched natural answers](qwen4-comparison.md#non-streaming-completion-at-746376c)
+exercise the solo path.
+
 ## Select a common width from the four current proposals
 
 The [earlier confidence tests](phase21-470.md) allowed many different
