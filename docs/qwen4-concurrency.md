@@ -1273,3 +1273,37 @@ is 1.67 ms against 3.05 ms for the slowest solo draft.
 Keep four-slot MTP for essays. The structured groups may justify
 another look if an independent workload needs them. These are
 replays of fixed histories, with no live multi-slot draft timing.
+
+### One DFlash2 call on the least confident stream
+
+Keep four anchors and four proposal rows. After the shared MTP
+round, consider one DFlash2 call for the slot with the lowest first
+probability `p`. Charge the median solo draft time at positions
+16–398: 2.853 ms with 98,304 IDs (1,325 samples), 3.490 ms with
+the full head (100 samples). At 230 tok/s a call costs 0.656 or
+0.803 commits. For selective calls require `1 − p` to exceed that
+cost. This is the expected headroom for replacing one prediction
+if `p` is calibrated. Also test calling every cycle.
+
+Match all eight 401-ID prefixes between the MTP and six-bit captures.
+Use the [measured eight-row costs](#measured-width-costs-and-advancing-replay)
+and stop when the first slot reaches 399, clipping that final step.
+Ignore confidence readback, KV maintenance and graph changes. The
+allocation rule tests all eight subsets of the other three proposals
+and gives the remaining rows to the DFlash2 prefix, maximizing the
+sum of predicted survival probabilities. The last rule uses hindsight
+to switch only when the first DFlash2 choice is correct. Optimized
+and sanitized C++ agreed.
+
+| Rule | Selective calls, press / lighthouse | Selective tok/s | Every cycle tok/s |
+|---|---:|---:|---:|
+| MTP alone | 0 / 0 | 229.67 / 224.85 | — |
+| Higher first probability | 37 / 61 | 227.61 / 219.68 | 212.92 / 204.06 |
+| Replace first choice | 37 / 65 | 227.61 / 219.65 | 212.57 / 205.83 |
+| Reallocate proposal rows | 37 / 63 | 227.94 / 219.69 | 213.49 / 207.34 |
+| Hindsight first choice | 37 / 65 | 228.19 / 220.07 | 215.09 / 209.60 |
+
+The selective replacement recovered seven and twelve hits but
+displaced three and two. Even with free drafts the selective
+allocation projects just 225.42 tok/s on lighthouse. Keep the shared
+MTP predictor and skip a live trial.
