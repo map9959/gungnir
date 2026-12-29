@@ -1,3 +1,18 @@
+# Qwen4 forecast integration test
+
+With the original Q4_K_XL target and DFlash2 drafter, run:
+
+```sh
+scripts/run_build.sh -- cmake --build build --target gungnir-forecast-test
+scripts/run_gpu.sh -- build/gungnir-forecast-test "$model" "$draft"
+```
+
+The test compares greedy IDs at 12 and 16 rows with an eight-row
+reference generated in the same run. It checks callbacks, cancellation
+at outputs 110 and 233, acceptance counters, reset and a padded prompt
+that crosses into sparse attention and fills the context. Run the
+frozen oracle separately to detect errors common to all widths.
+
 # M1 standalone Q4_K streaming benchmark
 
 Five implemented gfx1151 kernels, each producing `Y[row, token]` for T=1 and

@@ -51,6 +51,12 @@ class BlockBudget {
     // Keep the short trial for small requests and near the sparse boundary.
     BlockBudget() = default;
 
+    // Only at the end of the dense trial, when at least half of the
+    // committed IDs were missing from the compact head.
+    bool prefer_full_mtp() const {
+        return min_cycles == extended_cycles && cycles == extended_cycles && 2 * missing >= tokens;
+    }
+
     BlockBudget(int output_limit, int dense_positions) {
         if (output_limit >= 512 && dense_positions >= 8 * extended_cycles) {
             min_cycles = extended_cycles;
@@ -60,7 +66,8 @@ class BlockBudget {
     bool fallback(int depth, int accepted, double elapsed, bool warm, const int32_t * committed = nullptr) {
         // Substitute estimated cycle times by depth for cold graph captures.
         constexpr double cold[] = { 17.2, 22, 23.6, 25.3, 29.8, 31.8, 33.2, 32.2 };
-        ms += warm && std::isfinite(elapsed) && elapsed > 0 ? elapsed : cold[depth];
+        const double     estimate = depth > 11 ? 42.0 : depth > 7 ? 36.0 : cold[depth];
+        ms += warm && std::isfinite(elapsed) && elapsed > 0 ? elapsed : estimate;
         tokens += accepted + 1;
         ++cycles;
         // Relax the initial 125 tok/s requirement
@@ -139,6 +146,35 @@ inline RecentDraft recent_draft(const std::vector<int32_t> & history, int32_t an
     }
     return ids;
 }
+
+// Select at the first full-vocabulary MTP step using only verified
+// output. Reopen a skipped band permanently on its first occurrence.
+struct MtpGap {
+    int begin = 0;
+    int end   = 0;
+
+    static MtpGap select(const std::vector<int32_t> & output) {
+        constexpr int first = 98304, split = 147456, last = 245760;
+        int           mid = 0, high = 0;
+        for (int id : output) {
+            mid += id >= first && id < split;
+            high += id >= split && id < last;
+        }
+        if (mid >= 32 && !high) {
+            return { split, last };
+        }
+        if (high >= 32 && !mid) {
+            return { first, split };
+        }
+        return {};
+    }
+
+    void observe(int id) {
+        if (id >= begin && id < end) {
+            *this = {};
+        }
+    }
+};
 
 inline DraftBudget draft_budget(const char * option, int prompt_tokens) {
     if (option) {

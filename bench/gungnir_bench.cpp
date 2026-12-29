@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -478,7 +479,7 @@ int main(int argc, char ** argv) {
             ttft_ms.push_back(last.ttft_ms);
             total_ms.push_back(last.total_ms);
             if (o.spec_stats) {
-                for (int depth = 0; depth <= 7; ++depth) {
+                for (int depth = 0; depth < int(std::size(last.by_depth)); ++depth) {
                     const auto & s = last.by_depth[depth];
                     if (!s.cycles) {
                         continue;

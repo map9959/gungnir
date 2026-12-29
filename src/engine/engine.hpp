@@ -53,7 +53,7 @@ struct SpecCycleStats {
     double verify_ms     = 0;
     double commit_ms     = 0;
     int    dflash_cycles = 0;     // Block verification cycles, including row forecasts before MTP fallback.
-    int    dflash_accepted[7]{};  // Prefix surviving through each proposal, excluding MTP fallback.
+    int    dflash_accepted[15]{};  // Prefix surviving through each proposal, excluding MTP fallback.
 };
 
 struct GenerationResult {
@@ -72,7 +72,7 @@ struct GenerationResult {
     int                  spec_accepted   = 0;
     int                  peak_batch_rows = 0;
     bool                 stopped_eog     = false;
-    SpecCycleStats       by_depth[8]{};
+    SpecCycleStats       by_depth[16]{};
 };
 
 struct PrefillSpan {

@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -678,6 +679,7 @@ struct Qwen4Slot {
     hipGraphExec_t       draft_step_qsa[4]{};
     hipGraphExec_t       kv_fill_graph = nullptr;
     int                  draft_limit   = -1;
+    MtpGap               draft_gap{};
     bool                 contextual    = false;
 };
 
@@ -928,11 +930,11 @@ struct Qwen4Engine::Impl {
     uint64_t       graph_clock            = 0;
     uint64_t       draft_graph_clock      = 0;
     int            max_snaps              = 3;
-    hipGraphExec_t graph_exec[8]          = {};
-    hipGraphExec_t qsa_graph_exec[8]      = {};
-    hipGraphExec_t spec_graph_exec[8]     = {};
-    hipGraphExec_t spec_prefix[8]         = {};
-    hipGraphExec_t spec_qsa_graph_exec[8] = {};
+    hipGraphExec_t graph_exec[kMaxARRows]          = {};
+    hipGraphExec_t qsa_graph_exec[kMaxARRows]      = {};
+    hipGraphExec_t spec_graph_exec[kMaxARRows]     = {};
+    hipGraphExec_t spec_prefix[kMaxARRows]         = {};
+    hipGraphExec_t spec_qsa_graph_exec[kMaxARRows] = {};
 
     // Captures bind history addresses. Canonical slot order makes a bit mask
     // sufficient for AR. Disjoint keys identify sequential verification spans.
@@ -1353,8 +1355,10 @@ struct Qwen4Engine::Impl {
         const size_t ub         = static_cast<size_t>(prefill_ub);
         // Verification packs several rows per predictor, even with only two clients.
         const int    predictors = has_mtp_block ? std::min(cfg.parallel, cfg.speculative_slots) : 0;
-        const size_t dec        = std::max(cfg.dflash2_path.empty() ? 4 : 8,
-                                    std::min(std::max(cfg.parallel, 4 * predictors), cfg.max_batch_rows));
+        const bool   forecast =
+            with_draft && cfg.parallel == 1 && !cfg.kv_q8 && cfg.mtp_min_prob == 0 && cfg.draft_vocab_limit == 65536;
+        const int    block_rows = forecast ? std::max(8, cfg.max_batch_rows / 4 * 4) : with_draft ? 8 : 4;
+        const size_t dec = std::max(block_rows, std::min(std::max(cfg.parallel, 4 * predictors), cfg.max_batch_rows));
         d_tokens   = alloc<int32_t>(ub);
         d_xn       = alloc<float>(dec * kHCDim);
         d_xn_q8    = alloc<int8_t>(dec * kHCDim);
@@ -1755,7 +1759,7 @@ struct Qwen4Engine::Impl {
         const size_t dec_bytes = bind_workspace(dec, false);
         max_snaps              = predictors ? std::max(3, std::min(3 * predictors, 3 * cfg.max_batch_rows / 4)) : 0;
         if (!cfg.dflash2_path.empty()) {
-            max_snaps = 7;
+            max_snaps = int(dec) - 1;
         }
         // Deferred GDN/PLE capture slices replace the old 63-755 MB FP32 snapshot pool:
         // ~10 MB at dec=4, ~40 MB at dec=16, fitting inside the prefill arena high-water mark.
@@ -1899,7 +1903,7 @@ struct Qwen4Engine::Impl {
         hip_check(hipGraphLaunch(assist_exec, stream), "assist launch");
     }
 
-    int propose(int pos, int * batch, int limit, bool adaptive, int covered) {
+    int propose(int pos, int * batch, int limit, bool adaptive, int covered, float (&confidence)[7]) {
         auto & d = draft;
         std::fill(batch + 1, batch + 8, 248077);
         hip_check(hipMemcpyAsync(d_tokens, batch, 8 * sizeof(int), hipMemcpyHostToDevice, stream), "DFlash2 anchor");
@@ -1972,7 +1976,6 @@ struct Qwen4Engine::Impl {
         hip_check(hipGetLastError(), "DFlash2 propose");
         hip_check(hipMemcpyAsync(batch + 1, d_tokens + 1, 7 * sizeof(int), hipMemcpyDeviceToHost, stream),
                   "DFlash2 ids");
-        float confidence[7];
         if (adaptive) {
             // The selector no longer needs the normalized mask rows.
             hip_check(hipMemcpyAsync(confidence, d.norm, sizeof(confidence), hipMemcpyDeviceToHost, stream),
@@ -1999,7 +2002,7 @@ struct Qwen4Engine::Impl {
                 (void) hipGraphExecDestroy(g.exec);
             }
         }
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < kMaxARRows; ++i) {
             if (graph_exec[i]) {
                 (void) hipGraphExecDestroy(graph_exec[i]);
                 graph_exec[i] = nullptr;
@@ -3393,8 +3396,8 @@ struct Qwen4Engine::Impl {
         seq.mtp_pos = base_pos + n_tokens - 1;
     }
 
-    // After warm_draft, only the first eight feature rows are live in
-    // decode. Save the prompt outside those rows until MTP is needed.
+    // Only sparse prompts defer MTP. Sparse verification never widens
+    // beyond eight rows, leaving the rest of the feature buffer free.
     float * save_mtp_prompt(int n) {
         constexpr size_t skip = 8 * 10240;
         assert(skip + size_t(n) * kHCDim <= size_t(prefill_ub) * 10240);
@@ -3678,6 +3681,14 @@ struct Qwen4Engine::Impl {
                     qwen4_gdn_recur_sigmoid_quant_kernel<<<dim3(32, n_tokens), 512, 0, stream>>>(
                         conv_buf, qkv_buf, ba_buf, lw.dt_bias, lw.decay_a, lw.ssm_norm, gdn, nullptr, d_out4k_q8,
                         d_out4k_d, 1, true, rms_eps);
+                } else if (n_tokens > 8) {
+                    // A single forecast can span the whole tile. The committed
+                    // prefix still uses the ordinary ring overflow path.
+                    qwen4_gdn_conv_norm_kernel<16><<<64, 128, 0, stream>>>(qkv_buf, lw.conv_w, states[i].conv_hist,
+                                                                           nullptr, conv_buf, n_tokens, false, rms_eps);
+                    qwen4_gdn_recur_sigmoid_quant_kernel<16><<<32, 512, 0, stream>>>(
+                        conv_buf, qkv_buf, ba_buf, lw.dt_bias, lw.decay_a, lw.ssm_norm, states[i].gdn_state, nullptr,
+                        d_out4k_q8, d_out4k_d, n_tokens, false, rms_eps, states[i].ring);
                 } else if (n_tokens > 4) {
                     const bool upd = commit_state && !deferred_gdn;
                     qwen4_gdn_conv_norm_kernel<8><<<64, 128, 0, stream>>>(qkv_buf, lw.conv_w, states[i].conv_hist,
@@ -3724,7 +3735,7 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    // Decode up to eight sequential tokens or up to sixteen independent AR rows.
+    // Decode one verification span or a packed tile of up to sixteen rows.
     void decode_batch(const int32_t *    tokens,
                       int                base_pos,
                       int                n_tokens,
@@ -3737,9 +3748,11 @@ struct Qwen4Engine::Impl {
         m4::Control ctrl{};
         ctrl.tokens = (n_tokens - 1) % 4 + 1;
         hip_check(hipMemcpyAsync(d_ctrl, &ctrl, sizeof(ctrl), hipMemcpyHostToDevice, stream), "ctrl h2d");
-        int positions[8];
+        int positions[kMaxARRows];
         if (!tile) {
-            if (n_tokens > 4 && (!draft.bank || n_tokens > 8)) {
+            const bool wide = (n_tokens == 12 || n_tokens == 16) && deferred_gdn && !commit_state && slot == 0 &&
+                              base_pos + n_tokens < kQSATopK + kQSARatio;
+            if (n_tokens > int(decode_rows) || (n_tokens > 4 && (!draft.bank || (n_tokens > 8 && !wide)))) {
                 throw std::invalid_argument("invalid verification width");
             }
             for (int r = 0; r < n_tokens; ++r) {
@@ -3755,7 +3768,7 @@ struct Qwen4Engine::Impl {
         // The split must stay fixed for the lifetime of each graph.
         const bool is_sparse = !tile && (base_pos + n_tokens > kQSATopK + kQSARatio - 1);
         const bool graphable = want_logits && (commit_state || deferred_gdn) && n_tokens >= 1 &&
-                               n_tokens <= (tile ? kMaxARRows : 8) && (!tile || cached);
+                               n_tokens <= kMaxARRows && (!tile || cached);
         hipGraphExec_t * prefix = nullptr;
         if (graphable && deferred_gdn && ple_gpu_cache && !layers[0].has_ple && layers[1].has_ple) {
             if (tile && cached) {
@@ -3984,7 +3997,8 @@ struct Qwen4Engine::Impl {
                       int         head_rows_limit,
                       int32_t *   out_drafts,
                       int         logit_row = -1,
-                      DraftBudget budget    = DraftBudget::Off) {
+                      DraftBudget budget    = DraftBudget::Off,
+                      MtpGap      gap       = {}) {
         if (depth <= 0) {
             return 0;
         }
@@ -4026,7 +4040,10 @@ struct Qwen4Engine::Impl {
         }
         // The sequential graphs are separate from fixed chains. Their
         // solo head uses only the first of eight rows of argmax scratch.
-        const bool  extend = adaptive_block && vocab == 248320 && budget == DraftBudget::Sequential && depth >= 2;
+        // Only the compact head needs the extra IDs. The full-vocabulary
+        // handoff already scores them and uses a different graph key.
+        const bool extend = adaptive_block && vocab == 248320 && budget == DraftBudget::Sequential && depth >= 2 &&
+                            head_rows_limit == mtp_q4_head.prefix_rows && !contextual;
         RecentDraft recent;
         if (extend) {
             recent = recent_draft(seq.token_history, seed_token);
@@ -4058,7 +4075,13 @@ struct Qwen4Engine::Impl {
                                                          nullptr, d_tokens + d + 1, nullptr, 1, stream);
                 }
             } else {
-                if (contextual) {
+                if (head_rows_limit == vocab && adaptive_block && screen.three_bit && !contextual) {
+                    // Approximate scores are for proposing only. The target
+                    // still verifies the selected IDs with its ordinary head.
+                    hip_check(mtp_filter_scores(static_cast<const unsigned char *>(screen.bank.data), d_mixed_q8,
+                                                d_mixed_d, d_logits, vocab, gap.begin, gap.end, stream),
+                              "mask inactive MTP logits");
+                } else if (contextual) {
                     qwen4_q6k_gemv_kernel<1, true><<<(hmat.rows + 3) / 4, 128, 0, stream>>>(
                         hmat, d_mixed_q8, d_mixed_d, d_logits, d_draft_ids, prefix);
                 } else {
@@ -4083,7 +4106,9 @@ struct Qwen4Engine::Impl {
         if (is_sparse) {
             ensure_qsa_pooled(seq.mtp_state, mtp_layer, start_pos);
         }
-        if (seq.draft_limit != head_rows_limit || seq.contextual != contextual) {
+        if (seq.draft_limit != head_rows_limit || seq.contextual != contextual || seq.draft_gap.begin != gap.begin ||
+            seq.draft_gap.end != gap.end) {
+            seq.draft_gap  = gap;
             seq.contextual = contextual;
             for (auto & g : seq.draft_chain) {
                 if (g) {
@@ -5395,6 +5420,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
     auto &        seq = impl_->slots[0];
     DraftDepth    policy(std::min(3, draft_depth));
     DraftCoverage coverage;
+    bool          full_mtp = false;
+    MtpGap        gap{};
     const bool    eligible = draft_depth == 3 && impl_->cfg.parallel == 1 && impl_->cfg.mtp_min_prob == 0 &&
                           !impl_->draft.bank && !impl_->draft_extension.data && impl_->cfg.draft_vocab_limit == 65536 &&
                           impl_->mtp_q4_head.data && !impl_->d_draft_ids;
@@ -5418,21 +5445,34 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 std::min({ target_d, std::max(0, rem - 1), std::max(0, impl_->cfg.capacity - seq.mtp_pos - 1) });
             const auto start       = Clock::now();
             const bool block_cycle = use_block;
-            int32_t    batch[8]    = { token };
+            int32_t    batch[kMaxARRows] = { token };
             int        depth       = req_depth;
             const bool copied = !block_cycle && impl_->cfg.mtp_min_prob == 0 && impl_->cfg.draft_vocab_limit == 65536 &&
                                 prompt_draft(seq.token_history, res.prompt_tokens, token, req_depth, batch + 1);
             if (use_block && req_depth > 0) {
-                if (!(trim_block && req_depth == 7 && forecast::propose(res.tokens, batch + 1))) {
-                    depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens));
+                depth     = 0;
+                int limit = 7;
+                if (trim_block && req_depth == 7) {
+                    limit = forecast::proposal_limit(impl_->max_snaps, rem, impl_->cfg.capacity - seq.mtp_pos,
+                                                     kQSATopK + kQSARatio - 1 - pos);
+                    depth = forecast::propose_block(res.tokens, batch + 1, limit);
+                }
+                if (!depth) {
+                    float confidence[7]{};
+                    depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens), confidence);
+                    if (depth == 7 && limit >= 11) {
+                        depth = forecast::extend_neural(res.tokens, batch + 1, limit, confidence);
+                    }
                 }
                 if (trim_block && !ignore_eos) {
                     depth = before_stop(batch + 1, depth, [&](int32_t id) { return impl_->tok.is_eog(id); });
                 }
             } else if (req_depth > 0 && !copied) {
-                const int limit =
-                    impl_->draft_extension.data ? coverage.prefix(res.tokens) : impl_->cfg.draft_vocab_limit;
-                depth = impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row, budget);
+                const int limit = full_mtp                    ? impl_->vocab :
+                                  impl_->draft_extension.data ? coverage.prefix(res.tokens) :
+                                                                impl_->cfg.draft_vocab_limit;
+                depth =
+                    impl_->run_mtp_chain(seq, token, seq.mtp_pos, req_depth, limit, batch + 1, logit_row, budget, gap);
             }
             const bool sparse = pos + depth + 1 > kQSATopK + kQSARatio - 1;
             // The first interval can include pending predictor setup.
@@ -5440,7 +5480,8 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const bool warm   = !backfill && !(early && !res.spec_cycles) &&
                               (depth > 0 ? (sparse ? impl_->spec_qsa_graph_exec : impl_->spec_graph_exec) :
                                            (sparse ? impl_->qsa_graph_exec : impl_->graph_exec))[depth] != nullptr;
-            const bool trace  = impl_->cfg.spec_stats && depth >= 0 && depth < 8;
+            static_assert(std::size(res.by_depth) == kMaxARRows);
+            const bool trace = impl_->cfg.spec_stats;
 
             // 2. Verify all `rows` tokens in one trunk pass (deferred GDN/PLE capture, zero 63 MB snapshots).
             const auto   verify_start = trace ? Clock::now() : Clock::time_point{};
@@ -5451,7 +5492,7 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 seq.token_history.push_back(batch[r]);
             }
             impl_->decode_batch(batch, pos, rows, true, !deferred, 0, nullptr, nullptr, deferred);
-            int verified[8];
+            int verified[kMaxARRows];
             impl_->read_tokens(verified, rows);
             const auto commit_start = trace ? Clock::now() : Clock::time_point{};
 
@@ -5504,7 +5545,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                                           cost.fallback(depth, accepted, elapsed_ms(start, Clock::now()), warm,
                                                         impl_->relative_block ? batch : nullptr) :
                                           res.spec_cycles >= 4 && res.spec_accepted < 2 * res.spec_cycles;
-                if (fallback || pos >= 8192) {
+                full_mtp = trim_block && impl_->relative_block && impl_->screen.three_bit && !impl_->d_draft_ids &&
+                           impl_->cfg.parallel == 1 && cost.prefer_full_mtp();
+                if (fallback || full_mtp || pos >= 8192) {
                     use_block = false;
                 }
             } else {
@@ -5566,6 +5609,13 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
                 if (on_token && !on_token(next_tok)) {
                     cancelled = true;
                     break;
+                }
+            }
+            if (block_cycle && full_mtp) {
+                gap = MtpGap::select(res.tokens);
+            } else if (gap.end) {
+                for (int i = 0; i <= accepted; ++i) {
+                    gap.observe(verified[i]);
                 }
             }
         }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -403,6 +404,106 @@ inline bool formatted(const std::vector<int32_t> & output, int32_t * out) {
 
 inline bool propose(const std::vector<int32_t> & output, int32_t * out) {
     return plain(output, out) || formatted(output, out);
+}
+
+// One verification row is the anchor, whose target prediction also
+// supplies the bonus on a full hit. Only the original seven proposals
+// may cross into sparse attention. Remaining rows include the anchor.
+inline constexpr int proposal_limit(int capture_depth, int remaining, int mtp_rows, int dense_rows) {
+    return std::min({ capture_depth, remaining - 1, mtp_rows - 1, std::max(7, dense_rows - 1) });
+}
+
+// Shift a seven-token proposal by four positions at a time. Keep the
+// speculative suffix private until the target verifies the entire block.
+inline int extend_block(const std::vector<int32_t> & output, int32_t * out, int limit) {
+    if (limit < 11) {
+        return 7;
+    }
+    // Both predictors inspect at most 768 preceding tokens.
+    std::vector<int32_t> prefix;
+    prefix.reserve(768 + 8);
+    prefix.insert(prefix.end(), output.end() - std::min<std::size_t>(768, output.size()), output.end());
+    int depth = 7;
+    while (depth + 4 <= std::min(limit, 15)) {
+        prefix.insert(prefix.end(), out + depth - 7, out + depth - 3);
+        int32_t next[7];
+        if (!propose(prefix, next) || !std::equal(next, next + 3, out + depth - 3)) {
+            break;
+        }
+        std::copy_n(next + 3, 4, out + depth);
+        depth += 4;
+    }
+    return depth;
+}
+
+inline int propose_block(const std::vector<int32_t> & output, int32_t * out, int limit) {
+    return limit >= 7 && propose(output, out) ? extend_block(output, out, limit) : 0;
+}
+
+// Match five verified IDs and all seven neural choices to an earlier
+// fragment. Allow one consistent substitution (e.g. a changed name).
+// Only copy verified output; the target still checks the entire suffix.
+inline int extend_repeat(const std::vector<int32_t> & output, int32_t * out, int limit) {
+    constexpr int match = 12, tail = 8;
+    if (limit < 15 || output.size() < match + tail) {
+        return 7;
+    }
+    int32_t key[match];
+    std::copy_n(output.end() - 5, 5, key);
+    std::copy_n(out, 7, key + 5);
+    auto excluded = [](int id) {
+        return id < 0 || digit(id) || id >= 248044;
+    };
+    if (std::any_of(key, key + match, excluded)) {
+        return 7;
+    }
+    const int n = int(std::min<std::size_t>(output.size(), 768));
+    for (int back = match + tail; back <= n; ++back) {
+        const auto * src  = output.data() + output.size() - back;
+        int          from = -1, to = -1;
+        int          i = 0;
+        for (; i < match; ++i) {
+            const int a = src[i], b = key[i];
+            if (a == b) {
+                continue;
+            }
+            if (from < 0 && a >= 256 && a < 248044 && b >= 256) {
+                from = a;
+                to   = b;
+            }
+            if (a != from || b != to) {
+                break;
+            }
+        }
+        if (i != match || std::any_of(src + match, src + match + tail, excluded)) {
+            continue;
+        }
+        // An unchanged occurrence of either name would make the mapping ambiguous.
+        if (from >= 0 &&
+            (std::find(key, key + match, from) != key + match || std::find(src, src + match, to) != src + match)) {
+            continue;
+        }
+        for (int j = 0; j < tail; ++j) {
+            const int id = src[match + j];
+            out[7 + j]   = id == from ? to : id;
+        }
+        return 15;
+    }
+    return 7;
+}
+
+// Preserve all seven neural choices. Prefer a numeric forecast with
+// three matching IDs; try a repeated fragment only if that fails.
+inline int extend_neural(const std::vector<int32_t> & output, int32_t * out, int limit, const float (&scores)[7]) {
+    float joint = 1.f;
+    for (float score : scores) {
+        joint *= score;
+    }
+    if (!(joint >= 0.9f)) {
+        return 7;
+    }
+    const int depth = extend_block(output, out, limit);
+    return depth == 7 ? extend_repeat(output, out, limit) : depth;
 }
 
 }  // namespace gungnir::qwen4::forecast
