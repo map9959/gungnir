@@ -1557,3 +1557,46 @@ load instructions, 223 VGPRs and zero private bytes.
 Mean savings were 50 and 29 µs per cycle. Both native pairs improved
 on each essay. Compare the same changing prefixes across HTTP arms
 to separate such a small effect from changes in proposal acceptance.
+
+### Paired HTTP prefixes at `777cc09`
+
+Generate 16 distinct groups of four timestamped lighthouse prompts,
+spacing groups eight seconds apart. Give each pair its own eight
+groups and replay them in the same order on fresh servers. Each
+group starts with the client's eight-token greeting. Exclude the
+first three groups per server. Identical inputs reduce variation,
+though admission order and slot assignment can still differ.
+Keep the [independently changing windows](#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
+as the acceptance workload.
+
+The first A/B/B/A comparison produced 220.049 / 220.469 / 220.131 /
+220.327 tok/s. All 80 timed responses delivered 400 events for
+400 tokens. Mean throughput rose from 220.188 to 220.300 tok/s
+(+0.051%), with paired changes of +0.191% and −0.089%. The ten
+windows per arm ranged from 217.000 to 223.018 and 217.012 to
+223.710. Including tails, A accepted 6,244/9,804 proposals and B
+6,242/9,812. Mean time per slot step was 29.940 vs 29.936 ms.
+
+Timed storage reads were 237.88 / 0.75 / 172.18 / 0.66 MB. Both
+second servers benefited from much warmer files. The 41 µs
+difference per slot step between first and second servers is
+comparable to the native gain.
+
+Repeat in B/A/A/B order after running all eight groups once on
+every server before the same three warmup and five measurement
+groups. All 80 timed streams again delivered 400 events and 400
+tokens. All four legs had zero timed major faults and at most
+304 kB of timed reads. Both builds allocated 23.91 GiB.
+
+| Warm comparison | B1 | A1 | A2 | B2 |
+|---|---:|---:|---:|---:|
+| Mean tok/s | 222.070 | 221.145 | 221.078 | 221.191 |
+| Mean ms per slot step | 29.891 | 29.926 | 29.730 | 29.686 |
+| Accepted / drafted | 3,139/4,890 | 3,142/4,881 | 3,104/4,918 | 3,106/4,923 |
+
+Warm mean throughput rose from 221.111 to 221.631 tok/s (+0.235%),
+with gains of 0.419% and 0.051%. Medians were 221.907 and 221.949,
+ranges 217.809–223.658 and 218.595–225.390. First text averaged
+207.69 and 207.42 ms. The 39 µs saving per slot step is consistent
+with the native comparison. Check independently changing windows
+and solo verification before combining this change.
