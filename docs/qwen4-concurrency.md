@@ -278,6 +278,41 @@ needed per cycle at unchanged essay yield. This agrees with the
 [earlier reader measurements](phase22-476.md). Defer changes
 that leave the dense payload unchanged.
 
+### Could lossless code compression remove enough reads?
+
+Price a compact representation that preserves every quantized code,
+scale and minimum. Sample 64 consecutive groups of 256 codes from
+each quarter of each trunk matrix (MT19937 seed 43802), including
+410 dense Q8_0 and 120 routed matrices. The optimized and sanitized
+C++ scans agreed on 34,734,080 codes. Weight the results by matrix
+size and, for routed weights, the [mean groups per layer](phase21-461.md#route-census)
+divided by 256. This assumes sampled experts represent active ones
+and counts repeated groups as fresh reads.
+
+Keep the low `b−2` bits of each `b`-bit code. A bitmap marks codes
+outside the middle quarter of the range; only these require the two
+high bits. Compare the size in whole bytes with the original, taking
+the smaller for each 256-code group. Also round that representation
+up to a 16-byte boundary before comparing. Ignore offsets, mode flags
+and decoding cost. For context, estimate a zero-order coder with the
+empirical symbol entropy of each matrix and no overhead.
+
+| Projection | Logical MB/cycle | Entropy bits/code | Exceptions | MB saved at entropy | MB saved bitmap / aligned |
+|---|---:|---:|---:|---:|---:|
+| Dense Q8_0 | 1,856.4 | 7.494 | 45.6% | 110.43 | 23.205 / 2.430 |
+| Q4_K gate/up | 1,009.3 | 3.860 | 60.2% | 31.49 | 0.006 / 0 |
+| Q5_K gate/up | 755.5 | 4.861 | 61.3% | 19.12 | 0.006 / 0 |
+| Q5_K down | 423.8 | 4.862 | 61.4% | 10.60 | 0.002 / 0 |
+| Q6_K down | 680.8 | 5.786 | 59.7% | 22.20 | 0.036 / 0 |
+
+At 220 GB/s, 193.84 MB at empirical entropy corresponds to 0.881 ms.
+The bitmap saves an estimated 0.106 ms, falling to 0.011 ms with
+alignment. The [changing essay gap](#combined-four-slot-http-check-at-746376c)
+was 1.23 ms per step. These estimates exclude possible correlations
+between symbols and are not measured GPU savings. Skip implementing
+this bitmap format: the common routed groups almost always need
+the original payload even before charging for unpacking.
+
 ## Rescore compact MTP candidates at width eight
 
 The four-row Q4_0 draft head took 0.351 ms/cycle in the 36-cycle
