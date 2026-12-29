@@ -1013,3 +1013,42 @@ gave +1.28% and −0.52%. These estimates omit the cost of collecting
 confidence and selecting the graph. Keep the existing automatic
 policy. Check whether faster routing and screening can bring
 twelve-row costs below both break-even points.
+
+### Reassign the same eight rows on advancing histories
+
+The [earlier transfer test](phase23-494.md#row-allocation-replay)
+ranked drafts on fixed cycle starts. Repeat its choices on the new
+traces, advancing each slot by its own accepted prefix plus the bonus.
+Keep the four anchors. Use the recorded first probability and the
+product of first and second probabilities to rank proposals. Compare
+three rules without tuning on these essays:
+
+* **Single transfer:** when the first probabilities span at least
+  0.45, compute a second round for the strongest slot and all others
+  at or above 0.80. Transfer at most one row at a margin above 0.30.
+* **Best four:** compute both rounds and keep the four highest scores,
+  taking each slot's first choice before its second. Check the sum
+  against a full sort at every step.
+* **Two transfers:** keep the same 0.30 margin and allow two disjoint
+  transfers. Skip round two if even a perfect second probability could
+  not clear the margin.
+
+Charge 0.972 ms per second round. Assume no additional cost for
+selection, graph changes or catch-up. Compare with the compact
+eight-row controls above. Optimized and sanitized replays agreed.
+
+| Essay | Rule | Commits / cycles | Second rounds | Transfers | Hits gained / lost at visited starts | Yield change | Estimated rate change |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Printing press | Single transfer | 1,553 / 226 | 106 | 90 | 61 / 22 | +2.48% | +0.91% |
+| Printing press | Best four | 1,573 / 225 | 225 | 280 | 169 / 114 | +4.27% | +0.90% |
+| Printing press | Two transfers | 1,552 / 223 | 163 | 145 | 101 / 42 | +3.80% | +1.33% |
+| Lighthouse | Single transfer | 1,537 / 231 | 138 | 121 | 83 / 27 | +2.40% | +0.38% |
+| Lighthouse | Best four | 1,582 / 234 | 234 | 290 | 173 / 87 | +4.04% | +0.66% |
+| Lighthouse | Two transfers | 1,527 / 229 | 177 | 162 | 103 / 34 | +2.62% | +0.02% |
+
+Best four used all 19 possible layouts on both essays. At the modeled
+round cost, it leaves 272 and 196 µs per cycle for all other overhead
+before losing to the compact control. The broader vocabulary already
+gained 1.64% on the fixed lighthouse essay. These compact traces do
+not predict how a broader second round would rank the choices. Leave
+the scheduler unchanged.
