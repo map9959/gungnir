@@ -738,3 +738,18 @@ any timed request. Registration reported ready and compilation
 reported zero errors. The sampled VRAM plus GTT peak was 28.68 GiB,
 below the cutoff. The only server log entry reported readiness.
 This run did not establish the cause of the failure.
+
+### Interrupted fixed-work comparison at `bc68b54`
+
+Exclude the first G/L/L/G fixed-work attempt as well. All 56
+Gungnir responses reproduced their frozen deltas. The 10,572 passes
+and 18,044 accepted proposals accounted for 28,616 commitments.
+Decode read 48.35 MB with no major faults.
+
+The first Loom warmup returned `curl` 52. This time the post-failure
+status showed registration had changed from ready to failed, code 8,
+“model residency is waiting for capacity”. Peak retained allocation
+was 29,504,909,312 bytes against a 30,601,641,984-byte limit, the same
+as in the [earlier fixed-work failure](#fixed-work-warmup-failure-at-15f2974).
+Sampled VRAM plus GTT peaked at 28.62 GiB. Keep the matched settings
+and repeat all four legs.
