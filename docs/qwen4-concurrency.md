@@ -1652,3 +1652,44 @@ and lost eight relative to the estimate on printing press, gained
 seven and lost six on lighthouse. None of the losses came from
 the added vocabulary range. Optimized and sanitized C++ replays
 agreed. Check changing HTTP prompts and structured responses next.
+
+### Changing HTTP essays at `c423c9f`
+
+Use the [same changing essay and structured groups](#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
+in A/B/B/A order. Keep the ordinary client for essays. For the fixed
+requests also save each nonempty serialized text delta, in client
+order, after timing. All 128 timed fixed responses matched within
+and across builds, including the text, 51,200 tokens in 50,984
+events, and per-request prompt counts.
+
+| Mean overlap tok/s | A1 | B1 | B2 | A2 | Mean A / B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Essays, all usage-valid windows | 220.32 | 223.32 | 221.87 | 217.98 | 219.15 / 222.60 | +1.57% |
+| Tables | 280.78 | 280.62 | 281.85 | 279.74 | 280.26 / 281.23 | +0.35% |
+| Code | 220.02 | 221.37 | 224.54 | 218.87 | 219.45 / 222.96 | +1.60% |
+| Additional tables | 306.32 | 309.45 | 309.84 | 309.35 | 307.84 / 309.65 | +0.59% |
+| Additional code | 246.43 | 238.50 | 237.80 | 241.13 | 243.78 / 238.15 | −2.31% |
+
+All 80 timed essay streams completed 400 tokens without cancellation
+or server error. **The stricter event check failed.** B1 repetition
+two, client four, had 398 nonempty events. The other 79 streams
+had 400 each. The [client](../bench/concurrent_window.hpp) prorates
+reported tokens over nonempty events. The server can buffer text;
+the essay log cannot establish why those two events were absent.
+Excluding repetition two in all four legs gives 218.975 / 222.444
+tok/s (+1.584%, pairs +1.200% and +1.972%). Retain both summaries
+as diagnostics.
+
+Across ten essay windows per build, ranges were 215.89–224.92 and
+219.46–227.26, medians 219.62 and 221.95. First text averaged 207.37
+and 207.68 ms. Including tails, accepted proposals rose from
+6,199/9,867 to 6,267/9,761 and mean time per slot step fell from
+29.914 to 29.709 ms. Allocation rose from 23.91 to 23.96 GiB.
+All legs had zero major faults; essay reads including warmups were
+221 / 179 / 165 / 137 MB.
+
+Keep this build isolated. It missed 230 and lost both additional
+code pairs. In that group all four legs reached 16 rows, but B
+drafted 3,626 tokens versus A's 3,953, accepted 3,070 versus 3,265
+and needed 195 more slot steps. The logs do not identify the exact
+switch positions.
