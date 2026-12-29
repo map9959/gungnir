@@ -1014,6 +1014,31 @@ confidence and selecting the graph. Keep the existing automatic
 policy. Check whether faster routing and screening can bring
 twelve-row costs below both break-even points.
 
+### Cost of routing and screening at four slots
+
+Repeat the 96-cycle measurements on the same histories for
+[streamed expert routing and exact screening](qwen4-proposals.md#stream-routed-projections-at-twelve-rows)
+separately. All IDs and counts matched `d37eb89` at each width.
+Exclude repetition zero. The 24 timed repetitions had zero reads
+and major faults. Use these costs for replay only; the builds ran
+separately from the control.
+
+| Build | Essay | 8 rows ms | 12 rows ms | 16 rows ms | Estimated change at 3.25 / 2.25 |
+|---|---|---:|---:|---:|---:|
+| Routing `5383abf` | Printing press | 29.185 | 36.242 | 41.792 | +0.53% |
+| Routing `5383abf` | Lighthouse | 28.874 | 35.914 | 41.366 | −0.56% |
+| Screening `b775123` | Printing press | 29.184 | 38.455 | 41.243 | −2.62% |
+| Screening `b775123` | Lighthouse | 28.909 | 38.180 | 41.021 | −2.90% |
+
+Routing crossed the twelve-row threshold on printing press only.
+Assuming both savings add and holding the original eight-row cost
+fixed gives 35.70 and 35.06 ms at twelve rows. The same advancing
+replay estimates +1.32% and +0.37%, falling to +1.01% and +0.05%
+with 100 µs of selection overhead per cycle. Optimized and sanitized
+replays agreed. These estimates use the compact predictor histories.
+Keep the scheduler unchanged. Neither isolated result justifies a
+changing-essay HTTP run for this policy.
+
 ### Reassign the same eight rows on advancing histories
 
 The [earlier transfer test](phase23-494.md#row-allocation-replay)
