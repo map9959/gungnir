@@ -843,3 +843,43 @@ optimized and ASan/UBSan replays agreed.
 The held-out yield would cover only 9 µs of additional work per
 29.44 ms cycle, before collecting the top eight, looking up errors
 and updating the per-request history. No GPU timing was run.
+
+## Select a common width from the four current proposals
+
+The [earlier confidence tests](phase21-470.md) allowed many different
+span layouts. Here keep four equal spans, either two or three rows
+each. If routing and screening bring twelve rows below 37 ms, test
+whether the **current** four first probabilities are enough to select
+the extra round. A second threshold on the sum of the four two-step
+probability products can still cancel a wider verification after
+paying for the second round. The measured four-slot draft graph
+took 0.972 ms. At 36 ms, twelve rows have to recover roughly 1.5
+additional tokens per pass. Compare to eight rows at 29.44 ms.
+
+Use the [historical three-round lighthouse log](phase23-494.md)
+as a preliminary screen. Check all 2,831 first, 2,829 second and
+2,828 third proposals against the accepted prefixes and next anchors.
+Remove the four incomplete cycles. Select thresholds in increments
+of 0.25 on the first three groups (526 cycles); apply them unchanged
+to the last group (178 cycles). Count commits at the original starts.
+Pay 0.972 ms for a discarded second round and ignore the cost of
+collecting scores, synchronization and graph capture. Optimized and
+sanitized C++ replays agreed.
+
+| Assumed twelve-row ms | First sum / product sum | Last group second rounds / wide passes | Extra hits | Estimated rate change, first three / last |
+|---|---:|---:|---:|---:|
+| 35 | 3 / 2 | 118 / 108 | 176 | +2.96% / +3.17% |
+| 36 | 3.25 / 2.25 | 78 / 67 | 121 | +1.54% / +1.70% |
+| 37 | 3.5 / 2.75 | 46 / 28 | 58 | +0.62% / +0.61% |
+| 38 | 3.5 / 2.75 | 46 / 28 | 58 | +0.15% / +0.09% |
+
+At 36 ms, using only the first threshold gives +1.26% / +1.24%;
+always widening loses 1.37% / 1.22%. At the earlier 39.8 ms cost
+the best rule never widens. For sixteen rows at an assumed 42 ms,
+thresholds 3.5 / 3 yield +0.56% / +1.38%, broadening only 15 passes
+in the last group. These are estimates on fixed starts. Check the
+rules on advancing histories before any scheduler change. Use a
+separate diagnostic build to record three proposals and probabilities
+at every anchor. Require the ordinary one-proposal replay to match
+the fixed controls, then check the effect of the changed starts on
+both essays and price the extra rounds with measured width costs.
