@@ -2593,6 +2593,35 @@ elapsed-time fallback can change the handoff point. This run does
 not isolate the cause. Exclude the timing and repeat the full panel
 in reverse order with another warmup and per-request count checks.
 
+### Six-bit replay of numeric extensions
+
+Capture all 511 possible draft starts for each of the 16 fixed code
+and table requests at `ee9a762`. The diagnostic keeps DFlash2 active
+throughout, including on the interval tree, and saves verified hidden
+states for replay. All 8,192 greedy IDs matched. Check the 8,176
+proposal records against the compact vocabulary selection, chosen
+depth, accepted prefix and the 1,855 starts visited during generation.
+Optimized and sanitized runs agreed.
+
+Charge the measured narrow medians from this capture and 38.05/40.99
+ms for 12/16 rows. The last column adds 2 ms to every wide pass
+in both arms. Savings are estimates relative to bounded forecasts.
+
+| Policy | Passes, five / eight tables | Saved ms | Saved ms at higher cost |
+|---|---:|---:|---:|
+| Bounded forecasts | 444 / 621 | — | — |
+| Neural extension | 431 / 602 | 205 / 305 | 177 / 265 |
+| Wrapped sums | 442 / 619 | 40 / 40 | 36 / 36 |
+| Both | 429 / 600 | 252 / 352 | 224 / 312 |
+
+The neural-only replay extended 25 blocks on the original five
+tables and 35 on all eight. It reproduced the live pass totals
+and the 15/25 and 23/66 counts at 12/16 rows. There were zero
+wide misses on the first five and one on all eight, as in the
+control. Only Fibonacci benefited from wrapped sums. No code
+request widened. The replay does not resolve the storage issue
+in the native comparison.
+
 ### Extend a repeated fragment after a confident neural draft
 
 Can wider verification help code when the numeric predictor declines?
@@ -2625,7 +2654,22 @@ checks agreed with an independent search on 59,955 decisions,
 including 50,000 randomized cases. The digit restriction was chosen
 after observing the date regression. The projected gain depends heavily
 on one reply, and wide code verification may cost more than wide
-table verification. Keep the trial isolated pending six-bit replay.
+table verification.
+
+On the [six-bit capture](#six-bit-replay-of-numeric-extensions),
+keep the match length, confidence and exclusions unchanged. The
+independent search matched on 59,953 checks including the same
+50,000 randomized cases. Across all starts there were 26 offers,
+one early miss and 79 additional hits. Advancing by each simulated
+accepted prefix and bonus left seven offers, all in code. They accepted
+35 additional IDs in total. The parser saved four passes, the
+forest, asynchronous queue and Go JSON reader one each. Original
+code took 768→763 passes and additional code 395→393. Estimated
+savings were 66 and 25 ms. Without the digit exclusion, the dates
+table would again lose about 84 ms. With it, all eight tables were
+unchanged. Require live confirmation with automatic fallback:
+the diagnostic used 179 passes on the interval tree versus 192
+on the native control. That request had no extensions.
 
 ### Short final blocks after numeric forecasting
 
