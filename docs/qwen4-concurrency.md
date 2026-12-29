@@ -1600,3 +1600,55 @@ ranges 217.809–223.658 and 218.595–225.390. First text averaged
 207.69 and 207.42 ms. The 39 µs saving per slot step is consistent
 with the native comparison. Check independently changing windows
 and solo verification before combining this change.
+
+## Two-bit shortlisting for four dense MTP proposals
+
+Revisit the [3,200 forced starts](#rescore-compact-mtp-candidates-at-width-eight).
+Keep the compact Q4_0 winner unless the highest Q6_K score across
+the **full** vocabulary belongs to `[65536, 98304)`. This swaps
+37 predictions on printing press (26 hits gained, two displaced)
+and 42 on lighthouse (39 gained, none displaced). The optimized
+and ASan/UBSan replays agreed and reproduced all 1,840 ordinary
+per-slot counts. Stop when one cursor reaches 399:
+
+| Essay | Compact commits / cycles | Estimate | Yield gain | Extra time allowed at 29 ms/cycle |
+|---|---:|---:|---:|---:|
+| Printing press | 1,569 / 234 | 1,570 / 231 | +1.36% | 395 µs |
+| Lighthouse | 1,579 / 243 | 1,565 / 238 | +1.20% | 347 µs |
+
+The full draft traversal would cost too much. At `c423c9f`, scan
+98,304 rows at two bits per weight plus a scale byte per 32 weights
+(56.62 MB). Each slot nominates one ID per 256 rows. Score those
+384 candidates and all 276 controls with Q6_K. Also score the
+compact subset with Q4_0. Use the Q6_K winner when it lies in the
+added range, otherwise the Q4_0 winner. Either ranking can miss
+the winner of an exhaustive scan. The target still verifies over
+all 248,320 IDs. The optional bank respects the memory cap and
+reserve; without it the ordinary compact scan runs.
+
+### Native comparison at `c423c9f`
+
+Compare against `bc68b54` in A/B/B/A order on gfx1151, ROCm Clang
+22 Release. Three CTests passed, including independent Q6_K and Q4_0
+rescoring checks, both vocabulary cutoffs, controls, ties, scratch
+guards and different slot inputs. The 300-token oracle matched at
+zero top-k KL and maximum error. Stalled-reader cancellation, reuse,
+swapped histories and mixed slots passed.
+
+Each process ran 220 eight-row cycles three times at 1,024 context.
+Every greedy prefix matched the frozen walk. Each build repeated
+its own counts across all six runs per essay. Discard repetition
+zero. The 16 timed repetitions had zero reads and major faults.
+
+| Fixed essay | Commits A / B | Mean ms/cycle A / B | Median tok/s A [range] | Median tok/s B [range] | Mean tok/s change by pair |
+|---|---:|---:|---:|---:|---:|
+| Printing press | 1,471 / 1,493 | 29.653 / 29.591 | 225.494 [225.445–225.509] | 229.415 [229.064–229.459] | +1.749%, +1.668% |
+| Lighthouse | 1,423 / 1,442 | 29.733 / 29.797 | 217.531 [217.385–217.713] | 219.970 [219.951–220.007] | +1.129%, +1.109% |
+
+Mean throughput improved 1.709% and 1.119%. At 220 cycles the
+predicted and observed commit totals agreed, though the paths
+differed. At the candidate's visited positions it gained three hits
+and lost eight relative to the estimate on printing press, gained
+seven and lost six on lighthouse. None of the losses came from
+the added vocabulary range. Optimized and sanitized C++ replays
+agreed. Check changing HTTP prompts and structured responses next.
