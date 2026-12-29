@@ -170,7 +170,10 @@ and [formatted numbers](qwen4-proposals.md#warmed-http-results-for-grouped-integ
 to adaptive seven-token drafting. Each stage improved the five original
 tables in both warmed pairs. The formatted build reached 112.45 tok/s
 on the original 50 before combining with the encoder and third-step
-policy. Check the combined build against Loom.
+policy. `88933ff` extends [forecasts across a newline](qwen4-proposals.md#warmed-http-results-for-forecasts-across-a-newline).
+The five original tables improved 198.77→200.24 tok/s in the isolated
+HTTP comparison. Both pairs improved on tables; the original 50 split
+by pair. Check the combined build against Loom.
 
 ## Historical phases
 

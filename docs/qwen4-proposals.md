@@ -2064,6 +2064,37 @@ six tables together saved 6 ms then lost 4 ms. The native driver
 does not report storage counters. Check the two affected requests
 and the whole panel in warmed HTTP before integrating.
 
+### Warmed HTTP results for forecasts across a newline
+
+Warm `25cbb57` and `3916e73` on all 56 requests before A/B/B/A.
+All 336 replies matched, including warmup. Each timed leg had zero
+storage reads and major faults in both prefill and decode. The five
+original tables used 467→465 passes and the eight used 684→682.
+
+| HTTP decode | A tok/s | B tok/s | Saved ms per pair |
+|---|---:|---:|---:|
+| Conversion | 215.922 | 224.544 | 91.6 / 90.2 |
+| Powers | 250.916 | 253.060 | 16.4 / 18.1 |
+| Five original tables | 198.772 | 200.238 | 95.7 / 92.6 |
+| Eight tables | 212.755 | 213.982 | 109.6 / 110.7 |
+| Eight code | 140.847 | 140.806 | −5.1 / −11.6 |
+| Five records | 168.384 | 168.295 | −6.1 / −9.9 |
+| Original 50 | 112.411 | 112.415 | 84.4 / −70.0 |
+
+Conversion saved 51 ms of drafting and 40 ms of verification twice.
+Powers saved 21 ms of drafting twice with no change in passes. The
+other six tables together saved 1.7 and 2.4 ms. Among them,
+amortization lost 1.2 and 0.8 ms; Fibonacci saved 6.7 and 2.0 ms.
+The priority queue lost 1.2 and 3.9 ms at 173 passes. The other
+seven code prompts lost 3.9 and 7.7 ms. No coding counts changed.
+
+The two candidate legs reached 112.405 and 112.425 tok/s on the
+original 50. The final control improved to 112.460 from 112.363.
+Across 47 original prompts with unchanged block and advance counts,
+B lost 7 and 119 ms. **Keep the table improvement** at `88933ff`;
+the gain repeated in native and HTTP comparisons. The full panel
+split by pair. Recheck the combined policy against Loom.
+
 ### Verify longer forecasts in a single pass
 
 On the [16 captured histories](#results-on-all-16-fixed-histories),
@@ -2141,6 +2172,34 @@ forecasts matched the reference, including overlapping starts.
 On advancing replay, two more forecasts widened, reducing the pass
 count from 119 to 117 and saving an estimated 34.6 ms at the costs
 above. Keep this separate pending live results on the wider verifier.
+
+### Extend neural drafts after three matching predictions
+
+If an initial numeric forecast fails, retain all seven neural choices.
+At `6082761` on `d37eb89`, require joint confidence ≥0.9 before
+trying a numeric forecast after the first four choices. Its first
+three IDs must agree with the remaining neural choices. Use the
+same overlap test to append another four IDs when the budget permits.
+The draft model still evaluates only seven positions and incurs its
+full cost. The target checks every appended ID.
+
+Replay the Q8 captures with the same 36/42 ms assumptions for 12/16
+rows. On the advancing path, the change extended 34 blocks, 19 to
+16 rows. All 34 matched through their final proposal. The five original
+tables took 446→433 passes (169 ms estimated saving), all eight
+623→604 (269 ms); no code block changed. In comparison, removing
+the confidence requirement extended 39 blocks with five misses and
+saved an estimated 104/204 ms. Moving the first forecast to offsets
+five, six or seven at 0.9 reduced the original saving to 100, 84 or
+67 ms. These are exploratory choices on the same histories.
+
+Check all starts where the original predictor declined, including
+those skipped in advancing replay. Of 192 extensions at full budget,
+191 matched the entire reference prefix. Optimized and sanitized
+implementations agreed with an independent reconstruction on 91,319
+decisions including 50,000 randomized cases. The six-bit drafter can
+change starts, confidence and acceptance. Require live comparison
+against the wider baseline before adoption.
 
 ### Short final blocks after numeric forecasting
 
