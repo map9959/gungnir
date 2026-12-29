@@ -724,3 +724,17 @@ requests with more than 1 MB read in either Gungnir leg leaves only
 1.95 and 2.00 s. This subset cannot establish the original-50 rate
 on its own. Five Gungnir requests varied in proposal counts between
 legs, all outside code and tables. Confirm in the opposite order.
+
+### Interrupted natural-answer comparison at `bc68b54`
+
+Exclude timings from the first G/L/L/G attempt. Gungnir returned
+200 HTTP 200 responses with the frozen content, stops, 87,513
+input tokens and 8,282 outputs. All per-request proposal counts
+matched the first `746376c` leg: 2,461 passes, 8,074 drafts and
+5,691 accepted. There were no major faults.
+
+Loom's first warmup returned an empty reply (`curl` 52) before
+any timed request. Registration reported ready and compilation
+reported zero errors. The sampled VRAM plus GTT peak was 28.68 GiB,
+below the cutoff. The only server log entry reported readiness.
+This run did not establish the cause of the failure.
