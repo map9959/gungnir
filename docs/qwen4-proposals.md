@@ -2436,6 +2436,37 @@ matched the counts from `9575a1a` and `30d5b7a`. With 11,079,680
 bytes read and no major faults, use this single run for correctness
 only.
 
+### Stream routed projections at twelve rows
+
+`5383abf` applies the [sixteen-row policy](phase43.md#gung-562-width-16-expert-locality)
+to twelve rows: put groups for the same expert together, stream
+gate/up inputs through registers and use 32-row down stripes. Saving
+2 ms per pass would recover 34 ms on the original tables. Compare
+against `d37eb89` in B/A/A/B order after a full warmup per build.
+
+Both builds passed the GPU checks. The candidate matched the cached
+and cancelled prefixes and all nine context runs. All six native
+legs matched 8,192 IDs each. The candidate warmup used 190 passes
+on the priority queue and read 920 input blocks on that prompt.
+All four timed legs used 173 passes there, matched each other's
+per-request pass and width counts and had zero reads and major faults.
+
+| Native decode | Control | Trial | Saved ms by pair |
+|---|---:|---:|---:|
+| Twelve-row verification, 23 passes per leg | 38.028 ms/pass | 35.010 ms/pass | 69.6 / 69.2 |
+| Original tables | 205.190 tok/s | 204.945 tok/s | −28.1 / −1.7 |
+| Eight tables | 225.443 tok/s | 225.480 tok/s | −14.6 / 20.5 |
+| Eight code | 140.563 tok/s | 140.842 tok/s | 50.4 / 64.9 |
+
+The 17 twelve-row passes on the original tables saved 50.7/50.4 ms.
+Squares and cubes accounted for 14 of them. Fibonacci lost 69 ms
+in the first pair even though its single twelve-row pass saved 3 ms.
+Amortization lost 64 ms in the second pair without a twelve-row
+pass. No code prompt exercised the change. Keep the trial isolated:
+the 7.94% reduction in twelve-row verification did not yield a
+repeatable end-to-end gain. Measure four-slot costs separately before
+using this result to price a wider essay cycle.
+
 ### Two isolated follow-ups for wider verification
 
 At `00f4cbd`, extend the eight-row greedy head's exact screen to 12
