@@ -1052,3 +1052,56 @@ before losing to the compact control. The broader vocabulary already
 gained 1.64% on the fixed lighthouse essay. These compact traces do
 not predict how a broader second round would rank the choices. Leave
 the scheduler unchanged.
+
+## Four independent DFlash2 histories under a sixteen-row cap
+
+The [previous assessment](optimization-history.md#what-would-justify-concurrent-dflash2)
+called for an advancing replay on structured requests. The
+[six-bit captures](qwen4-proposals.md#six-bit-replay-of-numeric-extensions)
+now cover all 16 prompts in the four fixed HTTP groups, in the same
+order within each group. Replay the first 400 tokens, including the
+seed. Stop when the first slot reaches 400, clipping the final
+advances to the output cap. Keep all four anchors. Test:
+
+* **Equal:** give each slot one, two or three proposals.
+* **Ranked:** allocate the next row to the highest product of
+  probabilities through that proposal, up to seven per slot.
+* **Pairs:** start at one proposal each and allocate four pairs by
+  the sum of their two products. Cap each slot at five proposals.
+  This limits verification to 19 layouts, fitting the engine's 32
+  graph entries in isolation.
+
+Check both allocations against exhaustive enumeration at every
+visited start. Optimized and sanitized runs agreed. With 16 rows:
+
+| Fixed group | Equal commits / cycles | Ranked commits / cycles | Pairs commits / cycles | Ranked / pairs layouts |
+|---|---:|---:|---:|---:|
+| Tables | 1,463 / 102 | 978 / 65 | 1,162 / 78 | 43 / 13 |
+| Code | 1,479 / 137 | 1,324 / 111 | 1,355 / 120 | 77 / 19 |
+| Additional tables | 1,488 / 100 | 1,058 / 67 | 1,196 / 77 | 42 / 9 |
+| Additional code | 1,528 / 125 | 1,428 / 108 | 1,464 / 113 | 97 / 19 |
+
+Estimate verification cost from the [fixed essay timings](#measured-width-costs-and-advancing-replay)
+minus 0.972 ms per replaced MTP round: 28.056, 37.069 and 38.853 ms
+at 8, 12 and 16 rows. Divide commits per cycle by each group's
+[measured HTTP rate](#changing-http-essays-with-the-larger-vocabulary)
+to estimate how much time remains for drafting and extra work.
+Compare that allowance with the sum of four solo draft costs, using
+the median per vocabulary range after the first 16 positions.
+
+| Group | Ranked budget at 8 / 12 rows (ms) | Budget at 16, equal / ranked / pairs (ms) | Four serial drafts at 16, pairs (ms) |
+|---|---:|---:|---:|
+| Tables | 0.48 / 4.40 | 12.47 / 14.99 / 14.45 | 11.41 |
+| Code | 5.92 / 8.55 | 9.26 / 14.30 / 11.47 | 11.72 |
+| Additional tables | −2.10 / 1.63 | 9.43 / 12.39 / 11.55 | 11.27 |
+| Additional code | 3.47 / 7.58 | 10.46 / 14.49 / 13.41 | 11.68 |
+
+These are cost estimates. Ranked allocation gives the fastest slot
+more opportunities, shortening the overlap window substantially.
+It also exceeds the graph cache on every group. Both unequal rules
+need changes to the four-output span interface, graph keys and
+rollback. All rules need independent draft rings, verified hidden
+states and predictor catch-up. The capture includes MTP assistance
+and forces DFlash2 throughout. It does not measure any of these
+multi-slot costs. Check the same allocations on fixed essay
+histories before considering a native implementation.
