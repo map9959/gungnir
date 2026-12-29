@@ -78,6 +78,54 @@ C++ answers still took 3.00% longer. Preserve the
 [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
+### Experiment test tiers
+
+Prioritize four-stream essays while they have the largest remaining
+throughput gap. Before running a candidate, record which requests exercise
+the change, the primary metric and a control that could expose a regression.
+The time estimates below exclude builds and lock waits. They guide workload
+selection; never truncate a comparison to meet them.
+
+1. **Focused native test (about 2–5 minutes).** Run the affected CTests,
+   the frozen greedy/KL oracle for engine changes, and checks for the
+   specific failure modes the change introduces. Then compare warmed
+   A/B/B/A on the affected shapes. Check token IDs and account for any
+   changes in proposal, acceptance and pass counts. Stop on incorrect
+   results or a clear regression. Investigate split pairs or storage
+   interference before advancing.
+2. **Targeted HTTP confirmation (about 4–8 minutes).** For a repeatable
+   native gain, compare both builds on the same affected requests and
+   held-out examples. Check every response, usage, stop and stream
+   integrity as applicable. Require gains in both pairs before combining
+   changes. Report the subset explicitly. Only the full panel can establish
+   an overall throughput result.
+3. **Integrated qualification.** Run the complete CTest suite, oracle,
+   prefix, prefill, long-context, rollback, cancellation, reuse and
+   mixed-slot tests on the combined build. Preserve the frozen 200-answer
+   [quality gate](phase41.md#natural-answers-gung-563), matched streaming
+   and non-streaming completion checks, both orders of the fixed-work
+   [Loom comparison](qwen4-comparison.md), and changing four-stream HTTP
+   windows with structured controls. Share one 56-prompt panel across
+   original-50, code, tables and held-out reporting.
+
+For a four-slot width-eight change, start with `qwen4-kernels`,
+`qwen4-depth` and the relevant head or scheduler tests. Run
+`gungnir-verify-width MODEL.gguf 96 --width 8 --tokens` on each build;
+add `--essay lighthouse` for the second history. Compare the greedy
+prefixes across builds, discard repetition zero and measure commits per
+second. Confirm over HTTP using changing timestamps and the arithmetic
+mean of the individual `agg_tps` windows. For a solo forecast, exercise
+the affected code or table prompts, a partial rejection, cancellation
+and reuse. Use `gungnir-concurrent --loom diverse` with a fixed prompt
+file and `--output-tokens 512` for the corresponding HTTP panel.
+
+Run each check once per build and configuration. Reuse unchanged control
+correctness results when the binary, libraries, fixtures and settings
+match. Always time both arms afresh. Bring forward any broader checks
+affected by the change, especially for shared kernels, memory layout,
+state lifetime or context boundaries. Use the [GPU and build wrappers](../AGENTS.md#engineering-rules)
+and submit the next tier only after reviewing the previous one.
+
 ### Retrieval, verification and scheduling changes
 
 `b69babb` includes [early callback delivery](qwen4-latency.md#integrated-streaming-checks-2819403),

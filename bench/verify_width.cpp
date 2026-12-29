@@ -1,8 +1,10 @@
 #include "engine.hpp"
 #include "memory_stats.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -10,18 +12,51 @@
 // Fixed prompts and slot order for replay. This measures the synchronous
 // engine API, including proposal, acceptance and rollback, without HTTP.
 int main(int argc, char ** argv) try {
-    const bool tokens     = argc >= 4 && std::string_view(argv[argc - 1]) == "--tokens";
-    const int  positional = argc - int(tokens);
-    if (positional < 3 || positional > 4) {
-        std::cerr << "Usage: " << argv[0] << " MODEL.gguf CYCLES [MTP_MIN_PROB] [--tokens]\n";
+    if (argc < 3) {
+        std::cerr << "Usage: " << argv[0]
+                  << " MODEL.gguf CYCLES [MTP_MIN_PROB] [--tokens] [--width N] [--essay press|lighthouse]\n";
         return 2;
     }
-    const int   cycles   = std::stoi(argv[2]);
-    const float min_prob = (positional == 4) ? std::stof(argv[3]) : 0.0f;
-    if (cycles < 1 || cycles > 96) {
-        throw std::invalid_argument("cycles must be 1..96");
+    constexpr std::array widths{ 1, 2, 3, 4, 8, 12, 16 };
+    size_t               end    = 0;
+    const int            cycles = std::stoi(argv[2], &end);
+    if (end != std::string_view(argv[2]).size()) {
+        throw std::invalid_argument("expected an integer cycle count");
     }
-    if (min_prob < 0.0f || min_prob > 1.0f) {
+    float            min_prob = 0;
+    bool             tokens   = false;
+    int              selected = 0;
+    std::string_view topic    = "press";
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--tokens") {
+            tokens = true;
+        } else if (arg == "--width" && i + 1 < argc && !selected) {
+            const std::string value = argv[++i];
+            selected                = std::stoi(value, &end);
+            if (end != value.size() || std::find(widths.begin(), widths.end(), selected) == widths.end()) {
+                throw std::invalid_argument("width must be 1, 2, 3, 4, 8, 12 or 16");
+            }
+        } else if (arg == "--essay" && i + 1 < argc) {
+            topic = argv[++i];
+            if (topic != "press" && topic != "lighthouse") {
+                throw std::invalid_argument("essay must be press or lighthouse");
+            }
+        } else if (i == 3 && arg.substr(0, 2) != "--") {
+            min_prob = std::stof(argv[i], &end);
+            if (end != arg.size()) {
+                throw std::invalid_argument("expected a numeric mtp_min_prob");
+            }
+        } else {
+            throw std::invalid_argument("unknown or incomplete option: " + std::string(arg));
+        }
+    }
+    // At width eight each of the four slots advances by at most two tokens per cycle.
+    const int max_cycles = selected == 8 ? 230 : 96;
+    if (cycles < 1 || cycles > max_cycles) {
+        throw std::invalid_argument("cycles must be 1.." + std::to_string(max_cycles));
+    }
+    if (!std::isfinite(min_prob) || min_prob < 0.0f || min_prob > 1.0f) {
         throw std::invalid_argument("mtp_min_prob must be in [0, 1]");
     }
     gungnir::EngineConfig cfg;
@@ -40,14 +75,19 @@ int main(int argc, char ** argv) try {
     using Tokens = std::vector<int32_t>;
     using Panel  = std::array<Tokens, 4>;
     Panel             prompts, reference;
-    const std::string essay = "Write a detailed 300-word essay about the history of the printing press.";
+    const std::string essay =
+        topic == "press" ? "Write a detailed 300-word essay about the history of the printing press." :
+                           "Write a detailed 500-word essay on the construction and history of coastal lighthouses.";
     for (int i = 0; i < 4; i++) {
         const auto text = "[1797981200.12345678" + std::to_string(i) + " " + std::to_string(i) + "] " + essay;
         prompts[i]      = e.tokenizer().encode_chat({
             { "user", text }
         });
     }
-    for (int width : { 1, 2, 3, 4, 8, 12, 16 }) {
+    for (int width : widths) {
+        if (selected && width != selected) {
+            continue;
+        }
         const int        slots = width <= 4 ? 1 : 4, rows = width / slots;
         Panel            warm;
         std::vector<int> warm_commits;
