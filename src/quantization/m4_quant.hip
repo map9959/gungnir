@@ -345,6 +345,22 @@ void project_mask_ffn(Matrix w, const int8_t * q, const float * scale, float * o
     check();
 }
 
+void project_encoder(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream) {
+    if (rows < 16 || rows > 128 || rows % 16 || w.type != 8 || w.experts != 1 ||
+        !((w.cols == 10240 && w.rows == 2048) || (w.cols == 2048 && w.rows == 256)) || !w.data ||
+        reinterpret_cast<uintptr_t>(w.data) % 2 || !q || reinterpret_cast<uintptr_t>(q) % 16 || !scale || !out ||
+        (w.expert_stride && w.expert_stride < size_t(w.rows) * (w.cols / 32) * 34)) {
+        throw std::invalid_argument("invalid DFlash2 encoder projection");
+    }
+    const dim3 grid(rows / 16, w.rows / 16);
+    if (w.cols == 10240) {
+        wmma_encoder<320><<<grid, 256, 0, stream>>>(w, q, scale, out);
+    } else {
+        wmma_encoder<64><<<grid, 256, 0, stream>>>(w, q, scale, out);
+    }
+    check();
+}
+
 void project_wide(Matrix w, const int8_t * q, const float * scale, float * out, int rows, hipStream_t stream) {
     const bool repacked = w.type == 100 || w.type == 101;
     const bool encoder  = rows > 16 && rows <= 128 && rows % 16 == 0 && w.type == 8 &&

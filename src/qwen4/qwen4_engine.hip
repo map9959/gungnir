@@ -1849,19 +1849,29 @@ struct Qwen4Engine::Impl {
 
     void warm_draft(int pos, int count, int start = 0) {
         auto & d = draft;
+        // Scaling a full integer dot changes draft rounding. Use it only
+        // for complete batches during a full refresh of the KV ring.
+        const bool full_ring = count - start >= 2048;
         for (int off = start; off < count;) {
             // Batch complete groups only. Keep the original projection
             // dispatch for partial tails and accepted decode positions.
             const int left = std::min(count - off, Draft::encoder_rows);
             const int n    = left < 16 ? left : left / 16 * 16;
+            auto      encode = [&](const std::string & name, float * out) {
+                if (full_ring && n == Draft::encoder_rows) {
+                    m4::project_encoder(d.matrix(name), d.quant, d.scale, out, n, stream);
+                } else {
+                    draft_linear(name, out, n);
+                }
+            };
             draft_quant(d.features + off * 10240, n, 10240);
-            draft_linear("fc.weight", d.x, n);
+            encode("fc.weight", d.x);
             df2::norm<<<n, 256, 0, stream>>>(d.x, d.weight("enc.output_norm.weight"), d.norm);
             draft_quant(d.norm, n, 2048);
             for (int l = 0; l < 5; ++l) {
                 const auto p = "blk." + std::to_string(l) + ".attn_";
-                draft_linear(p + "k.weight", d.k, n);
-                draft_linear(p + "v.weight", d.v, n);
+                encode(p + "k.weight", d.k);
+                encode(p + "v.weight", d.v);
                 df2::rotate<<<n * 2, 32, 0, stream>>>(d.k, d.weight(p + "k_norm.weight"), 2, pos + off);
                 df2::store<<<n, 256, 0, stream>>>(d.k, d.v, d.ring + l * 2048 * 512, pos + off);
             }
