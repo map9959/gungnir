@@ -426,3 +426,6 @@ shorter Gungnir responses. The other nine took 2.61 vs 2.47 seconds.
 The 50-prompt fixed-work decode advantage does not establish faster
 complete answers. Code, tables and steady four-stream essays also
 remain below their respective throughput goals.
+
+Continue with [Qwen4 experiments after Phase 43](../../qwen4/README.md)
+for the follow-up measurements and decisions by task.

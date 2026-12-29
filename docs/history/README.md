@@ -2,6 +2,21 @@
 
 [Documentation index](../README.md) · [Current plan](../PLAN.md) · [Optimization history through Phase 36](optimization-history.md)
 
+## After Phase 43
+
+The [Qwen4 experiment history](../qwen4/README.md) continues by task.
+It covers the changes integrated in `96b9a24` and the subsequent
+four-stream trials through `a551cd2`.
+
+| Task | Outcome |
+| :--- | :--- |
+| [First text and completion](../qwen4/README.md#first-text-and-complete-answers) | Gungnir finished the 138 identical answers sooner overall. C++ remained slower. |
+| [Coding, tables and fallback](../qwen4/README.md#coding-tables-and-automatic-fallback) | Tables and warmed coding beat Loom in all four pairs. Mixed coding won three. |
+| [Quality and numerical checks](../qwen4/README.md#qualification-and-numerical-limits) | The frozen answers held. Independent FP32 discrepancies remain open. |
+| [Four concurrent streams](../qwen4/README.md#four-concurrent-streams) | Changing essays averaged 221.79 tokens/s against a goal of 230. |
+
+## Numbered experiments
+
 These reports preserve the original experiment numbers, measurements and
 decisions. Each range links to its directory of detailed studies. Use the
 summary links to find the outcome of a particular phase. Some reproduction

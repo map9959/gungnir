@@ -13,8 +13,9 @@
 
 ## Qwen4 results
 
-The reports include earlier trials and rejected changes. These links go
-directly to the integrated measurements or the relevant test protocol.
+Read the [experiment history after Phase 43](qwen4/README.md) for the
+changes that made it into the engine and the trials that stopped early.
+The links below go directly to the measurements and test protocols.
 
 | Topic | Measurements and methods |
 | :--- | :--- |
@@ -31,8 +32,8 @@ directly to the integrated measurements or the relevant test protocol.
   historical comparisons and replay instructions.
 - [Loom 0.3.0 audit](audits/loom-audit-summary.md) compares the earlier
   Phase 13 implementation with Loom. Its performance gaps describe that build.
-- [Experiment history](history/README.md) groups the numbered reports by
-  topic and links to each phase summary.
+- [Experiment history](history/README.md) covers the numbered experiments
+  and the later work organized by task.
 
 For new work, use descriptive filenames in the relevant topic directory.
 Record the tested revision, model, settings and outcome. Keep the frozen

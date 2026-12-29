@@ -52,7 +52,8 @@ docs/
 
 ## 3. Current Qwen4 tasks
 
-Track work individually under GUNG-557. Compare on the same device with
+Track work individually under GUNG-557. See the [Qwen4 experiment history](qwen4/README.md)
+for decisions since Phase 43. Compare on the same device with
 the original model, FP16 KV and automatic drafting. The [combined build
 `bc68b54`](qwen4/comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
 includes full-vocabulary fallback and wider numeric and repeated-fragment
@@ -565,6 +566,12 @@ four independent assisted drafts can commit under the 16-row cap.
 Keep adaptive DFlash2 vocabulary coverage and 16-row expert streaming.
 Repeat fixed-work decode and natural-answer comparisons with Loom.
 Use packed Q8 projections and fused HC updates from 2,048 prefill rows.
+
+### Follow-up experiments by task
+
+The [Qwen4 experiment history](qwen4/README.md) continues with first-text
+latency, code and table throughput, and four simultaneous streams.
+See [current tasks](#3-current-qwen4-tasks) for the remaining targets.
 
 ## 4. Strix Halo (`gfx1151`) Hardware Invariants & Notes
 

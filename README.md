@@ -225,6 +225,7 @@ start a multi-slot server and run the optional client in another terminal:
 ## Further reading
 
 - [Documentation index](docs/README.md) — guides, test inputs, measurements and experiment history
+- [Qwen4 experiments after Phase 43](docs/qwen4/README.md) — latency, drafting, numerical checks and four-stream results
 - [Continuous batching](docs/architecture/continuous-batching.md) — client workloads, scheduling and memory limits
 - [Qwen4 drafting](docs/qwen4/proposals.md) — proposal selection, verification and fallback
 - [Earlier benchmarks](docs/benchmarks/history.md) — Qwen3.6 and Qwen4 results against `llama.cpp`, `strix-llama.cpp` and Loom
