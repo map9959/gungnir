@@ -1979,3 +1979,63 @@ Continuing each slot to 399 saved only two slot steps on each
 essay (943 → 941 and 974 → 972). The production screen would need
 extra Q6_K scoring of draft candidates, history updates and both
 rerankings. Defer live testing given the small number of recoveries.
+
+## Why the later lighthouse cycles take longer
+
+At `bc68b54` the first 96 eight-row lighthouse cycles took about
+28.9 ms each, versus 29.7 ms across 220. The [hardware trace](#can-an-eight-row-verifier-skip-expert-work-on-uncertain-proposals)
+covered only 12 positions per repetition. Measure the longer interval
+in a separate build with `wall_clock64()` markers in the captured
+graphs. Record group counts and weight types at each layer. Use 93
+markers per cycle for the sparse pass and 433 for the detailed pass.
+Neither instrumented build is a throughput result.
+
+Three CTests, the 300-token zero-KL oracle, stalled reader, cancellation,
+reuse, swapped histories and mixed slots passed. All nine repetitions
+matched 880 frozen slot advances and 1,423 committed IDs. Both captures
+contained 660 records; all 26,400 layer counts and type pairs agreed
+between captures and repeated across runs. Drop repetition zero. No
+timed storage reads or major faults. Optimized and sanitized analyses
+agreed.
+
+The reported clock rate of 99,810 kHz gave intervals 59–60.4 µs longer
+per cycle than host timing. Both detailed runs exceeded the initial
+60 µs tolerance. Dividing the first timed sparse pass's ticks by host
+time gave 100,006.81 kHz. Use 100 MHz for attribution; the remaining
+three passes then agreed within 2.1 µs per cycle. The device interval
+includes gaps between calls and the final asynchronous commit. Host
+means were 29.701 ms uninstrumented, 29.964 sparse and 30.644 detailed.
+Consecutive markers cost about 2.14 µs each, predicting 0.20 and
+0.93 ms overhead versus observed 0.26 and 0.94 ms.
+
+| Sparse timing | Cycles 1–96 | Cycles 97–220 | Change |
+|---|---:|---:|---:|
+| Expert groups per cycle | 1,348.79 | 1,459.94 | +111.15 |
+| Routed projections | 13.216 ms | 14.360 ms | +1.143 ms |
+| Other trunk work | 13.046 ms | 13.191 ms | +0.145 ms |
+| Target screening and selection | 1.306 ms | 1.457 ms | +0.150 ms |
+| Draft | 1.155 ms | 1.183 ms | +0.028 ms |
+| Full cycle | 29.140 ms | 30.601 ms | +1.461 ms |
+
+Routed work accounts for 78% of the increase. In the detailed capture
+attention grew by 154 µs, explaining the change in other trunk work.
+GDN input, recurrence and output together changed by −5 µs. Between
+commit and next draft the gap stayed near 2.2 µs.
+
+Price each group at 4,096 native blocks per matrix, including both
+gate and up. This counts duplicate groups even when weights hit cache.
+Over 220 positions, average the two timed observations per position
+before fitting routed duration to logical MB. The sparse fit gave
+4.890 µs/MB (Pearson r = 0.970), predicting 1.128 ms from the extra
+230.76 MB. The detailed fit gave 4.903 µs/MB (r = 0.970).
+
+| Detailed projection | Logical MB/cycle | ms/cycle | Logical GB/s | Late minus early |
+|---|---:|---:|---:|---:|
+| Q4_K gate/up | 1,024.38 | 4.996 | 205.0 | +411 µs |
+| Q5_K gate/up | 782.98 | 3.748 | 208.9 | +319 µs |
+| Q5_K down | 430.28 | 2.034 | 211.5 | +154 µs |
+| Q6_K down | 700.67 | 3.153 | 222.2 | +262 µs |
+
+These rates count logical loads and include instrumentation. Measure
+the cost of repeated groups before assuming that sharing their loads
+can recover the corresponding fraction of the 13.86 ms routed time.
