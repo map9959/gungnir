@@ -1642,6 +1642,41 @@ These single runs check correctness. In a warmed completion comparison,
 track both affected groups, the full 200 and the 138 identical answers.
 None of the 17 changed requests is among the 138.
 
+### Warmed HTTP fallback with six-bit drafting
+
+Compare `93561b5` (A) with `5edcbac` (B) on the full 56 after
+one untimed panel per build. All 336 replies matched the saved
+text deltas. All requests had zero storage reads and major faults
+in prefill and decode. Both servers allocated 24.88 GiB. The six
+handoffs occurred at 48 blocks in both B legs. The original 50
+measured 112.297 / 112.709 / 112.739 / 112.278 tok/s in A/B/B/A
+order. The untimed panels reached 112.319 / 112.756.
+
+| HTTP decode | A tok/s | B tok/s | Saved ms by pair |
+|---|---:|---:|---:|
+| Paper and Hanok | 70.039 | 75.580 | 1,069 / 1,070 |
+| Other four handoffs | 83.658 | 83.486 | −64 / −37 |
+| All six handoffs | 78.566 | 80.673 | 1,005 / 1,034 |
+| Original 44 without these handoffs | 119.268 | 119.181 | −174 / −103 |
+| Original code | 135.456 | 135.377 | −15 / −7 |
+| Original tables | 196.208 | 196.152 | −6 / −1 |
+| Original 50 | 112.287 | 112.724 | 831 / 931 |
+| All 56 | 117.111 | 117.534 | 820 / 938 |
+
+The six switched requests used 1,696→1,743 passes and 3,339→2,837
+proposals. Drafting saved 803 ms and verification 86 ms on average.
+Snow and Housing improved twice. Moon lost 62/56 ms and Printing
+41/49 ms. Without Paper and Hanok, the remaining 48 slowed by
+0.089%. The gain on 50 (+0.389%) depends on the workload mix.
+Among the other 44, requests 6 and 10 varied in block count.
+Excluding those two leaves a 0.416% gain on 48.
+
+With compact confidence enabled, check whether skipping inactive
+ranges recovers the losses on Moon and Printing. Compare `be6b126`
+with `e905d06` to measure the full handoff and range filtering
+together. Both include wider verification. The integrated result
+against Loom still needs a matched comparison.
+
 ### Inactive ID ranges after the switch
 
 On the two Chinese requests, the first 90 and 97 outputs through
