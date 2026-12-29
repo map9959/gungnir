@@ -2369,9 +2369,44 @@ saved 302 ms on average and drafting cost 3 ms more. Powers and
 sensor records saved another 19 and 21 passes. Over all eight tables,
 12 rows averaged 38.05 ms (23 passes per leg, no misses) and 16
 averaged 40.99 ms (46 passes, one partial acceptance on sensor
-records). None of the code requests widened. Check the full HTTP
-panel before adoption. These are two Gungnir builds; the result
-does not establish parity with Loom.
+records). None of the code requests widened.
+
+### HTTP timing of 12- and 16-row forecasts
+
+Compare the same `3916e73` (A) and `aa585c1` (B) over HTTP in
+A/B/B/A order after a full warmup on each build. Both servers
+allocated 24.88 GiB. All 336 replies reproduced the saved text.
+Each leg generated 512 tokens per request with 511 timed commitments.
+
+| HTTP decode | A tok/s | B tok/s | Passes A / B | Saved ms by pair |
+|---|---:|---:|---:|---:|
+| Original tables | 200.304 | 205.022 | 465 / 444 | 294.8 / 292.2 |
+| Eight tables | 214.054 | 225.240 | 682 / 621 | 946.5 / 950.4 |
+| Original records | 168.381 | 171.360 | 584 / 568 | 265.8 / 261.8 |
+| Original code | 135.421 | 135.457 | 781 / 781 | 4.3 / 5.7 |
+| Eight code | 140.827 | 140.843 | 1,176 / 1,176 | −0.2 / 6.8 |
+| Original 50 | 112.415 | 112.683 | 9,935 / 9,898 | 547.5 / 533.8 |
+| All 56 | 117.381 | 117.959 | 10,547 / 10,470 | 1,194.7 / 1,193.0 |
+
+All six requests with fewer passes improved twice. On the five
+original tables, 21 fewer passes saved 619 ms at the mean of the two
+per-request pass costs. Higher cost per pass gave back 326 ms at the
+mean pass count. The order CSV request alone went from 65 to 49
+passes and 262.124 to 302.929 tok/s. It saved 263/262 ms, nearly
+half the original panel gain. The four affected original prompts
+together saved 559/554 ms. All eight coding prompts kept their counts.
+
+No major faults occurred. The only timed read was 44 KiB during
+decode on A1 request 6 (correlation and causation). This request
+kept 209 passes throughout, with one fewer proposal in B2. Removing
+it from all legs leaves 112.513→112.783 tok/s (+0.240%), saving
+537/530 ms. The other 45 original prompts outside the four affected
+requests lost 22/24 ms together.
+
+The two B legs reached 112.689 and 112.677 tok/s on the original 50.
+Both A legs also cleared 112. The table gain repeats across native
+and HTTP runs. Confirm against Loom on the integrated build before
+claiming parity.
 
 ### Two isolated follow-ups for wider verification
 
@@ -2383,8 +2418,17 @@ produce up to 16 dot products per column; additional scale operations
 and a larger union of candidates can offset the savings. A local
 Clang 18 gfx1100 compatibility build of the operator test emitted eight
 static WMMA instructions per filter and no scratch at all three widths.
-This requires correctness and timing on gfx1151. Ordinary eight-row
-essay cycles retain the same algorithm.
+Ordinary eight-row essay cycles retain the same algorithm.
+
+On gfx1151, `b775123` passed all 43 CTests including the Q6_K head
+comparison, the 300-token oracle with zero top-k KL and maximum
+error, 47 exact sweeps and 104 prefill seeds. Both `d37eb89` and
+`b775123` reproduced the eight-row control. In the cached replay both
+used 26 twelve-row and 45 sixteen-row passes on completed requests,
+with zero and two partial acceptances respectively. They also matched
+through cancellation at outputs 110 and 233 and subsequent reuse.
+These checks establish correctness on the tested inputs. Measure
+the cost of each width on the same histories in a separate timed run.
 
 Separately, `0a58006` tries a wrapped additive sequence. If each term
 is the sum of its two predecessors modulo a constant, every nonzero
