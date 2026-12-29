@@ -643,3 +643,36 @@ leg retains 173 requests at 56.304 vs 58.455 s (−3.68%), including
 all 138 identical answers. The latter read 5.55 and 4.33 MB total.
 Treat the full-panel times cautiously, especially for writing, which
 accounted for 154.19 MB in G2. This comparison covers one order.
+
+## Combined forecast and fallback checks at `bc68b54`
+
+Use the compact four-slot MTP head. For solo requests combine the
+full-vocabulary fallback, inactive ranges, wider numeric forecasts
+and both extensions of high-confidence seven-token drafts. Check
+the 204-file build manifest and compare all 142 source and test
+files to Git. The ROCm Clang 22 Release build passed all 43 CTests
+on gfx1151. The five reference runs matched 300, 128, 128, 128 and
+32 tokens with zero top-k KL and maximum logit error.
+
+All 47 sweeps and 104 prefill seeds passed, along with both prefix
+checks, all six paired prefill bounds, stalled readers, cancellation,
+slot reuse and mixed histories. Four two-row spans reproduced the
+same IDs and per-slot commit counts in three 96-cycle repetitions
+on each fixed essay (650 printing press, 630 lighthouse).
+
+The `gungnir-forecast-test` regression returned
+5,750 tokens over 13 calls and 633 passes, including 112 twelve-row
+and 66 sixteen-row passes. All four cancelled calls matched the
+eight-row greedy prefixes:
+
+| Maximum rows | Visible outputs | Passes | Twelve-row passes | Sixteen-row passes |
+|---:|---:|---:|---:|---:|
+| 12 | 110 | 15 | 1 | 0 |
+| 12 | 233 | 27 | 9 | 0 |
+| 16 | 110 | 15 | 1 | 0 |
+| 16 | 233 | 24 | 4 | 5 |
+
+The nine completed calls covered reset and a dense-to-sparse
+transition. A separate repeated-fragment test cancelled after 321,
+351, 390 and 412 outputs. Each of its five complete runs produced
+the same 512 IDs in 136 passes with four partial wide hits.
