@@ -1875,3 +1875,40 @@ fixed essay and predicts 1,490 and 1,439 commits in 220 cycles.
 Halving both the window and threshold led to nine switches on
 printing press at the same yield. The optimized and ASan/UBSan
 replays agreed, including a direct count of the rolling history.
+
+### Conditional shortlist at `8fc38e2`
+
+The three focused CTests passed, including a double-precision check
+of the two-bit WMMA scores for 256 random rows in each of four slots.
+The solo oracle matched 300 tokens at zero top-k KL and maximum error.
+Stalled reader, cancellation, reuse, swapped histories and mixed slots
+passed, including seven rejected spans with zero AR maximum KL.
+
+On the synchronous panels, additional code recovered **all 41 wide
+passes**. Its complete advance history and both table histories matched
+`bc68b54`. Original code selected the shortlist 144 times in 215 cycles,
+down from 218 cycles with compact drafting. All 6,098 commitments
+and the 16 seeds matched the references.
+
+Exercise the optional allocations at four predictors and 1,024 context.
+At 25,626,959,360 bytes both banks fit. Capping one byte lower dropped
+56,623,104 bytes for the shortlist. Capping one byte below the remaining
+25,570,336,256 bytes also dropped the wide target screen, leaving
+25,329,961,984 bytes. Explicitly releasing both before capture gave
+the same allocation and weight totals. All four cases matched the
+frozen printing press prefixes in 96 steps. Each fallback matched all
+384 compact counts; the full allocation matched the shortlist replay.
+
+Repeat the native comparison against `bc68b54` in A/B/B/A order.
+All six repetitions per build and essay matched the 880 predicted
+advances and the corresponding greedy prefixes. The 16 timed runs
+had zero reads and major faults.
+
+| Fixed essay | Commits A / B | Mean ms/cycle A / B | Median tok/s A [range] | Median tok/s B [range] | Gain by pair |
+|---|---:|---:|---:|---:|---:|
+| Printing press | 1,471 / 1,490 | 29.661 / 29.638 | 225.43 [225.40–225.45] | 228.46 [228.36–228.78] | +1.424%, +1.317% |
+| Lighthouse | 1,423 / 1,439 | 29.740 / 29.813 | 217.47 [217.35–217.69] | 219.41 [219.36–219.42] | +0.892%, +0.860% |
+
+Mean throughput rose 1.371% and 0.876%. The extra hits on lighthouse
+covered 73 µs more per cycle. Both essays gave up three commitments
+per 220 cycles compared with always using the shortlist.
