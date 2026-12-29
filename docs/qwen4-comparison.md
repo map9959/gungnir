@@ -807,7 +807,7 @@ averaged 270.698 vs 229.637 tok/s. All eight pooled across both
 orders reached 229.072 vs 213.122. Records and the three additional
 tables also finished ahead four times each.
 
-**Coding remains open.** Original code lost 207 ms in pair one and
+**Coding split in this order.** Original code lost 207 ms in pair one and
 saved 54 ms in pair two. The priority queue changed from 191 to 173
 passes (320/484 to 338/503 accepted), taking 4.414 vs 4.086 seconds.
 Its verification time fell from 3,887 to 3,562 ms. The other four
@@ -824,7 +824,7 @@ exceeded 1 MB of reads in G1. Loom peaked at 29.33 GiB and read
 1,380 / 218 MB including client warmup. The priority queue read
 29.21 / 3.65 MB. Elapsed time affects the block draft budget; the
 request counters alone cannot identify the switch position or
-attribute the pass change to storage. Recheck code under warm conditions.
+attribute the pass change to storage. See the [warm recheck](#warm-coding-comparison-at-bc68b54).
 
 ### Sensitivity of the priority queue to predictor cost
 
@@ -916,3 +916,39 @@ Gungnir allocated 24.88 GiB and had no major faults. Warmup read
 G1 queue. Loom peaked at 29.33 GiB and read 151.59 / 31.01 MB
 across both passes per server. The warmed result leaves the original
 full-panel loss in the record.
+
+### Warm coding in both orders at `bc68b54`
+
+Repeat the same two passes per fresh server, this time starting with
+Loom. All 64 responses matched their respective references, bringing
+the total to 128. Every leg processed 892 input tokens across the two
+passes. All timed per-request pass, draft and acceptance counts matched
+within each engine across both orders. Rates pool by elapsed decode time.
+
+| L/G/G/L, tok/s | L1 | G1 | G2 | L2 | This order G / L | Both orders G / L |
+|---|---:|---:|---:|---:|---:|---:|
+| Warmup, original five | 132.647 | 132.404 | 136.164 | 135.539 | 134.258 / 134.077 | 134.070 / 134.021 |
+| Warmup, all eight | 137.749 | 138.307 | 141.535 | 140.398 | 139.902 / 139.061 | 139.700 / 139.032 |
+| Timed, original five | 135.676 | 136.148 | 136.195 | 135.724 | 136.172 / 135.700 | 136.175 / 135.460 |
+| Timed, additional three | 149.575 | 151.565 | 151.569 | 149.614 | 151.567 / 149.595 | 151.541 / 149.377 |
+| Timed, all eight | 140.574 | 141.547 | 141.580 | 140.620 | 141.564 / 140.597 | 141.558 / 140.364 |
+
+**GUNG-559 met the warmed throughput goal.** The original five saved
+65 ms in each reverse pair. All four timed pairs favored Gungnir on
+the original five (136.117–136.242 vs 134.508–135.942), additional
+three (151.505–151.569 vs 148.506–149.821) and all eight combined
+(141.507–141.597 vs 139.437–140.834). The pooled gains were 0.53%,
+1.45% and 0.85% respectively. Only two of the original five and one
+of the three additional prompts were faster individually. The priority
+queue averaged 125.395 vs 119.664 tok/s. The other four originals
+together averaged 139.167 vs 140.083.
+
+G1 again needed 191 passes on the queue during warmup (320/484
+accepted) and 173 timed (338/503). The first warmup pair lost 35 ms
+on the five and the second saved 87 ms. Gungnir allocated 24.88 GiB,
+had no major faults and read 139.46 / 0 MB in warmup. Only the G1
+queue read storage during timing (548,864 bytes). Loom peaked at
+29.33 GiB and read 251.48 / 19.53 MB over the two passes per server.
+These results establish repeatability after warmup. The mixed panel
+still lost one of four pairs, and the [identical C++ answers](qwen4-latency.md#streaming-in-both-orders-at-bc68b54)
+remain slower to complete.

@@ -59,7 +59,7 @@ with heavy storage reads. Four streams retain the compact MTP head.
 |---|---|---|
 | [GUNG-571: first text](qwen4-latency.md#streaming-in-both-orders-at-bc68b54) | 31.835 vs 32.776 s across 138 identical answers | Complete: faster in all four pairs |
 | [GUNG-557: original 50](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54) | 113.59 vs 105.99 tok/s | Met: four legs above 112 |
-| [GUNG-559: coding](qwen4-comparison.md#sensitivity-of-the-priority-queue-to-predictor-cost) | 134.980 vs 134.215 tok/s; ahead in three of four pairs | Repeatable parity on fixed work |
+| [GUNG-559: coding](qwen4-comparison.md#warm-coding-in-both-orders-at-bc68b54) | Warmed 136.175 vs 135.460 tok/s; mixed panel 134.980 vs 134.215 | Complete: won four warmed pairs and three of four mixed pairs |
 | [GUNG-560: tables](qwen4-comparison.md#fixed-work-in-gllg-order-at-bc68b54) | 208.39 vs 204.02 tok/s | Complete: ahead in all four pairs |
 | [GUNG-562: four streams](qwen4-concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54) | 221.79 tok/s (219.21–223.89) | At least 230 tok/s mean on changing essays |
 
