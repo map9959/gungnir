@@ -1367,3 +1367,49 @@ System CPU time averaged 9.46 / 9.38 s and 9.47 / 9.77 s. Mean
 cycle time fell by just 9 and 13 µs against the 1,066 µs gap.
 Keep the normal fence. The split printing press pairs and small
 effect do not justify an HTTP comparison.
+
+### Estimate the value of partially filled verification tiles
+
+The [earlier allocation replay](#redistribute-rows-when-choosing-between-eight-and-twelve)
+filled every available row. Instead allow zero, one or two proposals
+per stream, keeping all four anchors. Assume the dense paths can
+use the next full tile and the routed kernels can skip unused rows.
+Test savings of 1.00 and 1.37 ms per skipped row. The latter is an
+optimistic one eighth of the [profiled routed kernel time](#can-an-eight-row-verifier-skip-expert-work-on-uncertain-proposals).
+Cap the saving above eight rows at one quarter of the measured tile
+cost difference after subtracting 0.972 ms for the second round.
+
+Price one millisecond at 0.23 tokens. Rank the first choices and
+the two-step probability products, then take the prefix maximizing
+expected hits minus this time charge. Check the result against
+exhaustive enumeration, up to 81 layouts. Carry the original 3.25
+first-round threshold forward unchanged. Also try always taking a
+second round. Neither rule can consult that round before paying for it.
+
+Estimate acceptance separately from the [older changing-prompt
+captures](phase23-494.md#cost-and-observed-survival) using ten
+equal-width probability bins and one pseudocount for each outcome.
+Use 2,474/3,787 first hits from depth one and 947/1,765 conditional
+second hits from depth three. On the separate 3,200 fixed starts,
+the mean squared error for first and joint hit predictions fell
+from 0.203 to 0.167 on printing press and 0.205 to 0.158 on
+lighthouse. Optimized and sanitized C++ agreed throughout.
+
+| Score and allocation | Printing press | Lighthouse |
+|---|---:|---:|
+| Raw, threshold, 1.00 ms | +1.02% | −0.51% |
+| Raw, threshold, 1.37 ms | +1.59% | +0.80% |
+| Calibrated, threshold, full tiles only | +1.58% | +1.12% |
+| Calibrated, threshold, 1.00 ms | +2.71% | +0.47% |
+| Calibrated, threshold, 1.37 ms | +2.66% | +1.66% |
+| Calibrated, always two rounds, 1.37 ms | +3.18% | +1.86% |
+
+These are advancing replay estimates at the [twelve-row routing
+costs](#cost-of-routing-and-screening-at-four-slots). The last rule
+needed 53 and 57 layouts, exceeding the 32-entry graph cache, even
+before considering other batch sizes. Adding the separate screening
+savings optimistically raised printing press to +4.20% but dropped
+lighthouse to +1.10%. With the threshold, those estimates were
++3.56% and +1.93%. Neither accounts for mask handling, selection,
+graph capture or changes to predictor state. The changing essay
+goal requires +3.70%. Skip a live scheduler change on this evidence.
