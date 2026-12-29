@@ -96,7 +96,8 @@ experiments separate from the qualified build:
   spend 1.14 ms more per late cycle on routed experts. Adjacent groups
   already reuse most repeated weights: omitting the second groups in an
   [invalid timing control](qwen4-concurrency.md#how-much-do-second-expert-groups-cost)
-  saved only 0.11 ms.
+  saved only 0.11 ms. [Staggering gate and up addresses](qwen4-concurrency.md#stagger-gate-and-up-weight-addresses)
+  saved 0.069 ms in operator replay. Keep the contiguous weight bank.
 - [Three-round shortlisting with faster routing and exact screening](qwen4-concurrency.md#measure-the-combined-width-costs-at-6f58c51)
   cut twelve-row lighthouse cycles from 38.71 to 35.60 ms. Eight rows
   still won on that essay. Replaying automatic width selection with

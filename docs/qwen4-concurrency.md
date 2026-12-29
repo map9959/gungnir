@@ -2191,3 +2191,42 @@ gains ranged from +1.94% to +3.62% on printing press and −0.54% to
 +1.05% on lighthouse. These reuse the same histories. Keep `6f58c51`
 isolated. The width comparison gives no reason to change the scheduler
 or to repeat HTTP with the [unconditional shortlist](#changing-http-essays-at-c423c9f).
+
+## Stagger gate and up weight addresses
+
+All 40 pairs of expert matrices in the resident bank have matching
+low 21 virtual address bits. Test whether changing the relative
+addresses improves the [paired reads](#how-much-do-second-expert-groups-cost)
+without changing any instructions. Replay the five HTTP captures on
+`bc68b54`, keeping the original gates, inputs, adjacent groups and
+grid. Copy four layers of up weights at a time into the same 712 MiB
+scratch buffer. Control for the relocation by matching the original
+low bits, then set the up address relative to the gate modulo 2 MiB.
+Zero reproduces the relocation control. These are virtual addresses;
+the experiment cannot identify the physical memory channel mapping.
+
+Three CTests passed and 300 oracle tokens matched with zero top-k KL
+and maximum error. Poison outputs and check the 1,600 layer cases
+(40 layers × five captures × eight placements) before timing. Every
+quantized byte and finite scale bit matched. Rotate and reverse mode
+order over eight passes, warming each four-layer group before the
+five timed captures. Sum the ten HIP event intervals per capture,
+excluding copies. Optimized and sanitized C++ checks agreed on all
+3,200 intervals and their order.
+
+| Up placement | Mean ms | Pass median ms [range] | Change vs resident |
+|---|---:|---:|---:|
+| Resident | 7.777 | 7.778 [7.760–7.793] | — |
+| Relocated, original low bits | 7.775 | 7.771 [7.764–7.797] | −2 µs |
+| Gate + 0 B | 7.770 | 7.767 [7.760–7.798] | −8 µs |
+| Gate + 128 B | 7.719 | 7.717 [7.713–7.740] | −58 µs |
+| Gate + 512 B | 7.726 | 7.724 [7.713–7.744] | −51 µs |
+| Gate + 2 KiB | 7.708 | 7.703 [7.697–7.746] | −69 µs |
+| Gate + 8 KiB | 7.772 | 7.768 [7.760–7.797] | −5 µs |
+| Gate + 32 KiB | 7.769 | 7.768 [7.761–7.786] | −8 µs |
+
+The 2 KiB displacement beat both controls in all 40 capture/pass
+pairs. Choosing offsets after seeing the results (2 KiB on Q4_K and
+128 B on Q5_K) would save 46 + 44 = 90 µs in this replay. Both are
+below the 250 µs threshold for changing weight placement. Keep the
+contiguous upload. No end-to-end timing was run for this diagnostic.
