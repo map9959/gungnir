@@ -2347,6 +2347,15 @@ The nine runs at `aa585c1` covered 5,064 outputs, 565 passes and
 and acceptance counts. The padded reference checks consistency
 between widths; it is not an independent logit oracle.
 
+The manual regression from `73fc12d`, compiled against `aa585c1`,
+reproduced all nine sets of pass and width counts. Four more calls
+cancelled at 110 and 233 visible tokens with row limits 12 and 16.
+The 13 calls covered 5,750 visible tokens and 651 passes, including
+100 twelve-row and 50 sixteen-row passes. Callback prefixes matched
+the eight-row reference. Verification can finish the current block
+before cancellation, so its counters may include up to one block
+minus one token beyond the visible prefix.
+
 ### Native timing of 12- and 16-row forecasts
 
 Warm `3916e73` (A) and `aa585c1` (B) on all 16 prompts at 4,096
@@ -2486,7 +2495,17 @@ reuse. All nine context tests matched at caps of 8, 12 and 16 rows.
 At 16 rows the 512-token sensor continuation took 43 passes against
 46 on `aa585c1`. The padded 664-token continuation took 68 against
 73, crossing into sparse attention and filling all 2,304 positions.
-These counts precede paired timing.
+The first native A/B/B/A comparison against `d37eb89` failed the
+storage check. All legs reproduced 8,192 IDs. The five original tables
+took 444→431 passes, all eight 621→602, with the same counts in
+both pairs. No code prompt widened. However, B1 read 256 input blocks
+(128 KiB) during the Python priority queue. It used 122 DFlash2
+blocks and 189 passes there, versus 172 blocks and 173 passes in B2,
+both A legs and both warmups. The request took 345 ms longer in
+the first pair and differed by less than 1 ms in the second. The
+elapsed-time fallback can change the handoff point. This run does
+not isolate the cause. Exclude the timing and repeat the full panel
+in reverse order with another warmup and per-request count checks.
 
 ### Extend a repeated fragment after a confident neural draft
 
