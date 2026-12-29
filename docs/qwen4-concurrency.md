@@ -1337,3 +1337,33 @@ Including tails, the 40 essay streams accepted 6,271/9,792 proposals
 over 9,689 slot steps at 29.850 ms/step. No window reached 230 tok/s.
 At unchanged yield the 8.214 tok/s gap corresponds to roughly
 1.066 ms/step, using the ratio of the overlap rates.
+
+### Release the CPU during the middle of verification
+
+The [blocking wait test](#cpu-waiting-during-verification) changed
+all synchronizations and lost 0.86 ms/cycle. In `b9f3b63`, change
+only dense four-slot verification with two rows per slot. After
+submitting the graph, query the stream. If still busy, let the host
+sleep for two thirds of the previous readback interval, capped at
+18 ms. Skip pauses below 2 ms. Keep the usual result copy and fence.
+This tests whether reducing host CPU use frees enough of the shared
+power budget to improve throughput without delaying completion.
+
+Compare `bc68b54` (A) with B in A/B/B/A order, ROCm Clang 22
+Release on gfx1151. Three CTests passed, along with 300 oracle
+tokens at zero top-k KL and maximum error, scheduler, cancellation,
+slot reuse, swapped histories and mixed slots. Every 96-cycle run
+matched all IDs and counts, 650 commits on printing press and 630
+on lighthouse. Omit the first repetition per process. The 16 timed
+repetitions had zero storage reads and major faults.
+
+| Essay | A median ms/cycle [range] | B median ms/cycle [range] | Throughput change by pair | User CPU seconds A / B |
+|---|---:|---:|---:|---:|
+| Printing press | 29.168 [29.098–29.266] | 29.163 [29.127–29.211] | +0.064% / −0.004% | 12.22 / 6.92 |
+| Lighthouse | 28.898 [28.848–28.937] | 28.879 [28.827–28.946] | +0.056% / +0.032% | 12.10 / 6.70 |
+
+CPU times cover the whole process, including loading and warmup.
+System CPU time averaged 9.46 / 9.38 s and 9.47 / 9.77 s. Mean
+cycle time fell by just 9 and 13 µs against the 1,066 µs gap.
+Keep the normal fence. The split printing press pairs and small
+effect do not justify an HTTP comparison.
