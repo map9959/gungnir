@@ -1671,6 +1671,38 @@ These single runs check correctness. In a warmed completion comparison,
 track both affected groups, the full 200 and the 138 identical answers.
 None of the 17 changed requests is among the 138.
 
+### Completion with the compact third-step confidence check
+
+Compare `5edcbac` (A) and `9575a1a` (B) in A/B/B/A order after one
+untimed 200-request panel per build. All 1,200 replies reproduced
+the frozen text, stop and usage. Each server allocated 25.33 GiB.
+All four timed legs reproduced the per-request counts above. Only
+request 47 in the A warmup differed from its previous counts.
+
+| Natural answers | A seconds | B seconds | Saved ms by pair |
+|---|---:|---:|---:|
+| Eight with extra passes | 14.565 | 14.636 | −70 / −72 |
+| Nine with fewer proposals at the same pass count | 14.949 | 14.770 | 178 / 179 |
+| Other 183 | 66.948 | 66.990 | −60 / −24 |
+| All 200 | 96.461 | 96.396 | 48 / 83 |
+| 138 identical across engines | 46.347 | 46.454 | −121 / −94 |
+
+On the eight, saving 68 ms in drafting cost 139 ms in verification.
+On the nine, drafting and verification saved 85 and 92 ms respectively.
+All nine finished sooner in both pairs. Together the 17 saved 108 ms
+on average. None incurred storage reads. No major faults occurred.
+Timed reads totaled 176/0/144/0 KiB, all on requests 1–10. Excluding
+those requests leaves a 78 ms mean saving on 190 answers and a 95 ms
+loss on the 129 remaining identical answers.
+
+The 138 kept the same per-request pass, proposal and acceptance counts.
+Requests 5, 12 and 29 account for 70 ms of their 108 ms mean slowdown.
+Each had one B verification time 28–60 ms above its other three
+measurements. Retain all timings. The small full-panel gain (0.068%)
+coexists with a 0.232% loss on the shared answers. Recheck completion
+against Loom on the integrated build before claiming the earlier
+latency advantage still holds.
+
 ### Warmed HTTP fallback with six-bit drafting
 
 Compare `93561b5` (A) with `5edcbac` (B) on the full 56 after
