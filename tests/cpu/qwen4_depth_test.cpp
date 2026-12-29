@@ -34,6 +34,49 @@ static void test_recent_draft() {
     }
 }
 
+static void check_repeat() {
+    using gungnir::qwen4::forecast::extend_repeat;
+    const std::vector<int32_t> history = { 30,  31, 300, 33, 34, 35, 36, 300, 38, 39,  40, 41, 42,
+                                           300, 44, 45,  46, 47, 48, 49, 30,  31, 301, 33, 34 };
+    auto check = [](const std::vector<int32_t> & input, int limit, float p, int expected, int name = 301) {
+        int32_t       ids[17]  = { -1, 35, 36, name, 38, 39, 40, 41 };
+        const float   scores[] = { 1, 1, 1, 1, 1, 1, p };
+        const int     depth    = extend_repeat(input, ids + 1, limit, scores);
+        const int32_t want[]   = { -1, 35, 36, name, 38, 39, 40, 41, 42, name, 44, 45, 46, 47, 48, 49 };
+        if (depth != expected || !std::equal(ids, ids + 1 + expected, want) ||
+            std::any_of(ids + 1 + expected, ids + 17, [](int id) { return id != 0; })) {
+            throw std::runtime_error("repeated fragment extension");
+        }
+    };
+    check(history, 15, 0.9f, 15);
+    check(history, 14, 1.f, 7);
+    check(history, 15, 0.89f, 7);
+    check(history, 15, std::numeric_limits<float>::quiet_NaN(), 7);
+    check(history, 15, 1.f, 7, 302);
+    check({}, 15, 1.f, 7);
+    auto exact = history;
+    exact[22]  = 300;
+    check(exact, 15, 1.f, 15, 300);
+    for (auto id : { 15, 24, 248044 }) {
+        auto changed = history;
+        changed[19]  = id;
+        check(changed, 15, 1.f, 7);
+        changed    = history;
+        changed[2] = changed[22] = id;
+        check(changed, 15, 1.f, 7);
+    }
+    for (auto id : { 300, 301 }) {
+        auto ambiguous = history;
+        ambiguous[0] = ambiguous[20] = id;
+        check(ambiguous, 15, 1.f, 7);
+    }
+    auto stale = history;
+    stale.insert(stale.begin() + 20, 768 - history.size(), 60);
+    check(stale, 15, 1.f, 15);
+    stale.insert(stale.begin() + 20, 60);
+    check(stale, 15, 1.f, 7);
+}
+
 static void check_forecasts() {
     // Map digits, numeric punctuation and newlines to their model IDs. The remaining
     // characters stand for arbitrary single-token field separators.
@@ -148,6 +191,7 @@ static void check_forecasts() {
 int main() {
     test_recent_draft();
     check_forecasts();
+    check_repeat();
     using gungnir::qwen4::prefill_chunk_rows;
     for (int n : { 1, 4095, 4096, 4097, 4224, 4225, 4336, 5436, 6144, 6145, 7935, 7936, 8192, 16384 }) {
         const int base = std::min(4096, n);

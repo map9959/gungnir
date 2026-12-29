@@ -439,4 +439,63 @@ inline int propose_block(const std::vector<int32_t> & output, int32_t * out, int
     return depth;
 }
 
+// Match five verified IDs and all seven neural choices to an earlier
+// fragment. Allow one consistent substitution (e.g. a changed name).
+// Only copy verified output; the target still checks the entire suffix.
+inline int extend_repeat(const std::vector<int32_t> & output, int32_t * out, int limit, const float (&scores)[7]) {
+    constexpr int match = 12, tail = 8;
+    if (limit < 15 || output.size() < match + tail) {
+        return 7;
+    }
+    float joint = 1.f;
+    for (float p : scores) {
+        joint *= p;
+    }
+    if (!(joint >= 0.9f)) {
+        return 7;
+    }
+    int32_t key[match];
+    std::copy_n(output.end() - 5, 5, key);
+    std::copy_n(out, 7, key + 5);
+    auto excluded = [](int id) {
+        return id < 0 || digit(id) || id >= 248044;
+    };
+    if (std::any_of(key, key + match, excluded)) {
+        return 7;
+    }
+    const int n = int(std::min<std::size_t>(output.size(), 768));
+    for (int back = match + tail; back <= n; ++back) {
+        const auto * src  = output.data() + output.size() - back;
+        int          from = -1, to = -1;
+        int          i = 0;
+        for (; i < match; ++i) {
+            const int a = src[i], b = key[i];
+            if (a == b) {
+                continue;
+            }
+            if (from < 0 && a >= 256 && a < 248044 && b >= 256) {
+                from = a;
+                to   = b;
+            }
+            if (a != from || b != to) {
+                break;
+            }
+        }
+        if (i != match || std::any_of(src + match, src + match + tail, excluded)) {
+            continue;
+        }
+        // An unchanged occurrence of either name would make the mapping ambiguous.
+        if (from >= 0 &&
+            (std::find(key, key + match, from) != key + match || std::find(src, src + match, to) != src + match)) {
+            continue;
+        }
+        for (int j = 0; j < tail; ++j) {
+            const int id = src[match + j];
+            out[7 + j]   = id == from ? to : id;
+        }
+        return 15;
+    }
+    return 7;
+}
+
 }  // namespace gungnir::qwen4::forecast

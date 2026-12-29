@@ -1892,7 +1892,7 @@ struct Qwen4Engine::Impl {
         hip_check(hipGraphLaunch(assist_exec, stream), "assist launch");
     }
 
-    int propose(int pos, int * batch, int limit, bool adaptive, int covered) {
+    int propose(int pos, int * batch, int limit, bool adaptive, int covered, float (&confidence)[7]) {
         auto & d = draft;
         std::fill(batch + 1, batch + 8, 248077);
         hip_check(hipMemcpyAsync(d_tokens, batch, 8 * sizeof(int), hipMemcpyHostToDevice, stream), "DFlash2 anchor");
@@ -1965,7 +1965,6 @@ struct Qwen4Engine::Impl {
         hip_check(hipGetLastError(), "DFlash2 propose");
         hip_check(hipMemcpyAsync(batch + 1, d_tokens + 1, 7 * sizeof(int), hipMemcpyDeviceToHost, stream),
                   "DFlash2 ids");
-        float confidence[7];
         if (adaptive) {
             // The selector no longer needs the normalized mask rows.
             hip_check(hipMemcpyAsync(confidence, d.norm, sizeof(confidence), hipMemcpyDeviceToHost, stream),
@@ -5425,14 +5424,19 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const bool copied = !block_cycle && impl_->cfg.mtp_min_prob == 0 && impl_->cfg.draft_vocab_limit == 65536 &&
                                 prompt_draft(seq.token_history, res.prompt_tokens, token, req_depth, batch + 1);
             if (use_block && req_depth > 0) {
-                depth = 0;
+                depth     = 0;
+                int limit = 7;
                 if (trim_block && req_depth == 7) {
-                    const int limit = forecast::proposal_limit(impl_->max_snaps, rem, impl_->cfg.capacity - seq.mtp_pos,
-                                                               kQSATopK + kQSARatio - 1 - pos);
-                    depth           = forecast::propose_block(res.tokens, batch + 1, limit);
+                    limit = forecast::proposal_limit(impl_->max_snaps, rem, impl_->cfg.capacity - seq.mtp_pos,
+                                                     kQSATopK + kQSARatio - 1 - pos);
+                    depth = forecast::propose_block(res.tokens, batch + 1, limit);
                 }
                 if (!depth) {
-                    depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens));
+                    float confidence[7]{};
+                    depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens), confidence);
+                    if (depth == 7 && limit >= 15) {
+                        depth = forecast::extend_repeat(res.tokens, batch + 1, limit, confidence);
+                    }
                 }
                 if (trim_block && !ignore_eos) {
                     depth = before_stop(batch + 1, depth, [&](int32_t id) { return impl_->tok.is_eog(id); });
