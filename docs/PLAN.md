@@ -92,6 +92,11 @@ experiments separate from the qualified build:
   split pairs at 221.36 vs 221.03 tok/s.
 - [Intermediate scores and interleaved buckets](qwen4-concurrency.md#test-intermediate-scores-on-the-two-bit-shortlist)
   gave too little benefit to pursue.
+- [Longer fixed essays](qwen4-concurrency.md#why-the-later-lighthouse-cycles-take-longer)
+  spend 1.14 ms more per late cycle on routed experts. Adjacent groups
+  already reuse most repeated weights: omitting the second groups in an
+  [invalid timing control](qwen4-concurrency.md#how-much-do-second-expert-groups-cost)
+  saved only 0.11 ms.
 
 ### Experiment test tiers
 

@@ -2039,3 +2039,35 @@ before fitting routed duration to logical MB. The sparse fit gave
 These rates count logical loads and include instrumentation. Measure
 the cost of repeated groups before assuming that sharing their loads
 can recover the corresponding fraction of the 13.86 ms routed time.
+
+### How much do second expert groups cost?
+
+Replay the [five HTTP captures](phase25-519.md#split-experts-at-eight-rows)
+with the `bc68b54` projections. The 471 second groups among 7,049
+repeat an average of 199.87 MB of logical weights per cycle. Reading
+that volume at 220 GB/s takes 0.91 ms. Test whether the adjacent
+groups already reuse most of it. Keep inputs, layer weights and the
+upper-bound grid fixed. Time gate/up and down separately over all 40
+layers with HIP events, rotating and reversing order over ten rounds.
+
+Three CTests passed; all 300 oracle IDs matched at zero KL and maximum
+error. Check all legal maps before timing: every gate/up code and
+scale bit matched the recorded down input. Every down value was finite
+and matched the adjacent map. For experts used five or six times the
+balanced map replaces 4+1 or 4+2 consumers with 3+2 or 3+3.
+
+| Group map | Gate/up ms | Down ms | Total ms | Change from adjacent |
+|---|---:|---:|---:|---:|
+| Adjacent, as deployed | 7.765 | 5.031 | 12.796 | — |
+| Separated as in the old captures | 7.909 | 5.065 | 12.974 | +178 µs |
+| Balanced | 7.780 | 5.038 | 12.818 | +22 µs |
+| Different expert for every second group (invalid) | 8.223 | 5.336 | 13.560 | +764 µs |
+| Omit every second group (invalid) | 7.691 | 4.995 | 12.687 | −109 µs |
+
+All five captures and all ten round means gave the same direction
+for each comparison. The last two controls deliberately produce
+incorrect results in private buffers. Removing reuse while retaining
+the arithmetic cost 764 µs. Skipping even the arithmetic saved just
+109 µs. This is consistent with substantial cache reuse. Keep the
+current grouping and skip a wider shared reader. The operator replay
+omits map construction and has different cache conditions from decode.
