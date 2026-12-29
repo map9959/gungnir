@@ -2173,6 +2173,32 @@ including two rejected sixteen-row prefixes. Cancellation at outputs
 110 and 233 and subsequent reuse reproduced the expected IDs. The
 eight-row control never widened. These runs exclude timed comparisons.
 
+### Native timing of 12- and 16-row forecasts
+
+Warm `3916e73` (A) and `aa585c1` (B) on all 16 prompts at 4,096
+context without prefix caching. Run A/B/B/A with a fresh engine
+per leg. Every leg matched all 8,192 reference IDs. Each build
+repeated its pass, block and width counts from warmup. All six
+legs had zero input blocks and major faults during generation.
+
+| Native decode | A tok/s | B tok/s | Passes A / B | Saved ms by pair |
+|---|---:|---:|---:|---:|
+| Original tables | 200.494 | 205.319 | 465 / 444 | 299.7 / 299.2 |
+| Eight tables | 214.271 | 225.612 | 682 / 621 | 960.3 / 957.9 |
+| Original code | 135.447 | 135.416 | 781 / 781 | −9.8 / 1.1 |
+| Eight code | 140.874 | 140.876 | 1,176 / 1,176 | −5.4 / 6.1 |
+
+All 17 twelve-row and nine sixteen-row passes on the five original
+tables matched through the last proposal. Conversion saved eight
+passes, squares and cubes twelve, and Fibonacci one. Verification
+saved 302 ms on average and drafting cost 3 ms more. Powers and
+sensor records saved another 19 and 21 passes. Over all eight tables,
+12 rows averaged 38.05 ms (23 passes per leg, no misses) and 16
+averaged 40.99 ms (46 passes, one partial acceptance on sensor
+records). None of the code requests widened. Check the full HTTP
+panel before adoption. These are two Gungnir builds; the result
+does not establish parity with Loom.
+
 ### Two isolated follow-ups for wider verification
 
 At `00f4cbd`, extend the eight-row greedy head's exact screen to 12
@@ -2226,6 +2252,48 @@ implementations agreed with an independent reconstruction on 91,319
 decisions including 50,000 randomized cases. The six-bit drafter can
 change starts, confidence and acceptance. Require live comparison
 against the wider baseline before adoption.
+
+Using the measured 38.05/40.99 ms costs on the Q8 histories changes
+the estimated saving to 190/289 ms on five/eight tables. Adding 2 ms
+to every wide pass leaves 162/249 ms. The wrapped additive rule
+alone saves an estimated 40 ms, all on Fibonacci. Combining it with
+the neural extensions saves 237/337 ms, with 431/602 passes and
+22/32 neural extensions. Both optimized and sanitized replay agreed.
+Test each change separately on the six-bit drafter.
+
+### Extend a repeated fragment after a confident neural draft
+
+Can wider verification help code when the numeric predictor declines?
+Search earlier output from the same request for a suffix ending with
+the seven neural choices. Test eight minimum match lengths from four
+to 16, joint confidence thresholds of 0, 0.5 and 0.9, and either
+exact matches or one consistent token substitution. Pick the largest
+modeled saving on the original five code prompts. Charge the full
+neural draft plus the measured table verification cost at each width.
+
+At a minimum of 12 matching IDs and 0.9 confidence, allowing one
+substitution saved an estimated 94 ms on the five code replies and
+10 ms on the additional three. The dates table lost 84 ms across
+eight extensions with no pass saving. Exclude numeric fragments:
+copying a changing date from a previous row is unreliable.
+
+`a3869f1` matches the last five verified IDs plus all seven neural
+choices against the most recent eligible fragment within 768 output
+tokens. It appends eight previously generated tokens, applying the
+same substitution, and excludes digits and control IDs. The target
+checks all 15 proposals. On advancing Q8 replay the CSV parser saved
+four passes, the forest and asynchronous queue one each. Original
+code went from 768 to 763 passes, additional code from 394 to 393.
+The eight tables were unchanged. Each of the five extensions
+accepted four to seven extra IDs before a mismatch.
+
+Across all starts there were 25 extensions, one miss within the
+neural prefix and 76 extra accepted IDs. Optimized and sanitized
+checks agreed with an independent search on 59,955 decisions,
+including 50,000 randomized cases. The digit restriction was chosen
+after observing the date regression. The projected gain depends heavily
+on one reply, and wide code verification may cost more than wide
+table verification. Keep the trial isolated pending six-bit replay.
 
 ### Short final blocks after numeric forecasting
 
