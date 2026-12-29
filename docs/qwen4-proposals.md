@@ -2136,3 +2136,26 @@ control switched predictors early on the priority queue, taking
 189 passes versus 173 in the last control. Even excluding that
 prompt, coding saved 240 ms then lost 14 ms. Use a full warmup
 before testing both pairs over HTTP.
+
+### Warmed HTTP comparison of short final blocks
+
+Compare `ee52fac` and `f9d49a4` after an untimed 56-prompt leg on
+each. All 336 replies matched. No timed request had storage reads
+or major faults. Five requests saved one pass each in both pairs:
+the priority queue, squares and cubes, amortization, Fibonacci and
+one records request. Together they saved 67 and 59 ms, including
+56 and 51 ms of verification.
+
+| HTTP decode | Control tok/s | Trial tok/s | Saved ms per pair |
+|---|---:|---:|---:|
+| Original tables | 193.439 | 193.989 | 39 / 36 |
+| Eight tables | 205.269 | 205.608 | 37 / 28 |
+| Eight code | 139.519 | 139.536 | −2 / 9 |
+| Original 50 | 111.530 | 111.529 | −35 / 32 |
+| All 56 | 116.310 | 116.305 | −44 / 23 |
+
+The 45 other original requests lost 102 and 27 ms, largely in
+verification. Keep the change isolated. The table gain repeated,
+but the original 50 and all 56 were flat with opposite pair results.
+Reassess only if longer forecasts still leave enough short finishes
+to cover the extra rollback logic.
