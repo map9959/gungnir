@@ -77,10 +77,19 @@ still took 2.44% longer. Preserve the
 [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
-The [broader four-slot scan](qwen4-concurrency.md#combined-four-slot-http-check-at-746376c)
-averaged 220.58 tok/s on changing essays and lost one pair. Keep it
-separate. At the [current yield](qwen4-concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
-reaching 230 requires saving roughly 1.07 ms per step.
+At the [current yield](qwen4-concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
+reaching 230 requires saving roughly 1.07 ms per step. Keep these
+experiments separate from the qualified build:
+
+- [Adjacent Q4_K loads](qwen4-concurrency.md#independently-changing-http-prompts-at-777cc09)
+  gained 0.30% on changing essays and passed focused solo controls.
+- The [broader scan](qwen4-concurrency.md#combined-four-slot-http-check-at-746376c)
+  split pairs. The [two-bit shortlist](qwen4-concurrency.md#changing-http-essays-at-c423c9f)
+  gained 1.57%, with one essay event discrepancy and a 2.31% loss
+  on additional code. [Conditional selection](qwen4-concurrency.md#conditional-shortlist-at-8fc38e2)
+  restored all 41 wide passes in that group's native replay.
+- [Intermediate scores and interleaved buckets](qwen4-concurrency.md#test-intermediate-scores-on-the-two-bit-shortlist)
+  gave too little benefit to pursue.
 
 ### Experiment test tiers
 

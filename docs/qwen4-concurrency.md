@@ -1912,3 +1912,34 @@ had zero reads and major faults.
 Mean throughput rose 1.371% and 0.876%. The extra hits on lighthouse
 covered 73 µs more per cycle. Both essays gave up three commitments
 per 220 cycles compared with always using the shortlist.
+
+### Use earlier target and draft score differences
+
+The [calibration test](#adjust-mtp-scores-from-previous-prediction-errors)
+used only the winning target ID. The intermediate-score capture also
+contains the final Q6_K target scores of all 660 draft candidates at
+the anchor. For each visited anchor store the target score minus the
+Q6_K draft score per ID. To compare a challenger within six logits
+of the draft winner, average the difference of their stored errors
+over previous steps in the **same request** where both were present.
+Add a fraction of that average to the challenger's lead, retaining
+the original comparison if there are no such observations. Correct
+the two draft rankings separately. Never read a skipped anchor.
+
+Try histories of 1, 4 and 16 steps and multipliers ±1/16, ±1/8,
+±1/4, 1/2 and 1 on printing press. The highest advancing yield with
+the unconditional shortlist used 16 and 1/4: +0.361% on printing
+press, +0.283% on lighthouse. Hold those settings fixed with
+`8fc38e2`, recording history only on shortlist steps. Both optimized
+and sanitized C++ checks repeated every baseline advance through
+220 cycles, then continued until the first cursor reached 399.
+
+| Essay | Changes, hits gained / lost | Commits / cycles before → after | Gross yield gain | Time available per cycle |
+|---|---:|---:|---:|---:|
+| Printing press | 21, 6 / 6 | 1,561 / 230 → 1,558 / 229 | +0.244% | 72 µs |
+| Lighthouse | 23, 4 / 2 | 1,561 / 238 → 1,571 / 239 | +0.220% | 65 µs |
+
+Continuing each slot to 399 saved only two slot steps on each
+essay (943 → 941 and 974 → 972). The production screen would need
+extra Q6_K scoring of draft candidates, history updates and both
+rerankings. Defer live testing given the small number of recoveries.
