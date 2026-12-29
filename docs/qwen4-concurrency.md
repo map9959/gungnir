@@ -844,6 +844,53 @@ The held-out yield would cover only 9 µs of additional work per
 29.44 ms cycle, before collecting the top eight, looking up errors
 and updating the per-request history. No GPU timing was run.
 
+## Scan a larger draft vocabulary at four slots
+
+In the [fixed essay captures](#rescore-compact-mtp-candidates-at-width-eight),
+119 of the 132 targets outside the compact vocabulary fell in
+`[65536, 98304)`. Full Q6_K recovered 65 of those 119. At `d56ef1a`,
+use the existing mixed-bit bank to scan 98,304 IDs on four dense
+two-row spans. Rescore 192 candidates and all 276 controls per slot
+using Q6_K. This changes draft selection. The target continues to
+verify against the entire vocabulary.
+
+Compare against `e99f041` in A/B/B/A order at 1,024 context. Both
+passed 43 CTests, the 300-token oracle with zero top-k KL and maximum
+error, 47 exact sweeps and 104 prefill seeds. The new GPU test checks
+slot independence, both cutoffs, ties, control IDs, scratch guards
+and all gathered scores against dense Q6_K. Swapped histories, mixed
+MTP slots, cancellation and reuse passed.
+
+Run 220 eight-row cycles per repetition with fixed prefixes. Exclude
+the first repetition of each process. Each timed repetition matched
+the frozen greedy prefixes and repeated its build's commit counts.
+Warmups incurred storage reads. All 16 timed repetitions had zero
+reads and major faults.
+
+| Fixed essay | A1 | B1 | B2 | A2 | Mean tok/s A / B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Printing press | 225.33 | 226.40 | 227.27 | 224.98 | 225.16 / 226.84 | +0.75% |
+| Lighthouse | 216.21 | 219.75 | 220.12 | 216.57 | 216.39 / 219.94 | +1.64% |
+
+Estimate prefix winners using the full Q6_K winner if covered and
+the compact Q6_K winner otherwise. Advance each history independently.
+Optimized and sanitized replays agreed on all 1,840 control counts
+and on the analysis of both 880-decision candidate runs.
+
+| Essay | Commits A / estimate / B | New range hits at B starts | Cycle ms A / B |
+|---|---:|---:|---:|
+| Printing press | 1,471 / 1,486 / 1,485 | 16 / 30 | 29.697 / 29.757 |
+| Lighthouse | 1,423 / 1,444 / 1,447 | 23 / 34 | 29.892 / 29.906 |
+
+At the candidate's starting positions, the new head gained 23 hits
+and lost 15 against the compact head on printing press. It gained
+34 and lost five on lighthouse. Those differences do not directly
+predict total commits because each hit changes the next start.
+More commits per cycle covered the additional 61 and 13 µs per
+cycle respectively. The two fixed essays averaged 220.77→223.39
+tok/s (+1.18%). Keep the branch isolated pending the changing HTTP
+essay windows and fixed code and table controls.
+
 ## Select a common width from the four current proposals
 
 The [earlier confidence tests](phase21-470.md) allowed many different
