@@ -89,7 +89,7 @@ exercising backpressure even when TCP buffers would absorb all output.
 `--agents --tool-tokens 8192` simulates a large incoming tool response using
 repeated text. Allow context for the prompt plus its output (e.g. `--ctx 8448`).
 
-### Single-stream README workload
+### Historical single-stream workload
 
 Run `./build/gungnir-concurrent local 3 --single` against a fresh server
 with `--parallel 1 --ctx 4608`. Use `--mode m3` for AR or `--mode m4
@@ -241,16 +241,18 @@ scripts/run_gpu.sh --bench -- bash -eu -c '
   can undercount speculative output. The client expects a finish reason
   (`stop` or `length`) and `[DONE]` to reject interrupted streams.
 
-## Reproducing the README comparison
+## Reproducing the burst comparison
 
-The [README tables](../README.md#continuous-batching-performance) use Gungnir
+The [historical burst tables](benchmark-history.md#continuous-batching-performance) use Gungnir
 `6e41909`, upstream ROCm `8fc9d4a` and Strix Vulkan `0d74e79`. All three
 used the same Unsloth `UD-Q4_K_XL` files per model: Qwen 3.6 35B-A3B **MTP**
-and Qwen 4 35B-A3B (two shards). The original-weight runs use autoregressive
-decode. The extra Gungnir M4 row uses lossy MQ4 and one speculative slot.
+and Qwen 4 35B-A3B (two shards). The Gungnir M3 rows use autoregressive
+decode. The M4 rows show speculative decoding with original weights and
+with lossy MQ4 repacking.
 
 Run each server separately. For Gungnir, use `--parallel 16 --ctx 512`
-with `--mode m3 --repack none` or `--mode m4 --repack mq4 --draft-vocab 65536`.
+with `--mode m3 --repack none` or `--mode m4 --draft-vocab 65536 --speculative-slots 1`.
+Add `--repack mq4` for the MQ4 row.
 For both `llama-server` builds use `-ngl 99 -np 16 -c 8192 -cb --no-cache-prompt
 -cram 0 --fit off -fa on -a qwen --chat-template-file matched.jinja`. The
 template below matches `Tokenizer::format_chat` with thinking disabled.
