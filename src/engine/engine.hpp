@@ -52,7 +52,7 @@ struct SpecCycleStats {
     double draft_ms      = 0;
     double verify_ms     = 0;
     double commit_ms     = 0;
-    int    dflash_cycles = 0;
+    int    dflash_cycles = 0;     // Block verification cycles, including row forecasts before MTP fallback.
     int    dflash_accepted[7]{};  // Prefix surviving through each proposal, excluding MTP fallback.
 };
 

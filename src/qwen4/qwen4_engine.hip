@@ -13,6 +13,7 @@
 #include "qwen4_depth.hpp"
 #include "qwen4_down.hpp"
 #include "qwen4_engine.hpp"
+#include "qwen4_forecast.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_prefill.hpp"
 #include "repack.hpp"
@@ -5422,7 +5423,9 @@ GenerationResult Qwen4Engine::generate_mtp(const std::vector<int32_t> & prompt_t
             const bool copied = !block_cycle && impl_->cfg.mtp_min_prob == 0 && impl_->cfg.draft_vocab_limit == 65536 &&
                                 prompt_draft(seq.token_history, res.prompt_tokens, token, req_depth, batch + 1);
             if (use_block && req_depth > 0) {
-                depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens));
+                if (!(trim_block && req_depth == 7 && forecast::propose(res.tokens, batch + 1))) {
+                    depth = impl_->propose(pos, batch, req_depth, trim_block, proposal_prefix(res.tokens));
+                }
                 if (trim_block && !ignore_eos) {
                     depth = before_stop(batch + 1, depth, [&](int32_t id) { return impl_->tok.is_eog(id); });
                 }
