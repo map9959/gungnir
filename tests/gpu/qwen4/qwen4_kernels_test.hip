@@ -3374,11 +3374,12 @@ void test_bf16_splitk8_projections() {
 
 void test_deferred_gdn_commit() {
     // Compare deferred GDN ring commit + lazy fold/flush + overflow flush + PLE commit
-    // against full snapshot/rollback across 1..8 token spans, multi-cycle accumulation,
+    // against full snapshot/rollback across up to 16 tokens, multi-cycle accumulation,
     // and multi-slot heterogeneous spans + AR/prefill transitions.
     constexpr int    L          = 3;  // Exercise multiple contiguous layers
     constexpr int    S          = 4;  // 4 independent slots
     constexpr int    MaxCapRows = 16;
+    constexpr int    snaps      = MaxCapRows - 1;
     constexpr float  eps        = 1e-6f;
     constexpr size_t g_sz       = kGdnStateLayerFloats;
     constexpr size_t c_sz       = kConvHistLayerFloats;
@@ -3438,9 +3439,9 @@ void test_deferred_gdn_commit() {
     float * d_ple_gated = nullptr, *d_ple_res_r = nullptr, *d_ple_res_d = nullptr;
     int8_t *d_oq8_r = nullptr, *d_oq8_d = nullptr;
     float * d_od_r = nullptr, *d_od_d = nullptr;
-    check_hip(hipMalloc(&d_gdn_bak, size_t(L) * 7 * g_sz * 4), "gbak");
-    check_hip(hipMalloc(&d_conv_bak, size_t(L) * 7 * c_sz * 4), "cbak");
-    check_hip(hipMalloc(&d_ple_bak, size_t(7) * p_sz * 4), "pbak");
+    check_hip(hipMalloc(&d_gdn_bak, size_t(L) * snaps * g_sz * 4), "gbak");
+    check_hip(hipMalloc(&d_conv_bak, size_t(L) * snaps * c_sz * 4), "cbak");
+    check_hip(hipMalloc(&d_ple_bak, size_t(snaps) * p_sz * 4), "pbak");
     check_hip(hipMalloc(&d_cap_qkv, size_t(L) * MaxCapRows * 12288 * 4), "cqkv");
     check_hip(hipMalloc(&d_cap_conv, size_t(L) * MaxCapRows * 8192 * 4), "cconv");
     check_hip(hipMalloc(&d_cap_ba, size_t(L) * MaxCapRows * 64 * 4), "cba");
@@ -3527,26 +3528,34 @@ void test_deferred_gdn_commit() {
         }
     };
 
-    // Part A: Single-slot 1..8 token spans, testing rejection points + ring append + lazy flush (rc>=5) + overflow flush (rc+n>8).
+    // Part A: Single-slot rejection points, ring append, lazy flush and overflow.
     init_slots(1000);
     const std::pair<int, int> schedule[] = {
-        { 2, 1 },
-        { 4, 2 },
-        { 4, 2 },
-        { 6, 3 },
-        { 8, 7 },
-        { 8, 4 },
-        { 8, 5 },
-        { 3, 1 },
-        { 5, 5 },
-        { 7, 6 },
+        { 2,  1  },
+        { 4,  2  },
+        { 4,  2  },
+        { 6,  3  },
+        { 8,  7  },
+        { 8,  4  },
+        { 8,  5  },
+        { 3,  1  },
+        { 5,  5  },
+        { 7,  6  },
         // Exercise the other eight-row prefix lengths, including full
         // acceptance followed by immediate rejection on the next pass.
-        { 8, 6 },
-        { 8, 8 },
-        { 8, 1 },
-        { 8, 2 },
-        { 8, 3 }
+        { 8,  6  },
+        { 8,  8  },
+        { 8,  1  },
+        { 8,  2  },
+        { 8,  3  },
+        { 12, 9  },
+        { 16, 1  },
+        { 16, 15 },
+        { 12, 12 },
+        { 16, 8  },
+        { 16, 16 },
+        { 12, 11 },
+        { 4,  2  }
     };
     int step_id = 0;
     for (auto [width, committed] : schedule) {
@@ -3559,20 +3568,29 @@ void test_deferred_gdn_commit() {
             const float * l_qkv = d_cap_qkv + size_t(l) * MaxCapRows * 12288;
             float *       l_c   = d_cap_conv + size_t(l) * MaxCapRows * 8192;
             const float * l_ba  = d_cap_ba + size_t(l) * MaxCapRows * 64;
-            qwen4_gdn_conv_norm_kernel<8>
+            qwen4_gdn_conv_norm_kernel<MaxCapRows>
                 <<<64, 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4, ref_s[0].conv + size_t(l) * c_sz,
-                              (width > 1) ? (d_conv_bak + size_t(l) * 7 * c_sz) : nullptr, l_c, width, true, eps);
-            qwen4_gdn_recur_sigmoid_quant_kernel<8><<<32, 512>>>(
+                              (width > 1) ? (d_conv_bak + size_t(l) * snaps * c_sz) : nullptr, l_c, width, true, eps);
+            qwen4_gdn_recur_sigmoid_quant_kernel<MaxCapRows><<<32, 512>>>(
                 l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32, d_nw + l * 128, ref_s[0].gdn + size_t(l) * g_sz,
-                (width > 1) ? (d_gdn_bak + size_t(l) * 7 * g_sz) : nullptr, d_oq8_r, d_od_r, width, true, eps);
+                (width > 1) ? (d_gdn_bak + size_t(l) * snaps * g_sz) : nullptr, d_oq8_r, d_od_r, width, true, eps);
             GDNRingRef ring{ def_s[0].rk + size_t(l) * kRingKLayerFloats, def_s[0].rv + size_t(l) * kRingVLayerFloats,
                              def_s[0].rgb + size_t(l) * kRingGBLayerFloats, def_s[0].rcnt + size_t(l) * 32 };
-            qwen4_gdn_conv_norm_kernel<8><<<64, 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4,
-                                                       def_s[0].conv + size_t(l) * c_sz, nullptr, l_c, width, false,
-                                                       eps);
-            qwen4_gdn_recur_sigmoid_quant_kernel<8, 1024>
-                <<<32, 1024>>>(l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32, d_nw + l * 128,
-                               def_s[0].gdn + size_t(l) * g_sz, nullptr, d_oq8_d, d_od_d, width, false, eps, ring);
+            if (width > 8) {
+                qwen4_gdn_conv_norm_kernel<16><<<64, 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4,
+                                                            def_s[0].conv + size_t(l) * c_sz, nullptr, l_c, width,
+                                                            false, eps);
+                qwen4_gdn_recur_sigmoid_quant_kernel<16>
+                    <<<32, 512>>>(l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32, d_nw + l * 128,
+                                  def_s[0].gdn + size_t(l) * g_sz, nullptr, d_oq8_d, d_od_d, width, false, eps, ring);
+            } else {
+                qwen4_gdn_conv_norm_kernel<8><<<64, 128>>>(l_qkv, d_conv_w + size_t(l) * 8192 * 4,
+                                                           def_s[0].conv + size_t(l) * c_sz, nullptr, l_c, width, false,
+                                                           eps);
+                qwen4_gdn_recur_sigmoid_quant_kernel<8, 1024>
+                    <<<32, 1024>>>(l_c, l_qkv, l_ba, d_dt + l * 32, d_da + l * 32, d_nw + l * 128,
+                                   def_s[0].gdn + size_t(l) * g_sz, nullptr, d_oq8_d, d_od_d, width, false, eps, ring);
+            }
             std::vector<int8_t> qr(width * 4096), qd(width * 4096);
             std::vector<float>  dr(width * 128), dd(width * 128);
             check_hip(hipMemcpy(qr.data(), d_oq8_r, qr.size(), hipMemcpyDeviceToHost), "qr");
@@ -3595,9 +3613,9 @@ void test_deferred_gdn_commit() {
             tab.n_gdn = L;
             for (int l = 0; l < L; ++l) {
                 tab.gdn[l]      = ref_s[0].gdn + size_t(l) * g_sz;
-                tab.gdn_bak[l]  = d_gdn_bak + size_t(l) * 7 * g_sz;
+                tab.gdn_bak[l]  = d_gdn_bak + size_t(l) * snaps * g_sz;
                 tab.conv[l]     = ref_s[0].conv + size_t(l) * c_sz;
-                tab.conv_bak[l] = d_conv_bak + size_t(l) * 7 * c_sz;
+                tab.conv_bak[l] = d_conv_bak + size_t(l) * snaps * c_sz;
             }
             tab.ple     = ref_s[0].ple;
             tab.ple_bak = d_ple_bak;
@@ -3625,7 +3643,7 @@ void test_deferred_gdn_commit() {
         }
         ++step_id;
     }
-    verify_slot_parity(0, "single-slot 1..8 schedule");
+    verify_slot_parity(0, "single-slot wide schedule");
 
     // Part B: Multi-slot heterogeneous spans (4 slots, widths {2,4,3,1}, multi-cycle + AR GDNHistories transition).
     init_slots(9000);
@@ -3794,7 +3812,7 @@ void test_deferred_gdn_commit() {
             }
         }
     }
-    std::printf("deferred_gdn_commit (1..8 spans + lazy/overflow flush + 4-slot multi-span + AR): 0-ULP PASS\n");
+    std::printf("deferred_gdn_commit (up to 16 rows + lazy/overflow flush + 4-slot multi-span + AR): 0-ULP PASS\n");
 
     for (int s = 0; s < S; ++s) {
         check_hip(hipFree(ref_s[s].gdn), "f");
