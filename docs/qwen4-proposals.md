@@ -1634,10 +1634,13 @@ range filtering to the second.
 | `30d5b7a` | 2,461 | 8,074 | 5,691 | 514 |
 
 The compact confidence change needed 13 additional passes across
-eight natural answers, all in requests 182–199. The inactive ranges
-left each request's counts unchanged. These single runs check
-correctness. Confirm completion latency and fixed-work throughput
-separately before adopting either combination.
+eight natural answers, all in requests 182–199. Those eight used
+640→653 passes and 1,338→1,302 proposals. Another nine kept all
+659 passes and used 1,371→1,313 proposals. The remaining 183 kept
+their counts. The inactive ranges left each request's counts unchanged.
+These single runs check correctness. In a warmed completion comparison,
+track both affected groups, the full 200 and the 138 identical answers.
+None of the 17 changed requests is among the 138.
 
 ### Inactive ID ranges after the switch
 
@@ -1688,7 +1691,30 @@ The combined candidate `30d5b7a` retains `9575a1a`'s compact-only
 recent-ID upload and third-step confidence rule. Optimized and
 sanitized CPU tests agreed on the saved histories and 50,000
 randomized histories, including reopening a range on a verified hit.
-Check combined GPU behavior before adoption.
+
+### Combined native comparison of inactive MTP ranges
+
+Warm `9575a1a` (A) and `30d5b7a` (B) on all eight requests, then
+run B/A/A/B. Both passed the GPU checks above and 104 prefill seeds.
+Every leg matched all 4,096 saved IDs and eight decoded texts. The
+B warmup incurred 16 input blocks. Timed legs incurred no input
+blocks or major faults. Both builds repeated the same handoff
+positions, including 83 advances for Hanok with six-bit drafting.
+
+| Native decode | A tok/s | B tok/s | Saved ms per pair |
+|---|---:|---:|---:|
+| Four eligible | 84.651 | 86.795 | 598 / 595 |
+| Two using both ranges | 73.847 | 73.984 | 30 / 22 |
+| All six handoffs | 80.715 | 82.059 | 627 / 617 |
+| Two controls without full fallback | 111.868 | 112.092 | 19 / 17 |
+
+All four eligible requests improved twice (+2.53% pooled). Moon and
+Housing saved one pass each. The four used 1,108→1,106 passes and
+1,886→1,891 proposals. Drafting saved 535 ms and verification 58 ms
+on average. The other four requests kept their counts and gained
+about 0.2%, so some of the timing difference extends beyond the
+filter. Require a warmed reverse-order HTTP comparison on the full
+panel before integrating.
 
 ### Warmed HTTP comparison of inactive MTP ranges
 
