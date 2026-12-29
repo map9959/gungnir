@@ -2417,6 +2417,25 @@ Both A legs also cleared 112. The table gain repeats across native
 and HTTP runs. Confirm against Loom on the integrated build before
 claiming parity.
 
+### Integrated wider verification
+
+`be6b126` combines the bounded forecasts from `d37eb89` with
+`88933ff`. It passed all 43 CTests, the 300-token oracle with zero
+top-k KL and maximum error, 47 exact sweeps, 104 prefill seeds,
+both prefix checks, all six prefill bounds and the scheduler checks.
+The cached cancellation and reuse runs, three width-eight repetitions
+and nine context-boundary runs reproduced the earlier counts.
+
+At 25.34 GiB the server reproduced the 200 frozen answers, stops
+and token counts (87,513 inputs and 8,282 outputs). It took 2,461
+passes and accepted 5,691 of 8,074 proposals. The 138 answers
+shared with Loom took 514 passes and accepted 2,258 of 2,699.
+Only C++ request 47 differed in counts from `e99f041`: 115 versus
+127 passes. Its counts have varied between runs. Every request
+matched the counts from `9575a1a` and `30d5b7a`. With 11,079,680
+bytes read and no major faults, use this single run for correctness
+only.
+
 ### Two isolated follow-ups for wider verification
 
 At `00f4cbd`, extend the eight-row greedy head's exact screen to 12
