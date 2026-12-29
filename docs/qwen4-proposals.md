@@ -2233,6 +2233,25 @@ including two rejected sixteen-row prefixes. Cancellation at outputs
 110 and 233 and subsequent reuse reproduced the expected IDs. The
 eight-row control never widened. These runs exclude timed comparisons.
 
+At 2,304 context, run the sensor CSV prompt, reset, run a padded
+version, reset and repeat the original. Do this separately with
+8, 12 and 16 rows allowed. The six short runs matched all 512
+saved IDs each. The padded prompt occupied 1,640 positions, so
+664 generated tokens crossed into sparse attention and filled
+the context exactly. Both wider runs matched all 664 IDs of the
+eight-row run. Callbacks agreed with the returned tokens throughout.
+
+| Row limit | Passes on 91-token prompt | Passes on padded prompt | Padded passes at 12 / 16 rows |
+|---|---:|---:|---:|
+| 8 | 67 | 86 | 0 / 0 |
+| 12 | 52 | 76 | 19 / 0 |
+| 16 | 46 | 73 | 3 / 12 |
+
+The nine runs at `aa585c1` covered 5,064 outputs, 565 passes and
+4,490 accepted proposals. Each reset restored the original pass
+and acceptance counts. The padded reference checks consistency
+between widths; it is not an independent logit oracle.
+
 ### Native timing of 12- and 16-row forecasts
 
 Warm `3916e73` (A) and `aa585c1` (B) on all 16 prompts at 4,096
