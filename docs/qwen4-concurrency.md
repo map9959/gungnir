@@ -1457,6 +1457,46 @@ the unrestricted three-round rule requires more than the 32 cached
 graphs and falls short of the changing essay goal. Leave drafting
 and scheduling unchanged.
 
+### Does an extra hit save a later pass?
+
+Taking an extra token now can move the next anchor past an easy
+prediction. To estimate the cost of this shift, compute the number
+of ordinary one-draft steps remaining from each position in each
+400-position capture. For position `i` this is one plus the remaining
+steps from `i+2` on a hit or `i+1` on a miss. For each reachable
+first or second hit at starts 0–396, compare the remaining steps
+before and after accepting that hit. Check each difference by walking
+both continuations forward. Of 1,779 hits on printing press, 1,022
+saved a step. On lighthouse, 931 of 1,537 saved a step.
+
+Use only the **other** essay to estimate savings from the two
+confidence bins. Count a miss as zero, value a saved step at
+`1 + 2474/3787` tokens and include 24 observations at the earlier
+calibrated hit rate as a prior per bin pair. Also test a simpler rule:
+weight the first hit by that same step value minus the estimated
+probability of a hit at the next anchor, using second-round confidence
+as a proxy. Keep the ordinary joint estimate for the second hit.
+
+Use the [expected gain from another round](#predict-the-value-of-another-draft-round)
+to decide whether to pay for round two. Compare each possible
+allocation to keeping one proposal per slot at the same scores.
+The choices are the 19 eight-row layouts with at most two proposals
+per slot and the equal twelve-row layout. Check every selected layout
+by exhaustive enumeration. Optimized and sanitized replays agreed.
+
+| Estimated change from ordinary eight rows | Printing press | Lighthouse |
+|---|---:|---:|
+| Calibrated hits | +1.56% | +1.39% |
+| Discount easy next anchors | +2.67% | +0.99% |
+| Saved steps estimated on the other essay | +2.94% | +1.16% |
+
+Even with free selection, neither alternative improved on the earlier
+rule on lighthouse. With 50 µs per round and 150 µs per unequal
+eight-row catch-up, the last rule projected +2.00% and +1.56%.
+It took 169 and 158 second rounds and widened 64 and 42 times.
+The estimates depend on the captured histories and the assumed
+round costs. Keep one proposal per slot on these workloads.
+
 ## Width-eight expert projections at `bc68b54`
 
 Test two independent changes against the same integrated control.
