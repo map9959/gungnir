@@ -1913,6 +1913,42 @@ Mean throughput rose 1.371% and 0.876%. The extra hits on lighthouse
 covered 73 µs more per cycle. Both essays gave up three commitments
 per 220 cycles compared with always using the shortlist.
 
+### Changing HTTP essays at `8fc38e2`
+
+Compare `bc68b54` (A) with the conditional shortlist (B) in A/B/B/A
+order. After three warmups per server, all 80 timed essay streams
+returned 400 tokens in 400 events. All 128 structured replies matched
+the adjacent-load comparison byte for byte (51,200 tokens in 50,984
+text events). No cancellations, errors or major faults. The servers
+allocated 23.91 and 23.96 GiB. Essay reads including warmups were
+106/91/94/80 MB and fixed reads at most 156 kB per server.
+
+| Group | Mean overlap tok/s A / B | Change by pair |
+|---|---:|---:|
+| Essays | 221.030 / 221.359 | +1.057%, −0.751% |
+| Tables | 282.763 / 283.188 | −0.042%, +0.344% |
+| Code | 219.859 / 223.602 | +1.553%, +1.852% |
+| Additional tables | 308.590 / 308.862 | +0.200%, −0.023% |
+| Additional code | 245.097 / 244.353 | +0.461%, −1.070% |
+
+Essay medians were 220.610 and 221.274, ranges 217.983–225.342 and
+217.613–225.531. First text averaged 206.94 and 207.27 ms. A accepted
+6,257/9,806, B 6,246/9,819. The fixed essays' acceptance gain did
+not carry over to independently changing requests. Mean time per slot
+step fell from 29.844 to 29.794 ms over 9,703 and 9,714 steps.
+
+Additional code depended on which request started first. Its four
+prompt lengths are distinct. Identify the first request by the only
+first-text time below 150 ms. Across the eight windows here and four
+compact controls from the adjacent-load comparison, each starting
+length gave identical accepted counts, draft counts and peak rows
+for each prompt on both builds. Starts of 54/56/58/59 tokens took
+770/798/803/748 slot steps. B2 drew the two longest schedules, A2
+the longest and shortest. This explains the count difference without
+the consistent loss of wide passes seen with the unconditional head.
+Keep the conditional version isolated: the essay pairs split and the
+mean gain was only 0.149%.
+
 ### Use earlier target and draft score differences
 
 The [calibration test](#adjust-mtp-scores-from-previous-prediction-errors)

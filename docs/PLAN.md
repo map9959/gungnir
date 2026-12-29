@@ -87,7 +87,9 @@ experiments separate from the qualified build:
   split pairs. The [two-bit shortlist](qwen4-concurrency.md#changing-http-essays-at-c423c9f)
   gained 1.57%, with one essay event discrepancy and a 2.31% loss
   on additional code. [Conditional selection](qwen4-concurrency.md#conditional-shortlist-at-8fc38e2)
-  restored all 41 wide passes in that group's native replay.
+  restored all 41 wide passes in that group's native replay. Its
+  [changing HTTP comparison](qwen4-concurrency.md#changing-http-essays-at-8fc38e2)
+  split pairs at 221.36 vs 221.03 tok/s.
 - [Intermediate scores and interleaved buckets](qwen4-concurrency.md#test-intermediate-scores-on-the-two-bit-shortlist)
   gave too little benefit to pursue.
 
