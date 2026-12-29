@@ -265,22 +265,50 @@ struct Column {
         return { scratch + n, 20 - n };
     }
 
-    Field predict(int count, bool grouped, int need, int32_t (&scratch)[20]) {
-        if (!scale) {
-            const auto next = polynomial(values, count);
-            return next < 0 ? Field{} : render(next, grouped, scratch);
-        }
+    Field predict(int count, bool grouped, int need, Field visible, int32_t (&scratch)[20]) {
         int64_t low, high;
-        if (!rounded(values, count, low, high)) {
-            return {};
-        }
-        const auto f = render(low, grouped, scratch);
-        if (low != high) {
-            int32_t    other[20];
-            const auto upper = render(high, grouped, other);
-            if (f.size != upper.size || f.size < need || !std::equal(f.data, f.data + need, upper.data)) {
+        if (!scale) {
+            int64_t work[max_rows];
+            std::copy_n(values, count, work);
+            low = high = polynomial(work, count);
+            if (low < 0) {
                 return {};
             }
+        } else if (!rounded(values, count, low, high)) {
+            return {};
+        }
+        // A confirmed digit may already distinguish adjacent rounded
+        // values. Otherwise offer only a prefix shared by all choices.
+        if (high - low > 4) {
+            return {};
+        }
+        Field   f{};
+        int64_t selected = -1;
+        for (int64_t value = low; value <= high; ++value) {
+            int32_t    other[20];
+            const auto candidate = render(value, grouped, other);
+            const int  seen      = std::min(candidate.size, visible.size);
+            if (seen && !std::equal(candidate.data, candidate.data + seen, visible.data)) {
+                continue;
+            }
+            if (!f.size) {
+                std::copy_n(candidate.data, candidate.size, scratch);
+                f        = { scratch, candidate.size };
+                selected = value;
+            } else if (f.size != candidate.size || f.size < need ||
+                       !std::equal(f.data, f.data + need, candidate.data)) {
+                return {};
+            }
+        }
+        if (f.size && f.size < need) {
+            // The block may need the beginning of another row. Only
+            // advance the local series when this value is unambiguous.
+            if (selected >= 1000000000000LL) {
+                return {};
+            }
+            const int kept = std::min(count, max_rows - 1);
+            std::copy_backward(values, values + kept, values + kept + 1);
+            values[0] = selected;
         }
         return f;
     }
@@ -341,22 +369,30 @@ inline bool formatted(const std::vector<int32_t> & output, int32_t * out) {
     // Match the whole partial line and stop at the first uncertain digit.
     int32_t   buffer[max_length + 7];
     const int used = n - start, need = used + 7;
-    int       len = 0, col = 0;
-    for (int j = 0; j < first.count && len < need; ++j) {
-        auto    f = first[j];
-        int32_t scratch[20];
-        if (digit(f.data[0])) {
-            f = columns[col++].predict(count, grouped, need - len, scratch);
-            if (!f.size) {
+    int       len = 0;
+    for (int pass = 0; pass < 2 && len < need; ++pass) {
+        int col = 0;
+        for (int j = 0; j < first.count && len < need; ++j) {
+            auto    f = first[j];
+            int32_t scratch[20];
+            if (digit(f.data[0])) {
+                const Field visible = len < used ? Field{ output.data() + start + len, used - len } : Field{};
+                f                   = columns[col++].predict(count, grouped, need - len, visible, scratch);
+                if (!f.size) {
+                    return false;
+                }
+            }
+            const int take = std::min(f.size, need - len);
+            std::copy_n(f.data, take, buffer + len);
+            len += take;
+        }
+        if (len < need) {
+            if (len < used || len > max_length) {
                 return false;
             }
+            buffer[len++] = newline;
+            count         = std::min(count + 1, max_rows);
         }
-        const int take = std::min(f.size, need - len);
-        std::copy_n(f.data, take, buffer + len);
-        len += take;
-    }
-    if (len == need - 1) {
-        buffer[len++] = newline;
     }
     if (len != need || !std::equal(output.begin() + start, output.end(), buffer)) {
         return false;

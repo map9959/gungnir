@@ -61,6 +61,8 @@ static void check_forecasts() {
     const std::string grouped = "\n|994|998|\n|995|1,000|\n|996|1,002|\n|997|1,004|\n|998|1,006|\n|999|1,008|\n";
     check(grouped, "|1,000|", formatted);
     check(grouped + "|1,000", "|1,010|", formatted);
+    check(grouped + "|1,000|1,010|", "\n|1,001", formatted);
+    check(grouped + "|1,000|1,011|", "", formatted);
     check(grouped + "|1,001", "", formatted);
     check(grouped + "|1,00|1,010|\n", "", formatted);
     check(grouped + "|1000|1,010|\n", "", formatted);
@@ -71,6 +73,10 @@ static void check_forecasts() {
     const std::string decimals = "\n|0|0.00|\n|1|3.22|\n|2|6.44|\n|3|9.66|\n|4|12.87|\n|5|16.09|\n";
     check(decimals, "|6|19.3", formatted);
     check(decimals + "|", "", formatted);
+    check(decimals + "|6|19.31", "|\n|7|22", formatted);
+    check(decimals + "|6|19.31|", "\n|7|22.", formatted);
+    check(decimals + "|6|19.39|", "", formatted);
+    check(decimals + "|6|19.31!", "", formatted);
     check(decimals + "|6|19.3.0|\n", "", formatted);
     check(decimals + "|6|019.31|\n", "", formatted);
     check(decimals + "|6|99.99|\n", "", formatted);
