@@ -603,3 +603,43 @@ identical continuations trailed twice at 226.695 vs 230.340 pooled.
 Gungnir allocated 24.88 GiB, recorded no major decode faults and
 read 1.90 / 0.15 MB during timed decode. Loom peaked at 28.82 GiB
 sampled VRAM plus GTT and read 107 / 5 MB including client warmup.
+
+## Non-streaming completion at `746376c`
+
+Combine wider numeric forecasts, full-vocabulary MTP fallback and
+the four-slot draft vocabulary. Verify all 142 source and test files.
+The build passed 43 CTests, the 300-token oracle with zero top-k KL
+and maximum error, 47 exact sweeps, 104 prefill seeds, both prefix
+checks, six prefill bounds, cancellation, reuse and mixed histories.
+The two fixed four-slot essays reproduced all counts and IDs over
+196 cycles (1,327 and 1,289 commits). The 13 forecast calls matched
+5,750 tokens in 651 passes, including 100 twelve-row and 50 sixteen-row
+passes.
+
+Run G/L/L/G with 8,192 context on Gungnir and the same 29,184 MiB
+Loom budget, preset and warmup. All 800 responses reproduced their
+engine's frozen text, stop and token counts. This verifies the existing
+[quality result](phase41.md#natural-answers-gung-563) on the same
+200 prompts. It adds no independent samples.
+
+| Completion seconds | G1 | L1 | L2 | G2 | Mean G / L | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| All 200 | 96.672 | 102.564 | 102.209 | 97.988 | 97.330 / 102.386 | −4.94% |
+| Identical 138 | 46.433 | 47.187 | 47.276 | 46.800 | 46.616 / 47.232 | −1.30% |
+| Identical C++ (33) | 13.652 | 13.325 | 13.406 | 13.657 | 13.655 / 13.365 | +2.17% |
+| Retrieval (20) | 22.883 | 23.279 | 23.249 | 23.306 | 23.095 / 23.264 | −0.73% |
+
+The identical replies saved 754 and 476 ms with 83,408 inputs and
+2,872 outputs per leg. Both Gungnir legs accepted 2,258 of 2,699
+proposals in 514 passes on this subset. Across all requests Gungnir
+generated 8,282 tokens versus Loom's 8,850. Only C++ request 47
+changed Gungnir counts between legs: 115→126 passes, 335→273 proposals
+and 212→204 accepted. Its text differed from Loom's in both pairs.
+
+Gungnir allocated 25.34 GiB. Loom peaked at 29.15 GiB sampled VRAM
+plus GTT. Gungnir reported no major faults but read 24.08 and 191.03 MB
+across prefill and decode. Excluding requests with over 1 MB in either
+leg retains 173 requests at 56.304 vs 58.455 s (−3.68%), including
+all 138 identical answers. The latter read 5.55 and 4.33 MB total.
+Treat the full-panel times cautiously, especially for writing, which
+accounted for 154.19 MB in G2. This comparison covers one order.
