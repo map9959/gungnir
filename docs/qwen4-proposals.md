@@ -2743,6 +2743,38 @@ unchanged. Require live confirmation with automatic fallback:
 the diagnostic used 179 passes on the interval tree versus 192
 on the native control. That request had no extensions.
 
+### Repeated fragments with automatic fallback
+
+Compare `d37eb89` (A) with `a3869f1` (B) on the original five
+coding requests and three additional ones. Both runs used A/B/B/A
+after one warmup per build. All 4,096 native IDs per leg and all
+48 HTTP replies including warmups matched the frozen references.
+The HTTP servers allocated 24.88 GiB each. Timed legs in both runs
+had zero storage reads and major faults.
+
+| Decode tok/s | A | B | Change | Saved ms by pair |
+|---|---:|---:|---:|---:|
+| Native, original five | 135.444 | 135.990 | +0.40% | 77.5 / 74.0 |
+| Native, all eight | 140.867 | 141.383 | +0.37% | 106.6 / 105.2 |
+| HTTP, original five | 135.495 | 136.146 | +0.48% | 87.5 / 93.0 |
+| HTTP, all eight | 140.925 | 141.546 | +0.44% | 121.6 / 133.2 |
+
+With automatic fallback the interval tree took 192 passes in both
+builds. The original five took 781→776 passes, all eight 1,176→1,169.
+All seven sixteen-row passes were partial hits. HTTP acceptance across
+the eight rose from 2,912/4,318 to 2,919/4,337. The CSV parser alone
+saved 59 and 61 ms. The focused GPU checks covered cancellation at
+outputs 321, 351, 390 and 412 and five complete runs with reuse.
+
+Combine with `6082761` at `bc68b54`. Check confidence once, prefer
+the numeric extension and try the repeated fragment only if all
+seven neural IDs remain unextended and eight extra IDs fit.
+Optimized and sanitized replay matched the isolated decisions and
+buffer guards at 20,400 seven-token starts across five budgets. No
+start qualified for both extensions. Advancing replay used 35 numeric
+and seven repeated extensions. The live coding gain is small and
+concentrated; check both orders against Loom on the complete panel.
+
 ### Short final blocks after numeric forecasting
 
 Reuse an existing dense eight-row graph for four to six proposals
