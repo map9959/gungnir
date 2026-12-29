@@ -1833,6 +1833,40 @@ on B reached 111.894 tok/s. This is a warmed, isolated comparison
 between Gungnir builds. Confirm the integrated build against Loom
 before claiming repeatable performance at 112.
 
+### Inactive MTP ranges with six-bit drafting over HTTP
+
+Compare `9575a1a` (A) and `30d5b7a` (B) in B/A/A/B order after
+one full warmup on each build. All 336 replies matched the saved
+text. Both servers allocated 24.88 GiB. As in the native comparison,
+all six full-vocabulary handoffs occurred after 48 blocks at the same
+positions. The four eligible requests took 1,108→1,106 passes with
+1,886→1,891 proposals. All four improved in both pairs, saving
+540 ms of drafting and 41 ms of verification on average.
+
+| HTTP decode | A tok/s | B tok/s | Saved ms by pair |
+|---|---:|---:|---:|
+| Moon | 87.275 | 90.379 | 211 / 191 |
+| Paper | 77.787 | 78.738 | 82 / 77 |
+| Printing | 82.038 | 84.701 | 195 / 196 |
+| Housing | 92.688 | 94.501 | 105 / 106 |
+| Four eligible | 84.581 | 86.668 | 594 / 570 |
+| All six handoffs | 80.666 | 81.946 | 604 / 583 |
+| Original 50 | 113.113 | 113.463 | 740 / 652 |
+| All 56 | 117.889 | 118.247 | 809 / 660 |
+
+No major faults occurred. The timed legs read 48, 300, 112 and
+40 KiB in decode and zero in prefill. The only reads were on
+requests 6 and 10, which also varied in handoff position. Excluding
+both from all four legs leaves 113.495→113.857 tok/s (+0.319%),
+saving 655 and 719 ms. The four eligible requests had no timed reads.
+
+The original 50 reached 113.4682 and 113.4579 tok/s on B. Both
+controls also exceeded 112. This supports keeping the range filter
+with full fallback for integrated testing. The control here already
+includes full fallback, so the gains on Moon and Printing do not
+establish the net effect against `88933ff`. Verify that
+comparison separately before adoption.
+
 ## Skip an inactive vocabulary range in DFlash2
 
 The [adaptive prefix](#size-the-draft-filter-to-the-recent-vocabulary)
