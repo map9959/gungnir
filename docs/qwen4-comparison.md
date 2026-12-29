@@ -753,3 +753,28 @@ was 29,504,909,312 bytes against a 30,601,641,984-byte limit, the same
 as in the [earlier fixed-work failure](#fixed-work-warmup-failure-at-15f2974).
 Sampled VRAM plus GTT peaked at 28.62 GiB. Keep the matched settings
 and repeat all four legs.
+
+### Non-streaming completion in L/G/G/L order at `bc68b54`
+
+All 800 responses matched frozen text, natural stops and usage, with
+87,513 input tokens per leg. The original [paired quality result](phase41.md#natural-answers-gung-563)
+therefore carries over: 158/200 vs 151/200, with a 2.60 percentage
+point upper bound on the deficit. Repetition adds no independent
+samples. Gungnir generated 8,282 outputs and Loom generated 8,850.
+Both Gungnir legs matched all 200 per-request counts from the first
+`746376c` leg, including 5,691 acceptances from 8,074 proposals.
+
+| Completion seconds | L1 | G1 | G2 | L2 | Mean G / L | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| All 200 | 101.402 | 96.534 | 96.151 | 101.403 | 96.343 / 101.403 | −4.99% |
+| Identical 138 | 46.941 | 46.315 | 46.245 | 47.014 | 46.280 / 46.978 | −1.49% |
+| Identical C++ (33) | 13.221 | 13.644 | 13.628 | 13.226 | 13.636 / 13.224 | +3.12% |
+| Retrieval (20) | 23.180 | 22.826 | 22.814 | 23.224 | 22.820 / 23.202 | −1.65% |
+
+The 138 identical answers saved 626 and 770 ms. Each leg used
+83,408 inputs and 2,872 outputs on these requests. Gungnir took
+514 passes with 2,258/2,699 accepted. Its memory allocation was
+25.34 GiB and Loom's sampled peak was 29.15 GiB. Gungnir had no
+major faults and read 6.62 / 0 MB across prefill and decode.
+Only request 47 exceeded 1 MB. Excluding it leaves 199 requests
+at 93.518 vs 97.535 s (−4.12%), including all identical answers.
