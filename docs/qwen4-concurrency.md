@@ -930,3 +930,48 @@ separate diagnostic build to record three proposals and probabilities
 at every anchor. Require the ordinary one-proposal replay to match
 the fixed controls, then check the effect of the changed starts on
 both essays and price the extra rounds with measured width costs.
+
+### Measured width costs and advancing replay
+
+Capture all three proposals, their probabilities and the verified
+prefix at each of 400 positions in four slots per essay. Commit
+only one token per slot in the diagnostic. All 3,200 anchors, first
+choices, first target IDs and second target IDs matched the earlier
+captures. The ordinary eight-row run reproduced all 1,840 control
+counts. Printing press matched through proposals one, two and three
+at 1,128, 666 and 382 starts respectively. Lighthouse matched at
+1,003, 548 and 282.
+
+Measure `d37eb89` without instrumentation for 96 cycles at each
+width. Discard a full first repetition and average the next two.
+Both timed repetitions reproduced the same counts and frozen greedy
+prefixes with zero reads and major faults.
+
+| Essay | Rows | Commits | ms/cycle | Mean tok/s | Replay commits |
+|---|---:|---:|---:|---:|---:|
+| Printing press | 8 | 650 | 29.176 | 232.07 | 650 |
+| Printing press | 12 | 801 | 38.995 | 213.97 | 802 |
+| Printing press | 16 | 870 | 42.139 | 215.08 | 878 |
+| Lighthouse | 8 | 630 | 28.881 | 227.23 | 630 |
+| Lighthouse | 12 | 725 | 39.030 | 193.51 | 732 |
+| Lighthouse | 16 | 769 | 41.399 | 193.49 | 767 |
+
+Replay advances each slot by its own predicted count. At the actual
+starts instead, twelve-row counts differed on 11/384 and 10/384
+decisions; sixteen-row counts differed on 22/384 and 15/384.
+Eight-row counts matched throughout. A real wider span can retain
+MTP keys from speculative hidden states where the one-token capture
+uses verified states. Treat changing-width estimates as approximate
+even though all greedy IDs match.
+
+Apply the previous thresholds unchanged until any slot reaches
+position 399. Charge 0.972 ms for a discarded second round. Both
+optimized and sanitized runs agreed. The 3.25 / 2.25 rule widened
+99 of 207 cycles on printing press and 75 of 221 on lighthouse.
+Break-even costs were 36.60 and 35.40 ms. At the measured costs
+the modeled changes were −3.38% and −3.80%. The stricter 3.5 / 2.75
+rule also lost on both (−0.98% and −1.92%). Sixteen rows at 3.5 / 3
+gave +1.28% and −0.52%. These estimates omit the cost of collecting
+confidence and selecting the graph. Keep the existing automatic
+policy. Check whether faster routing and screening can bring
+twelve-row costs below both break-even points.
