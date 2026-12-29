@@ -130,6 +130,30 @@ static void check_forecasts() {
         throw std::runtime_error("wide forecast ignored uncertain continuation");
     }
     const auto history = encode(squares);
+    float      scores[7] = { 1, 1, 1, 1, 1, 1, 0.9f };
+    for (int limit : { 7, 10, 11, 14, 15 }) {
+        int32_t ids[16]{};
+        std::copy_n(next.begin(), 7, ids);
+        const int expected = limit < 11 ? 7 : limit < 15 ? 11 : 15;
+        if (extend_neural(history, ids, limit, scores) != expected || ids[expected] ||
+            !std::equal(ids, ids + expected, next.begin())) {
+            throw std::runtime_error("neural extension boundary");
+        }
+    }
+    for (int conflict : { -1, 4, 5, 6 }) {
+        int32_t ids[16]{};
+        std::copy_n(next.begin(), 7, ids);
+        if (conflict < 0) {
+            scores[0] = 0.99f;
+        } else {
+            scores[0] = 1.f;
+            ++ids[conflict];
+        }
+        const std::vector<int32_t> before(ids, ids + 16);
+        if (extend_neural(history, ids, 15, scores) != 7 || !std::equal(before.begin(), before.end(), ids)) {
+            throw std::runtime_error("changed uncertain or conflicting neural draft");
+        }
+    }
     for (int capture : { 7, 11, 15 }) {
         for (int rem : { 7, 8, 11, 12, 15, 16, 512 }) {
             for (int mtp : { 7, 8, 11, 12, 15, 16, 4096 }) {
