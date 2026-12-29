@@ -873,6 +873,35 @@ completion from 87.5 to 107.8 ms. The 25 multilingual answers
 together took 0.30% longer. The streamed answers do not establish
 fixed-work coding or table parity with Loom.
 
+### Frozen answers through the formatted forecasts
+
+Check the integrated builds against the same 200 natural stops.
+All three reproduced the text, stop reason and token usage of
+`93561b5` (87,513 inputs and 8,282 outputs). At 8,192 context each
+server allocated 25.33 GiB. Each build passed 43 CTests, all 300
+oracle tokens with zero top-k KL and maximum error, the 47 exact
+sweeps, 104 prefill seeds, both prefix replays, six bounds and the
+scheduler checks. The three width-eight repeats per build reproduced
+all 1,315 IDs and 784 counts.
+
+| Build | Passes | Proposals | Accepted | Passes on request 47 |
+|---|---:|---:|---:|---:|
+| `93561b5` six-bit FFNs | 2,455 | 8,121 | 5,703 | 122 |
+| `f15bd14` third-step confidence | 2,472 | 8,012 | 5,683 | 126 |
+| `ee9a762` full-ring encoder | 2,472 | 8,012 | 5,683 | 126 |
+| `e99f041` formatted forecasts | 2,473 | 8,015 | 5,682 | 127 |
+
+Every one of the 138 identical cross-engine answers kept its counts
+(514 passes, 2,258 accepted of 2,699 proposals). Among the last
+20 requests, 17 changed counts with third-step confidence. Together
+the 20 took 13 more passes with 94 fewer proposals. Only C++ request
+47 changed elsewhere. Its automatic handoff varies across runs; the
+extra pass on `e99f041` cannot be attributed to formatted forecasting
+from these observations. Request 150 had two major decode faults on
+`f15bd14`. Use these runs for correctness and work counts only. The
+138-answer timing panel misses all 18 changes, so check completion
+across the full 200 as well.
+
 ## Measured cost of switching predictors after 48 blocks
 
 The [historical walks](phase31-544.md) estimated the cost of MTP
@@ -2339,6 +2368,15 @@ alone saves an estimated 40 ms, all on Fibonacci. Combining it with
 the neural extensions saves 237/337 ms, with 431/602 passes and
 22/32 neural extensions. Both optimized and sanitized replay agreed.
 Test each change separately on the six-bit drafter.
+
+On the GPU, `6082761` passed the same 43 CTests, oracle, exact sweeps,
+prefix, bounds, scheduler and width-eight checks. The cached runs
+included cancellations at outputs 110 and 233, followed by exact
+reuse. All nine context tests matched at caps of 8, 12 and 16 rows.
+At 16 rows the 512-token sensor continuation took 43 passes against
+46 on `aa585c1`. The padded 664-token continuation took 68 against
+73, crossing into sparse attention and filling all 2,304 positions.
+These counts precede paired timing.
 
 ### Extend a repeated fragment after a confident neural draft
 
