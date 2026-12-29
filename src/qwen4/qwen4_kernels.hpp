@@ -4768,7 +4768,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_gdn_commit_fused_kernel(GdnCommi
                                                                         const float * __restrict__ all_dt_bias,
                                                                         const float * __restrict__ all_decay_a,
                                                                         const float * __restrict__ cap_ple_normed) {
-    __shared__ float sg_tok[8];
+    __shared__ float sg_tok[kMaxARRows];
     const int        part        = int(blockIdx.x);   // 0..3
     const int        by          = int(blockIdx.y);
     const int        tid         = int(threadIdx.x);  // 0..255
@@ -7431,6 +7431,20 @@ __global__ void filter_scores(const unsigned char * bank,
             }
         }
     }
+}
+
+// Keep the original IDs for both argmax and confidence. The gap may
+// contain stale target logits. 0xfefefefe is finite and below -1e38.
+inline hipError_t mtp_filter_scores(const unsigned char * bank,
+                                    const int8_t *        q,
+                                    const float *         d,
+                                    float *               out,
+                                    int                   rows,
+                                    int                   begin,
+                                    int                   end,
+                                    hipStream_t           stream) {
+    filter_scores<1><<<(rows - (end - begin) + 31) / 32, 128, 0, stream>>>(bank, q, d, out, rows, begin, end);
+    return end > begin ? hipMemsetAsync(out + begin, 0xfe, (end - begin) * sizeof(float), stream) : hipSuccess;
 }
 
 // Load-time Q6_K -> split-scale 16B-aligned Q4_0 conversion for the MTP draft shortlist.

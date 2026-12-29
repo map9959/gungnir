@@ -34,6 +34,35 @@ static void test_recent_draft() {
     }
 }
 
+static void test_mtp_gap() {
+    using gungnir::qwen4::MtpGap;
+    for (int id : { 98304, 147455, 147456, 245759 }) {
+        std::vector<int32_t> output(31, id);
+        output.insert(output.end(), { 98303, 245760, 248044, 248319 });
+        if (MtpGap::select(output).end) {
+            throw std::runtime_error("early MTP gap");
+        }
+        output.push_back(id);
+        const int first = id < 147456 ? 147456 : 98304;
+        const int last  = id < 147456 ? 245760 : 147456;
+        for (int hit : { first, last - 1 }) {
+            auto gap = MtpGap::select(output);
+            gap.observe(first - 1);
+            gap.observe(last);
+            if (gap.begin != first || gap.end != last) {
+                throw std::runtime_error("wrong MTP gap");
+            }
+            output.push_back(hit);
+            gap.observe(hit);
+            gap.observe(id);
+            if (gap.begin || gap.end || MtpGap::select(output).end) {
+                throw std::runtime_error("missed MTP restoration");
+            }
+            output.pop_back();
+        }
+    }
+}
+
 static void check_forecasts() {
     // Map digits, numeric punctuation and newlines to their model IDs. The remaining
     // characters stand for arbitrary single-token field separators.
@@ -87,6 +116,38 @@ static void check_forecasts() {
         squares += "|" + std::to_string(i) + "|" + std::to_string(i * i) + "|\n";
     }
     check(squares, "|13|169");
+    const auto next = encode("|13|169|\n|14|196|\n");
+    for (int limit = 0; limit <= 16; ++limit) {
+        int32_t   ids[17]{};
+        const int depth    = propose_block(encode(squares), ids + 1, limit);
+        const int expected = limit < 7 ? 0 : limit < 11 ? 7 : limit < 15 ? 11 : 15;
+        if (depth != expected || ids[0] || ids[depth + 1] || !std::equal(ids + 1, ids + depth + 1, next.begin())) {
+            throw std::runtime_error("wide forecast length or content");
+        }
+    }
+    int32_t partial[15]{};
+    if (propose_block(encode(decimals), partial, 15) != 7 || propose_block(encode(squares + "|13|18"), partial, 15)) {
+        throw std::runtime_error("wide forecast ignored uncertain continuation");
+    }
+    const auto history = encode(squares);
+    for (int capture : { 7, 11, 15 }) {
+        for (int rem : { 7, 8, 11, 12, 15, 16, 512 }) {
+            for (int mtp : { 7, 8, 11, 12, 15, 16, 4096 }) {
+                for (int pos : { 0, 2035, 2036, 2039, 2040, 2048, 2051, 2052, 4095 }) {
+                    const int limit    = proposal_limit(capture, rem, mtp, 2051 - pos);
+                    int       expected = 0;
+                    for (int rows : { 8, 12, 16 }) {
+                        if (rows <= rem && rows <= mtp && rows <= capture + 1 && (rows == 8 || pos + rows < 2052)) {
+                            expected = rows - 1;
+                        }
+                    }
+                    if (propose_block(history, partial, limit) != expected) {
+                        throw std::runtime_error("forecast crossed a cache or sparse boundary");
+                    }
+                }
+            }
+        }
+    }
     check(squares + "|13|16", "9|\n|14|");
     check(squares + "|13|18", "");
     check(squares + "|13|!", "");
@@ -115,6 +176,7 @@ static void check_forecasts() {
 
 int main() {
     test_recent_draft();
+    test_mtp_gap();
     check_forecasts();
     using gungnir::qwen4::prefill_chunk_rows;
     for (int n : { 1, 4095, 4096, 4097, 4224, 4225, 4336, 5436, 6144, 6145, 7935, 7936, 8192, 16384 }) {
@@ -150,6 +212,14 @@ int main() {
         }
     }
     using gungnir::qwen4::BlockBudget;
+    for (int depth : { 11, 15 }) {
+        BlockBudget wide;
+        for (int i = 0; i < 4; ++i) {
+            if (wide.fallback(depth, depth, 250, false)) {
+                throw std::runtime_error("wide forecast cold cost");
+            }
+        }
+    }
     BlockBudget established;
     for (int i = 0; i < 8; ++i) {
         if (established.fallback(7, 3, 32, true)) {
@@ -184,6 +254,20 @@ int main() {
     const int32_t low[]  = { 65535, 248044, 65536 };
     const int32_t high[] = { 65536, 248043 };
     BlockBudget   delayed(512, 384), short_request(511, 384), near_sparse(512, 383), legacy(512, 384);
+    BlockBudget   half(512, 384), less(512, 384), short_output(511, 384);
+    const int32_t split[] = { 65536, 248044 };
+    for (int i = 1; i <= 48; ++i) {
+        half.fallback(2, 1, 18, true, split);
+        less.fallback(2, 1, 18, true, i == 1 ? low : split);
+        short_output.fallback(2, 1, 18, true, split);
+        if (half.prefer_full_mtp() != (i == 48) || less.prefer_full_mtp() || short_output.prefer_full_mtp()) {
+            throw std::runtime_error("low coverage handoff");
+        }
+    }
+    half.fallback(2, 1, 18, true, split);
+    if (half.prefer_full_mtp()) {
+        throw std::runtime_error("late full-vocabulary handoff");
+    }
     for (int i = 1; i <= 49; ++i) {
         if (delayed.fallback(2, 1, 32, true, low) != (i >= 48) ||
             short_request.fallback(2, 1, 32, true, low) != (i >= 3) ||
