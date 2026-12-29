@@ -179,3 +179,27 @@ The authorized tuning round **passed** with native dot4: 240.2 GB/s T=1,
 See [combined monitored results](../docs/milestones/m1-tuning-results.md). The original
 paths are retained for comparison. This is Q4_K kernel feasibility, not a model
 correctness or end-to-end inference speed claim.
+
+# Focused Qwen4 verification replay
+
+Use the [native test tier](../docs/PLAN.md#experiment-test-tiers) to
+measure one shape after its correctness checks pass:
+
+```sh
+scripts/run_build.sh -- cmake --build build --target gungnir-verify-width
+scripts/run_gpu.sh --bench -- build/gungnir-verify-width "$model" 96 --width 8 --tokens
+scripts/run_gpu.sh --bench -- build/gungnir-verify-width "$model" 96 --width 8 --essay lighthouse --tokens
+```
+
+`--width` counts total rows: 1–4 use one slot, and 8, 12 and 16
+divide rows equally across four slots. Omit it to sweep all seven
+widths and compare their greedy prefixes. The default essay is `press`.
+Use 1–96 cycles, or up to 230 when selecting width 8 alone.
+
+Each invocation prints three JSON records per width and checks that
+commits and token IDs repeat. Exclude `rep=0` from timing. With one
+width, compare `tokens` against a frozen control separately: repeated
+output alone cannot detect a consistent error. `counts` records the
+number committed per slot in cycle order. For a draft change, compare
+each slot's common token prefix and report changes in commit counts.
+Use changing HTTP streams for the four-stream throughput goal.
