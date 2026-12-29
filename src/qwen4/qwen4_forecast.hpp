@@ -413,12 +413,9 @@ inline constexpr int proposal_limit(int capture_depth, int remaining, int mtp_ro
     return std::min({ capture_depth, remaining - 1, mtp_rows - 1, std::max(7, dense_rows - 1) });
 }
 
-// Shift the seven-token forecast by four positions at a time. Keep the
+// Shift a seven-token proposal by four positions at a time. Keep the
 // speculative suffix private until the target verifies the entire block.
-inline int propose_block(const std::vector<int32_t> & output, int32_t * out, int limit) {
-    if (limit < 7 || !propose(output, out)) {
-        return 0;
-    }
+inline int extend_block(const std::vector<int32_t> & output, int32_t * out, int limit) {
     if (limit < 11) {
         return 7;
     }
@@ -437,6 +434,20 @@ inline int propose_block(const std::vector<int32_t> & output, int32_t * out, int
         depth += 4;
     }
     return depth;
+}
+
+inline int propose_block(const std::vector<int32_t> & output, int32_t * out, int limit) {
+    return limit >= 7 && propose(output, out) ? extend_block(output, out, limit) : 0;
+}
+
+// Keep all seven neural choices. Only append a forecast when the selector
+// expects the entire block to survive and the three overlapping IDs agree.
+inline int extend_neural(const std::vector<int32_t> & output, int32_t * out, int limit, const float (&scores)[7]) {
+    float joint = 1.f;
+    for (float score : scores) {
+        joint *= score;
+    }
+    return joint >= 0.9f ? extend_block(output, out, limit) : 7;
 }
 
 }  // namespace gungnir::qwen4::forecast
