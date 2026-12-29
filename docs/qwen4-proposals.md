@@ -1899,6 +1899,42 @@ includes full fallback, so the gains on Moon and Printing do not
 establish the net effect against `88933ff`. Verify that
 comparison separately before adoption.
 
+### Net effect of full fallback with wider forecasts
+
+Compare `be6b126` (A) with `e905d06` (B). Both include the same
+bounded numeric forecasts. B adds full-vocabulary MTP after frequent
+compact exclusions and skips an inactive range where eligible.
+Both passed all 43 CTests, the oracle, sweeps, cancellation, reuse
+and nine context runs. At 25.34 GiB, B matched A on all 200 frozen
+replies, stops, usage and per-request pass, proposal and acceptance
+counts. B read 241,664 bytes in that run. Use it for correctness only.
+
+Run two warmups, then B/A/A/B on the six handoffs and two controls.
+All six legs reproduced 4,096 IDs each. The first A warmup incurred
+three major faults and switched the Rust control after 48 blocks.
+Every timed leg kept Rust on DFlash2 for 140 passes and had zero
+reads and major faults. Both timed legs of each build repeated all
+pass and proposal counts. B switched after 48 blocks at positions
+89, 86, 80, 96, 83 and 110 on the six handoffs.
+
+| Native decode | A tok/s | B tok/s | Saved ms by pair |
+|---|---:|---:|---:|
+| Moon | 87.830 | 90.469 | 146 / 193 |
+| Snow | 73.713 | 73.871 | 52 / −23 |
+| Paper | 70.128 | 78.889 | 810 / 808 |
+| Printing | 82.377 | 84.820 | 207 / 150 |
+| Hanok | 70.157 | 73.682 | 350 / 347 |
+| Housing | 92.502 | 94.629 | 126 / 122 |
+| All six handoffs | 78.519 | 81.972 | 1,693 / 1,597 |
+| Two controls | 112.009 | 111.826 | −35 / 5 |
+
+The six handoffs gained 4.40% despite taking 1,741 versus 1,696
+passes. Mean drafting and verification time fell by 1,354 and
+167 ms. Paper and Hanok accounted for most of the improvement.
+Moon and Printing together saved 354 and 343 ms: 458 ms less
+drafting outweighed 148 ms more verification on average. Confirm
+the net result on the complete HTTP panel.
+
 ## Skip an inactive vocabulary range in DFlash2
 
 The [adaptive prefix](#size-the-draft-filter-to-the-recent-vocabulary)
