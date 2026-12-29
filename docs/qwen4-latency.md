@@ -522,6 +522,25 @@ accepted). The 138 shared answers retained the original 512
 passes. The runs recorded 0 and 332 MB of reads respectively;
 use these single legs for correctness only.
 
+### Reverse-order retrieval with full-ring encoding
+
+Warm each build on all 20 retrieval prompts, then run `a8c305d`
+(B), `8c5f4a2` (A), A, B. All 120 replies matched the frozen
+text, stop and usage. Each leg used 75,708 input tokens, produced
+140 outputs and accepted 101 of 113 proposals in 35 passes. Counts
+matched per request, with zero major faults and storage reads.
+
+| Summed ms | B1 | A1 | A2 | B2 | Saved per pair |
+|---|---:|---:|---:|---:|---:|
+| Server prefill | 21,329.2 | 21,330.4 | 21,338.9 | 21,338.2 | 1.2 / 0.7 |
+| Server draft | 379.0 | 432.8 | 432.8 | 380.5 | 53.8 / 52.3 |
+| Client completion | 22,529.8 | 22,577.7 | 22,591.7 | 22,537.0 | 47.9 / 54.7 |
+
+All 20 saved draft time twice. Seventeen completed sooner twice
+and all 20 improved on average. Completion fell 0.23%, consistent
+with the streamed comparison. Retain full-ring encoding at `ee9a762`
+and check its interaction with six-bit drafting separately.
+
 ## Prompt-final greedy selection
 
 The 53- and 97-row traces each spend 1.84 ms reading the entire
