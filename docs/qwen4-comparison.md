@@ -676,3 +676,51 @@ The nine completed calls covered reset and a dense-to-sparse
 transition. A separate repeated-fragment test cancelled after 321,
 351, 390 and 412 outputs. Each of its five complete runs produced
 the same 512 IDs in 136 passes with four partial wide hits.
+
+### Fixed work in L/G/G/L order
+
+Compare `bc68b54` against Loom using the same preset, 29,184 MiB
+budget and warmup as in the [six-bit run](#fixed-work-with-six-bit-drafting-at-93561b5).
+Each leg generated 56 × 512 tokens, with 511 timed commitments per
+request and 25,550 across the original 50. Pool by elapsed decode
+time. All 224 replies passed. Each engine repeated its own text,
+and all six cross-engine matches and 56 common prefix lengths were
+unchanged from `93561b5`. The table reports execution order.
+
+| Decode tok/s | L1 | G1 | G2 | L2 | Pooled G / L | G faster both times |
+|---|---:|---:|---:|---:|---:|---:|
+| Original code | 133.850 | 136.037 | 136.042 | 134.054 | 136.039 / 133.952 | 2/5 |
+| Records | 164.278 | 171.160 | 172.032 | 164.398 | 171.595 / 164.338 | 4/5 |
+| Original tables | 204.309 | 208.930 | 208.930 | 203.532 | 208.930 / 203.919 | 2/5 |
+| Original 50 | 105.578 | 113.230 | 114.176 | 106.015 | 113.701 / 105.796 | 38/50 |
+| Additional code | 146.229 | 151.354 | 151.234 | 147.326 | 151.294 / 146.776 | 1/3 |
+| Additional tables | 230.653 | 274.958 | 274.845 | 229.787 | 274.902 / 230.219 | 3/3 |
+| All 56 | 110.431 | 118.566 | 119.486 | 110.880 | 119.024 / 110.655 | 42/56 |
+
+Both Gungnir legs cleared 112 tok/s, with 2.48 and 4.35 seconds
+to spare. The original code group saved 307 and 278 ms. Gungnir
+used 781 passes against 818, accepting 1,774/2,623 vs 1,737/2,398.
+The Rust CSV parser saved 1.024 s on average, while the C++ interval
+tree lost 593 ms. The latter used 197 passes as in `e905d06`,
+five more than in the isolated repeated-fragment test. Relative to
+`e905d06`, the extensions saved five passes on the original code
+and seven across all eight. All eight averaged 141.385 vs 138.489
+tok/s. None had identical text across engines.
+
+The original tables saved 277 and 324 ms. Gungnir used 431 passes
+against 457, accepting 2,124/2,483 vs 2,098/2,479. Fewer passes
+saved an estimated 803 ms, offset by 503 ms of higher cost per pass.
+Unit conversion and integer powers saved 374 and 291 ms on average.
+The other three lost a combined 365 ms. All eight averaged 229.592
+vs 213.046 tok/s. The four with identical text averaged 271.565 vs
+229.653, ahead by 1.36 and 1.39 s.
+
+Gungnir allocated 24.88 GiB and had zero major faults. Decode reads
+were 670.27 / 2.41 MB, including 164 / 0 kB for code, zero for tables
+and zero for all six additional prompts. Loom sampled up to 28.82 GiB
+and read 1,335.22 / 109.82 MB including client warmup. Excluding
+requests with more than 1 MB read in either Gungnir leg leaves only
+14 originals, including all ten code and table requests. They saved
+1.95 and 2.00 s. This subset cannot establish the original-50 rate
+on its own. Five Gungnir requests varied in proposal counts between
+legs, all outside code and tables. Confirm in the opposite order.
