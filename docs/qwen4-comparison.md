@@ -778,3 +778,50 @@ The 138 identical answers saved 626 and 770 ms. Each leg used
 major faults and read 6.62 / 0 MB across prefill and decode.
 Only request 47 exceeded 1 MB. Excluding it leaves 199 requests
 at 93.518 vs 97.535 s (−4.12%), including all identical answers.
+
+### Fixed work in G/L/L/G order at `bc68b54`
+
+Repeat the entire [Loom-first panel](#fixed-work-in-lggl-order) with
+the same settings. All 224 responses passed. The six exact text
+matches and all 56 common prefix lengths repeated. Use unrounded
+decode intervals for pooling. The last column combines both complete
+orders, keeping the slower legs.
+
+| Decode tok/s | G1 | L1 | L2 | G2 | This order G / L | Both orders G / L |
+|---|---:|---:|---:|---:|---:|---:|
+| Original code | 132.219 | 133.652 | 135.315 | 135.701 | 133.937 / 134.479 | 134.980 / 134.215 |
+| Records | 170.660 | 164.489 | 165.213 | 171.544 | 171.101 / 164.850 | 171.348 / 164.594 |
+| Original tables | 207.268 | 204.265 | 203.978 | 208.431 | 207.848 / 204.121 | 208.388 / 204.020 |
+| Original 50 | 112.925 | 105.464 | 106.922 | 114.023 | 113.471 / 106.188 | 113.586 / 105.992 |
+| Additional code | 149.788 | 148.089 | 149.092 | 150.900 | 150.342 / 148.589 | 150.816 / 147.677 |
+| Additional tables | 273.583 | 230.443 | 230.090 | 274.538 | 274.060 / 230.266 | 274.480 / 230.242 |
+| All 56 | 118.202 | 110.373 | 111.823 | 119.323 | 118.760 / 111.093 | 118.892 / 110.874 |
+
+**Original 50 and tables met their goals.** Across the two orders,
+all four Gungnir legs exceeded 112 (112.925–114.176 vs Loom's
+105.464–106.922). Tables won all four pairs (207.268–208.930 vs
+203.532–204.309). This order saved 181 and 268 ms on five tables:
+the 431 vs 457 passes saved an estimated 805 ms on average, offset
+by 580 ms in pass costs. The four identical tables across the eight
+averaged 270.698 vs 229.637 tok/s. All eight pooled across both
+orders reached 229.072 vs 213.122. Records and the three additional
+tables also finished ahead four times each.
+
+**Coding remains open.** Original code lost 207 ms in pair one and
+saved 54 ms in pair two. The priority queue changed from 191 to 173
+passes (320/484 to 338/503 accepted), taking 4.414 vs 4.086 seconds.
+Its verification time fell from 3,887 to 3,562 ms. The other four
+kept the same counts and together trailed Loom by 124 and 135 ms.
+Across both orders original code ranged from 132.219 to 136.041
+vs 133.652 to 135.315. The three additional prompts won all four
+pairs. All eight pooled at 140.513 vs 138.965, but none produced
+identical text across engines.
+
+Gungnir allocated 24.88 GiB with no major faults. It read 63 / 0 MB
+during prefill and 1,171 / 155 MB during decode, including 115 / 12 MB
+on original code and 45 / 3 MB on original tables. All 50 originals
+exceeded 1 MB of reads in G1. Loom peaked at 29.33 GiB and read
+1,380 / 218 MB including client warmup. The priority queue read
+29.21 / 3.65 MB. Elapsed time affects the block draft budget; the
+request counters alone cannot identify the switch position or
+attribute the pass change to storage. Recheck code under warm conditions.
