@@ -1,7 +1,7 @@
 # Gungnir `gfx1151` Hardware & Operating Reference
 
-See [`docs/PLAN.md`](../../../docs/PLAN.md) for the active standalone C++/HIP
-architecture and phases.
+See [`docs/PLAN.md`](../../../../docs/PLAN.md) for the active standalone C++/HIP
+architecture and tasks.
 
 ## Hardware invariants (AMD Strix Halo / `gfx1151`)
 

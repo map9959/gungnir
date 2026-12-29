@@ -7288,7 +7288,7 @@ struct CompactQ4Head {
 
 // Screen scales are a subset of the half grid (sign, low four exponent
 // bits, top three fraction bits). Clip at load time; the certificate uses
-// the decoded value, including any clipping. See docs/phase25-522.md.
+// the decoded value, including any clipping. See docs/history/24-26-accuracy/phase25-522.md.
 inline constexpr int kFilterStride     = 832;
 // Each tile covers four groups of 16 rows, with an extra bit for the
 // first two groups. Its 64 scale bytes follow the packed words.
@@ -7969,7 +7969,7 @@ inline void dispatch_extended_draft(CompactQ4Head  base,
     qwen4_argmax_stage2_kernel<false><<<1, 256, 0, stream>>>(pv, pi, out, n + extra.chunks());
 }
 
-// Greedy verification only. See docs/phase15-screen.md for the error budget.
+// Greedy verification only. See docs/history/14-16-kernels/phase15-screen.md for the error budget.
 struct TargetScreen {
     CompactQ4Head bank{};
     float *       radius    = nullptr;
@@ -8038,7 +8038,7 @@ template <int T> __global__ void screen_candidates(TargetScreen screen, const fl
 }
 
 // One wave per 16 vocabulary rows. Accumulate both halves in integer
-// before applying each group's scales. See docs/phase23-493.md.
+// before applying each group's scales. See docs/history/22-23-fusion/phase23-493.md.
 __global__ void wide_filter_scores(const unsigned char * bank,
                                    const int8_t *        q,
                                    const float *         d,

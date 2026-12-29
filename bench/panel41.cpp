@@ -1,4 +1,4 @@
-// Frozen paired HTTP panel. See docs/phase41.md for the scoring protocol.
+// Frozen paired HTTP panel. See docs/history/34-43-serving/phase41.md for the scoring protocol.
 #include <sys/wait.h>
 #include <unistd.h>
 

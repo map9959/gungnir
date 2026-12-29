@@ -1,6 +1,6 @@
 # Learning inference performance with M3
 
-Start with the [M3 quickstart](../../README.md). Measure prompt processing
+Start with the [M3 quickstart](../../README.md#quickstart). Measure prompt processing
 (prefill), time to first token, and subsequent decode separately. A faster
 decoder can still lose a complete request if its prefill or speculative catchup
 is expensive. Load, warmup, reset and output stopping policy must also be recorded.
@@ -26,8 +26,8 @@ of DRAM traffic.
 
 ## Share repeated metadata before changing precision
 
-The [Q4_K integration](../comparisons/performance/m3-metadata-integration.md)
-keeps the original 144-byte blocks and exact dot arithmetic. A wave32 owns a
+The M3 Q4_K implementation keeps the original 144-byte blocks and exact
+dot arithmetic. A wave32 owns a
 row; each half-wave addresses one block. Lanes 0 and 16 independently load its
 four metadata words and broadcast them within their own 16-lane subgroup.
 Gate and up retain different pointers. Packed quant loads remain lane-varying.
@@ -41,14 +41,14 @@ its result is distinct from the private candidate's improvement over old M3.
 
 ## What actually makes the installed hipfire faster?
 
-The [runtime profile](../comparisons/performance/hipfire-runtime-profile.md) found:
+The historical hipfire runtime profile found:
 
 * **Different precision:** MQ4 dense/shared/head matrices use 4.25 bits/value
   versus canonical Q8_0's 8.5. Even routing weights change from F32 to MQ4.
   The directory-based logical payload estimate is **1.566 GB/token**, versus
   about **2.747 GB** from the canonical major-weight table. The complete
   **2.751452 GB** directory estimate additionally includes small tensors, one
-  embedding row and output norm; see the [accounting reconciliation](../comparisons/quantization/lower-bit-gguf-candidates.md).
+  embedding row and output norm.
   These are logical inventories, not distinct measured bandwidths.
 * **Matrix kernels dominate:** roughly 81% of short-context device time in its
   HIP diagnostic is dense/shared/router, routed expert and head work. Packed
@@ -79,13 +79,11 @@ as a free, quality-equivalent improvement.
 4. Only then consider new weight mixtures, with the unchanged ≤1% relative-PPL
    gate **and no functional regression**, plus full memory accounting.
 
-Two [lossless repacking prototypes](../prefill/canonical-weight-layout.md) and
-the [HIP-graph alternatives](../comparisons/performance/native-submission-overhead.md) regressed;
-the [Q6 candidate](../studies/quantization/targeted-precision.md) passed development quality screens but its operator achieved
-only **0.58–0.70×** its control. Compression alone is not a speedup. Follow the
-[performance ledger](../comparisons/performance/performance-ledger.md) and
-[qualified comparison](../comparisons/engine/qualified-engine-comparison.md) to the
-retained studies instead of repeating those failed assumptions.
+Two lossless repacking prototypes and the HIP graph alternatives regressed.
+The Q6 candidate passed development quality screens but its operator achieved
+only **0.58–0.70×** its control. See the [optimization history](../history/optimization-history.md)
+for later experiments and the [test tiers](../PLAN.md#experiment-test-tiers)
+for how to evaluate a new change.
 
 M3 is the simple non-MTP baseline. M4 adds draft/verify/replay and prompt catchup;
 acceptance rate alone cannot establish a complete-request speedup.

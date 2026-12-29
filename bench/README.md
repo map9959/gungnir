@@ -185,14 +185,12 @@ These are correctness observations, not streaming throughput measurements.
 ## Full-stream result
 
 The initial three-seed 1.9 GB run passed correctness but **failed M1 bandwidth**.
-See [initial M1 results](../docs/milestones/m1-results.md). Its historical final `status: pass`
-meant correctness only; reporting now distinguishes the bandwidth gate and
+The original `status: pass` meant correctness only. Reporting now distinguishes the bandwidth gate and
 returns exit code 2 when it is unmet.
 
 The authorized tuning round **passed** with native dot4: 240.2 GB/s T=1,
 192.2 GB/s T=4, every seed above threshold and 27,375 output checks passing.
-See [combined monitored results](../docs/milestones/m1-tuning-results.md). The original
-paths are retained for comparison. This is Q4_K kernel feasibility, not a model
+The original paths are retained for comparison. This is Q4_K kernel feasibility, not a model
 correctness or end-to-end inference speed claim.
 
 # Focused Qwen4 verification replay

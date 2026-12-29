@@ -1,4 +1,4 @@
-// Deterministic, model-blind short-answer panel. See docs/phase39.md.
+// Deterministic, model-blind short-answer panel. See docs/history/34-43-serving/phase39.md.
 #include <cmath>
 #include <iostream>
 #include <sstream>

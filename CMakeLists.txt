@@ -213,7 +213,7 @@ if(TARGET gungnir-concurrent)
     target_compile_features(gungnir-concurrent-http-test PRIVATE cxx_std_20)
     target_link_libraries(gungnir-concurrent-http-test PRIVATE PkgConfig::CB_CURL Threads::Threads)
     add_test(NAME concurrent-http COMMAND gungnir-concurrent-http-test
-             "${CMAKE_CURRENT_SOURCE_DIR}/docs/phase36-prompts.txt")
+             "${CMAKE_CURRENT_SOURCE_DIR}/docs/benchmarks/prompts/phase36-prompts.txt")
 endif()
 
 add_executable(gungnir-gguf-mapping-test tests/cpu/gguf_mapping_test.cpp)
