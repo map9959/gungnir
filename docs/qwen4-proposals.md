@@ -2095,6 +2095,32 @@ ASan/UBSan, including 162 conflicting overlaps and 23,241 cases where
 the next forecast declined. Check both output guards and the original
 history on every call. These checks cover proposal construction only.
 
+### Two isolated follow-ups for wider verification
+
+At `00f4cbd`, extend the eight-row greedy head's exact screen to 12
+and 16 queries. The mixed-bit filter reads 238.39 MB per pass versus
+417.18 MB for dense Q6_K. At eight queries the measured screen took
+1.214 ms including exact rescoring. The same WMMA instructions can
+produce up to 16 dot products per column; additional scale operations
+and a larger union of candidates can offset the savings. A local
+Clang 18 gfx1100 compatibility build of the operator test emitted eight
+static WMMA instructions per filter and no scratch at all three widths.
+This requires correctness and timing on gfx1151. Ordinary eight-row
+essay cycles retain the same algorithm.
+
+Separately, `0a58006` tries a wrapped additive sequence. If each term
+is the sum of its two predecessors modulo a constant, every nonzero
+difference between that sum and the observed term must equal the
+modulus. Require at least seven terms, two wraps, agreement on all
+observations and each value strictly below the modulus.
+
+Optimized and ASan/UBSan tests agreed on 50,000 random sequences.
+Of the 16 fixed histories only Fibonacci changed. All 44 changed
+forecasts matched the reference, including overlapping starts.
+On advancing replay, two more forecasts widened, reducing the pass
+count from 119 to 117 and saving an estimated 34.6 ms at the costs
+above. Keep this separate pending live results on the wider verifier.
+
 ### Short final blocks after numeric forecasting
 
 Reuse an existing dense eight-row graph for four to six proposals
