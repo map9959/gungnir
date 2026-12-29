@@ -1105,3 +1105,32 @@ states and predictor catch-up. The capture includes MTP assistance
 and forces DFlash2 throughout. It does not measure any of these
 multi-slot costs. Check the same allocations on fixed essay
 histories before considering a native implementation.
+
+### DFlash2 on the two fixed essays
+
+Capture the eight independent 512-token continuations with the same
+six-bit draft and FP16 target KV. All 3,208 prefix IDs matched the
+earlier essay fixtures. Verify the 4,088 proposal records against
+the reference IDs and reconstruct all 1,824 visited starts. Apply
+the same three rules and width costs as above, now setting the
+required rate to 230 tok/s. Optimized and ASan/UBSan runs agreed.
+
+| Essay | Rule | Draft budget at 8 / 12 / 16 rows (ms) | Commits / cycles at 16 | Layouts at 16 |
+|---|---|---:|---:|---:|
+| Printing press | Equal | 1.76 / −0.40 / 1.13 | 1,499 / 163 | 1 |
+| Printing press | Ranked | 2.62 / 1.21 / 2.88 | 1,507 / 157 | 82 |
+| Printing press | Pairs | — / — / 2.51 | 1,503 / 158 | 18 |
+| Lighthouse | Equal | 0.58 / −3.60 / −3.40 | 1,525 / 187 | 1 |
+| Lighthouse | Ranked | 1.67 / −2.72 / −2.56 | 1,486 / 178 | 85 |
+| Lighthouse | Pairs | — / — / −2.59 | 1,493 / 179 | 18 |
+
+At 16 rows with pairs, four serial drafts cost an estimated 11.73
+and 11.74 ms. Even charging only the slowest of four solo drafts
+(2.98 and 3.05 ms) gives 227.38 and 199.07 tok/s. On lighthouse
+the estimated target time alone exceeds the budget at both wider
+widths for every rule tested. The best eight-row allowance there
+is 1.67 ms against 3.05 ms for the slowest solo draft.
+
+Keep four-slot MTP for essays. The structured groups may justify
+another look if an independent workload needs them. These are
+replays of fixed histories, with no live multi-slot draft timing.

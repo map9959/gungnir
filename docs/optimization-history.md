@@ -95,6 +95,12 @@ the 16-row cap, then measure a current width-matched cycle. Stop if
 even optimistic yield misses the budget. Compare live against native
 MTP on the same workload before claiming any gain.
 
+The [six-bit replay](qwen4-concurrency.md#four-independent-dflash2-histories-under-a-sixteen-row-cap)
+found room for drafting on structured groups at 16 rows. On both
+[fixed essays](qwen4-concurrency.md#dflash2-on-the-two-fixed-essays)
+even the optimistic estimate missed 230 tok/s. Defer implementation
+for that goal.
+
 ## New CPU evidence: the Hindi discrepancy
 
 The [Phase 34 check](phase34-554.md) exercised framing on short English
