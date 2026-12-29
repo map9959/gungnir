@@ -78,6 +78,15 @@ C++ answers still took 3.00% longer. Preserve the
 [paired quality gate](phase41.md#natural-answers-gung-563).
 The [independent FP32 check](phase40.md) remains open under GUNG-558.
 
+The [combined candidate at `746376c`](qwen4-comparison.md#non-streaming-completion-at-746376c)
+reproduced all 800 frozen replies in G/L/L/G order, with 46.616 vs
+47.232 s on the 138 identical answers. Its [broader four-slot scan](qwen4-concurrency.md#combined-four-slot-http-check-at-746376c)
+averaged 220.58 tok/s on changing essays and lost one pair. Keep it
+separate. The [neural table extension](qwen4-proposals.md#focused-table-confirmation-of-neural-extensions)
+reached 209.41 tok/s on the original five in a focused comparison
+against 205.69 for the wider baseline. The matched fixed-work
+results above remain the reference until integrated testing.
+
 ### Experiment test tiers
 
 Prioritize four-stream essays while they have the largest remaining
@@ -125,6 +134,15 @@ match. Always time both arms afresh. Bring forward any broader checks
 affected by the change, especially for shared kernels, memory layout,
 state lifetime or context boundaries. Use the [GPU and build wrappers](../AGENTS.md#engineering-rules)
 and submit the next tier only after reviewing the previous one.
+
+For the first [focused table retry](qwen4-proposals.md#focused-table-confirmation-of-neural-extensions),
+the three intervals between completion of the four timed native legs
+averaged 26 s, down from 56 s for the earlier 16-request run. HTTP
+averaged 30 s per interval versus 259 s on the earlier 56-request
+comparison. These are file timestamps including process restarts,
+rounded to seconds. The panels and builds differ. The reduction
+measures the cost of narrowing the panel; it does not estimate total
+experiment time including builds, correctness checks or integration.
 
 ### Retrieval, verification and scheduling changes
 
