@@ -57,7 +57,7 @@ cost, workload or correctness assumption in the last column has changed.
 | History, alternative ranking or lookahead improves selection | [History](27-33-drafting/phase28-536.md), [multi-position](27-33-drafting/phase28-537.md) and [masks two and three](27-33-drafting/phase32-547.md) tested offline. Local recoveries cost existing hits or extra proposals. [Assistance](27-33-drafting/phase29.md) became useful with cost-aware fallback. | Keep assisted selection. Require an advancing replay on held-out requests that charges displaced hits, changed boundaries and selection cost. |
 | Fork a second speculative path | [Phase 24](24-26-accuracy/phase24-504.md) and [Phase 31](27-33-drafting/phase31.md) modeled forks. Full two-path scheduling reached 129 passes under a free traversal assumption. Adding a single alternative on short blocks saved only 18 ms in the scheduling model before bookkeeping. | Defer a native tree. A viable design must budget branch-specific GDN, PLE, attention and rollback, including discarded rows. |
 | Delay, restart or widen after success | [Restart](34-43-serving/phase34-555.md) failed; [delayed fallback](34-43-serving/phase35.md) cut held-out 512-token time 3.38% but raised 128-token time 3.13%. [Phase 36](34-43-serving/phase36.md) widening gained 0.13% held out. | Keep the conditional 48-block policy. Retire unconditional retries, universal delay and the tested 1.0 tail threshold. |
-| Speed up the draft network | [GUNG-548](27-33-drafting/phase32-548.md) cut mask time 19.5% but C++ needed three extra passes. [Six-bit draft FFNs](../qwen4/proposals.md#six-bit-weights-for-the-dflash2-feed-forward-layers) improved warmed coding and table throughput and streamed completion. | Keep the Q8_0 checkpoint and pack only the draft FFNs to six bits at load time. Check changed proposal counts as well as target answers. |
+| Speed up the draft network | [GUNG-548](27-33-drafting/phase32-548.md) cut mask time 19.5% but C++ needed three extra passes. [Six-bit draft FFNs](../qwen4/proposals/six-bit.md#six-bit-weights-for-the-dflash2-feed-forward-layers) improved warmed coding and table throughput and streamed completion. | Keep the Q8_0 checkpoint and pack only the draft FFNs to six bits at load time. Check changed proposal counts as well as target answers. |
 | Repeat width-four/eight projection tuning | [GUNG-549](27-33-drafting/phase32-549.md) missed promotion. [GUNG-550](27-33-drafting/phase32-550.md) reduced VGPRs from 223 to 161 but slowed the width-eight cycle 1.03%. [Phase 36](34-43-serving/phase36.md) profiled mostly MTP after three DFlash2 cycles. | Retire those layouts. A hot kernel in that short trace does not explain 512-token table performance. Require a measured change in traffic or work on the relevant shape. |
 | More sparse KV reuse | [GUNG-551](27-33-drafting/phase32-551.md) gained 0.76% at 32K, lost 0.69% at 8K with mixed pairs. | Defer the common path. Separate late sparse spans from early spans before considering length-specific dispatch. |
 | Repair independent KL by changing only the output head | [Phase 25](24-26-accuracy/phase25.md) improved one substituted row; [Phase 26](24-26-accuracy/phase26-526.md) increased total failures from 438 to 439. [Phase 36](34-43-serving/phase36.md) still found 438/2,112 failures, 417 with matching greedy IDs. | Retire the scalar-head fix. Investigate upstream arithmetic with matched incoming state. |
@@ -95,9 +95,9 @@ the 16-row cap, then measure a current width-matched cycle. Stop if
 even optimistic yield misses the budget. Compare live against native
 MTP on the same workload before claiming any gain.
 
-The [six-bit replay](../qwen4/concurrency.md#four-independent-dflash2-histories-under-a-sixteen-row-cap)
+The [six-bit replay](../qwen4/concurrency/draft-histories.md#four-independent-dflash2-histories-under-a-sixteen-row-cap)
 found room for drafting on structured groups at 16 rows. On both
-[fixed essays](../qwen4/concurrency.md#dflash2-on-the-two-fixed-essays)
+[fixed essays](../qwen4/concurrency/draft-histories.md#dflash2-on-the-two-fixed-essays)
 even the optimistic estimate missed 230 tok/s. Defer implementation
 for that goal.
 

@@ -55,27 +55,27 @@ docs/
 Track work individually under GUNG-557. See the [Qwen4 experiment history](qwen4/README.md)
 for decisions since Phase 43. Compare on the same device with
 the original model, FP16 KV and automatic drafting. The [combined build
-`bc68b54`](qwen4/comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
+`bc68b54`](qwen4/comparison/integrated.md#combined-forecast-and-fallback-checks-at-bc68b54)
 includes full-vocabulary fallback and wider numeric and repeated-fragment
 forecasts. Integration commit `96b9a24` has the same code and tests.
-The [fixed-work panel](qwen4/comparison.md#fixed-work-in-gllg-order-at-bc68b54)
+The [fixed-work panel](qwen4/comparison/integrated.md#fixed-work-in-gllg-order-at-bc68b54)
 pools both complete orders by elapsed decode time, including the leg
 with heavy storage reads. Four streams retain the compact MTP head.
 
 | Task | Baseline | Goal |
 |---|---|---|
-| [GUNG-571: first text](qwen4/latency.md#streaming-in-both-orders-at-bc68b54) | 31.835 vs 32.776 s across 138 identical answers | Complete: faster in all four pairs |
-| [GUNG-557: original 50](qwen4/comparison.md#fixed-work-in-gllg-order-at-bc68b54) | 113.59 vs 105.99 tok/s | Met: four legs above 112 |
-| [GUNG-559: coding](qwen4/comparison.md#warm-coding-in-both-orders-at-bc68b54) | Warmed 136.175 vs 135.460 tok/s; mixed panel 134.980 vs 134.215 | Complete: won four warmed pairs and three of four mixed pairs |
-| [GUNG-560: tables](qwen4/comparison.md#fixed-work-in-gllg-order-at-bc68b54) | 208.39 vs 204.02 tok/s | Complete: ahead in all four pairs |
-| [GUNG-562: four streams](qwen4/concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54) | 221.79 tok/s (219.21–223.89) | At least 230 tok/s mean on changing essays |
+| [GUNG-571: first text](qwen4/latency/matched-streams.md#streaming-in-both-orders-at-bc68b54) | 31.835 vs 32.776 s across 138 identical answers | Complete: faster in all four pairs |
+| [GUNG-557: original 50](qwen4/comparison/integrated.md#fixed-work-in-gllg-order-at-bc68b54) | 113.59 vs 105.99 tok/s | Met: four legs above 112 |
+| [GUNG-559: coding](qwen4/comparison/integrated.md#warm-coding-in-both-orders-at-bc68b54) | Warmed 136.175 vs 135.460 tok/s; mixed panel 134.980 vs 134.215 | Complete: won four warmed pairs and three of four mixed pairs |
+| [GUNG-560: tables](qwen4/comparison/integrated.md#fixed-work-in-gllg-order-at-bc68b54) | 208.39 vs 204.02 tok/s | Complete: ahead in all four pairs |
+| [GUNG-562: four streams](qwen4/concurrency/overlap.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54) | 221.79 tok/s (219.21–223.89) | At least 230 tok/s mean on changing essays |
 
-[Streaming at `bc68b54`](qwen4/latency.md#streaming-in-both-orders-at-bc68b54)
+[Streaming at `bc68b54`](qwen4/latency/matched-streams.md#streaming-in-both-orders-at-bc68b54)
 finished those 138 identical answers in 46.485 vs 47.255 s (−1.63%),
 ahead in all four pairs across both orders. The interval after
 first text took 14.651 vs 14.479 s. The 33 identical streamed C++
 answers took 2.44% longer to complete.
-[Non-streaming answers at `bc68b54`](qwen4/comparison.md#non-streaming-completion-in-both-orders-at-bc68b54)
+[Non-streaming answers at `bc68b54`](qwen4/comparison/integrated.md#non-streaming-completion-in-both-orders-at-bc68b54)
 took 96.618 vs 101.886 s on the frozen 200 with 568 fewer output tokens
 and 46.273 vs 47.112 s on the 138 identical answers (−1.78%).
 All four pairs across both orders favored Gungnir on the identical
@@ -84,28 +84,28 @@ still took 2.44% longer. Preserve the
 [paired quality gate](history/34-43-serving/phase41.md#natural-answers-gung-563).
 The [independent FP32 check](history/34-43-serving/phase40.md) remains open under GUNG-558.
 
-At the [current yield](qwen4/concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
+At the [current yield](qwen4/concurrency/overlap.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
 reaching 230 requires saving roughly 1.07 ms per step. Keep these
 experiments separate from the qualified build:
 
-- [Adjacent Q4_K loads](qwen4/concurrency.md#independently-changing-http-prompts-at-777cc09)
+- [Adjacent Q4_K loads](qwen4/concurrency/expert-layout.md#independently-changing-http-prompts-at-777cc09)
   gained 0.30% on changing essays and passed focused solo controls.
-- The [broader scan](qwen4/concurrency.md#combined-four-slot-http-check-at-746376c)
-  split pairs. The [two-bit shortlist](qwen4/concurrency.md#changing-http-essays-at-c423c9f)
+- The [broader scan](qwen4/concurrency/verification-width.md#combined-four-slot-http-check-at-746376c)
+  split pairs. The [two-bit shortlist](qwen4/concurrency/shortlist.md#changing-http-essays-at-c423c9f)
   gained 1.57%, with one essay event discrepancy and a 2.31% loss
-  on additional code. [Conditional selection](qwen4/concurrency.md#conditional-shortlist-at-8fc38e2)
+  on additional code. [Conditional selection](qwen4/concurrency/conditional-shortlist.md#conditional-shortlist-at-8fc38e2)
   restored all 41 wide passes in that group's native replay. Its
-  [changing HTTP comparison](qwen4/concurrency.md#changing-http-essays-at-8fc38e2)
+  [changing HTTP comparison](qwen4/concurrency/conditional-shortlist.md#changing-http-essays-at-8fc38e2)
   split pairs at 221.36 vs 221.03 tok/s.
-- [Intermediate scores and interleaved buckets](qwen4/concurrency.md#test-intermediate-scores-on-the-two-bit-shortlist)
+- [Intermediate scores and interleaved buckets](qwen4/concurrency/shortlist.md#test-intermediate-scores-on-the-two-bit-shortlist)
   gave too little benefit to pursue.
-- [Longer fixed essays](qwen4/concurrency.md#why-the-later-lighthouse-cycles-take-longer)
+- [Longer fixed essays](qwen4/concurrency/late-cycles.md#why-the-later-lighthouse-cycles-take-longer)
   spend 1.14 ms more per late cycle on routed experts. Adjacent groups
   already reuse most repeated weights: omitting the second groups in an
-  [invalid timing control](qwen4/concurrency.md#how-much-do-second-expert-groups-cost)
-  saved only 0.11 ms. [Staggering gate and up addresses](qwen4/concurrency.md#stagger-gate-and-up-weight-addresses)
+  [invalid timing control](qwen4/concurrency/late-cycles.md#how-much-do-second-expert-groups-cost)
+  saved only 0.11 ms. [Staggering gate and up addresses](qwen4/concurrency/late-cycles.md#stagger-gate-and-up-weight-addresses)
   saved 0.069 ms in operator replay. Keep the contiguous weight bank.
-- [Three-round shortlisting with faster routing and exact screening](qwen4/concurrency.md#measure-the-combined-width-costs-at-6f58c51)
+- [Three-round shortlisting with faster routing and exact screening](qwen4/concurrency/late-cycles.md#measure-the-combined-width-costs-at-6f58c51)
   cut twelve-row lighthouse cycles from 38.71 to 35.60 ms. Eight rows
   still won on that essay. Replaying automatic width selection with
   the measured costs gave at most +1.79% there after assumed selection
@@ -159,7 +159,7 @@ affected by the change, especially for shared kernels, memory layout,
 state lifetime or context boundaries. Use the [GPU and build wrappers](../AGENTS.md#engineering-rules)
 and submit the next tier only after reviewing the previous one.
 
-For the first [focused table retry](qwen4/proposals.md#focused-table-confirmation-of-neural-extensions),
+For the first [focused table retry](qwen4/proposals/extensions.md#focused-table-confirmation-of-neural-extensions),
 the three intervals between completion of the four timed native legs
 averaged 26 s, down from 56 s for the earlier 16-request run. HTTP
 averaged 30 s per interval versus 259 s on the earlier 56-request
@@ -170,22 +170,22 @@ experiment time including builds, correctness checks or integration.
 
 ### Retrieval, verification and scheduling changes
 
-`b69babb` includes [early callback delivery](qwen4/latency.md#integrated-streaming-checks-2819403),
-the [two draft network changes](qwen4/proposals.md#eight-row-q8-projections-in-the-draft-network)
+`b69babb` includes [early callback delivery](qwen4/latency/first-token.md#integrated-streaming-checks-2819403),
+the [two draft network changes](qwen4/proposals/draft-network.md#eight-row-q8-projections-in-the-draft-network)
 and three further retrieval improvements. Against `2819403`, measured
 separately on 20 retrieval requests in ABBA order:
 
 | Change | HTTP completion time | Faster in both pairs |
 |---|---:|---:|
-| [Defer sparse MTP setup](qwen4/latency.md#defer-mtp-prompt-projections-beyond-the-dense-attention-window) | −1.63% | 20/20 |
-| [Keep GDN inputs packed](qwen4/latency.md#keep-packed-hc-output-on-layers-without-draft-taps) | −0.21% | 15/20 |
-| [Reuse packed router inputs](qwen4/latency.md#reuse-packed-activations-for-the-router-and-shared-expert) | −1.01% | 20/20 |
+| [Defer sparse MTP setup](qwen4/latency/packed-state.md#defer-mtp-prompt-projections-beyond-the-dense-attention-window) | −1.63% | 20/20 |
+| [Keep GDN inputs packed](qwen4/latency/packed-state.md#keep-packed-hc-output-on-layers-without-draft-taps) | −0.21% | 15/20 |
+| [Reuse packed router inputs](qwen4/latency/packed-state.md#reuse-packed-activations-for-the-router-and-shared-expert) | −1.01% | 20/20 |
 
 All 240 responses reproduced the frozen content, stop and token counts.
 Deferred MTP setup affects completion after the first callback. The
 matched streaming comparison above includes all three changes.
 
-`0738177` adds [overlap of layer zero and PLE reads](qwen4/proposals.md#overlap-solo-verification-with-ple-reads)
+`0738177` adds [overlap of layer zero and PLE reads](qwen4/proposals/switching.md#overlap-solo-verification-with-ple-reads)
 for dense solo verification. Against `2819403`, all 16 fixed code
 and table prompts improved in both HTTP pairs (+0.80% pooled).
 `bef330f` also reserves GDN ring entries by verification span on
@@ -196,80 +196,80 @@ vs 221.15 tok/s with opposite results in the two pairs. All 208
 timed streams completed. At that yield the remaining gap was 3.85%
 of the time per cycle.
 
-The isolated [dense-capacity trial](qwen4/concurrency.md#four-stream-http-at-dense-capacities)
+The isolated [dense-capacity trial](qwen4/concurrency/short-context.md#four-stream-http-at-dense-capacities)
 (`d341fe6` against `bef330f`) skips sparse-attention indexing when
 the configured context cannot reach 2,052 tokens. Essay throughput
 rose from 219.82 to 221.17 tok/s, ahead in both pairs. Additional
 tables lost 0.42%. All 12 checkpoint cases passed in each build.
-The [reverse check](qwen4/concurrency.md#reverse-order-check-of-dense-only-capacities)
+The [reverse check](qwen4/concurrency/short-context.md#reverse-order-check-of-dense-only-capacities)
 at `7b47acc` against `ee52fac` lost 0.48% on essays. Leave it out.
 
-`4c665ee` extends the [BF16 gate/up decoder](qwen4/latency.md#reuse-the-long-gateup-decoder-on-short-expert-tiles)
+`4c665ee` extends the [BF16 gate/up decoder](qwen4/latency/short-kernels.md#reuse-the-long-gateup-decoder-on-short-expert-tiles)
 to short expert tiles. In a warmed comparison against `2819403`,
 the 128 affected requests improved 0.53% to first text and 0.45%
 to completion. All 552 timed responses matched. This comparison
 isolates the decoder change. The combined timings are above.
 
-`4b7df7d` adds [padded FP16 value transposes](qwen4/latency.md#retrieval-with-padding)
+`4b7df7d` adds [padded FP16 value transposes](qwen4/latency/attention.md#retrieval-with-padding)
 for dense attention. Retrieval completion fell 0.73% against `187e2b8`,
 with 18 of 20 requests faster in both pairs and all 80 replies matching.
 
-`9e0fdba` uses the [decode wave reduction in the short GDN scan](qwen4/latency.md#short-fp32-gdn-scan).
+`9e0fdba` uses the [decode wave reduction in the short GDN scan](qwen4/latency/short-kernels.md#short-fp32-gdn-scan).
 Against `2819403`, the 73 affected requests improved 1.36% to first
 text and 0.86% to completion. All 552 measured streams matched.
 
-`42448f6` skips [unused predictor updates at the end of generation](qwen4/proposals.md#skip-unused-predictor-fills-at-a-verified-stop).
+`42448f6` skips [unused predictor updates at the end of generation](qwen4/proposals/recent-tokens.md#skip-unused-predictor-fills-at-a-verified-stop).
 Against `b69babb`, warmed decode time fell 2.11% and completion
 time fell 0.27% on 67 one-pass answers. All 268 responses and
 per-request proposal counts matched.
 
-`cac46ef` extends [short Q8 projections to 2,048 input channels](qwen4/latency.md#warmed-streaming-with-2048-input-channels).
+`cac46ef` extends [short Q8 projections to 2,048 input channels](qwen4/latency/short-kernels.md#warmed-streaming-with-2048-input-channels).
 Against `187e2b8`, the 73 affected prompts improved 1.77% to first
 text and 1.32% to completion. All 552 measured streams matched.
 
-`15f2974` adds [recent token IDs to sequential MTP fallback](qwen4/proposals.md#warmed-http-comparison-of-recent-ids).
+`15f2974` adds [recent token IDs to sequential MTP fallback](qwen4/proposals/recent-tokens.md#warmed-http-comparison-of-recent-ids).
 Against `0738177`, the original 50 improved from 110.57 to 111.01
 tok/s, saving 52 verification passes per leg. Coding improved
 0.37% and tables were flat. All 224 timed replies matched.
 
-`ee52fac` shares [packed HC inputs across FFN projections](qwen4/latency.md#one-packed-input-for-all-ffn-projections)
+`ee52fac` shares [packed HC inputs across FFN projections](qwen4/latency/matched-streams.md#one-packed-input-for-all-ffn-projections)
 from 1,024 rows on compatible layers. Against `2095fea`, warmed
 retrieval completion fell 0.39% with 14 of 20 prompts faster in
 both pairs. All 80 timed replies matched.
 
-`8c5f4a2` requires [0.9 joint confidence for the third compact MTP step](qwen4/proposals.md#warmed-http-comparison-of-third-step-confidence)
+`8c5f4a2` requires [0.9 joint confidence for the third compact MTP step](qwen4/proposals/confidence.md#warmed-http-comparison-of-third-step-confidence)
 in dense adaptive fallback. The isolated comparison against `15f2974`
 improved the original 50 from 111.10 to 111.56 tok/s. Coding lost
 0.06% and tables were flat. All 224 timed responses matched, as did
 the standalone, paired, explicit-floor and sparse controls.
 
-`f15bd14` adds [six-bit DFlash2 FFNs](qwen4/proposals.md#six-bit-weights-for-the-dflash2-feed-forward-layers).
+`f15bd14` adds [six-bit DFlash2 FFNs](qwen4/proposals/six-bit.md#six-bit-weights-for-the-dflash2-feed-forward-layers).
 Only draft precision changes. At `93561b5` all 200 frozen answers,
 stops and token counts matched. Warming both builds on the 138 shared
 answers before timing gave 0.14% faster streamed completion than
 `ee52fac`. The fixed-work results above include the third-step change.
 
-`ee9a762` restricts the [full integer encoder dot](qwen4/latency.md#reverse-order-retrieval-with-full-ring-encoding)
+`ee9a762` restricts the [full integer encoder dot](qwen4/latency/draft-encoder.md#reverse-order-retrieval-with-full-ring-encoding)
 to complete batches on full-ring refreshes. Retrieval completion
 improved 0.23% in the reverse comparison against `8c5f4a2`.
 
-`e99f041` adds [strict numeric forecasting](qwen4/proposals.md#strict-forecasts-with-six-bit-drafting-over-http)
-and [formatted numbers](qwen4/proposals.md#warmed-http-results-for-grouped-integers-and-rounded-decimals)
+`e99f041` adds [strict numeric forecasting](qwen4/proposals/numeric-rows.md#strict-forecasts-with-six-bit-drafting-over-http)
+and [formatted numbers](qwen4/proposals/formatted-numbers.md#warmed-http-results-for-grouped-integers-and-rounded-decimals)
 to adaptive seven-token drafting. Each stage improved the five original
 tables in both warmed pairs. The formatted build reached 112.45 tok/s
 on the original 50 before combining with the encoder and third-step
-policy. `88933ff` extends [forecasts across a newline](qwen4/proposals.md#warmed-http-results-for-forecasts-across-a-newline).
+policy. `88933ff` extends [forecasts across a newline](qwen4/proposals/formatted-numbers.md#warmed-http-results-for-forecasts-across-a-newline).
 The five original tables improved 198.77→200.24 tok/s in the isolated
 HTTP comparison. Both pairs improved on tables; the original 50 split
 by pair.
 
-`96b9a24` integrates [wider verification](qwen4/proposals.md#integrated-wider-verification)
-and [full-vocabulary fallback](qwen4/proposals.md#http-confirmation-of-full-fallback-with-wider-forecasts).
+`96b9a24` integrates [wider verification](qwen4/proposals/wide-verification.md#integrated-wider-verification)
+and [full-vocabulary fallback](qwen4/proposals/inactive-ranges.md#http-confirmation-of-full-fallback-with-wider-forecasts).
 For a seven-token neural draft with joint confidence of at least 0.9,
 the engine checks whether the final three tokens agree with a numeric
-forecast. A match lets it verify [four or eight more](qwen4/proposals.md#focused-table-confirmation-of-neural-extensions)
+forecast. A match lets it verify [four or eight more](qwen4/proposals/extensions.md#focused-table-confirmation-of-neural-extensions)
 in the same pass. If the forecast cannot extend the draft, it checks
-for a [repeated fragment](qwen4/proposals.md#repeated-fragments-with-automatic-fallback).
+for a [repeated fragment](qwen4/proposals/extensions.md#repeated-fragments-with-automatic-fallback).
 Every proposed token still requires greedy target verification. The
 larger statistics arrays require rebuilding clients with matching
 headers and libraries.

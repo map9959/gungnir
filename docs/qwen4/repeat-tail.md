@@ -12,7 +12,7 @@ fragments, where copying digits can displace a better forecast.
 On the older Q8 replay an exploratory version saved five passes
 on the five original code replies and one on three additional
 replies. Four of the six pass savings were on the CSV parser.
-The [six-bit trial](proposals.md#extend-a-repeated-fragment-after-a-confident-neural-draft)
+The [six-bit trial](proposals/extensions.md#extend-a-repeated-fragment-after-a-confident-neural-draft)
 confirmed the gain in native and HTTP comparisons. The
-[combined build](comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
+[combined build](comparison/integrated.md#combined-forecast-and-fallback-checks-at-bc68b54)
 also passed the wider rollback, cancellation and reuse checks.

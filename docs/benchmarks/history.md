@@ -42,7 +42,7 @@ and prefill ranges overlapped.
 
 The subsequent [50-prompt run](../history/34-43-serving/phase43.md#fresh-comparison-with-loom-030)
 reached 109.29 vs 107.33 tokens/s. At that point, Gungnir trailed on
-code and tables. Later [combined forecast and fallback measurements](../qwen4/comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
+code and tables. Later [combined forecast and fallback measurements](../qwen4/comparison/integrated.md#combined-forecast-and-fallback-checks-at-bc68b54)
 use the same original 50 prompts plus six additional prompts.
 
 ## Single-stream comparisons with llama.cpp
@@ -120,7 +120,7 @@ completed 48/48 sustained requests.
 | Qwen4 | Gungnir M4 MQ4 | 66.0 | 87.2 | 118.9 | 168.7 | 215.1 | 448 / 462 | 215.7 |
 
 See [server and client settings](../architecture/continuous-batching.md#reproducing-the-burst-comparison)
-for the burst workload. The [four-stream essay test](../qwen4/concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
+for the burst workload. The [four-stream essay test](../qwen4/concurrency/overlap.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54)
 measures overlapping decode on longer outputs.
 
 ## Earlier Qwen4 investigations

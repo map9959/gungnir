@@ -1,0 +1,187 @@
+# Draft cache and short prompt projections
+
+[Qwen4 history](../README.md) · [Qwen4 time to first text](../latency.md)
+
+## Avoid overwritten DFlash2 ring entries
+
+The 3,235-row profile for the [prefill investigation](../../history/34-43-serving/phase43.md#gung-570-cold-retrieval-prefill)
+included 2,222 wide Q8 dispatches for 202 full draft groups, totaling
+28.46 ms and 2.89 raw GB of fetches. The draft encoder projects 16
+rows at a time, with one input and ten KV projections per group.
+Only the last 2,048 prompt entries can survive in its circular buffer.
+Test skipping complete groups overwritten before first use. At 5,436
+rows this should remove 211 of 340 groups, about 30 ms extrapolating
+from the shorter trace. A reusable checkpoint must retain its own
+full window, even if the current request needs only a suffix. Keep
+absolute rotary positions and the original batch sizes for retained
+rows. Leave target KV, GDN state and all generation work unchanged.
+
+For a cold 5,436-token request the first chunk has 4,096 rows with
+1,340 more to come. Keep its last 720 rows (708 live, rounded up to
+45 full groups), then all 84 groups of the second chunk. When saving a
+reusable first chunk, keep 128 groups there instead: a subsequent hit
+may supply a shorter suffix. With 2,048 or more rows still to come,
+the existing code already skips that entire chunk and marks the
+checkpoint unwarmed.
+
+The CPU `qwen4-depth` test passed group alignment, short final
+group, full overwrite and checkpoint retention checks. A separate
+CPU simulation wrote absolute row indices modulo 2,048 for all
+prompt lengths 1–8,191, with and without checkpointing, at chunk
+limits 64, 65, 255, 256, 1,009, 2,047, 2,048, 2,049, 2,064, 3,071,
+4,095 and 4,096. All 242,267 final and saved windows contained every
+live index in its original slot. This does not check GPU arithmetic.
+
+The full-model
+`gungnir-prefix-check` probe saves a 6,143-token request and retries
+with 4,097 tokens. Compare the first verification pass's draft and
+acceptance counts to a cold request as well as the verified IDs.
+
+`3501671` passed the checkpoint probe, 43/43 CTests and all 716
+frozen oracle tokens with zero top-k KL and maximum absolute error.
+All 24 finite logit rows and 384 continuation IDs matched the
+[prior boundary fixtures](../../history/34-43-serving/phase43.md#gung-570-cold-retrieval-prefill).
+`eval_last_logits` without a session bypasses draft warmup, so its wall
+time cannot measure this change. In the 5,436-row baseline trace,
+2,816 wide Q8 draft kernels took 34.55 ms in the first chunk; 924
+took 11.45 ms in the remainder. Their raw fetch counts were 3.66
+and 1.20 GB respectively.
+
+**Keep the draft window change.** Repeat the [cold retrieval
+comparison](../../history/34-43-serving/phase43.md#paired-timings) against `ec14d85`. Start
+one server per leg with 8,192 context and no prefix caching.
+All 80 answers, stop reasons and usage counts matched the frozen
+responses. Each leg used 35 decode cycles and allocated 24.97 GiB.
+
+| HTTP seconds | A1 | B1 | B2 | A2 | Mean change |
+|---|---:|---:|---:|---:|---:|
+| 2,134–2,136 | 3.811 | 3.707 | 3.699 | 3.702 | −1.42% |
+| 3,234–3,236 | 5.314 | 5.220 | 5.220 | 5.287 | −1.52% |
+| 4,334–4,336 | 7.209 | 7.055 | 7.052 | 7.183 | −1.98% |
+| 5,434–5,436 | 9.161 | 8.936 | 8.918 | 9.127 | −2.37% |
+| All 20 | 25.495 | 24.918 | 24.890 | 25.299 | −1.94% |
+
+Mean summed HTTP time fell from 25.397 to 24.904 seconds.
+Internal prefill fell from 24.273 to 23.799 seconds. Eighteen
+prompts were faster in both pairs. The shortest group's improvement
+was concentrated in A1/B1. These are complete retrieval responses,
+separate from time to first text on the full streaming subset.
+
+## Packed projections for the second chunk
+
+At 5,436 tokens the baseline trace and `FETCH_SIZE` collection
+matched 11,752 dispatches by ID, name and grid. The 4,096-row chunk
+spent 129.28 ms on the 40 packed wide input projections and 100.42 ms
+on 38 fused routed HC updates. The 1,340-row remainder spent 55.25 ms
+on wide inputs, 38.31 ms in 80 HC combines, 12.15 ms combining expert
+outputs and 49.91 ms in HC projections and gates. Try the packed path
+from 1,024 rows, preserving the exact chunk split. A 15% saving across
+these four groups would recover 23 ms per affected request. Use the
+consumed QKV rows past the block output for expanded GDN weights
+when the Z allocation alone would be too small.
+
+The trial passed 43/43 CTests, 716/716 frozen IDs with zero top-k KL
+and maximum absolute error, and paired spans at 1,024, 2,048 and
+3,840 total rows with and without MTP. Compare to `ec14d85` with and
+without DFlash2 on 1,023, 1,024, 1,025, 1,338, 1,339, 1,340, 1,536,
+2,047, 2,048, 5,119, 5,120, 5,436 and 6,143 tokens. All 26 complete
+logit rows matched exactly and were finite. All 416 continuation
+IDs matched. No chunk boundary, expert tile or persistent weight changed.
+
+**Keep packed prefill from 1,024 rows.** Repeat the retrieval test
+against `3501671`. Only the five longest prompts had a chunk in the
+new range. Each was faster in both comparisons by 26–36 ms.
+
+| HTTP seconds | A1 | B1 | B2 | A2 | Mean change |
+|---|---:|---:|---:|---:|---:|
+| 5,434–5,436 | 8.914 | 8.756 | 8.766 | 8.920 | −1.75% |
+| All 20 | 24.882 | 24.728 | 24.729 | 24.879 | −0.61% |
+
+Across all 20, internal prefill fell from 23.785 to 23.630 seconds.
+All 80 responses matched. Each leg again had 35 cycles and 24.97 GiB
+allocated. The 4,334–4,336 group still uses the original 238–240-row
+remainder path.
+
+## Short expert tiles
+
+At 53 input tokens the baseline kernel trace and `FETCH_SIZE` collection
+matched all 1,496 dispatches. Routed gate/up and down took 38.13 ms
+and fetched 6.78 raw GB. Just 424 assignments were spread across up
+to 256 experts. Try 32-row tiles throughout the grid at up to 256
+tokens. This reduces the per-wave accumulator count from eight fragments
+to two and the activation prefetch from four vectors to one. It can
+also cause another tile to read the same expert.
+
+**Reject.** Compare against `ec14d85` under the benchmark lock using
+synthetic shelf records, 8,192 context and DFlash2. Check full logits
+and 16-token continuations at 26 lengths from 5 to 512 before timing
+three more passes of one-token generation per leg. All rows and IDs
+matched, including three unchanged controls. The trial passed 43/43
+CTests and the 300-token oracle with zero top-k KL and maximum error.
+Mean warm prefill across the 23 affected lengths rose from 96.00 to
+97.20 ms (+1.25%). All 23 means regressed, including 78.65 to 79.34 ms
+at 53 and 140.80 to 143.45 ms at 240.
+
+## Short Q8 projections
+
+In the same 53-row trace, 80 HC down projections (260 × 8,192) took
+8.59 ms and 40 block outputs (2,048 × 4,096) took 4.65 ms. Each
+wave synchronized twice and staged weights through LDS per K32.
+Exchange the two decoded Q8 halves directly between lanes 16 apart
+and unroll four steps. Retain the original K16 order, BF16 rounding
+and FP32 accumulator. A 30% saving here would recover about 4 ms.
+
+The isolated build based on `3501671` passed 43/43 CTests and the
+300-token oracle with zero top-k KL and maximum error. Repeat the
+same shelf-record comparison against `ec14d85`. All 26 full logit
+rows were finite and identical, as were all 416 continuation IDs.
+All 33 warm samples across the 11 affected lengths improved in both
+pairs. Mean prefill fell from 69.39 to 65.98 ms (−4.91%).
+
+| Prompt rows | Baseline ms | Register exchange ms |
+|---|---:|---:|
+| 5 | 45.56 | 42.87 |
+| 16 | 57.65 | 54.78 |
+| 17 | 58.61 | 56.12 |
+| 32 | 68.25 | 65.21 |
+| 53 | 78.78 | 74.87 |
+| 64 | 83.14 | 78.44 |
+| 65 (unchanged) | 92.63 | 92.55 |
+
+## Matched streaming comparison
+
+`ed4ef8c` combines the three prefill improvements above. It passed
+43/43 CTests, the prefix replay, paired prefill with and without MTP
+and 716/716 frozen tokens with zero top-k KL and maximum error.
+The 26 short and 26 packed-boundary logit rows were finite and
+matched their controls, as did all 832 continuation IDs.
+
+Repeat the [streaming comparison](../../history/34-43-serving/phase43.md#where-identical-answers-take-longer)
+on the same gfx1151 with ROCm Clang 22 Release. Keep the original
+model, 8,192 context, no prefix caching, thinking off, greedy
+decoding and the same Loom 0.3.0 preset and 29,184 MiB budget.
+All 552 streams reproduced the frozen content, natural stop and
+usage, with 2,872 completion tokens per leg. Times below are summed
+seconds from the HTTP call, averaged over the two runs per engine.
+
+| Input tokens | n | First text G / L | Complete G / L | G first-text wins by mean / in both pairs |
+|---|---:|---:|---:|---:|
+| Up to 64 | 73 | 5.769 / 5.742 | 9.410 / 9.113 | 20 / 9 |
+| 65–2,047 | 45 | 5.441 / 4.779 | 16.311 / 14.901 | 0 / 0 |
+| 2,134–2,136 | 5 | 3.487 / 3.325 | 3.748 / 3.522 | 0 / 0 |
+| 3,234–3,236 | 5 | 5.048 / 4.661 | 5.287 / 4.882 | 0 / 0 |
+| 4,334–4,336 | 5 | 6.875 / 6.394 | 7.115 / 6.642 | 0 / 0 |
+| 5,434–5,436 | 5 | 8.510 / 7.827 | 8.833 / 8.120 | 0 / 0 |
+| Total | 138 | 35.131 / 32.729 | 50.705 / 47.180 | 20 / 9 |
+
+First text took 35.228, 32.731, 32.727 and 35.034 seconds in
+G/L/L/G order. Both pairs missed parity. Compared with the previous
+panel, Gungnir saved 0.776 s to first text; use the individual
+ABBA trials above to attribute changes. Retrieval accounts for
+1.713 s of the remaining 2.402 s first-text deficit. Gungnir
+finished first on 14 prompts by mean time. This subset excludes
+the 62 prompts with different answers.
+
+---
+
+[All chapters](../latency.md) · [Next: Merged prefill and medium prompts](merged-prefill.md)

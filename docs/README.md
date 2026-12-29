@@ -19,11 +19,11 @@ The links below go directly to the measurements and test protocols.
 
 | Topic | Measurements and methods |
 | :--- | :--- |
-| Single-stream decode | [Original 50 prompts, coding and tables](qwen4/comparison.md#fixed-work-in-gllg-order-at-bc68b54) · [Warmed coding](qwen4/comparison.md#warm-coding-in-both-orders-at-bc68b54) |
-| Latency | [First text and streaming completion](qwen4/latency.md#streaming-in-both-orders-at-bc68b54) · [Non-streaming completion](qwen4/comparison.md#non-streaming-completion-in-both-orders-at-bc68b54) |
-| Four simultaneous requests | [Changing essays and structured prompts](qwen4/concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54) |
+| Single-stream decode | [Original 50 prompts, coding and tables](qwen4/comparison/integrated.md#fixed-work-in-gllg-order-at-bc68b54) · [Warmed coding](qwen4/comparison/integrated.md#warm-coding-in-both-orders-at-bc68b54) |
+| Latency | [First text and streaming completion](qwen4/latency/matched-streams.md#streaming-in-both-orders-at-bc68b54) · [Non-streaming completion](qwen4/comparison/integrated.md#non-streaming-completion-in-both-orders-at-bc68b54) |
+| Four simultaneous requests | [Changing essays and structured prompts](qwen4/concurrency/overlap.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54) |
 | Answer quality | [200-prompt protocol](history/34-43-serving/phase41.md#frozen-evaluation-protocol) · [Grading and results](history/34-43-serving/phase41.md#natural-answers-gung-563) · [Thinking enabled](history/34-43-serving/phase41.md#thinking-trial) |
-| Numerical correctness | [Internal regression tests](qwen4/comparison.md#combined-forecast-and-fallback-checks-at-bc68b54) · [Independent FP32 discrepancies](history/34-43-serving/phase40.md) |
+| Numerical correctness | [Internal regression tests](qwen4/comparison/integrated.md#combined-forecast-and-fallback-checks-at-bc68b54) · [Independent FP32 discrepancies](history/34-43-serving/phase40.md) |
 | Speculative decoding | [DFlash2 proposals and fallback](qwen4/proposals.md) · [Repeated fragments](qwen4/repeat-tail.md) |
 
 ## Reproduce an earlier result

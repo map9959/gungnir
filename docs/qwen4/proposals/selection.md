@@ -1,0 +1,272 @@
+# Proposal reuse, filtering and natural stops
+
+[Qwen4 history](../README.md) · [DFlash2 proposals and MTP fallback](../proposals.md)
+
+## Reusing DFlash2 predictions after a rejection (GUNG-559, GUNG-560)
+
+**Reject this approach on the archived traces.** A rejected proposal
+sometimes has the verified replacement among its 16 candidates.
+The selector can then recompute the next three choices using that
+replacement, without another draft network pass. Even when those
+choices are accurate, spending a four-row verification on them can
+displace a more productive eight-row pass.
+
+## CPU replay
+
+Use the [all-position histories](../../history/27-33-drafting/phase28.md#method), the assisted
+selector and [historical cycle costs](../../history/34-43-serving/phase41.md#verification-cost-gung-564).
+At a rejection at mask `r` (one-based), require `r + 3` to fit the
+available mask limit and locate the corrected anchor in mask `r`.
+Starting with its index, select each of the next three candidates by
+`unary + delta[predecessor]`, breaking ties by smaller ID. Use the
+product of their three top-16 softmax probabilities for admission.
+Only the corrected anchor is known at admission. Score subsequent IDs
+against the reference after this decision.
+
+On admission, verify all three proposals, advance by one plus the
+accepted prefix, then resume normal drafting. Never chain two reused
+blocks. Charge 25.645 ms less 3.75 ms per reused block, approximating
+the [table drafting interval](../../history/34-43-serving/phase43.md#http-decision) of 3.54 s
+across 944 passes. Charge nothing for storing or reranking the
+candidates. Exclude MTP fallback as in the original cost replay.
+
+| Minimum probability | First six: modeled tok/s change | Last four: reused blocks | Accepted proposals | Total passes | Modeled tok/s change |
+|---:|---:|---:|---:|---:|---:|
+| Control | — | 0 | — | 650 | — |
+| 0 | −3.57% | 198 | 211 | 713 | −5.01% |
+| 0.25 | −1.45% | 108 | 172 | 696 | −3.68% |
+| 0.50 | −0.32% | 46 | 100 | 673 | −1.72% |
+| 0.75 | −0.34% | 20 | 47 | 659 | −0.48% |
+| 0.90 | −0.19% | 9 | 20 | 655 | −0.41% |
+| 0.95 | −0.18% | 5 | 11 | 652 | −0.14% |
+| 0.99 | −0.17% | 0 | 0 | 650 | 0% |
+
+The best break-even saving among rules that actually reused a block
+on the last four prompts was 7.85 ms per reuse (threshold 0.75).
+These are C++ CSV, tournament, Python calendar and book exchange
+histories. The estimates do not establish live code or table throughput.
+
+## Confidence before the MTP vote
+
+The [sensor trace](../../history/34-43-serving/phase43.md#profile-a-sustained-wide-request) spent
+0.353 ms per pass in the 27 dispatches immediately before selector
+execution, including the MTP vote. Replay the same histories using
+the unassisted first mask when its top-16 probability exceeds a
+threshold. Otherwise average both logits as usual. Recompute every
+following mask from the resulting predecessor and advance by the
+accepted prefix plus one. Deduct 0.345 ms per omitted vote and charge
+0.040 ms per pass for a preliminary decision and readback. Keep KV
+updates in both cases. These are estimates, excluding MTP fallback.
+
+| Threshold | First six: change | Last four: votes skipped | Last four: passes | Last four: change |
+|---|---:|---:|---:|---:|
+| Always assist | — | 0 | 650 | — |
+| 0.99 | +0.08% | 161 | 650 | +0.18% |
+| 0.95 | +0.20% | 239 | 649 | +0.42% |
+| 0.90 | +0.06% | 285 | 649 | +0.49% |
+| 0.80 | −0.02% | 345 | 649 | +0.58% |
+| 0.50 | −1.21% | 516 | 659 | −0.49% |
+| Never assist | −3.74% | 672 | 674 | −1.66% |
+
+In the last row the simulation still charges the preliminary check
+and skips it only for the voting count at depth zero. The best
+threshold on the first six changed two decisions on the last four.
+The limited potential gain depends on an unmeasured extra host
+synchronization. Keep assistance enabled on the existing dense path.
+
+## Size the draft filter to the recent vocabulary
+
+The [adaptive filter](../../history/34-43-serving/phase43.md#adaptive-dflash2-draft-filter)
+still reads 82 MB per covered pass. In the archived native ID streams,
+six of eight table requests have at least 370 positions with all 32
+recent IDs below 16,384. A 16,384-ID prefix can save another 68 MB or
+0.31 ms per such pass. Test rounding the highest recent ordinary ID up
+to a whole 2,048-ID partition with a floor of 16,384. Keep the original
+full-vocabulary fallback on exclusions and retain all control IDs.
+
+In native ABBA on the [16 alternating prompts](../../history/34-43-serving/phase43.md#native-screen),
+this raised total code passes from 2,388 to 2,436 and table passes from
+1,388 to 1,400. Pooled rates changed from 133.34 to 132.82 and 198.45
+to 200.10 tok/s respectively. Reject this general rule. Test requiring
+64 consecutive covered outputs before using a fixed 16,384-ID prefix.
+Seven table streams had such runs, while none of the eight code streams
+did. All other requests retain the baseline filter.
+
+The 64-token rule passed 43/43 CTests and the 300-token oracle with
+zero top-k KL and maximum error. All 8,192 native IDs per leg matched.
+Compare the same 16 prompts in ABBA order against `ec14d85`.
+
+| Native tok/s | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Code | 135.295 | 135.357 | 134.875 | 135.285 |
+| Tables | 200.036 | 201.414 | 201.024 | 200.095 |
+| Both | 161.416 | 161.907 | 161.436 | 161.428 |
+
+The number of verification passes was identical on every prompt
+across all four legs. Total draft intervals fell from 13.37 to 13.12
+seconds. The table gain was 0.58%; code varied by −0.13%.
+
+### HTTP comparison
+
+**Keep the 64-token rule for its table improvement.** Repeat the
+[fixed-work HTTP comparison](../../history/34-43-serving/phase43.md#http-decision) against
+`ec14d85`. All 224 requests passed, with identical content deltas,
+512 outputs each and no major decode faults. Original tables needed
+472 passes per leg and additions 222. Summed draft time across the
+two legs fell from 3.548 to 3.425 seconds on original tables and
+1.680 to 1.554 seconds on the additions. Seven of eight table prompts
+improved in both pairs. The remaining prompt lacked a 64-token run
+in the native sample.
+
+| HTTP tok/s | A1 | B1 | B2 | A2 | Pooled A / B |
+|---|---:|---:|---:|---:|---:|
+| Original tables | 188.47 | 189.46 | 189.69 | 188.72 | 188.60 / 189.58 |
+| Additional tables | 222.21 | 224.21 | 223.68 | 222.28 | 222.25 / 223.94 |
+| Original code | 129.51 | 128.72 | 129.41 | 129.42 | 129.47 / 129.07 |
+| Additional code | 146.50 | 146.41 | 145.66 | 146.46 | 146.48 / 146.04 |
+| Original 50 | 106.33 | 109.04 | 109.20 | 109.21 | 107.75 / 109.12 |
+| All 56 | 111.07 | 113.72 | 113.84 | 113.86 | 112.45 / 113.78 |
+
+Code took 801 and 394 passes per leg on the two groups. The small
+regression (about 0.3%) includes 110 ms more verification in B1 than
+A1 on original code and 55 ms more in B2 than A2 on the additions.
+In the remaining 40 prompts, verification alone took 180.71 s on
+A1 versus 174.47, 174.20 and 174.08 s on the following legs. The
+overall change reversed between pairs. Do not attribute the pooled
+panel gain to the smaller filter. Both code and tables remain below
+the [matched Loom rates](../../history/34-43-serving/phase43.md#fresh-comparison-with-loom-030).
+
+## MTP cache updates during assisted decoding
+
+In the [512-token sensor trace](../../history/34-43-serving/phase43.md#profile-a-sustained-wide-request)
+the Q5_K HC down, embedding/hidden projection and KV pair in the MTP
+update took 119, 98 and 60 µs per pass. Raw fetch was 0.80, 3.01 and
+0.75 MB. Most launches have only one 16-row tile, and each wave loads
+a Q5_K header eight times. Load one 256-element block at a time,
+decode its eight groups in registers and preserve the 16-wide WMMA
+accumulation order. Saving half the interval would recover about
+0.14 ms per assisted pass without skipping a vote.
+
+Test this change alone against `e2fc372` in the same native ABBA.
+All 43 CTests and the 300-token oracle passed with zero top-k KL
+and maximum error. Each leg matched the 8,192 saved IDs. The
+priority queue request used 189 passes in A2 versus 190 in all
+other legs. All remaining pass counts matched.
+
+| Native | A1 | B1 | B2 | A2 | Pooled change |
+|---|---:|---:|---:|---:|---:|
+| Code tok/s | 134.88 | 136.05 | 135.69 | 135.07 | +0.66% |
+| Tables tok/s | 199.81 | 201.34 | 201.07 | 199.95 | +0.66% |
+| All 16 tok/s | 161.05 | 162.37 | 162.03 | 161.23 | +0.66% |
+| Draft ms | 6,683 | 6,458 | 6,448 | 6,694 | −3.52% |
+
+The integration shares the fragment exchange and output handling
+with the [Q8 path](../latency/short-prefill.md#short-q8-projections). Check
+both against the original 64×64 WMMA reference at 1, 16, 17, 53
+and 64 input rows and 260 output channels, including a partial
+16-channel tile.
+
+## Stop proposals on natural answers
+
+In the first Gungnir leg of the [matched natural panel](../../history/34-43-serving/phase43.md#final-natural-answer-comparison),
+42 one-pass answers had two to four output IDs including the stop,
+with at least as many accepted proposals as output IDs. Twenty of
+these used seven proposals, costing 32–37 ms after prefill. The
+target row preceding a proposed stop already predicts the stop or
+its correction. Try verifying through that preceding row only when
+this gives one to four rows. Leave the expensive five- to seven-row
+shapes alone. At 6 ms saved per occurrence these 42 answers alone
+could save 0.25 s. Keep exact target verification and all fixed-length
+requests that ignore stops unchanged.
+
+**Keep the shorter verification.** In adaptive depth-seven generation
+with natural stopping, a stop at proposal 1–4 ends the input tile
+just before that proposal. The target still chooses the emitted ID.
+If an earlier proposal fails, publish the usual correction instead.
+If the stop itself is wrong, the bonus prediction supplies the next
+anchor. The CPU test covers all 64 combinations of depth and first
+stop offset from zero through seven.
+
+Compare against `0325986` on gfx1151, ROCm Clang 22 Release, the
+original model and drafter, FP16 KV, 8,192 context, automatic
+drafting, no cache keys and thinking off. The candidate passed
+43/43 CTests and the 300-token oracle with zero top-k KL and maximum
+error. All 800 non-streaming replies reproduced Gungnir's frozen
+content, natural stop and usage (87,513 prompt and 8,282 output
+tokens per leg). Each request took the same number of verification
+passes across the four legs, 2,456 per panel.
+
+| Complete HTTP seconds | n | A1 | B1 | B2 | A2 | B faster in both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| Fewer proposals | 139 | 50.050 | 48.768 | 48.768 | 49.895 | 137 |
+| Unchanged proposal count | 61 | 52.446 | 51.923 | 51.913 | 51.972 | 47 |
+| Total | 200 | 102.496 | 100.691 | 100.681 | 101.866 | 184 |
+
+Summed time fell 102.181→100.686 s (−1.46%). The 139 affected
+requests used 4,235→3,647 proposals and saved 1.204 s on average
+per panel, with 1.182 s less in verification. Avoid attributing
+the remaining 0.291 s on unchanged requests to trimming. The 138
+answers shared with Loom took 50.319→49.418 s. Both arms here used
+Gungnir. See the [separate Loom comparison](../comparison/early-prefill.md#cold-chunk-merge-and-natural-stops-73fea66)
+for the integrated result.
+
+## Compact Q6_K rescoring after vocabulary filtering
+
+The [sensor trace](../../history/34-43-serving/phase43.md#profile-a-sustained-wide-request)
+spent 0.117 ms and 13.84 raw MB per pass on the 14,336-row gather.
+Even after narrowing the draft filter, the gather still maps inactive
+partitions to row zero. Try gathering only the active prefix and a
+final 32-row tile per mask containing the control partition. This
+leaves 5,600 rows at 98,304 IDs and 1,120 at 16,384. Restore scores
+to their original slots before the top-16 merge.
+
+The trial on `f692274` passed 43/43 CTests, including synthetic
+gather and restore checks, and 300/300 oracle tokens with zero
+top-k KL and maximum error. Repeat the [native comparison](../../history/34-43-serving/phase43.md#native-screen)
+against `0325986`. At 4,096 context the later cold chunk merge is
+inactive. All 8,192 IDs per leg matched. Every leg took 1,195 code
+passes and 694 table passes, including 353 and 498 depth-seven
+blocks. B1 used one more DFlash2 block on the priority queue request.
+
+| Native | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Code tok/s | 135.985 | 135.652 | 135.927 | 135.900 |
+| Tables tok/s | 202.415 | 202.372 | 202.514 | 202.304 |
+| All 16 tok/s | 162.679 | 162.427 | 162.670 | 162.583 |
+| Draft ms | 6,316 | 6,267 | 6,268 | 6,322 |
+
+**Reject the compact gather.** Drafting saved 51.6 ms per panel
+on average, about 31 µs per DFlash2 block. End-to-end differences
+reversed between pairs on both workloads. Pooled throughput changed
+by −0.11% on code and +0.04% on tables (−0.05% combined).
+
+## Voting with the previous block
+
+Instead of bypassing the next draft, use a previous shortlist to
+break close decisions in the new block. In the [assisted replay](../../history/34-43-serving/phase41.md#verification-cost-gung-564),
+align overlapping masks by absolute position. When the current
+predecessor (verified anchor or current pick) appears on the earlier
+shortlist, use its index to recompute the earlier mask's scores.
+This also works when the anchor corrected a rejected proposal.
+Use only the immediate preceding block; advance each policy
+independently. No MTP fallback or extra cost for the vote.
+
+On the first six histories, test averaging the distributions with
+weights ⅛, ¼ or ½ on the older vote, adding its probability times
+a coefficient to each logit, or adding that coefficient just to its
+winner. Use coefficients −½, −¼, ⅛, ¼, ½ and 1. Limit changes to
+one, three or all overlapping masks and compare preserving the
+original peak confidence with recomputing it after adjustment.
+
+The best training rate rose 0.28% (1,243→1,239 passes) by adding
+0.5 to the old winner's logit wherever available and retaining the
+current peak confidence from before the adjustment. On the last
+four histories this rule changed 22 verified proposal sequences.
+At those visited anchors and selected depths it gained 10 prefix
+hits but displaced 14. Passes rose 650→652 with 128 wide in each
+walk. Modeled rates changed −0.85%, +0.12%, +0.05% and −0.46%
+respectively (−0.30% pooled). **Reject the extra vote.**
+
+---
+
+[All chapters](../proposals.md) · [Next: Numeric forecasts from completed rows](numeric-rows.md)

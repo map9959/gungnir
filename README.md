@@ -134,7 +134,7 @@ for predictable four-stream workloads.
 
 ## Qwen4 benchmarks
 
-The [integrated build](docs/qwen4/comparison.md#combined-forecast-and-fallback-checks-at-bc68b54)
+The [integrated build](docs/qwen4/comparison/integrated.md#combined-forecast-and-fallback-checks-at-bc68b54)
 (`bc68b54`) and Loom 0.3.0 ran on the same Radeon 8060S at 100 W PPT
 with the same `Qwen4-35B-A3B-UD-Q4_K_XL` target shards, greedy decoding
 and thinking off. The results below separate fixed-length generation,
@@ -154,8 +154,8 @@ first. Rates pool tokens and elapsed decode time across four runs per
 engine, with both starting orders. Gungnir was **7.16% faster** on the
 original 50. Coding was close: Gungnir won three of four mixed pairs and
 all four warmed pairs. The engines could generate different text.
-See the [fixed-work comparison](docs/qwen4/comparison.md#fixed-work-in-gllg-order-at-bc68b54)
-and [warmed coding runs](docs/qwen4/comparison.md#warm-coding-in-both-orders-at-bc68b54).
+See the [fixed-work comparison](docs/qwen4/comparison/integrated.md#fixed-work-in-gllg-order-at-bc68b54)
+and [warmed coding runs](docs/qwen4/comparison/integrated.md#warm-coding-in-both-orders-at-bc68b54).
 
 ### Answer quality and latency
 
@@ -179,8 +179,8 @@ Lower is better.
 
 Gungnir finished sooner overall in every pair. On the 33 identical C++
 answers, completion took **2.44% longer** in both modes. See
-[streaming](docs/qwen4/latency.md#streaming-in-both-orders-at-bc68b54)
-and [non-streaming](docs/qwen4/comparison.md#non-streaming-completion-in-both-orders-at-bc68b54)
+[streaming](docs/qwen4/latency/matched-streams.md#streaming-in-both-orders-at-bc68b54)
+and [non-streaming](docs/qwen4/comparison/integrated.md#non-streaming-completion-in-both-orders-at-bc68b54)
 measurements.
 
 ### Four concurrent streams
@@ -189,7 +189,7 @@ Gungnir averaged **221.79 tokens/s aggregate** over ten overlapping HTTP
 windows with changing essay prompts. The range was 219.21–223.89 tokens/s,
 mean time to first text was 207.89 ms, and each server allocated 23.91 GiB.
 The 230 tokens/s goal remains open. This was a
-[Gungnir-only measurement](docs/qwen4/concurrency.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54).
+[Gungnir-only measurement](docs/qwen4/concurrency/overlap.md#four-stream-http-with-the-combined-solo-forecasts-bc68b54).
 
 ### Numerical checks
 
